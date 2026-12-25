@@ -323,7 +323,11 @@ once, give each a different available CPU with `taskset -c`. Otherwise the
 suites share one CPU and can exhaust solver deadlines. Check the `cpu`
 field in each `test-process.json` receipt.
 
-`--suite all` adds the full Python semantic suite. Without an explicit solver
+`--suite tools` runs the inspector, trace replay, confirmation and rewrite
+localization tests. `--suite all` covers these, the full semantic suite and
+the offline workflow. The default wall limits are 120 seconds for core or
+tools, 600 for workflow and 1200 for all. Use `--wall-seconds` to override
+the limit for the test process. Without an explicit solver
 or `RBO_Z3`, the runner skips solver-dependent tests. This command never
 invokes `ya` or downloads dependencies.
 

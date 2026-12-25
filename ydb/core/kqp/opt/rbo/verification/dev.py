@@ -27,18 +27,22 @@ from offline.runner import Limits, guarded_process  # noqa: E402
 
 CORE_MODULES = (
     "test_ir", "test_parameters", "test_list_parameters", "test_stable_pickle",
-    "test_join", "test_point_lookup", "test_unique_constraints",
+    "test_join", "test_point_lookup", "test_unique_constraints", "test_type_catalog",
+    "test_operations", "test_proof_contract",
 )
+TOOL_SUITES = ("bisect_ut", "confirmation_ut", "inspect_ut", "replay_ut")
+WALL_SECONDS = {"workflow": 600, "core": 120, "tools": 120, "all": 1200}
 
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
-    result.add_argument("--suite", choices=("workflow", "core", "all"), default="workflow",
-                        help="workflow: offline/adapter tests; core: focused semantic tests; all: both plus all semantic tests")
+    result.add_argument("--suite", choices=WALL_SECONDS, default="workflow",
+                        help="Run the offline workflow, core semantics, companion tools or every Python suite")
     result.add_argument("--filter", action="append", help="unittest name glob; repeat to select multiple patterns")
     result.add_argument("--solver", type=Path, help="existing Z3 executable; defaults to RBO_Z3 if set")
     result.add_argument("--require-solver", action="store_true", help="fail instead of skipping solver tests when Z3 is absent")
-    result.add_argument("--wall-seconds", type=int, default=120)
+    defaults = ", ".join(f"{suite} {seconds}" for suite, seconds in WALL_SECONDS.items())
+    result.add_argument("--wall-seconds", type=int, help=f"Wall limit in seconds (defaults for {defaults})")
     result.add_argument("--artifacts", type=Path, help="new directory retaining process logs and a test receipt")
     result.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     return result
@@ -58,12 +62,18 @@ def run_tests(options):
             discovery = unittest.TestLoader()
             discovery.testNamePatterns = loader.testNamePatterns
             suite.addTests(discovery.discover(str(directory), top_level_dir=str(HERE)))
-    prefix = "ydb.core.kqp.opt.rbo.verification.ut."
+    prefix = "ydb.core.kqp.opt.rbo.verification."
     if options.suite == "core":
-        suite.addTests(loader.loadTestsFromNames([prefix + name for name in CORE_MODULES]))
-    elif options.suite == "all":
+        suite.addTests(loader.loadTestsFromNames([prefix + "ut." + name for name in CORE_MODULES]))
+    directories = TOOL_SUITES if options.suite in {"all", "tools"} else ()
+    if options.suite == "all":
+        directories += ("ut",)
+    for folder in directories:
+        modules = sorted((HERE / folder).glob("test_*.py"))
+        if not modules:
+            raise OfflineError(f"test package is empty or missing: {folder}")
         suite.addTests(loader.loadTestsFromNames([
-            prefix + path.stem for path in sorted((HERE / "ut").glob("test_*.py"))
+            prefix + folder + "." + path.stem for path in modules
         ]))
     if not suite.countTestCases():
         raise OfflineError("test selection is empty")
@@ -78,6 +88,8 @@ def run_tests(options):
 def main(arguments=None):
     options = parser().parse_args(arguments)
     try:
+        if options.wall_seconds is None:
+            options.wall_seconds = WALL_SECONDS[options.suite]
         if not 1 <= options.wall_seconds <= 1800:
             raise OfflineError("--wall-seconds must be between 1 and 1800")
         solver = options.solver or (Path(os.environ["RBO_Z3"]) if os.environ.get("RBO_Z3") else None)
