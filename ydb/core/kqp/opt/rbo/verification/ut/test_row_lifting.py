@@ -87,9 +87,9 @@ def staged_distinct(*, threshold=11, mapped=False, local=2, global_limit=2):
         Stage("keys", (final.id, prefix.id), (partial.id,), (StageOutput(0, prefix.id),), None),
         Stage("out", (take.id, out.id), (prefix.id,), (StageOutput(0, out.id),), None),
     )
-    partition = StageEdge("group", "src", "keys", 0, 0, 0, "hash_shuffle", ("key",), "HashV2")
+    partition = StageEdge("group", "src", "keys", 0, 0, 0, "hash_shuffle", ("key",), "HashV2", False)
     if mapped:
-        partition = replace(partition, kind="map", keys=(), hash_function=None)
+        partition = StageEdge("group", "src", "keys", 0, 0, 0, "map")
     gather = StageEdge("cap", "keys", "out", 0, 0, 0, "union_all", parallel=False)
     return replace(source, plan=replace(source.plan, nodes=(scan, partial, final, prefix, take, out)),
                    stage_graph=StageGraph("out", stages, (partition, gather)))

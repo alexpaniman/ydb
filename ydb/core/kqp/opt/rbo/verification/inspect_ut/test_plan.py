@@ -719,6 +719,7 @@ class StageEdgeRendererTest(unittest.TestCase):
         )
         cases = (
             (ir.StageEdge(**common, kind="map"), prefix + "map"),
+            (ir.StageEdge(**common, kind="stream_lookup"), prefix + "stream_lookup"),
             (ir.StageEdge(**common, kind="broadcast"), prefix + "broadcast"),
             (
                 ir.StageEdge(
@@ -745,11 +746,12 @@ class StageEdgeRendererTest(unittest.TestCase):
                 prefix + 'merge order=[{column="k", direction=asc, nulls=last}]',
             ),
         )
+        self.assertEqual({edge.kind for edge, _ in cases}, ir.STAGE_CONNECTION_KINDS)
         for edge, expected in cases:
             with self.subTest(kind=edge.kind):
                 self.assertEqual(render_edge(edge), expected)
 
-        with self.assertRaisesRegex(InspectionError, "unknown StageGraph connection kind"):
+        with self.assertRaisesRegex(InspectionError, "unsupported connection kind"):
             render_edge(ir.StageEdge(**common, kind="future"))
 
     def test_merge_renders_integral_average_rank_comparison(self):

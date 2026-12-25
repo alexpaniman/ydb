@@ -12,9 +12,90 @@ from . import decimal
 from .types import BOOL, DOUBLE, VOID
 from .expression_types import validate_order_column
 from .ir import (
-    Aggregate, Column, Expr, Join, PointLookup, Project, Scan, Snapshot, StageEdge, StageGraph, UnionAll, _fail,
+    Aggregate, Column, Expr, HASH_FUNCTIONS, Join, Plan, PointLookup, Project, STAGE_CONNECTION_FIELDS,
+    Scan, Snapshot, SortOrder, Stage, StageEdge, StageGraph, StageOutput, UnionAll, _bool, _fail, _index, _string,
     _unique, column_shard_routes, plan_node_inputs, stage_input_slots,
 )
+
+
+def _names(names: tuple[str, ...], path: str) -> None:
+    if not isinstance(names, tuple):
+        _fail(path, "expected an immutable tuple of names")
+    for index, name in enumerate(names):
+        _string(name, f"{path}[{index}]")
+
+
+def validate_edge(edge: StageEdge, path: str) -> None:
+    """Check the closed connection variant before indexing any ports."""
+    if not isinstance(edge, StageEdge):
+        _fail(path, "expected a StageEdge")
+    _string(edge.id, f"{path}.id")
+    _string(edge.producer, f"{path}.producer")
+    _string(edge.consumer, f"{path}.consumer")
+    _index(edge.occurrence, f"{path}.occurrence")
+    _index(edge.producer_output, f"{path}.producer_output")
+    _index(edge.consumer_input, f"{path}.consumer_input")
+    kind = _string(edge.kind, f"{path}.kind")
+    if kind not in STAGE_CONNECTION_FIELDS:
+        _fail(f"{path}.kind", f"unsupported connection kind {kind!r}")
+    _names(edge.keys, f"{path}.keys")
+    if not isinstance(edge.order, tuple) or not all(isinstance(item, SortOrder) for item in edge.order):
+        _fail(f"{path}.order", "expected an immutable tuple of sort keys")
+
+    if kind == "hash_shuffle":
+        if not edge.keys:
+            _fail(f"{path}.keys", "must not be empty")
+        if _string(edge.hash_function, f"{path}.hash_function") not in HASH_FUNCTIONS:
+            _fail(f"{path}.hash_function", f"unsupported hash function {edge.hash_function!r}")
+        _bool(edge.use_spilling, f"{path}.use_spilling")
+    elif edge.keys or edge.hash_function is not None or edge.use_spilling is not None:
+        _fail(path, f"{kind} cannot carry hash settings")
+
+    if kind == "union_all":
+        _bool(edge.parallel, f"{path}.parallel")
+    elif edge.parallel is not None:
+        _fail(path, f"{kind} cannot specify parallel union")
+    if (kind == "merge") != bool(edge.order):
+        _fail(f"{path}.order", "only merge connections require a nonempty order")
+
+
+def validate_stage_declarations(graph: StageGraph, plan: Plan) -> None:
+    """Validate metadata on the wire and in directly constructed Python plans.
+
+    The topology pass runs later because it needs inferred column types.
+    Native block join evidence is only supplied by the adapter.
+    """
+    path = "snapshot.stage_graph"
+    if not isinstance(graph, StageGraph) or not isinstance(graph.stages, tuple) or not isinstance(graph.edges, tuple):
+        _fail(path, "expected a StageGraph with immutable stages and edges")
+    _string(graph.root_stage, f"{path}.root_stage")
+    if not isinstance(graph.native_block_joins, frozenset) or (
+        graph.native_block_joins and not graph.native_block_joins <= {n.id for n in plan.nodes if isinstance(n, Join)}
+    ):
+        _fail(f"{path}.native_block_joins", "expected a frozen set of join IDs")
+    for index, stage in enumerate(graph.stages):
+        where = f"{path}.stages[{index}]"
+        if not isinstance(stage, Stage):
+            _fail(where, "expected a Stage")
+        _string(stage.id, f"{where}.id")
+        _names(stage.nodes, f"{where}.nodes")
+        _names(stage.inputs, f"{where}.inputs")
+        if not stage.nodes:
+            _fail(f"{where}.nodes", "must not be empty")
+        if stage.source_storage not in (None, "row", "column"):
+            _fail(f"{where}.source_storage", "expected null, 'row', or 'column'")
+        if not isinstance(stage.outputs, tuple) or not stage.outputs:
+            _fail(f"{where}.outputs", "must not be empty")
+        for slot, output in enumerate(stage.outputs):
+            key = f"{where}.outputs[{slot}]"
+            if not isinstance(output, StageOutput):
+                _fail(key, "expected a StageOutput")
+            _index(output.index, f"{key}.index")
+            _string(output.node, f"{key}.node")
+    for index, edge in enumerate(graph.edges):
+        validate_edge(edge, f"{path}.edges[{index}]")
+    _unique([stage.id for stage in graph.stages], f"{path}.stages")
+    _unique([edge.id for edge in graph.edges], f"{path}.edges")
 
 
 def _validate_row_read_range_predicate(snapshot: Snapshot, scan: Scan, path: str) -> None:
@@ -126,8 +207,6 @@ def validate_stage_graph(
     path = "snapshot.stage_graph"
     if not graph.stages:
         _fail(f"{path}.stages", "must not be empty")
-    _unique([stage.id for stage in graph.stages], f"{path}.stages")
-    _unique([edge.id for edge in graph.edges], f"{path}.edges")
     stages = graph.stage_map()
     if graph.root_stage not in stages:
         _fail(f"{path}.root_stage", f"unknown stage {graph.root_stage!r}")

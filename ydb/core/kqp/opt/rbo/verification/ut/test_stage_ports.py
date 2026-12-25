@@ -1,6 +1,7 @@
 """Passive stage ports preserve one producer, including its local choices."""
 import copy
 import unittest
+from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
@@ -56,6 +57,53 @@ def _snapshot(*, staged=False, storage="row", shared_limit=False, wrong_hash=Fal
 
 
 class StagePortValidationTest(unittest.TestCase):
+    def test_typed_graph_cannot_bypass_storage_hash_and_port_checks(self):
+        logical = parse_snapshot(_snapshot())
+        staged = parse_snapshot(_snapshot(staged=True))
+        graph = staged.stage_graph
+        ports, root = graph.stages
+        edge, other = graph.edges
+        cases = (
+            (replace(graph, stages=(replace(ports, source_storage="future"), root)), "source_storage"),
+            (replace(graph, native_block_joins=frozenset({"scan"})), "join IDs"),
+            (replace(graph, native_block_joins={"join"}), "frozen set"),
+            (replace(graph, stages=(ports, replace(root, outputs=(replace(root.outputs[0], index=False),)))), "index"),
+        )
+        for changed, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(SnapshotError, error):
+                build_problem(logical, replace(staged, stage_graph=changed), 2)
+
+        for changes, error in (
+            ({"hash_function": "future"}, "unsupported hash"),
+            ({"keys": ()}, "must not be empty"),
+            ({"use_spilling": "1"}, "expected a Boolean"),
+            ({"kind": "future"}, "unsupported connection"),
+            ({"kind": "map"}, "cannot carry hash settings"),
+            ({"parallel": True}, "parallel union"),
+            ({"consumer_input": -1}, "non-negative integer"),
+            ({"producer_output": False}, "non-negative integer"),
+            ({"occurrence": 0.0}, "non-negative integer"),
+        ):
+            changed = replace(graph, edges=(replace(edge, **changes), other))
+            with self.subTest(changes=changes), self.assertRaisesRegex(SnapshotError, error):
+                build_problem(logical, replace(staged, stage_graph=changed), 2)
+
+    def test_connection_settings_are_required_on_both_input_paths(self):
+        staged = parse_snapshot(_snapshot(staged=True, shared_limit=True))
+        graph = staged.stage_graph
+        edge, *other = graph.edges
+        for changes, error in (
+            ({"parallel": 1}, "expected a Boolean"),
+            ({"kind": "merge", "parallel": None}, "nonempty order"),
+        ):
+            changed = replace(graph, edges=(replace(edge, **changes), *other))
+            with self.subTest(changes=changes), self.assertRaisesRegex(SnapshotError, error):
+                ValidatedPlan(replace(staged, stage_graph=changed))
+        raw = _snapshot(staged=True)
+        raw["stage_graph"]["edges"][0]["hash_function"] = "future"
+        with self.assertRaisesRegex(SnapshotError, "unsupported hash"):
+            parse_snapshot(raw)
+
     def test_row_column_and_compute_stages_accept_complete_passive_ports(self):
         for storage, limited in (("row", False), ("column", False), ("row", True)):
             with self.subTest(storage=storage, limited=limited):

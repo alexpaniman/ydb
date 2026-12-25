@@ -16,14 +16,14 @@ from .operations import COMPARISONS, OPAQUE_CALLS, SOURCE_TYPED, TYPED_BINARY, T
 from .ir import (
     AGGREGATE_STATES,
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column,
-    EmptySource, ExistsSubplan, Expr, FORMAT, Filter, HASH_FUNCTIONS, INTEGRAL_AVG_RANK_COMPARISON,
+    EmptySource, ExistsSubplan, Expr, FORMAT, Filter, INTEGRAL_AVG_RANK_COMPARISON,
     INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, LateralApply, Limit, LookupKey, MAX_BOUND_DEPTH,
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS, OPAQUE_DOUBLE_FINGERPRINT_PREFIX, OuterBind, Plan,
-    PlanNode, PointLookup, Project, Projection, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, STAGE_CONNECTION_KINDS,
+    PlanNode, PointLookup, Project, Projection, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, STAGE_CONNECTION_FIELDS,
     ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput,
     Subplan, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey, VERSION, VarianceStateType,
     WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS,
-    WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS, WindowFrame, _bool, _fail, _string, _unique,
+    WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS, WindowFrame, _bool, _fail, _index, _string, _unique,
     _validate_literal, binary64_average_state,
 )
 
@@ -57,12 +57,6 @@ def _object(value: Any, path: str) -> Mapping[str, Any]:
 def _array(value: Any, path: str) -> Sequence[Any]:
     if not isinstance(value, list):
         _fail(path, "expected an array")
-    return value
-
-
-def _index(value: Any, path: str) -> int:
-    if type(value) is not int or value < 0:
-        _fail(path, "expected a non-negative integer")
     return value
 
 
@@ -911,87 +905,33 @@ def _parse_node(value: Any, path: str) -> PlanNode:
 def _parse_stage(value: Any, path: str) -> Stage:
     obj = _object(value, path)
     _keys(obj, {"id", "nodes", "inputs", "outputs", "source_storage"}, path)
-    nodes = tuple(
-        _string(item, f"{path}.nodes[{index}]")
-        for index, item in enumerate(_array(obj["nodes"], f"{path}.nodes"))
-    )
-    if not nodes:
-        _fail(f"{path}.nodes", "must not be empty")
-    inputs = tuple(
-        _string(item, f"{path}.inputs[{index}]")
-        for index, item in enumerate(_array(obj["inputs"], f"{path}.inputs"))
-    )
-    outputs: list[StageOutput] = []
+    outputs = []
     for index, raw_output in enumerate(_array(obj["outputs"], f"{path}.outputs")):
-        output_path = f"{path}.outputs[{index}]"
-        output = _object(raw_output, output_path)
-        _keys(output, {"index", "node"}, output_path)
-        outputs.append(
-            StageOutput(
-                _index(output["index"], f"{output_path}.index"),
-                _string(output["node"], f"{output_path}.node"),
-            )
-        )
-    if not outputs:
-        _fail(f"{path}.outputs", "must not be empty")
-    storage = obj["source_storage"]
-    if storage is not None and storage not in {"row", "column"}:
-        _fail(f"{path}.source_storage", "expected null, 'row', or 'column'")
+        where = f"{path}.outputs[{index}]"
+        output = _object(raw_output, where)
+        _keys(output, {"index", "node"}, where)
+        outputs.append(StageOutput(output["index"], output["node"]))
     return Stage(
-        _string(obj["id"], f"{path}.id"),
-        nodes,
-        inputs,
+        obj["id"],
+        tuple(_array(obj["nodes"], f"{path}.nodes")),
+        tuple(_array(obj["inputs"], f"{path}.inputs")),
         tuple(outputs),
-        storage,
+        obj["source_storage"],
     )
 
 
 def _parse_stage_edge(value: Any, path: str) -> StageEdge:
     obj = _object(value, path)
-    common = {
-        "id", "producer", "consumer", "occurrence", "producer_output", "consumer_input", "kind"
-    }
+    common = {"id", "producer", "consumer", "occurrence", "producer_output", "consumer_input", "kind"}
     kind = _string(obj.get("kind"), f"{path}.kind")
-    if kind not in STAGE_CONNECTION_KINDS:
+    if kind not in STAGE_CONNECTION_FIELDS:
         _fail(f"{path}.kind", f"unsupported connection kind {kind!r}")
-    extra = {
-        "hash_shuffle": {"keys", "hash_function", "use_spilling"},
-        "union_all": {"parallel"},
-        "merge": {"order"},
-    }.get(kind, set())
-    _keys(obj, common | extra, path)
-    fields = dict(
-        id=_string(obj["id"], f"{path}.id"),
-        producer=_string(obj["producer"], f"{path}.producer"),
-        consumer=_string(obj["consumer"], f"{path}.consumer"),
-        occurrence=_index(obj["occurrence"], f"{path}.occurrence"),
-        producer_output=_index(obj["producer_output"], f"{path}.producer_output"),
-        consumer_input=_index(obj["consumer_input"], f"{path}.consumer_input"),
-        kind=kind,
-    )
-    if kind == "hash_shuffle":
-        keys = tuple(
-            _string(item, f"{path}.keys[{index}]")
-            for index, item in enumerate(_array(obj["keys"], f"{path}.keys"))
-        )
-        if not keys:
-            _fail(f"{path}.keys", "must not be empty")
-        hash_function = _string(obj["hash_function"], f"{path}.hash_function")
-        if hash_function not in HASH_FUNCTIONS:
-            _fail(f"{path}.hash_function", f"unsupported hash function {hash_function!r}")
-        return StageEdge(
-            **fields,
-            keys=keys,
-            hash_function=hash_function,
-            use_spilling=_bool(obj["use_spilling"], f"{path}.use_spilling"),
-        )
-    if kind == "union_all":
-        return StageEdge(**fields, parallel=_bool(obj["parallel"], f"{path}.parallel"))
-    if kind == "merge":
-        return StageEdge(
-            **fields,
-            order=_parse_sort_order(obj["order"], f"{path}.order"),
-        )
+    _keys(obj, common | STAGE_CONNECTION_FIELDS[kind], path)
+    fields = dict(obj)
+    if "keys" in fields:
+        fields["keys"] = tuple(_array(fields["keys"], f"{path}.keys"))
+    if "order" in fields:
+        fields["order"] = _parse_sort_order(fields["order"], f"{path}.order")
     return StageEdge(**fields)
 
 

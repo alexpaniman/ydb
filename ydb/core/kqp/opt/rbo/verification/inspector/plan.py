@@ -14,6 +14,7 @@ from typing import TypeVar
 
 from ..rbo_verifier import decimal, ir, operations
 from ..rbo_verifier.list_parameters import LIST_TYPES
+from ..rbo_verifier.stage_validation import validate_edge
 
 
 T = TypeVar("T")
@@ -333,6 +334,10 @@ def render_node(node: ir.PlanNode) -> str:
 def render_edge(edge: ir.StageEdge) -> str:
     """Render one StageGraph connection, including all variant settings."""
 
+    try:
+        validate_edge(edge, "edge")
+    except ir.SnapshotError as error:
+        raise InspectionError(str(error)) from error
     common = (
         f"edge {_quote(edge.id)} producer={_quote(edge.producer)} "
         f"producer_output={edge.producer_output} consumer={_quote(edge.consumer)} "
@@ -341,19 +346,13 @@ def render_edge(edge: ir.StageEdge) -> str:
     if edge.kind in {"map", "stream_lookup", "broadcast"}:
         return common
     if edge.kind == "hash_shuffle":
-        use_spilling = _required(edge.use_spilling, "use_spilling")
-        if not isinstance(use_spilling, bool):
-            raise InspectionError("edge field 'use_spilling' is not Boolean")
         return (
             common + f" keys={_list(edge.keys, _quote)} "
-            f"hash_function={_quote(str(_required(edge.hash_function, 'hash_function')))} "
-            f"use_spilling={_boolean(use_spilling)}"
+            f"hash_function={_quote(edge.hash_function)} "
+            f"use_spilling={_boolean(edge.use_spilling)}"
         )
     if edge.kind == "union_all":
-        parallel = _required(edge.parallel, "parallel")
-        if not isinstance(parallel, bool):
-            raise InspectionError("edge field 'parallel' is not Boolean")
-        return common + f" parallel={_boolean(parallel)}"
+        return common + f" parallel={_boolean(edge.parallel)}"
     if edge.kind == "merge":
         return common + f" order={_list(edge.order, _order)}"
     raise InspectionError(f"unknown StageGraph connection kind {edge.kind!r}")

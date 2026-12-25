@@ -49,7 +49,15 @@ JOIN_KINDS = frozenset(
         "exclusion",
     }
 )
-STAGE_CONNECTION_KINDS = frozenset({"map", "stream_lookup", "broadcast", "hash_shuffle", "union_all", "merge"})
+STAGE_CONNECTION_FIELDS = MappingProxyType({
+    "map": frozenset(),
+    "stream_lookup": frozenset(),
+    "broadcast": frozenset(),
+    "hash_shuffle": frozenset({"keys", "hash_function", "use_spilling"}),
+    "union_all": frozenset({"parallel"}),
+    "merge": frozenset({"order"}),
+})
+STAGE_CONNECTION_KINDS = frozenset(STAGE_CONNECTION_FIELDS)
 HASH_FUNCTIONS = frozenset({"HashV1", "HashV2", "ColumnShardHashV1"})
 OPERATOR_PHASES = frozenset({"undefined", "intermediate", "final"})
 INTEGRAL_AVG_RANK_COMPARISON = "integral_avg_rank_v1"
@@ -716,6 +724,12 @@ def _bool(value: Any, path: str) -> bool:
     return value
 
 
+def _index(value: Any, path: str) -> int:
+    if type(value) is not int or value < 0:
+        _fail(path, "expected a non-negative integer")
+    return value
+
+
 def _unique(values: Sequence[str], path: str) -> None:
     seen: set[str] = set()
     for value in values:
@@ -1294,6 +1308,9 @@ def validate_catalog(catalog: tuple[Table, ...], *, binary64_mode: bool) -> dict
             _unique(table.primary_key, f"table {table.name!r} physical primary key")
             if UniqueKey(table.primary_key, False) not in table.unique_keys:
                 _fail(f"table {table.name!r}", "physical primary key lacks its exact NULL-safe unique constraint")
+        if not isinstance(table.uniform_column_shard_keys, tuple) or any(
+                not isinstance(name, str) for name in table.uniform_column_shard_keys):
+            _fail(f"table {table.name!r}", "uniform shard keys must be an immutable tuple of column names")
         if table.uniform_column_shard_keys:
             keys = table.uniform_column_shard_keys
             if (not table.primary_key or table.derived_from is not None or not set(keys) <= set(table.primary_key)
@@ -1324,7 +1341,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     # until the model is fully defined. Each pass checks one set of premises.
     from .dataflow import validate_average_state_dataflow, validate_error_projection_dataflow, validate_void_dataflow
     from .plan_schema import infer_plan_schemas, validate_node_options
-    from .stage_validation import validate_stage_graph
+    from .stage_validation import validate_stage_declarations, validate_stage_graph
     from .subplan_validation import subplan_columns, validate_subplans
     from .window_admission import validate_window_dataflow
 
@@ -1332,6 +1349,8 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
         _fail("snapshot.semantic_mode", "unsupported semantic mode")
     if type(snapshot.unordered_result) is not bool:
         _fail("snapshot.unordered_result", "expected a Boolean")
+    if snapshot.stage_graph is not None:
+        validate_stage_declarations(snapshot.stage_graph, snapshot.plan)
     for index, node in enumerate(snapshot.plan.nodes):
         validate_node_options(node, f"snapshot.plan.nodes[{index}]")
     query_parameters(snapshot)

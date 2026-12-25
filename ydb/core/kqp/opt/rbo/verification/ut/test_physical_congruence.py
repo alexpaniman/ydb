@@ -271,9 +271,9 @@ def distinct_unwrap_pair(*, second=False, fallback=0, mapped=False):
                     aggregates=tuple(replace(t, input=t.input + "0") for t in traits))
     stages = (stage("src", [scan.id, checked.id, partial.id], storage="column"),
               stage("out", [final.id], [partial.id]))
-    edge = StageEdge("route", "src", "out", 0, 0, 0, "hash_shuffle", ("k0",), "HashV2")
+    edge = StageEdge("route", "src", "out", 0, 0, 0, "hash_shuffle", ("k0",), "HashV2", False)
     if mapped:
-        edge = replace(edge, kind="map", keys=(), hash_function=None)
+        edge = StageEdge("route", "src", "out", 0, 0, 0, "map")
     after = replace(before, plan=replace(before.plan, nodes=(scan, checked, partial, final)),
                     stage_graph=StageGraph("out", stages, (edge,)))
     return before, after
@@ -966,7 +966,8 @@ class EndpointCongruenceTest(unittest.TestCase):
                 before = replace(base, tables=(table,), plan=plan)
                 edge = StageEdge("e", "src", "root", 0, 0, 0, route,
                                  keys=("partial_key",) if route == "hash_shuffle" else (),
-                                 hash_function="HashV1" if route == "hash_shuffle" else None)
+                                 hash_function="HashV1" if route == "hash_shuffle" else None,
+                                 use_spilling=False if route == "hash_shuffle" else None)
                 after = replace(before, plan=replace(before.plan, nodes=(scan, partial, final)),
                                 stage_graph=StageGraph("root", stages, (edge,)))
                 self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
@@ -985,7 +986,8 @@ class EndpointCongruenceTest(unittest.TestCase):
             group, probe, lookup = base.stage_graph.edges
             edges = (replace(group, kind=route, parallel=None,
                              keys=("R.k",) if route == "hash_shuffle" else (),
-                             hash_function="HashV2" if route == "hash_shuffle" else None),
+                             hash_function="HashV2" if route == "hash_shuffle" else None,
+                             use_spilling=False if route == "hash_shuffle" else None),
                      replace(probe, kind="map", parallel=None),
                      replace(lookup, kind="broadcast", parallel=None))
             after = replace(base, plan=replace(base.plan, nodes=(left, right, part, final, join)),

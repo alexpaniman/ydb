@@ -1341,7 +1341,7 @@ class DerivedUniqueStageGraphTest(unittest.TestCase):
         # different task. Compare the staged sort to the two possible
         # peer orders, including a cut in the middle of the tied group.
         columns = (Column("k", "Int64", True), Column("v", "Int64", False))
-        edge = StageEdge("gather", "join", "sort", 0, 0, 0, "union_all")
+        edge = StageEdge("gather", "join", "sort", 0, 0, 0, "union_all", parallel=False)
         evaluator = object.__new__(stages.Evaluator)
 
         def part(items):

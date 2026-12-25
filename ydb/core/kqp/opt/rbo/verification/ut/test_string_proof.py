@@ -41,6 +41,7 @@ def _hash_edge(version):
         kind="hash_shuffle",
         keys=("key",),
         hash_function=version,
+        use_spilling=False,
     )
 
 
