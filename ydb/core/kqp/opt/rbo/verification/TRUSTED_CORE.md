@@ -1154,7 +1154,9 @@ unchanged; the proof still must rule them out. Counterexample output includes a
 | Review unit | Responsibility |
 |---|---|
 | [semantic_snapshot.cpp](semantic_snapshot.cpp), [semantic_snapshot.h](semantic_snapshot.h), private exporter helpers | Faithful boundary/catalog/scalar/operator/StageGraph export, exact admission, and fail-closed diagnostics. |
-| [ir.py](rbo_verifier/ir.py), [analysis.py](rbo_verifier/analysis.py), [window_admission.py](rbo_verifier/window_admission.py) | Strict versioned decoding, immutable validated plan facts shared across evaluations, and mandatory normalized-window capability checks. |
+| [IR and entry points](rbo_verifier/ir.py), [reader](rbo_verifier/snapshot_reader.py) | Decode the versioned format and check the same catalog and plan contracts for typed callers. |
+| [Plan schemas](rbo_verifier/plan_schema.py), [expressions](rbo_verifier/expression_types.py), [aggregate types](rbo_verifier/aggregate_types.py) | Resolve each input, type and NULL flag independently of the optimizer's conclusions. |
+| [Bindings](rbo_verifier/subplan_validation.py), [dataflow](rbo_verifier/dataflow.py), [windows](rbo_verifier/window_admission.py), [stages](rbo_verifier/stage_validation.py) | Check scope, hidden state, consumer topology, routing and task counts before freezing [plan facts](rbo_verifier/analysis.py). |
 | [types.py](rbo_verifier/types.py), [scalar.py](rbo_verifier/scalar.py), [decimal.py](rbo_verifier/decimal.py), [string_order.py](rbo_verifier/string_order.py) | Domains, NULLs, scalar semantics, closed opaque identities, and certified aggregate/value metadata. |
 | [stable_pickle.py](rbo_verifier/stable_pickle.py) | Reviewed scalar serialization equality; linear left-inverse axioms preserve NULL and value identity under every bounded choice. Byte contents and cross-type identity remain abstract. |
 | [floating.py](rbo_verifier/floating.py) | Explicit binary64 primitive identities, bit comparisons, and literal Welford state transitions; requires the sufficient-proof mode, not default language equality. |
@@ -2108,7 +2110,7 @@ the result width and interprets them with the result signedness. The
 conversion preserves nullability. For example, the Uint8 value 249
 becomes −7 when paired with Int8, and the Int8 value −2 becomes 65534
 when paired with Uint16. Neither conversion is a nullable SafeCast.
-The [IR validator](rbo_verifier/ir.py) independently checks the
+The [expression type checker](rbo_verifier/expression_types.py) independently checks the
 conversion and requires matching operand and result types at the
 integer operation.
 
@@ -2278,7 +2280,7 @@ sum and the exact number of contributing inputs. The final AVG adds the
 counts of present states and divides the merged sum once. For example,
 merging partials for (1, 2) and (4) divides 7 by 3. Treating the two
 partials as equally weighted means would give 2.75. The
-[state validator](rbo_verifier/ir.py) traces the final input to a matching
+[state validator](rbo_verifier/dataflow.py) traces the final input to a matching
 producer, directly or through [padded branches](#logical-aggregates-split-across-union-all).
 The row model supplies inert tuple fields for NULL padding. The NULL flag
 prevents their use. Permutations carry the sum and count together.
@@ -3294,7 +3296,7 @@ two rows without any probe having to read the scalar?
    joins, cross joins, UNION ALL and key-only groups. Given an unread
    failure, trace two lookup rows back
    to source occurrences. For each group, keep one input with that key.
-   The [IR checks](rbo_verifier/ir.py) require DISTINCT aliases to cover
+   The [aggregate checks](rbo_verifier/aggregate_types.py) require DISTINCT aliases to cover
    the full key and exclude Double and opaque keys. Every retained key
    survives, including NULL, and deleting rows cannot introduce a key.
    This argument applies recursively. A later projection can make two

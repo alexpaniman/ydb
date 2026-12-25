@@ -5,6 +5,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/aggregate.py
     rbo_verifier/aggregate_inputs.py
     rbo_verifier/aggregate_stability.py
+    rbo_verifier/aggregate_types.py
     rbo_verifier/analysis.py
     rbo_verifier/arithmetic_proof.py
     rbo_verifier/average_limits.py
@@ -14,6 +15,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/cli.py
     rbo_verifier/comparison_proofs.py
     rbo_verifier/cross_schedule.py
+    rbo_verifier/dataflow.py
     rbo_verifier/decimal.py
     rbo_verifier/decimal_probe.py
     rbo_verifier/dependent_domain.py
@@ -53,6 +55,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/output_contract.py
     rbo_verifier/physical_congruence.py
     rbo_verifier/physical_scalar.py
+    rbo_verifier/plan_schema.py
     rbo_verifier/predicate_facts.py
     rbo_verifier/problem.py
     rbo_verifier/product_reduction.py
@@ -81,8 +84,10 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/sort_network.py
     rbo_verifier/sort_strategy.py
     rbo_verifier/split_aggregate.py
+    rbo_verifier/stage_validation.py
     rbo_verifier/stages.py
     rbo_verifier/string_order.py
+    rbo_verifier/subplan_validation.py
     rbo_verifier/subquery_congruence.py
     rbo_verifier/subquery_rules.py
     rbo_verifier/terminal_order.py
