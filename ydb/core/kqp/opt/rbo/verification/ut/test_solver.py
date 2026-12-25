@@ -11,6 +11,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import SolverError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import Problem, assemble_problem
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder as ScalarEncoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.solver import solve
@@ -67,6 +68,32 @@ class ModelProtocolTest(unittest.TestCase):
         for status in ("misspelled", "unknown", "unsat"):
             with self.assertRaises(SolverError):
                 smt_process.SolverQuery(status, {"v_0": True})
+
+    def test_only_confirmed_solver_evidence_can_change_a_verdict(self):
+        answer = smt_process.SolverQuery
+        phase = smt_process.QueryPhase
+        for status, evidence in (
+            ("unknown", "model"), ("sat", "function_independent"),
+            ("sat", phase.DOMAIN), ("unknown", phase.ALL_SCHEDULES),
+            ("unsat", WitnessMethod.DISJOINT_OUTCOMES), ("unknown", WitnessMethod.FUNCTION_INDEPENDENT),
+        ):
+            with self.subTest(status=status, evidence=evidence), self.assertRaises(SolverError):
+                answer(status, {}, evidence=evidence)
+        with self.assertRaises(SolverError):
+            answer("unsat", {}, witness_error_side="before")
+        for evidence, method in ((phase.CHECK, ReportMethod.SMT), (phase.DOMAIN, Method.BAG)):
+            with self.subTest(method=method), self.assertRaises(SolverError):
+                answer("unknown", {}, evidence=evidence, in_domain=method)
+
+    def test_verdict_boundary_rejects_unreplayed_or_misclassified_abstract_models(self):
+        exact = Problem(smt.Script(), {})
+        abstract = replace(exact, abstract_udf=True)
+        raw = smt_process.SolverQuery("sat", {})
+        replayed = replace(raw, evidence=WitnessMethod.FUNCTION_INDEPENDENT)
+        disjoint = replace(raw, evidence=WitnessMethod.DISJOINT_OUTCOMES)
+        for problem, answer in ((abstract, raw), (exact, replayed), (abstract, disjoint)):
+            with self.subTest(answer=answer), self.assertRaisesRegex(SolverError, "does not establish"):
+                solver._verdict(problem, answer, 2, fixed_input=False)
 
     def test_child_budget_never_extends_a_deadline(self):
         with mock.patch.object(smt_process.time, "monotonic", return_value=0) as clock:

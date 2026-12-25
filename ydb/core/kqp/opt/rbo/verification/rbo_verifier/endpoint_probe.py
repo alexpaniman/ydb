@@ -7,6 +7,7 @@ the caller's unrestricted obligation. Never build another explicit database.
 
 from dataclasses import replace
 
+from .methods import Method
 from . import average_limits, bundle, decimal_probe
 from .aggregate_inputs import moment_requirements
 from .bounds import KeyRowBound, as_table_bounds, at_most_rows
@@ -115,7 +116,7 @@ def _prove_restriction(pairs, limits, candidate):
         return None
     mode = next((p.semantic_mode for pair in pairs for p in pair if p.semantic_mode), None)
     proof = Result("VERIFIED_BOUNDED", candidate, input_semantic_mode=mode).to_json()
-    verdict = {**proof, "proof_method": "physical_plan_congruence", "results": slots}
+    verdict = {**proof, "proof_method": Method.PHYSICAL.code, "results": slots}
     return with_replay_bounds(verdict, candidate, bundle._union_catalog(pairs))
 
 
@@ -159,7 +160,7 @@ def _restrictions(pairs, bound):
             **unknown(reason),
             "conditional_proof": {
                 **Result("VERIFIED_BOUNDED_CONDITIONAL", bound, input_semantic_mode=mode).to_json(),
-                "proof_method": "physical_plan_congruence", "command": command,
+                "proof_method": Method.PHYSICAL.code, "command": command,
                 "results": slots, **conditions,
             },
         }

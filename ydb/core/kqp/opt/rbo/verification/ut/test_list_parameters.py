@@ -272,7 +272,7 @@ class ListParameterWitnessTest(unittest.TestCase):
             self.assertEqual(query.call_count, 1)  # no partial model query
         built = problem(before, after)
         with mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.solver.query_solver",
-                        return_value=SolverQuery("unknown", {}, "model deadline", "model")):
+                        return_value=SolverQuery.missing_model("model deadline")):
             self.assertEqual(solve(built, "/never/run", 2, 1).status, "UNKNOWN")
 
 

@@ -8,8 +8,25 @@ The public codes are stable across renames of checkers and Python symbols.
 from enum import Enum, unique
 
 
+class _Entry(Enum):
+    """Stable report code, source file and the specific fact established."""
+
+    @property
+    def code(self) -> str:
+        return self.value[0]
+
+    @property
+    def checker(self) -> str:
+        return self.value[1]
+
+    @property
+    def claim(self) -> str:
+        return self.value[2]
+
+
 @unique
-class Method(Enum):
+class Method(_Entry):
+    """Only these reductions may be attached to a comparison Problem."""
 
     # Bag and sequence equality
     BAG = (
@@ -147,11 +164,70 @@ class Method(Enum):
         "Compare a singleton by SMT after checking the common order, slice and row-local computation.",
     )
 
-    def __init__(self, code: str, checker: str, claim: str):
-        self.code = code
-        self.checker = checker
-        self.claim = claim
-
     @property
     def needs_singleton_check(self) -> bool:
         return self in (Method.SINGLE_ROW_BAG, Method.SINGLE_ROW_ORDERED)
+
+
+@unique
+class ReportMethod(_Entry):
+    """Solver, composition and diagnostic labels. None authorize a reduction."""
+
+    SMT = (
+        "smt", "solver",
+        "Exclude a mismatch by SMT. An in-domain result still leaves the reported exclusions open.",
+    )
+    CHAIN = (
+        "native_pair_chain", "cli",
+        "Compose verified adjacent pairs with the same observation, bounds and assumptions.",
+    )
+    REDUCTION_SCHEDULES = (
+        "joint_reduction_congruence", "bundle",
+        "Match aggregate inputs assuming the same joint choices of reduction schedules on both sides.",
+    )
+    SHARED_REPLAY = (
+        "logical_shared_input_replay", "shared_subtrees",
+        "Replay a shared input at every copy. This proves inclusion only in the reported direction.",
+    )
+    PHYSICAL_PROJECTION = (
+        "physical_reduction_projection", "bundle",
+        "Prove the reported output positions after checking the physical fold. Other positions remain open.",
+    )
+    KEYED_DEMAND = (
+        "keyed_scalar_demand_congruence", "../native_adapter/scalar_timing",
+        "Match per-key scalar demand under the reported error timing assumption.",
+    )
+    SCALAR_DEMAND = (
+        "scalar_demand_congruence", "../native_adapter/scalar_timing",
+        "Match scalar demand under the reported error timing assumption.",
+    )
+    TIMING_SMT = (
+        "scalar_timing_smt", "../native_adapter/scalar_timing",
+        "Use SMT to rule out mismatches under the reported error timing assumption.",
+    )
+    GUARD_CARDINALITY = (
+        "scalar_guard_cardinality", "physical_congruence",
+        "Rule out a scalar error candidate by bounding lookup multiplicity. Other differences remain possible.",
+    )
+    GUARD_MATCH = (
+        "scalar_guard_matches_initial_error", "physical_congruence",
+        "Match scalar guards to initial errors. This only rules out this family of candidates.",
+    )
+
+
+@unique
+class WitnessMethod(_Entry):
+    """A second check on one input, with abstract choices left free."""
+
+    FUNCTION_INDEPENDENT = (
+        "function_independent", "replay",
+        "Rule out agreement and domain exclusions for every admitted function interpretation on the same input.",
+    )
+    DISJOINT_OUTCOMES = (
+        "disjoint_outcomes", "replay",
+        "Rule out any common outcome and domain exclusions on this input with binary64 operations left abstract.",
+    )
+    BINARY64_GROUND = (
+        "binary64_ground_replay", "replay",
+        "Rule out agreement and exclusions using independently evaluated binary64 operations on concrete arguments.",
+    )

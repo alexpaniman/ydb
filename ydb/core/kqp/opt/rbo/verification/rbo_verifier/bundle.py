@@ -23,7 +23,7 @@ from .ir import (
 from .relation import Database, MismatchBranch, RelationError, bundle_mismatch, check_bundle_choices, successful_family_reachable
 from .stages import StageError
 from .types import UNICODE_CASE
-from .methods import Method
+from .methods import Method, ReportMethod
 from .problem import Problem, certified_problem, diagnostic_problem
 from .admission import (
     SnapshotPair, admit_pair, check_boundary_roles, normalize_snapshots, validate_pair, validate_transformation,
@@ -325,7 +325,7 @@ def concat_limit_diagnostic(before, after, observation, row_bound):
         **({"semantic_mode": mode} if mode is not None else {}),
         "reason": "cannot prove every Concat input fits the byte limit or is evaluated before rows are discarded",
         "conditional_proof": {
-            "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "logical_checked_concat_congruence",
+            "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": Method.CHECKED_CONCAT.code,
             "input_condition": "concat_row_bytes_v1", "before_concat_inputs": inputs,
         },
     }
@@ -349,7 +349,7 @@ def _aggregate_bags(left, right, *, stable_avg_union):
     return left, right, ()
 
 
-def _projection_report(left, right, ordered, order, row_bound, *, method="logical_reduction_projection"):
+def _projection_report(left, right, ordered, order, row_bound, *, method=Method.REDUCTION_PROJECTION.code):
     from .reduction_projection import independent_projection, leading_key_projection
 
     indices = None
@@ -390,7 +390,7 @@ def endpoint_reduction_projection(pairs, row_bound):
         return None
     # Prove the surviving tuple without matching scan or merge schedules.
     left, right, order = _aggregate_bags(before, folded, stable_avg_union=False)
-    return _projection_report(left, right, ordered, order, row_bound, method="physical_reduction_projection")
+    return _projection_report(left, right, ordered, order, row_bound, method=ReportMethod.PHYSICAL_PROJECTION.code)
 
 
 def logical_reduction_projection(before, after, observation, row_bound):
@@ -480,7 +480,7 @@ def explain_logical_reductions(report, before, after, observation, row_bound):
     if sites := _matched_reductions(left, right, ordered, order, row_bound):
         proof = {
             **reduction_schedule_condition(sites), "matched_reductions": sites,
-            "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "joint_reduction_congruence",
+            "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.REDUCTION_SCHEDULES.code,
             "observation_kind": "sequence" if ordered else "bag",
         }
         if left.snapshot.semantic_mode is not None:

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 
+from rbo_verifier.methods import ReportMethod
 from rbo_verifier import smt
 from rbo_verifier.analysis import source_table_sets
 from rbo_verifier.bounds import bound_json, resolve_table_bounds, table_rows
@@ -89,14 +90,14 @@ def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
     try:
         with _construction_deadline(construction_ms):
             _, validated, _, _ = _prepare_bundle(pairs, bound, smt.Script())
-            method = "scalar_guard_cardinality"
+            method = ReportMethod.GUARD_CARDINALITY.code
             for index, guards in guarded.items():
                 before, after = validated[index]
                 if bounded_scalar_guards(after.snapshot, guards, bound):
                     continue
                 if not scalar_guards_match_demanded_errors(before, after, guards, bound):
                     break
-                method = "scalar_guard_matches_initial_error"
+                method = ReportMethod.GUARD_MATCH.code
             else:
                 return {**report, "status": "NO_CANDIDATE", "proof_method": method}
     except (_ConstructionTimeout, ValueError):

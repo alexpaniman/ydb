@@ -15,10 +15,10 @@ from . import replay, smt, smt_process
 from .bounds import RowBound
 from .errors import SolverError, VerificationError
 from .list_parameters import ListWitnessError
-from .methods import Method
+from .methods import Method, ReportMethod, WitnessMethod
 from .outcomes import MismatchBranch
 from .problem import Problem, Result
-from .smt_process import RequestedValues, SolverBudget, SolverQuery
+from .smt_process import QueryPhase, RequestedValues, SolverBudget, SolverQuery
 from .witness import bind_input, decode_model_inputs, text_witness_error
 
 
@@ -113,9 +113,9 @@ class _ComparisonSolver:
         problem = self.problem
         if problem.requires_replay:
             witness = replay.confirm_witness(problem, self.solver, self.requested, self.budget)
-            return witness or SolverQuery("unknown", {}, _abstract_mismatch_reason(problem), "abstract")
+            return witness or SolverQuery("unknown", {}, _abstract_mismatch_reason(problem), QueryPhase.UNCONFIRMED)
         if problem.script.bounded_text_inputs and (reason := text_witness_error(problem, answer.values)):
-            return SolverQuery("unknown", {}, reason, "abstract")
+            return SolverQuery("unknown", {}, reason, QueryPhase.UNCONFIRMED)
         return answer
 
     def check_domain(self) -> SolverQuery | None:
@@ -129,14 +129,14 @@ class _ComparisonSolver:
         if answer.status == "sat":
             return self._reachable_exclusion(domain.predicate)
         reason = "could not rule out a model-domain exclusion: " + (answer.reason or "solver returned unknown")
-        return SolverQuery("unknown", {}, reason, "soundness")
+        return SolverQuery("unknown", {}, reason, QueryPhase.DOMAIN)
 
     def _reachable_exclusion(self, excluded: smt.Term) -> SolverQuery:
         # A failing guard on one database rules out a universal proof.
         # Another database can still witness a mismatch if every guard
         # is total there for every legal execution on both sides.
         problem = self.problem
-        method = problem.proof_method if problem.method is Method.GUARDED else None
+        method = problem.method if problem.method is Method.GUARDED else None
         if problem.requires_replay:
             # Replay rules out every exclusion, including those depending on
             # unknown functions, on the same proposed input.
@@ -148,17 +148,17 @@ class _ComparisonSolver:
             if in_domain != smt.FALSE:
                 branch = MismatchBranch("in_domain_mismatch", in_domain)
                 witness = self._check(branch, probe=True)
-                if witness.status == "sat" or witness.phase == "model":
+                if witness.status == "sat" or witness.evidence is QueryPhase.SAT_WITHOUT_MODEL:
                     return self._classify(witness)
                 if witness.status == "unsat":
-                    method = "smt"
+                    method = ReportMethod.SMT
 
         # Attribute the disjunction only when all live arms agree.
         reasons = {b.domain_reason for b in problem.soundness_exclusions if b.predicate != smt.FALSE}
         reason = "a model-domain exclusion is reachable within the bound"
         if len(reasons) == 1 and None not in reasons:
             reason += " (" + reasons.pop() + ")"
-        return SolverQuery("unknown", {}, reason, "soundness", in_domain_proof_method=method)
+        return SolverQuery("unknown", {}, reason, QueryPhase.DOMAIN, in_domain=method)
 
     def try_witnesses(self) -> SolverQuery | None:
         """Try cheap candidates. Never use UNSAT here to prove equality."""
@@ -190,7 +190,7 @@ class _ComparisonSolver:
         residual = _schedule_residual(problem, self.solver, self.budget)
         if residual is not None:
             if not residual:
-                return SolverQuery("unsat", {}, phase="all_schedules")
+                return SolverQuery("unsat", {}, evidence=QueryPhase.ALL_SCHEDULES)
             return self._exact_branches(residual)
         if problem.preferred_branches is not None:
             if not problem.preferred_branches:
@@ -204,7 +204,7 @@ class _ComparisonSolver:
         # Reserve one quarter of a finite budget for the exact decomposition.
         limit = None if self.timeout_ms is None else max(1, self.timeout_ms * 3 // 4)
         canonical = self._check(problem.semantic_mismatch, limit_ms=limit)
-        if canonical.status != "unknown" or canonical.phase == "model":
+        if canonical.status != "unknown" or canonical.evidence is QueryPhase.SAT_WITHOUT_MODEL:
             return self._classify(canonical)
         return self._exact_branches(problem.mismatch_branches)
 
@@ -223,7 +223,7 @@ class _ComparisonSolver:
                 if branch.witness_error_side:
                     answer = replace(answer, witness_error_side=branch.witness_error_side)
                 return self._classify(answer)
-            if answer.phase == "model":
+            if answer.evidence is QueryPhase.SAT_WITHOUT_MODEL:
                 return answer
             if answer.status == "unknown" and first_unknown is None:
                 first_unknown = f"{label}: {answer.reason or 'solver returned unknown'}"
@@ -364,7 +364,7 @@ def _verdict(problem: Problem, query: SolverQuery, row_bound: RowBound, *, fixed
             return Result("VERIFIED_BOUNDED", row_bound, input_semantic_mode=problem.semantic_mode)
         return Result("VERIFIED_BOUNDED", row_bound, semantic_mode=problem.semantic_mode)
     if query.status == "unknown":
-        if (query.phase == "model" and not problem.requires_replay
+        if (query.evidence is QueryPhase.SAT_WITHOUT_MODEL and not problem.requires_replay
                 and not problem.list_parameters and not problem.script.bounded_text_inputs):
             return Result("COUNTEREXAMPLE", row_bound, reason=query.reason)
         return Result("UNKNOWN", row_bound, reason=query.reason, semantic_mode=problem.semantic_mode,
@@ -372,14 +372,14 @@ def _verdict(problem: Problem, query: SolverQuery, row_bound: RowBound, *, fixed
     if query.status != "sat":
         raise SolverError(f"unexpected solver status {query.status!r}")
 
-    disjoint = query.phase in ("disjoint_outcomes", "binary64_ground_replay")
+    replayed = isinstance(query.evidence, WitnessMethod)
+    disjoint = query.evidence in (WitnessMethod.DISJOINT_OUTCOMES, WitnessMethod.BINARY64_GROUND)
+    if problem.requires_replay != replayed or problem.can_check_disjointness != disjoint:
+        raise SolverError("solver evidence does not establish a witness under this comparison's semantics")
     try:
         inputs = decode_model_inputs(problem, query.values, binary64_bits=disjoint)
     except ListWitnessError as error:
         return Result("UNKNOWN", row_bound, reason=str(error), semantic_mode=problem.semantic_mode)
-    if disjoint:
-        return Result("COUNTEREXAMPLE", row_bound, witness_method=query.phase,
-                      witness_error_side=query.witness_error_side, input_semantic_mode=problem.semantic_mode, **inputs)
-    method = "function_independent" if query.phase == "function_independent" else None
     return Result("COUNTEREXAMPLE", row_bound, witness_error_side=query.witness_error_side,
-                  witness_method=method, **inputs)
+                  witness_method=query.evidence.code if replayed else None,
+                  input_semantic_mode=problem.semantic_mode if disjoint else None, **inputs)

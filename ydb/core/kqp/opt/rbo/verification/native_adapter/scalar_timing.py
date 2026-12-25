@@ -6,7 +6,7 @@ from rbo_verifier import smt, verify
 from rbo_verifier.analysis import analyze_validated
 from rbo_verifier.admission import validate_transformation
 from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
-from rbo_verifier.methods import Method
+from rbo_verifier.methods import Method, ReportMethod
 from rbo_verifier.problem import diagnostic_problem
 from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
 from rbo_verifier.global_scalar import global_use
@@ -245,9 +245,9 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
             plans = {k: _consumer_inputs(v) for k, v in plans.items()}
         sites = {k: _sites(v) for k, v in plans.items()}
         if keyed_scalar_equivalent(*plans.values(), bound, (before, after), timing=timing):
-            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "keyed_scalar_demand_congruence"}
+            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.KEYED_DEMAND.code}
         if _structural(plans, sites, timing, bound):
-            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "scalar_demand_congruence"}
+            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.SCALAR_DEMAND.code}
     if structural_only:
         return None
     # A small counterexample is valid at every larger cap. Compare successful
@@ -299,4 +299,4 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         if sample == bound and not errors_only:
             if unknown:
                 return {**report, "status": "UNKNOWN", "reason": unknown}
-            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": "scalar_timing_smt"}
+            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.TIMING_SMT.code}

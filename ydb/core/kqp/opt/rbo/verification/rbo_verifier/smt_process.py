@@ -10,6 +10,7 @@ import math
 import subprocess
 import time
 from dataclasses import dataclass
+from enum import Enum
 from functools import partial
 from pathlib import Path
 from typing import Callable, Iterable, Literal, Mapping, TypeAlias
@@ -17,6 +18,7 @@ from typing import Callable, Iterable, Literal, Mapping, TypeAlias
 from . import smt
 from .errors import SolverError
 from .list_parameters import ListWitnessError
+from .methods import Method, ReportMethod, WitnessMethod
 from .outcomes import MismatchBranch
 from .problem import Problem
 
@@ -28,20 +30,60 @@ class ProcessDeadlineExceeded(RuntimeError):
 RequestedValues: TypeAlias = Iterable[smt.Term] | Callable[[int | None], Iterable[smt.Term]]
 
 
+class QueryPhase(Enum):
+    CHECK = "check"
+    SAT_WITHOUT_MODEL = "model"
+    DOMAIN = "soundness"
+    UNCONFIRMED = "abstract"
+    ALL_SCHEDULES = "all_schedules"
+
+
 @dataclass(frozen=True, slots=True)
 class SolverQuery:
+    """Keep the original SAT check distinct from model extraction and replay."""
+
     status: Literal["sat", "unsat", "unknown"]
     values: Mapping[str, bool | int | str]
     reason: str | None = None
-    phase: str = "check"
+    evidence: QueryPhase | WitnessMethod = QueryPhase.CHECK
     witness_error_side: str | None = None
-    in_domain_proof_method: str | None = None
+    in_domain: Method | ReportMethod | None = None
 
     def __post_init__(self):
         if self.status not in ("sat", "unsat", "unknown"):
             raise SolverError(f"unknown solver status {self.status!r}")
-        if self.status != "sat" and self.values:
-            raise SolverError("only a SAT answer can carry model values")
+        if self.witness_error_side not in (None, "before", "after"):
+            raise SolverError("invalid error side")
+        if self.status != "sat" and (self.values or self.witness_error_side is not None):
+            raise SolverError("only a SAT answer can carry witness values")
+        if self.in_domain is not None and (
+            self.evidence is not QueryPhase.DOMAIN or self.in_domain not in (Method.GUARDED, ReportMethod.SMT)
+        ):
+            raise SolverError("an in-domain proof requires an unresolved domain check")
+        if isinstance(self.evidence, WitnessMethod):
+            if self.status != "sat":
+                raise SolverError("only a SAT answer can carry a replayed witness")
+        elif self.evidence is QueryPhase.ALL_SCHEDULES:
+            if self.status != "unsat":
+                raise SolverError("a schedule proof requires UNSAT")
+        elif not isinstance(self.evidence, QueryPhase):
+            raise SolverError("unknown solver evidence")
+        elif self.evidence is not QueryPhase.CHECK and self.status != "unknown":
+            raise SolverError("an incomplete query cannot carry a completed answer")
+
+    @property
+    def phase(self) -> str:
+        """Stable diagnostic label. The solver uses the typed evidence."""
+        return self.evidence.code if isinstance(self.evidence, WitnessMethod) else self.evidence.value
+
+    @property
+    def in_domain_proof_method(self) -> str | None:
+        return self.in_domain.code if self.in_domain is not None else None
+
+    @classmethod
+    def missing_model(cls, reason: str) -> SolverQuery:
+        """An on-time SAT answer exists, but its projection is unavailable."""
+        return cls("unknown", {}, reason, QueryPhase.SAT_WITHOUT_MODEL)
 
 
 _PROCESS_TERMINATION_GRACE_SECONDS = 5.0
@@ -155,7 +197,7 @@ def query_obligation(
         try:
             requested = tuple(requested(budget.remaining_ms()))
         except ListWitnessError as error:
-            return SolverQuery("unknown", {}, str(error), "model")
+            return SolverQuery.missing_model(str(error))
 
     # Read the status of the same model as the witness rows. An exact
     # directional branch already supplies it without extra SMT terms.
@@ -169,25 +211,14 @@ def query_obligation(
     try:
         second = _execute(problem, solver, budget, branch, projection=projection)
     except ProcessDeadlineExceeded as error:
-        return SolverQuery("unknown", {}, f"counterexample found, but {error}", "model")
+        return SolverQuery.missing_model(f"counterexample found, but {error}")
     responses = _responses(second.stdout)
     if responses and responses[0] == "unknown":
-        return SolverQuery(
-            "unknown",
-            {},
-            _model_unknown_reason(second, responses),
-            "model",
-        )
+        return SolverQuery.missing_model(_model_unknown_reason(second, responses))
     _ensure_clean(second)
     values = _model_values(responses, projection)
     if budget.remaining_ms() == 0:
-        return SolverQuery(
-            "unknown",
-            {},
-            "counterexample found, but its model arrived after the global "
-            "solver deadline",
-            "model",
-        )
+        return SolverQuery.missing_model("counterexample found, but its model arrived after the global solver deadline")
     side = None
     if flags:
         before, after = (values.pop(flag.name) for flag in flags)

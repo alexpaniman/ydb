@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 
+from rbo_verifier.methods import Method, ReportMethod
 from rbo_verifier.ir import SnapshotError
 
 from .archive import array, load_json_artifact, require, uint
@@ -263,9 +264,9 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
         if "semantic_mode" in report:
             from rbo_verifier.verify import outcome_equality_metadata
             report.update(outcome_equality_metadata(report.pop("semantic_mode")))
-        method = "joint_reduction_congruence" if schedules else "logical_bag_congruence"
+        method = ReportMethod.REDUCTION_SCHEDULES.code if schedules else Method.BAG.code
         if concat and report["before_concat_inputs"]:
-            method = "logical_checked_concat_congruence"
+            method = Method.CHECKED_CONCAT.code
         report.update(proof_method=method, observation_kind=kind)
     print(json.dumps(report, sort_keys=True))
     return 0 if report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "VERIFIED_BOUNDED_FOR_SOURCE_CSV",

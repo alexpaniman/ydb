@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from functools import cache
 
+from .methods import ReportMethod
 from . import decimal
 from .aggregate_stability import AggregateFacts, aggregate_units, stable_aggregate
 from .analysis import AnalysisError, ValidatedPlan, _order_insensitive_limits, analyze_validated
@@ -323,7 +324,7 @@ def shared_input_inclusion(before, after, ordered, row_bound):
             return None
         source, target = ("before", "after") if match.source is before else ("after", "before")
         return {
-            "proof_method": "logical_shared_input_replay",
+            "proof_method": ReportMethod.SHARED_REPLAY.code,
             "observation_kind": "sequence" if ordered else "bag",
             "from": source, "to": target, "shared_inputs": producers,
             "claim": f"Every outcome possible {source} the rewrite is also possible {target} it. "

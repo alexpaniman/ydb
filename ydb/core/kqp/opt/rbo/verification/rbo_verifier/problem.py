@@ -9,14 +9,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import Any, Iterable, Iterator, Literal, Mapping
+from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 
 from . import floating, smt
 from .bounds import RowBound, bound_json, default_rows
 from .errors import VerificationError
 from .ir import BINARY64_SEMANTIC_MODE, Snapshot
 from .list_parameters import ListParameter, prepare_witnesses
-from .methods import Method
+from .methods import Method, ReportMethod, WitnessMethod
 from .outcomes import FamilyMismatch, MismatchBranch, ScheduleProof
 from .relation import Database, RelationError, WitnessRow
 from .scalar import Encoder, Value
@@ -244,12 +244,15 @@ class Problem:
             raise VerificationError(str(error)) from error
 
 
+ResultStatus = Literal["VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "COUNTEREXAMPLE", "UNKNOWN",
+                       "WITNESS_NOT_REPRODUCED"]
+
+
 @dataclass(frozen=True, slots=True)
 class Result:
     """The public conclusion about one bounded comparison, after replay."""
 
-    status: Literal["VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "COUNTEREXAMPLE", "UNKNOWN",
-                    "WITNESS_NOT_REPRODUCED"]
+    status: ResultStatus
     row_bound: RowBound
     task_bound: int = TASKS
     witness: Mapping[str, list[dict[str, Any]]] | None = None
@@ -261,6 +264,35 @@ class Result:
     in_domain_proof_method: str | None = None
     input_semantic_mode: str | None = None
     witness_method: str | None = None
+
+    def __post_init__(self):
+        default_rows(self.row_bound)
+        if self.status not in get_args(ResultStatus):
+            raise VerificationError("unknown comparison verdict")
+        if self.semantic_mode is not None and self.input_semantic_mode is not None:
+            raise VerificationError("a verdict must identify a single comparison semantics")
+        if self.in_domain_proof_method is not None and (
+            self.status != "UNKNOWN" or self.in_domain_proof_method not in (Method.GUARDED.code, ReportMethod.SMT.code)
+        ):
+            raise VerificationError("an in-domain proof can only qualify an unresolved comparison")
+        if self.witness is None:
+            if self.status == "COUNTEREXAMPLE" and not self.reason:
+                raise VerificationError("a missing witness needs an explanation")
+            if any(field is not None for field in (
+                self.parameters, self.parameter_types, self.witness_error_side, self.witness_method,
+            )):
+                raise VerificationError("witness metadata requires a decoded input")
+            return
+        if self.status != "COUNTEREXAMPLE":
+            raise VerificationError("only a counterexample may contain a witness")
+        if self.witness_error_side not in (None, "before", "after"):
+            raise VerificationError("unknown witness error side")
+        if self.witness_method is not None and all(m.code != self.witness_method for m in WitnessMethod):
+            raise VerificationError("unknown witness method")
+        if self.parameter_types is not None and (
+            self.parameters is None or self.parameters.keys() != self.parameter_types.keys()
+        ):
+            raise VerificationError("witness parameter types do not match the input")
 
     def to_json(self) -> dict[str, Any]:
         result: dict[str, Any] = {

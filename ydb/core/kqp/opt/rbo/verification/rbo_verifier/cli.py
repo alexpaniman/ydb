@@ -23,7 +23,7 @@ from .bounds import at_most_rows, bound_json, resolve_table_bounds, table_rows
 from .bundle import _union_catalog, build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .errors import DecimalAccumulatorLimit, RowConstructionLimit
-from .methods import Method
+from .methods import Method, ReportMethod
 from .stages import TASKS
 from .verify import (
     ObservationSchemaMismatch,
@@ -407,7 +407,7 @@ def _chain_proof(options, original, load, direct):
         if kind != "bag_and_sequence":
             observation = kind
         steps.append({"before": digest["before"], "after": digest["after"], "observation_kind": kind,
-                      "proof_method": link.get("proof_method", "smt")})
+                      "proof_method": link.get("proof_method", ReportMethod.SMT.code)})
     expected = original.get("observation_kind")
     if expected is not None and observation not in {expected, "bag_and_sequence"}:
         return stopped(len(steps), "UNKNOWN", "chain does not cover the original observation")
@@ -416,7 +416,7 @@ def _chain_proof(options, original, load, direct):
     # A runtime warning describes the compared plans, never a proof premise.
     if "runtime_warnings" in original:
         domain["runtime_warnings"] = original["runtime_warnings"]
-    return 0, {**domain, "status": "VERIFIED_BOUNDED", "proof_method": "native_pair_chain",
+    return 0, {**domain, "status": "VERIFIED_BOUNDED", "proof_method": ReportMethod.CHAIN.code,
                "observation_kind": observation, "native_structure_sha256": hashes, "proof_chain": steps}
 
 
@@ -643,7 +643,7 @@ def _optional_output_comparison(options, pair, observation, bound, started):
     if problem.observation_kind is not None:
         details["observation_kind"] = problem.observation_kind
     if result.status == "VERIFIED_BOUNDED":
-        details["proof_method"] = problem.proof_method or "smt"
+        details["proof_method"] = problem.proof_method or ReportMethod.SMT.code
     if problem.solver_row_bound is not None:
         details["solver_row_bound"] = problem.solver_row_bound
     return details
@@ -1098,7 +1098,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 and result.status == "VERIFIED_BOUNDED" and problem.method is None):
             # Structural certificates and reduced obligations name their method
             # at construction. The general path proves the bounded mismatch UNSAT.
-            observation_metadata["proof_method"] = "smt"
+            observation_metadata["proof_method"] = ReportMethod.SMT.code
     except (_ConstructionTimeout, MemoryError) as error:
         if isinstance(error, MemoryError):
             # Release the failed renderer's frames and the accumulated DAG

@@ -3,6 +3,7 @@
 from copy import copy
 from dataclasses import dataclass, replace
 
+from rbo_verifier.methods import Method, ReportMethod
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import ValidatedPlan, analyze_validated
 from rbo_verifier.admission import validate_transformation
@@ -380,16 +381,16 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
         if any(s.semantic_mode for s in (before, after, observation)):
             raise ValueError("scalar timing requires the default scalar mode")
         if all(_bounded(v, columns, bound) for v, columns in guards):
-            return {**report, "status": "NO_CANDIDATE", "proof_method": "scalar_guard_cardinality"}
+            return {**report, "status": "NO_CANDIDATE", "proof_method": ReportMethod.GUARD_CARDINALITY.code}
         if not all(_has_only_blocking_limits(v) for v in (before, after)):
             raise ValueError("streaming limits can suppress scalar evaluation")
         # If both plans must consume every failing group, neither timing
         # hypothesis can change their agreement, even on the paired search.
         inputs = [term.bag if (term := logical_terminal(v)) else v for v in (left, right)]
         if keyed_scalar_equivalent(*inputs, bound, (before, after)):
-            return {**report, "status": "NO_CANDIDATE", "proof_method": "logical_keyed_scalar_congruence"}
+            return {**report, "status": "NO_CANDIDATE", "proof_method": Method.KEYED_SCALAR.code}
         if global_scalar_equivalent(*inputs, bound, (before, after)):
-            return {**report, "status": "NO_CANDIDATE", "proof_method": "logical_global_scalar_congruence"}
+            return {**report, "status": "NO_CANDIDATE", "proof_method": Method.GLOBAL_SCALAR.code}
         searches = [bound]
         if any(table_rows(bound, t) > 2 for t in before.tables if not t.derived_from):
             searches.insert(0, at_most_rows(bound, 2))

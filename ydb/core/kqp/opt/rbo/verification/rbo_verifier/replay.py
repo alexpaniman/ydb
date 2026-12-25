@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterator, Mapping
 
 from . import floating, smt, smt_process
+from .methods import WitnessMethod
 from .outcomes import MismatchBranch
 from .problem import Problem
 from .relation import BoundedChoice
@@ -352,10 +353,10 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
         check = smt_process.query_obligation(problem.probe(agreement), solver, (), budget, agreement)
         if check.status == "unsat":
             side = _replayed_error_side(problem, solver, budget, fixed_input)
-            phase = "disjoint_outcomes" if binary64 else "function_independent"
+            evidence = WitnessMethod.DISJOINT_OUTCOMES if binary64 else WitnessMethod.FUNCTION_INDEPENDENT
             if facts != smt.TRUE:
-                phase = "binary64_ground_replay"
-            return replace(candidate, phase=phase, witness_error_side=side)
+                evidence = WitnessMethod.BINARY64_GROUND
+            return replace(candidate, evidence=evidence, witness_error_side=side)
         if check.status != "sat":
             break
     return None

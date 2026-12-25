@@ -11,7 +11,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_scalar import GuardReduction
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import (
     FamilyMismatch, GuardKind, MismatchBranch, ScalarGuard,
 )
@@ -230,8 +230,27 @@ class ScalarGuardTest(unittest.TestCase):
 
 
 class ProofEvidenceTest(unittest.TestCase):
+    def test_verdict_cannot_hide_or_mislabel_evidence(self):
+        for status, fields in (
+            ("VERIFIED", {}),
+            ("COUNTEREXAMPLE", {}),
+            ("VERIFIED_BOUNDED", {"witness": {}}),
+            ("VERIFIED_BOUNDED", {"in_domain_proof_method": Method.GUARDED.code}),
+            ("UNKNOWN", {"witness_error_side": "before"}),
+            ("COUNTEREXAMPLE", {"witness": {}, "witness_method": Method.BAG.code}),
+            ("COUNTEREXAMPLE", {"witness": {}, "parameters": {"$x": 1}, "parameter_types": {}}),
+        ):
+            with self.subTest(status=status, fields=fields), self.assertRaises(verify.VerificationError):
+                verify.Result(status, 2, **fields)
+
+    def test_no_diagnostic_or_replay_label_can_complete_a_certificate(self):
+        proof = discharged_problem(smt.Script(), {}, Method.BAG, None, 2)
+        for label in (*ReportMethod, *WitnessMethod):
+            with self.subTest(label=label), self.assertRaises(verify.VerificationError):
+                replace(proof, method=label)
+
     def test_only_a_checked_method_can_discharge_the_result(self):
-        codes = [method.code for method in Method]
+        codes = [method.code for method in (*Method, *ReportMethod, *WitnessMethod)]
         self.assertEqual(len(codes), len(set(codes)))
         for method in Method:
             if method.needs_singleton_check:

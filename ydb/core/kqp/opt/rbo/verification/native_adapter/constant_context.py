@@ -1,5 +1,6 @@
 """Prove a local constant fold in its original native evaluation context."""
 
+from rbo_verifier.methods import Method
 from rbo_verifier import smt
 from rbo_verifier.expression_types import infer_expression
 from rbo_verifier.snapshot_reader import parse_expression
@@ -237,13 +238,13 @@ def check_files(left, right, digests):
     # both snapshots. Comparing their possible outcomes is reflexive even if
     # the common program is partial, unordered, or contains choices.
     if digests["before"] == digests["after"]:
-        return "native_archive_identity"
+        return Method.ARCHIVE_IDENTITY.code
     try:
         checks = MemberChecks()
         archives = [load_archive(path, with_digest=True, share_types=True, checks=checks) for path in (left, right)]
         if ([digest for _, digest in archives] == [digests["before"], digests["after"]]
                 and proves_constant_context(archives[0][0], archives[1][0])):
-            return "native_expression_congruence"
+            return Method.NATIVE_EXPRESSION.code
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
     return None

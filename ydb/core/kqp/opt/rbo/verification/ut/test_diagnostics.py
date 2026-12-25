@@ -131,10 +131,11 @@ class NonemptyDiagnosticTests(unittest.TestCase):
 
     def test_optional_cli_diagnostic_never_changes_verdict_or_exit_code(self):
         for status, exit_code in (("VERIFIED_BOUNDED", 0), ("COUNTEREXAMPLE", 1), ("UNKNOWN", 2)):
+            verdict = verify.Result(status, 2, witness={} if status == "COUNTEREXAMPLE" else None)
             with (
                 mock.patch.object(cli, "load_snapshot"),
                 mock.patch.object(cli, "build_problem", return_value=_problem()),
-                mock.patch.object(cli, "solve", return_value=verify.Result(status, 2)),
+                mock.patch.object(cli, "solve", return_value=verdict),
                 mock.patch.object(cli, "diagnose_nonempty_outputs", side_effect=RuntimeError("diagnostic failed")) as diagnostic,
             ):
                 for enabled in (False, True):
