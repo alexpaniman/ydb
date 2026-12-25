@@ -12,6 +12,7 @@ from typing import Mapping, Sequence
 from . import decimal
 from .types import BOOL, DOUBLE, INTEGER_TYPES, VOID, equality_comparison_compatible, supports_null_equal_join
 from .expression_types import infer_expression, validate_order_column
+from .operations import check_shape
 from .ir import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, EmptySource, Filter, JOIN_KINDS, Join, LateralApply, Limit,
     OPERATOR_PHASES, OuterBind, PlanNode, PointLookup, Project, Scan, Snapshot, Sort, Table, UnionAll, ValueType,
@@ -302,12 +303,14 @@ def _project(
                     "String input column or a total Utf8, integer, Double or Decimal unwrap",
                 )
         if column.expression.kind == "void":
+            check_shape(column.expression, expression_path)
             value_type = ValueType(VOID, False)
         elif (
             column.expression.kind == "column"
             and column.expression.column in expression_schema
             and expression_schema[column.expression.column].type == VOID
         ):
+            check_shape(column.expression, expression_path)
             value_type = expression_schema[column.expression.column].value_type
         else:
             value_type = infer_expression(

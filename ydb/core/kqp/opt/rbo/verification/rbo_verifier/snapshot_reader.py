@@ -11,14 +11,12 @@ from typing import Any, Mapping, Sequence
 
 from . import decimal
 from .list_parameters import LIST_TYPES
-from .types import (
-    BIT_BINARY, BOOL, DATE, DOUBLE, SCALAR_EXTREMA, TEMPORAL_UNARY, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES,
-    UNICODE_CASE, UNICODE_TEXT, VOID, integer_bounds, is_scalar_type, supports_parameter, supports_stable_pickle,
-)
+from .types import BOOL, DATE, DOUBLE, VOID, integer_bounds, is_scalar_type, supports_parameter, supports_stable_pickle
+from .operations import COMPARISONS, OPAQUE_CALLS, SOURCE_TYPED, TYPED_BINARY, TYPED_UNARY, check_text_call
 from .ir import (
     AGGREGATE_STATES,
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column,
-    DOUBLE_UNARY, EmptySource, ExistsSubplan, Expr, FORMAT, Filter, HASH_FUNCTIONS, INTEGRAL_AVG_RANK_COMPARISON,
+    EmptySource, ExistsSubplan, Expr, FORMAT, Filter, HASH_FUNCTIONS, INTEGRAL_AVG_RANK_COMPARISON,
     INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, LateralApply, Limit, LookupKey, MAX_BOUND_DEPTH,
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS, OPAQUE_DOUBLE_FINGERPRINT_PREFIX, OuterBind, Plan,
     PlanNode, PointLookup, Project, Projection, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, STAGE_CONNECTION_KINDS,
@@ -441,19 +439,9 @@ def parse_expression(
             ),
         )
 
-    if kind == "not":
+    if kind in {"not", "exists"}:
         _keys(obj, {"kind", "arg"}, path)
-        return Expr(
-            kind=kind,
-            args=(parse_child(obj["arg"], f"{path}.arg"),),
-        )
-
-    if kind == "exists":
-        _keys(obj, {"kind", "arg"}, path)
-        return Expr(
-            kind=kind,
-            args=(parse_child(obj["arg"], f"{path}.arg"),),
-        )
+        return Expr(kind=kind, args=(parse_child(obj["arg"], f"{path}.arg"),))
 
     if kind == "in":
         _keys(obj, {"kind", "lookup", "items"}, path)
@@ -474,7 +462,7 @@ def parse_expression(
             ),
         )
 
-    if kind in {"eq", "lt", "lte", "gt", "gte"}:
+    if kind in COMPARISONS:
         _keys(obj, {"kind", "left", "right"}, path, {"null_safe"})
         if kind != "eq" and "null_safe" in obj:
             _fail(f"{path}.null_safe", "is valid only for equality")
@@ -487,7 +475,7 @@ def parse_expression(
             null_safe=_bool(obj.get("null_safe", False), f"{path}.null_safe"),
         )
 
-    if kind in BIT_BINARY or kind in SCALAR_EXTREMA or kind in {"add", "sub", "mul", "div", "rem", "round_double"}:
+    if kind in TYPED_BINARY:
         _keys(obj, {"kind", "left", "right", "type", "nullable"}, path)
         return Expr(
             kind=kind,
@@ -499,54 +487,21 @@ def parse_expression(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
-    if kind in {"integer_abs", "decimal_abs", "bit_not"}:
-        _keys(obj, {"kind", "arg", "type", "nullable"}, path)
+    if kind in TYPED_UNARY:
+        fields = {"kind", "arg", "type", "nullable"}
+        if kind in SOURCE_TYPED:
+            fields.add("source_type")
+        _keys(obj, fields, path)
+        source = _scalar_type(obj["source_type"], f"{path}.source_type") if kind in SOURCE_TYPED else None
+        result = _scalar_type(obj["type"], f"{path}.type")
+        nullable = _bool(obj["nullable"], f"{path}.nullable")
+        if kind == "stable_pickle":
+            if not supports_stable_pickle(source):
+                _fail(path, "StablePickle requires a reviewed scalar")
+            if result != "String" or nullable:
+                _fail(path, "StablePickle result must be non-null String")
         return Expr(kind=kind, args=(parse_child(obj["arg"], f"{path}.arg"),),
-                    result_type=_scalar_type(obj["type"], f"{path}.type"),
-                    nullable=_bool(obj["nullable"], f"{path}.nullable"))
-
-    if kind == "stable_pickle":
-        _keys(obj, {"kind", "arg", "source_type", "type", "nullable"}, path)
-        source_type = _scalar_type(obj["source_type"], f"{path}.source_type")
-        if not supports_stable_pickle(source_type):
-            _fail(path, "StablePickle requires a reviewed scalar")
-        if obj["type"] != "String" or _bool(obj["nullable"], f"{path}.nullable"):
-            _fail(path, "StablePickle result must be non-null String")
-        return Expr(
-            kind=kind, args=(parse_child(obj["arg"], f"{path}.arg"),),
-            source_type=source_type, result_type="String", nullable=False,
-        )
-
-    if kind in {"cast_decimal", "cast_double"}:
-        _keys(obj, {"kind", "arg", "source_type", "type", "nullable"}, path)
-        return Expr(
-            kind=kind,
-            args=(parse_child(obj["arg"], f"{path}.arg"),),
-            source_type=_scalar_type(
-                obj["source_type"],
-                f"{path}.source_type",
-            ),
-            result_type=_scalar_type(obj["type"], f"{path}.type"),
-            nullable=_bool(obj["nullable"], f"{path}.nullable"),
-        )
-
-    if kind in DOUBLE_UNARY or kind in TEMPORAL_UNARY or kind == "utf8_bytes":
-        _keys(obj, {"kind", "arg", "type", "nullable"}, path)
-        return Expr(
-            kind=kind,
-            args=(parse_child(obj["arg"], f"{path}.arg"),),
-            result_type=_scalar_type(obj["type"], f"{path}.type"),
-            nullable=_bool(obj["nullable"], f"{path}.nullable"),
-        )
-
-    if kind in {"cast_integral", "widen_integral", "wrap_integral", "decimal_to_int", "double_to_int"}:
-        _keys(obj, {"kind", "arg", "type", "nullable"}, path)
-        return Expr(
-            kind=kind,
-            args=(parse_child(obj["arg"], f"{path}.arg"),),
-            result_type=_scalar_type(obj["type"], f"{path}.type"),
-            nullable=_bool(obj["nullable"], f"{path}.nullable"),
-        )
+                    source_type=source, result_type=result, nullable=nullable)
 
     if kind == "if":
         _keys(
@@ -587,19 +542,12 @@ def parse_expression(
     if kind == "text_call":
         _keys(obj, {"kind", "name", "type", "nullable", "args"}, path)
         name = _string(obj["name"], f"{path}.name")
-        arities = {"Size": 1, "ValidateUtf8": 1, "Concat": 2, "Substring": 3,
-                   "EndsWith": 2, "StartsWith": 2, "StringContains": 2, "ParseDate": 1, "ParseTimestamp": 1,
-                   **dict.fromkeys(TOTAL_TEXT_PREDICATES, 2),
-                   **dict.fromkeys(TEXT_CONVERSIONS, 1), **dict.fromkeys(UNICODE_CASE, 1), **UNICODE_TEXT}
-        if name not in arities:
-            _fail(path, "unknown text operation")
         args = _array(obj["args"], f"{path}.args")
-        if len(args) != arities[name]:
-            _fail(path, "wrong text operation arity")
+        check_text_call(name, len(args), path)
         return Expr(kind=kind, fingerprint=name, args=tuple(parse_child(a, f"{path}.args[{i}]") for i, a in enumerate(args)),
                     result_type=_scalar_type(obj["type"], f"{path}.type"), nullable=_bool(obj["nullable"], f"{path}.nullable"))
 
-    if kind in {"opaque", "opaque_double", "checked_concat"}:
+    if kind in OPAQUE_CALLS:
         _keys(obj, {"kind", "fingerprint", "type", "nullable", "args"}, path)
         raw_args = _array(obj["args"], f"{path}.args")
         result_type = _scalar_type(obj["type"], f"{path}.type")

@@ -9,6 +9,7 @@ from . import decimal, floating, smt, stable_pickle, temporal, text_facts
 from .arithmetic_proof import ArithmeticProof
 from .ir import DOUBLE_UNARY, WINDOW_KINDS, Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
+from .operations import ARITHMETIC, COMPARISONS, OPAQUE_CALLS
 from .types import (
     ASCII_CASE,
     TOTAL_TEXT_PREDICATES,
@@ -409,7 +410,7 @@ class Encoder:
             )
             return self._or(tuple(self.equal(lookup, item) for item in items))
 
-        if expression.kind in {"eq", "lt", "lte", "gt", "gte"}:
+        if expression.kind in COMPARISONS:
             left = self._evaluate(
                 expression.args[0], row, bindings, relational_values
             )
@@ -435,7 +436,7 @@ class Encoder:
             payload = smt.unsigned_bits(expression.kind, width, *operands)
             return Value(expression.result_type, smt.or_(*(arg.is_null for arg in args)), payload)
 
-        if expression.kind in {"add", "sub", "mul", "div", "rem"}:
+        if expression.kind in ARITHMETIC:
             assert expression.result_type is not None
             left = self._evaluate(
                 expression.args[0], row, bindings, relational_values
@@ -898,7 +899,7 @@ class Encoder:
                 self.script.assert_choice_invariant(smt.or_(missing, date_domain(result, expression.result_type)))
             return Value(expression.result_type, missing, result, max_text_bytes=max_bytes)
 
-        if expression.kind in {"opaque", "opaque_double", "checked_concat"}:
+        if expression.kind in OPAQUE_CALLS:
             return self._evaluate_opaque(
                 expression,
                 row,

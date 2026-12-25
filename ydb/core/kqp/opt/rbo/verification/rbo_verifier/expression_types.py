@@ -11,6 +11,7 @@ from typing import Mapping
 
 from . import decimal, regexp
 from .list_parameters import LIST_TYPES
+from .operations import ARITHMETIC, COMPARISONS, check_shape
 from .types import (
     ASCII_CASE, ASCII_PREDICATES, BIT_OPERATIONS, BOOL, DOUBLE, FROM_UNITS, INTEGER_TYPES, OPAQUE_INPUT_TYPES,
     SCALAR_EXTREMA, STRING_TYPES, TEMPORAL_LAYOUTS, TEMPORAL_UNARY, TZ_TIMESTAMP, UNICODE_CASE, UNICODE_TEXT,
@@ -37,6 +38,8 @@ def infer_expression(
     *,
     binary64_mode: bool = False,
 ) -> ValueType:
+    check_shape(expr, path)
+
     def infer(child, scope, child_path, bound=bindings):
         return infer_expression(child, scope, child_path, bound, binary64_mode=binary64_mode)
 
@@ -45,23 +48,12 @@ def infer_expression(
             column = columns.get(candidate.column or "")
             return None if column is None else column.type
         if candidate.kind == "bound":
-            if candidate.depth is None or not 0 <= candidate.depth < len(bindings):
+            if type(candidate.depth) is not int or not 0 <= candidate.depth < len(bindings):
                 return None
             return bindings[candidate.depth].name
         if candidate.kind == "void":
             return VOID
-        if candidate.kind in {
-            "and",
-            "or",
-            "not",
-            "exists",
-            "in",
-            "eq",
-            "lt",
-            "lte",
-            "gt",
-            "gte",
-        }:
+        if candidate.kind in COMPARISONS or candidate.kind in {"and", "or", "not", "exists", "in"}:
             return BOOL
         return candidate.result_type
 
@@ -86,7 +78,7 @@ def infer_expression(
         return value_type
 
     if expr.kind == "bound":
-        if expr.depth is None or not 0 <= expr.depth < len(bindings):
+        if type(expr.depth) is not int or not 0 <= expr.depth < len(bindings):
             _fail(path, "bound expression does not refer to an enclosing IfPresent handler")
         return bindings[expr.depth]
 
@@ -95,8 +87,7 @@ def infer_expression(
 
     if expr.kind == "stable_pickle":
         if (not supports_stable_pickle(expr.source_type)
-                or expr.result_type != "String" or expr.nullable is not False
-                or len(expr.args) != 1):
+                or expr.result_type != "String" or expr.nullable is not False):
             _fail(path, "StablePickle requires an audited scalar and non-null String result")
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
         if argument.name != expr.source_type:
@@ -182,12 +173,8 @@ def infer_expression(
         return expected
 
     if expr.kind in {"literal", "null", "opaque", "parameter"}:
-        if not isinstance(expr.result_type, str) or not is_scalar_type(expr.result_type) or type(expr.nullable) is not bool:
-            _fail(path, f"{expr.kind} requires a scalar type and exact nullability")
         if expr.result_type == TZ_TIMESTAMP and expr.kind != "null":
             _fail(path, "TzTimestamp requires a checked UTC period boundary")
-        if expr.kind != "opaque" and expr.args:
-            _fail(path, f"{expr.kind} cannot have arguments")
         if expr.kind == "literal":
             # A typed rewrite may retain the optional slot when it folds
             # a computation to a present value. Its payload must still fit.
@@ -337,8 +324,6 @@ def infer_expression(
                 "checked_concat requires the audited root-Concat fingerprint prefix "
                 "and a non-empty identity suffix",
             )
-        if not 1 <= len(expr.args) <= 2:
-            _fail(path, "checked_concat requires one or two stored-text arguments")
         if any(
             argument.kind != "column" or argument.column is None
             for argument in expr.args
@@ -377,8 +362,6 @@ def infer_expression(
                 "opaque_double requires the audited passive-Double fingerprint prefix "
                 "and a non-empty identity suffix",
             )
-        if len(expr.args) != 3:
-            _fail(path, "opaque_double requires exactly three arguments")
         if any(
             argument.kind != "column" or argument.column is None
             for argument in expr.args
@@ -415,7 +398,7 @@ def infer_expression(
         return ValueType(BOOL, False)
 
     if expr.kind == "in_parameter":
-        if len(expr.args) != 1 or expr.parameter_type not in LIST_TYPES or type(expr.ansi) is not bool:
+        if expr.parameter_type not in LIST_TYPES or type(expr.ansi) is not bool:
             _fail(path, "malformed IN parameter expression")
         lookup = infer(expr.args[0], columns, f"{path}.lookup", bindings)
         if lookup.name != "String":
@@ -452,9 +435,7 @@ def infer_expression(
                 )
         return ValueType(BOOL, lookup.nullable)
 
-    if expr.kind in {"eq", "lt", "lte", "gt", "gte"}:
-        if type(expr.null_safe) is not bool or expr.null_safe and expr.kind != "eq":
-            _fail(path, "only equality may request null-safe comparison")
+    if expr.kind in COMPARISONS:
         left = infer(expr.args[0], columns, f"{path}.left", bindings)
         right = infer(expr.args[1], columns, f"{path}.right", bindings)
         if DOUBLE in {left.name, right.name}:
@@ -490,8 +471,7 @@ def infer_expression(
             _fail(path, f"invalid {expr.kind} operands, result width or nullability")
         return ValueType(*expected)
 
-    if expr.kind in {"add", "sub", "mul", "div", "rem"}:
-        assert expr.result_type is not None and expr.nullable is not None
+    if expr.kind in ARITHMETIC:
         left = infer(expr.args[0], columns, f"{path}.left", bindings)
         right = infer(expr.args[1], columns, f"{path}.right", bindings)
         temporal = temporal_arithmetic(expr.kind, left.name, right.name)
@@ -609,7 +589,6 @@ def infer_expression(
         return argument
 
     if expr.kind == "cast_decimal":
-        assert expr.result_type is not None and expr.nullable is not None
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
         if expr.source_type is None:
             _fail(path, "Decimal cast requires its audited source type")
@@ -653,7 +632,6 @@ def infer_expression(
         return ValueType(expr.result_type, argument.nullable)
 
     if expr.kind in {"cast_integral", "widen_integral"}:
-        assert expr.result_type is not None and expr.nullable is not None
         argument = infer(expr.args[0], columns, f"{path}.arg", bindings)
         if argument.name not in INTEGER_TYPES:
             _fail(path, "integral SafeCast source must be an integer")
@@ -675,7 +653,6 @@ def infer_expression(
         return ValueType(expr.result_type, True)
 
     if expr.kind == "if":
-        assert expr.result_type is not None and expr.nullable is not None
         condition = infer(
             expr.args[0],
             columns,
@@ -694,7 +671,6 @@ def infer_expression(
         return ValueType(expr.result_type, expr.nullable)
 
     if expr.kind == "if_present":
-        assert expr.result_type is not None and expr.nullable is not None
         optional = infer(expr.args[0], columns, f"{path}.optional", bindings)
         if not optional.nullable:
             _fail(f"{path}.optional", "IfPresent optional must be nullable")
