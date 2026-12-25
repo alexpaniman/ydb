@@ -96,6 +96,17 @@ def at_most_rows(bound: RowBound, maximum: int) -> RowBound:
     return replace(bound, default=maximum) if isinstance(bound, TableRowBounds) else maximum
 
 
+def cap_scalar_tables(bound: RowBound, tables: frozenset[str]) -> RowBound:
+    """Keep inputs where the indicated whole-table scalar results can succeed."""
+    if not tables:
+        return bound
+    original = as_table_bounds(bound)
+    caps = dict(original.caps)
+    for table in tables:
+        caps[table] = min(caps.get(table, original.default), 1)
+    return replace(original, caps=caps)
+
+
 def table_rows(bound: RowBound, table: Table) -> int:
     return rows_with_fixed_columns(bound, table, frozenset())
 

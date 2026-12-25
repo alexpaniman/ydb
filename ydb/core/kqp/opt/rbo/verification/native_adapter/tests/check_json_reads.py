@@ -41,7 +41,8 @@ def build(directory, physical, strings):
             script.string_atom(value)
         return encoders[-1]
 
-    with patch.object(verify, "ScalarEncoder", record):
+    from rbo_verifier import evaluation
+    with patch.object(evaluation, "ScalarEncoder", record):
         if physical:
             problem = verify.build_problem(before, after, 2, 10000, explicit_rows=True)
         else:

@@ -18,6 +18,7 @@ try:
 except ImportError:
     yatest_common = None
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column,
@@ -3518,7 +3519,7 @@ class BundleContractTest(unittest.TestCase):
         pairs = ((before, after), (before, changed), (before, after))
         for enabled in (False, True):
             with self.subTest(certificates=enabled), mock.patch.object(
-                bundle, "_evaluate_boundary", wraps=bundle._evaluate_boundary,
+                bundle.Evaluation, "boundary", autospec=True, side_effect=bundle.Evaluation.boundary,
             ) as evaluate:
                 problem = bundle.build_bundle_problem(pairs, 1, 4000, use_physical_congruence=enabled)
                 self.assertEqual(solve(problem, SOLVER, 1, 4000).status, "COUNTEREXAMPLE")
@@ -3685,7 +3686,7 @@ class BundleContractTest(unittest.TestCase):
             failed = replace(passed.outcomes[0], choices=(choice,), enabled=enabled, error=chosen)
             right = relation_model.RelationFamily((failed, replace(passed.outcomes[0], enabled=smt.FALSE)))
             mismatch = relation_model.bundle_mismatch(((passed, right),), ScalarEncoder(script))
-            problem = verifier.assemble_problem(script, {}, mismatch, [])
+            problem = assemble_problem(script, {}, mismatch, [])
             result = solve(problem, SOLVER, 2, 5000)
             self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", expected), condition)
 
@@ -3703,7 +3704,7 @@ class BundleContractTest(unittest.TestCase):
             right = (failing(smt.not_(x)), empty)
             pairs = tuple(zip(left, right))
             mismatch = relation_model.bundle_mismatch(pairs[::-1] if reverse else pairs, ScalarEncoder(script))
-            problem = verifier.assemble_problem(script, {}, mismatch, [], parameters={"x": Value("Bool", smt.FALSE, x)})
+            problem = assemble_problem(script, {}, mismatch, [], parameters={"x": Value("Bool", smt.FALSE, x)})
             with mock.patch.object(smt_process, "run_solver", wraps=smt_process.run_solver) as run:
                 result = solve(problem, SOLVER, 2, 5000)
             self.assertEqual(run.call_count, 2)
@@ -3722,8 +3723,8 @@ class BundleContractTest(unittest.TestCase):
             mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
             self.assertTrue(mismatch.preferred_branches[0].name.startswith("outcome_group_"))
             exclusions = [relation_model.MismatchBranch("excluded", smt.not_(x))] if restricted else []
-            problem = verifier.assemble_problem(script, {}, mismatch, exclusions,
-                                               parameters={"x": Value("Bool", smt.FALSE, x)})
+            problem = assemble_problem(script, {}, mismatch, exclusions,
+                                       parameters={"x": Value("Bool", smt.FALSE, x)})
             query = verifier.query_solver(problem, SOLVER, (x,), 5000)
             self.assertEqual((query.status, query.witness_error_side, query.values), ("sat", "after", {x.atom: True}))
 
@@ -3742,8 +3743,8 @@ class BundleContractTest(unittest.TestCase):
                                                     logical_guard_node="lookup")
                       for side, predicate in zip(("before", "after"), conditions, strict=True)]
             mismatch = relation_model.FamilyMismatch(smt.FALSE, ())
-            problem = verifier.assemble_problem(script, {}, mismatch, guards, abstract_text=True,
-                                               parameters={"key": Value("Bool", smt.FALSE, key)})
+            problem = assemble_problem(script, {}, mismatch, guards, abstract_text=True,
+                                       parameters={"key": Value("Bool", smt.FALSE, key)})
             problem = replace(problem, method=methods.Method.GUARDED, row_bound=2, observation_kind="bag")
             self.assertIsNone(guard_probe.at_bound(replace(problem, omitted_text_error=True), 2))
             report = guard_probe.check(guard_probe.at_bound(problem, 2), SOLVER, 2, 5000)
@@ -3770,8 +3771,8 @@ class BundleContractTest(unittest.TestCase):
                 if side == "after":
                     left, right = right, left
                 mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-                problem = verifier.assemble_problem(script, {}, mismatch, [], abstract_udf=True,
-                                                   parameters={"key": Value("Bool", smt.FALSE, key)})
+                problem = assemble_problem(script, {}, mismatch, [], abstract_udf=True,
+                                           parameters={"key": Value("Bool", smt.FALSE, key)})
                 result = solve(problem, SOLVER, 2, 5000)
                 self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
                 self.assertEqual(result.witness_error_side, side)
@@ -3785,7 +3786,7 @@ class BundleContractTest(unittest.TestCase):
         left, right = (relation_model.RelationFamily((replace(base.outcomes[0], error=flag),))
                        for flag in (answer, smt.not_(answer)))
         mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-        problem = verifier.assemble_problem(script, {}, mismatch, [], abstract_udf=True)
+        problem = assemble_problem(script, {}, mismatch, [], abstract_udf=True)
         result = solve(problem, SOLVER, 2, 5000)
         self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", None))
         self.assertEqual(result.to_json()["witness_method"], "function_independent")
@@ -3814,7 +3815,7 @@ class BundleContractTest(unittest.TestCase):
 
                 left, right = plan("a", True, mode == "sometimes"), plan("b", mode == "same")
                 mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-                problem = verifier.assemble_problem(script, {}, mismatch, [], abstract_udf=True)
+                problem = assemble_problem(script, {}, mismatch, [], abstract_udf=True)
                 result = solve(problem, SOLVER, 2, 5000)
                 self.assertEqual(result.status, expected, (bound, mode, result))
                 if mode == "always":
@@ -3828,7 +3829,7 @@ class BundleContractTest(unittest.TestCase):
         guard = relation_model.MismatchBranch("guard", excluded)
         branch = relation_model.MismatchBranch("different", smt.TRUE)
         mismatch = relation_model.FamilyMismatch(smt.TRUE, (branch,))
-        problem = verifier.assemble_problem(script, {}, mismatch, [guard], abstract_udf=True)
+        problem = assemble_problem(script, {}, mismatch, [guard], abstract_udf=True)
         # A candidate can choose f(0) = false. Confirmation has to allow
         # f(0) = true even though the mismatch itself is unconditional.
         result = solve(problem, SOLVER, 2, 5000)
@@ -3854,7 +3855,7 @@ class BundleContractTest(unittest.TestCase):
             text, script.string_atom("京"),
         )
         mismatch = relation_model.FamilyMismatch(chosen, (relation_model.MismatchBranch("candidate", chosen),))
-        problem = verifier.assemble_problem(script, witness, mismatch, [], parameters=parameters, abstract_text=True)
+        problem = assemble_problem(script, witness, mismatch, [], parameters=parameters, abstract_text=True)
         result = solve(problem, SOLVER, 1, 5000)
         self.assertEqual(result.to_json()["witness_method"], "function_independent")
         self.assertEqual(result.witness, {"T": [{"price": -101}]})
@@ -3864,7 +3865,7 @@ class BundleContractTest(unittest.TestCase):
         dependent = relation_model.MismatchBranch("dependent", smt.and_(chosen, answer))
         changed = replace(problem, semantic_mismatch=dependent, mismatch_branches=(dependent,))
         self.assertEqual(solve(changed, SOLVER, 1, 5000).status, "UNKNOWN")
-        mixed = replace(problem, semantic_mode=verifier.BINARY64_SEMANTIC_MODE)
+        mixed = replace(problem, semantic_mode=ir.BINARY64_SEMANTIC_MODE)
         result = solve(mixed, SOLVER, 1, 5000)
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIn("byte-string", result.reason)
@@ -3889,8 +3890,8 @@ class BundleContractTest(unittest.TestCase):
 
             test = smt.ite(at_literal, branch(2), branch(0))
             mismatch = relation_model.FamilyMismatch(test, (relation_model.MismatchBranch("case", test),))
-            problem = verifier.assemble_problem(script, {}, mismatch, [], abstract_udf=True,
-                                               parameters={"$x": Value("String", smt.FALSE, x)})
+            problem = assemble_problem(script, {}, mismatch, [], abstract_udf=True,
+                                       parameters={"$x": Value("String", smt.FALSE, x)})
             result = solve(problem, SOLVER, 1, 5000)
             decisive = {is_literal for is_literal in (False, True)
                         if all(mask & (1 << (2 * is_literal + bit)) for bit in (0, 1))}

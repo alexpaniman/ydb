@@ -15,30 +15,21 @@ from pathlib import Path
 from . import smt
 from .aggregate_inputs import moment_requirements
 from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_validated
-from .bounds import RowBound, as_table_bounds, table_rows
+from .bounds import RowBound, as_table_bounds, cap_scalar_tables, table_rows
 from .ir import (
     Aggregate, Column, EmptySource, ExistsSubplan, Expr, Filter, Join, Limit, Project, Projection, ResultObservation, Scan,
-    Snapshot, SnapshotError, Sort, Table, UnionAll, _plan_descendants, load_snapshot, query_parameters, snapshot_expressions,
+    Snapshot, SnapshotError, Sort, Table, UnionAll, _plan_descendants, load_snapshot, snapshot_expressions,
 )
 from .relation import Database, MismatchBranch, RelationError, bundle_mismatch, check_bundle_choices, successful_family_reachable
-from .scalar import Encoder as ScalarEncoder
-from .stages import Router, StageError
+from .stages import StageError
 from .types import UNICODE_CASE
 from .methods import Method
-from .problem import Problem, assemble_problem, certified_problem, diagnostic_problem
-from .verify import (
-    BoundaryObserver,
-    VerificationError,
-    _check_boundary_roles,
-    _evaluate_boundary,
-    _problem_snapshots,
-    _validate_pair,
-    _validate_result_observation,
-    _validate_transformation,
+from .problem import Problem, certified_problem, diagnostic_problem
+from .admission import (
+    SnapshotPair, admit_pair, check_boundary_roles, normalize_snapshots, validate_pair, validate_transformation,
 )
-
-
-SnapshotPair = tuple[Snapshot, Snapshot]
+from .errors import VerificationError
+from .evaluation import BoundaryObserver, Evaluation, shared_encoder
 
 
 def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
@@ -156,17 +147,15 @@ def build_scalar_guard_search(pairs: tuple[SnapshotPair, ...], row_bound: RowBou
 def _prepare_bundle(pairs, row_bound, script):
     if not pairs:
         raise VerificationError("a result bundle must contain at least one result")
-    snapshots = _problem_snapshots(tuple(snapshot for pair in pairs for snapshot in pair))
+    snapshots = normalize_snapshots(tuple(snapshot for pair in pairs for snapshot in pair))
     pairs = tuple(zip(snapshots[::2], snapshots[1::2]))
     for before, after in pairs:
-        _check_boundary_roles(before, after)
-    validated = tuple(_validate_pair(before, after, row_bound) for before, after in pairs)
+        check_boundary_roles(before, after)
+    validated = tuple(validate_pair(before, after, row_bound) for before, after in pairs)
     # Database consumes only the catalog. Keep each root's validated plan and
     # analysis separate: local node IDs are not global bundle identities.
     catalog = replace(pairs[0][0], tables=_union_catalog(pairs))
-    scalar = ScalarEncoder(script, semantic_mode=snapshots[0].semantic_mode)
-    for snapshot in snapshots:
-        scalar.register_parameters(query_parameters(snapshot))
+    scalar = shared_encoder(script, snapshots)
     return pairs, validated, catalog, scalar
 
 
@@ -263,19 +252,13 @@ def _validated_logical_pair(before, after, observation, row_bound):
     if before.stage_graph is not None or after.stage_graph is not None:
         raise VerificationError("input conditions on a transformation pair require logical plans")
     if isinstance(observation, ResultObservation):
-        before, after = _problem_snapshots((before, after), required_mode=observation.semantic_mode)
-        left, right = _validate_pair(before, after, row_bound)
-        _validate_result_observation(left, right, observation)
+        left, right = admit_pair(before, after, row_bound, observation)
         ordered = observation.ordered
     else:
-        if observation.stage_graph is not None:
-            raise VerificationError("transformation-pair observation requires a logical initial snapshot")
-        left, right, anchor = _validate_transformation(before, after, observation, row_bound)
+        left, right, anchor = validate_transformation(before, after, observation, row_bound)
         ordered = analyze_validated(anchor).logical_result_ordered()
-        before, after = left.snapshot, right.snapshot
-    scalar = ScalarEncoder(smt.Script(), semantic_mode=before.semantic_mode)
-    scalar.register_parameters(query_parameters(before))
-    scalar.register_parameters(query_parameters(after))
+    before, after = left.snapshot, right.snapshot
+    shared_encoder(smt.Script(), (before, after))
     return left, right, ordered
 
 
@@ -608,6 +591,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
         remaining = list(range(len(pairs)))
         certified = set()
         input_bound = row_bound
+        scalar_tables = frozenset()
         omitted_text_error = False
         if use_physical_congruence and boundary_observer is None:
             from .physical_congruence import proves_endpoint, returned_scalar_table
@@ -616,26 +600,25 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             # in v1, so equality in every slot preserves the buffered tuple.
             certified = {i for i, (left, right) in enumerate(validated) if proves_endpoint(left, right, row_bound)}
             if len(certified) == len(pairs):
-                return certified_problem(catalog, row_bound, script, scalar, Method.PHYSICAL)
+                return certified_problem(catalog, row_bound, scalar, Method.PHYSICAL)
             # Outside these caps at least one certified result necessarily
             # fails on both sides. Under buffered tuple-or-error semantics
             # such a database cannot distinguish the remaining results.
             tables = catalog.table_map()
-            caps = {table: 1 for i in certified if (table := returned_scalar_table(pairs[i][0])) is not None
-                    and table_rows(row_bound, tables[table]) > 1}
-            if caps:
-                original = as_table_bounds(row_bound)
-                input_bound = replace(original, caps={**original.caps, **caps})
+            scalar_tables = frozenset(
+                table for i in certified if (table := returned_scalar_table(pairs[i][0])) is not None
+                and table_rows(row_bound, tables[table]) > 1)
+            if scalar_tables:
+                input_bound = cap_scalar_tables(row_bound, scalar_tables)
                 certified.update(i for i, (left, right) in enumerate(validated)
                                  if i not in certified and proves_endpoint(left, right, input_bound))
                 if len(certified) == len(pairs):
-                    return certified_problem(catalog, row_bound, script, scalar, Method.BUFFERED_SCALAR)
+                    return certified_problem(catalog, row_bound, scalar, Method.BUFFERED_SCALAR)
             common_errors = {i: _common_error_kind(pairs[i][1]) for i in certified}
             omitted_text_error = "text_size" in common_errors.values()
             remaining = [i for i in remaining if i not in certified or common_errors[i] == "modeled"]
         database = Database(catalog, input_bound, script)
-        router = Router(script)
-        exclusions = []
+        evaluation = Evaluation(database, scalar)
         families = []
         for index in remaining:
             boundaries = validated[index]
@@ -646,13 +629,11 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
                 # so its scalar errors are preserved on both sides.
                 boundaries = (boundaries[0], boundaries[0])
             families.append(tuple(
-                _evaluate_boundary(
-                    plan.snapshot, plan, database, scalar, router, side, exclusions,
-                    choice_scope=f"{side}:result:{index}",
-                )
+                evaluation.boundary(plan, side, choice_scope=f"{side}:result:{index}")
                 for plan, side in zip(boundaries, ("before", "after"))
             ))
         if guard_search:
+            exclusions = evaluation.domain_exclusions()
             final_guards = [b.predicate for b in exclusions if b.scalar_guard_side == "after"]
             others = [b.predicate for b in exclusions if b.scalar_guard_side != "after"]
             # Every slot must succeed on the same database. Only the independent
@@ -669,13 +650,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             for pair in families:
                 for side, family in zip(("before", "after"), pair):
                     boundary_observer(side, family)
-        return assemble_problem(
-            script, database.witness, mismatch, exclusions, scalar.semantic_mode, row_bound=row_bound,
-            binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
-            abstract_integral_average=scalar.uses_abstract_integral_average,
-            abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
-            text_functions=scalar.text_functions, omitted_text_error=omitted_text_error,
-            parameters=scalar.parameters, list_parameters=scalar.list_parameters,
-        )
+        return evaluation.finish(mismatch, row_bound, returned_scalar_tables=scalar_tables,
+                                 omitted_text_error=omitted_text_error)
     except (AnalysisError, RelationError, StageError, smt.SmtError) as error:
         raise VerificationError(str(error)) from error

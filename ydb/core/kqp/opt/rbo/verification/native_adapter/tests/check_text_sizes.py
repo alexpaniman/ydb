@@ -14,6 +14,7 @@ from native_adapter.cli import load_for_verification
 from offline.witness import bind_witness
 from rbo_verifier import smt, verify
 from rbo_verifier.ir import Expr, Filter, Join, Project, Scan, decode_table_identity
+from rbo_verifier.outcomes import MismatchBranch
 from tools.regression_inputs import text_size_cases
 
 
@@ -171,8 +172,8 @@ def check_witness(left, right, before, bound, sql, solver):
     full = verify.build_transformation_pair_problem(
         left, right, bound, 5000, explicit_rows=True, observation_snapshot=before)
     bind_witness(full, result.witness)
-    checks = [verify.MismatchBranch("feasible", smt.TRUE),
-              verify.MismatchBranch("agreement", smt.not_(full.semantic_mismatch.predicate)),
+    checks = [MismatchBranch("feasible", smt.TRUE),
+              MismatchBranch("agreement", smt.not_(full.semantic_mismatch.predicate)),
               full.soundness_exclusion]
     answers = [q.status for q in verify.query_diagnostic_obligations(full, checks, solver, 5000)]
     if answers != ["sat", "unsat", "unsat"]:

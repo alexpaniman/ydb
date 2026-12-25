@@ -5,7 +5,9 @@ from dataclasses import dataclass, replace
 
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import ValidatedPlan, analyze_validated
+from rbo_verifier.admission import validate_transformation
 from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
+from rbo_verifier.evaluation import Evaluation
 from rbo_verifier.problem import diagnostic_problem
 from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
 from rbo_verifier.global_scalar import global_scalar_equivalent, global_use
@@ -18,7 +20,7 @@ from rbo_verifier.logical_scalar import matched_failure
 from rbo_verifier.physical_congruence import _counted_scalar, _has_only_blocking_limits
 from rbo_verifier.relation import Database, MismatchBranch
 from rbo_verifier.scalar import Encoder
-from rbo_verifier.stages import Router, TASKS
+from rbo_verifier.stages import TASKS
 from rbo_verifier.subquery_rules import fresh_names
 from rbo_verifier.terminal_order import logical_terminal
 
@@ -175,7 +177,6 @@ def _evaluate(plans, sites, database, scalar):
     """Evaluate both error hypotheses and retain the original successful rows."""
     roots, inputs, symbols = {}, {}, {}
     exclusions = []
-    router = Router(scalar.script)
 
     def observe(side):
         needed = {i for site in sites[side].values() for port in site.uses.values() for i in port}
@@ -189,9 +190,9 @@ def _evaluate(plans, sites, database, scalar):
                 inputs[side, key] = _outcome(family).relation
         return record
 
+    evaluation = Evaluation(database, scalar, exclusions)
     for side, plan in plans.items():
-        roots[side] = verify._evaluate_boundary(
-            plan.snapshot, plan, database, scalar, router, side, exclusions, observe(side), choice_scope=side)
+        roots[side] = evaluation.boundary(plan, side, observe(side), choice_scope=side)
 
     def report(key, term):
         value = scalar.script.fresh_constant("scalar demand", smt.BOOL)
@@ -369,7 +370,7 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
     with _construction_deadline(construction_ms):
         if any(s.stage_graph for s in (before, after, observation)):
             raise ValueError("scalar timing requires logical plans")
-        left, right, _ = verify._validate_transformation(before, after, observation, bound)
+        left, right, _ = validate_transformation(before, after, observation, bound)
         guards = [(v, guarded_columns(v.snapshot.plan)) for v in (left, right)]
         if not any(columns for _, columns in guards):
             return {**report, "status": "NO_GUARD"}

@@ -8,7 +8,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import verify as verifier
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import admission, verify as verifier
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column,
     Expr,
@@ -1042,12 +1042,12 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
     def test_q84_six_scan_bound_admits_two_rows_and_rejects_three(self):
         snapshot = parse_snapshot(_six_scan_snapshot())
 
-        verifier._check_checked_concat_eager_bound(snapshot, 2)
+        admission.check_concat_demand(snapshot, 2)
         with self.assertRaisesRegex(
             VerificationError,
             "487 rows at row bound 3.*exceeding Limit 'limit' bound 100",
         ):
-            verifier._check_checked_concat_eager_bound(snapshot, 3)
+            admission.check_concat_demand(snapshot, 3)
 
     def test_one_representative_per_source_row_is_enough(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
@@ -1056,14 +1056,14 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
         caps = {f"T{i}": 1 for i in range(2, 6)}
         caps.update(T0=2, T1=99)
         snapshot = parse_snapshot(raw)
-        verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**6, caps))
+        admission.check_concat_demand(snapshot, TableRowBounds(10**6, caps))
         with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
-            verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**6, {**caps, "T1": 100}))
-        verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**6, {"T0": 1}))
+            admission.check_concat_demand(snapshot, TableRowBounds(10**6, {**caps, "T1": 100}))
+        admission.check_concat_demand(snapshot, TableRowBounds(10**6, {"T0": 1}))
         # Splitting the two name fields across scans breaks the shared origin.
         raw = _six_scan_snapshot(split_name=True)
         with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
-            verifier._check_checked_concat_eager_bound(parse_snapshot(raw), TableRowBounds(10**6, {"T0": 1}))
+            admission.check_concat_demand(parse_snapshot(raw), TableRowBounds(10**6, {"T0": 1}))
 
     def test_fixed_name_repeated_by_arbitrary_joins_requires_one_slot(self):
         raw = _six_scan_snapshot(split_name=True)
@@ -1072,10 +1072,10 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
         selected = next(n for n in raw["plan"]["nodes"] if n["id"] == "filter")
         selected["predicate"] = {"kind": "and", "args": predicates}
         raw["plan"]["nodes"][-1]["count"] = _literal("Uint64", 1)
-        verifier._check_checked_concat_eager_bound(parse_snapshot(raw), 10**18)
+        admission.check_concat_demand(parse_snapshot(raw), 10**18)
         selected["predicate"] = predicates[0]
         with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
-            verifier._check_checked_concat_eager_bound(parse_snapshot(raw), 10**18)
+            admission.check_concat_demand(parse_snapshot(raw), 10**18)
 
     def test_one_copy_of_each_pair_of_source_rows_is_enough(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
@@ -1083,9 +1083,9 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
         snapshot = parse_snapshot(_six_scan_snapshot(split_name=True))
         # Of four possible combinations, at most three can hide the fourth.
         caps = {"T0": 2, "T1": 2, "T2": 33, "T3": 1, "T4": 1, "T5": 1}
-        verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**18, caps))
+        admission.check_concat_demand(snapshot, TableRowBounds(10**18, caps))
         with self.assertRaisesRegex(VerificationError, "103 rows .*exceeding Limit"):
-            verifier._check_checked_concat_eager_bound(snapshot, TableRowBounds(10**18, {**caps, "T2": 34}))
+            admission.check_concat_demand(snapshot, TableRowBounds(10**18, {**caps, "T2": 34}))
 
     def test_limiting_sort_uses_the_same_bound(self):
         raw = _six_scan_snapshot()
@@ -1094,12 +1094,12 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
         raw["plan"]["root"] = "sort"
         snapshot = parse_snapshot(raw)
 
-        verifier._check_checked_concat_eager_bound(snapshot, 2)
+        admission.check_concat_demand(snapshot, 2)
         with self.assertRaisesRegex(
             VerificationError,
             "exceeding TopSort 'sort' bound 100",
         ):
-            verifier._check_checked_concat_eager_bound(snapshot, 3)
+            admission.check_concat_demand(snapshot, 3)
 
     def test_only_matching_rows_count_toward_hiding_a_source_value(self):
         from dataclasses import replace
@@ -1116,12 +1116,12 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
                                    key_row_bounds=(KeyRowBound("T1", ("id",), copies),))
             with self.subTest(customers=customers, copies=copies):
                 if expected:
-                    verifier._check_checked_concat_eager_bound(joined, bound)
+                    admission.check_concat_demand(joined, bound)
                 else:
                     with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
-                        verifier._check_checked_concat_eager_bound(joined, bound)
+                        admission.check_concat_demand(joined, bound)
                 with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
-                    verifier._check_checked_concat_eager_bound(cross, bound)
+                    admission.check_concat_demand(cross, bound)
 
         # Each return can match two customers, even when the customer
         # table is large. Fifty returns fit the limit under this reverse cap.
@@ -1129,12 +1129,12 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
             bound = TableRowBounds(10**18, {**caps, "T1": returns},
                                    key_row_bounds=(KeyRowBound("T0", ("id",), 2),))
             if returns == 50:
-                verifier._check_checked_concat_eager_bound(joined, bound)
+                admission.check_concat_demand(joined, bound)
             else:
                 with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
-                    verifier._check_checked_concat_eager_bound(joined, bound)
+                    admission.check_concat_demand(joined, bound)
             with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
-                verifier._check_checked_concat_eager_bound(cross, bound)
+                admission.check_concat_demand(cross, bound)
 
     def test_only_customers_matching_a_dimension_can_hide_a_checked_name(self):
         from dataclasses import replace
@@ -1156,10 +1156,10 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
             # 95 rows at 19 copies each and can fill the limit at 20.
             with self.subTest(predicate=predicate, copies=copies):
                 if fits:
-                    verifier._check_checked_concat_eager_bound(joined, bound)
+                    admission.check_concat_demand(joined, bound)
                 else:
                     with self.assertRaisesRegex(VerificationError, "exceeding Limit"):
-                        verifier._check_checked_concat_eager_bound(joined, bound)
+                        admission.check_concat_demand(joined, bound)
 
     def test_unknown_producer_spine_fails_closed(self):
         raw = _logical_snapshot()
@@ -1184,7 +1184,7 @@ class CheckedConcatCardinalityGateTest(unittest.TestCase):
             VerificationError,
             "q84 Scan/Filter/Cross-or-Inner-Join producer spine.*Project",
         ):
-            verifier._check_checked_concat_eager_bound(snapshot, 2)
+            admission.check_concat_demand(snapshot, 2)
 
     def test_public_problem_builder_applies_the_eager_bound(self):
         before = parse_snapshot(_six_scan_snapshot())
@@ -1337,9 +1337,9 @@ class CheckedConcatProofTest(unittest.TestCase):
         self.assertTrue(proves_endpoint(before, after, 1000))
         self.assertFalse(proves_endpoint(before, _native_concat(_staged_snapshot(), ": "), 1000))
         observed = _checked_text_endpoint(_native_concat(_logical_snapshot(), ", ")).plan
-        verifier._check_checked_concat_eager_bound(observed.snapshot, 100)
+        admission.check_concat_demand(observed.snapshot, 100)
         with self.assertRaises(VerificationError):
-            verifier._check_checked_concat_eager_bound(observed.snapshot, 101)
+            admission.check_concat_demand(observed.snapshot, 101)
 
         # A common Concat error could mask a mismatch in a sibling result.
         from dataclasses import replace

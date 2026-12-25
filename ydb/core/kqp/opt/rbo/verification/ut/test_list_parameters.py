@@ -120,7 +120,7 @@ class ListParameterAdmissionTest(unittest.TestCase):
     def test_pruned_parameter_keeps_shared_identity_and_bundle_contract(self):
         before = parse_snapshot(snapshot(literal(True, "Bool"), membership()))
         after = parse_snapshot(snapshot(literal(True, "Bool")))
-        with mock.patch.object(bundle, "_check_boundary_roles"):
+        with mock.patch.object(bundle, "check_boundary_roles"):
             result = bundle.build_bundle_problem(((before, after), (before, after)), 2)
             self.assertEqual(set(result.list_parameters), {"$p"})
             self.assertFalse(result.parameters)

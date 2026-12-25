@@ -11,7 +11,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     SnapshotError, UniqueKey, parse_snapshot, validate_snapshot)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database, _packed_unique_key
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import _check_catalogs, VerificationError
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.admission import check_catalogs
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import VerificationError
 from ydb.core.kqp.opt.rbo.verification.replay.model import primary_key, ReplayError
 if __package__:
     from .test_join import SOLVER
@@ -451,7 +452,7 @@ class UniqueConstraintTest(unittest.TestCase):
         snap = parse_snapshot(document())
         legacy = replace(snap, tables=(replace(snap.tables[0], primary_key=None),))
         with self.assertRaises(VerificationError):
-            _check_catalogs(snap, legacy)
+            check_catalogs(snap, legacy)
         with self.assertRaises(VerificationError):
             _union_catalog(((snap, snap), (legacy, legacy)))
 

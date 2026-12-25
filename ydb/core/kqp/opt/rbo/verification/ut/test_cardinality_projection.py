@@ -4,6 +4,7 @@ from dataclasses import replace
 from itertools import product
 from unittest import mock
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import evaluation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, SnapshotError, parse_snapshot
@@ -173,7 +174,7 @@ class CardinalityProjectionObligationTest(unittest.TestCase):
         with self.assertRaisesRegex(RelationError, "mandatory totality observer"):
             Evaluator(snapshot, database, ScalarEncoder(script), **args).root()
         exclusions = []
-        observer = verify._required_totality_observer(snapshot, "before", script, exclusions)
+        observer = evaluation.required_totality_observer(snapshot, "before", script, exclusions)
         evaluator = Evaluator(snapshot, database, ScalarEncoder(script), project_input_observer=observer, **args)
         result = evaluator.root()
         evaluator.root()
@@ -194,7 +195,7 @@ class CardinalityProjectionObligationTest(unittest.TestCase):
             enabled=smt.and_(enabled, smt.eq(choice.term, smt.ONE)), choices=(choice,),
         ),))
         exclusions = []
-        verify._required_totality_observer(snapshot, "after", script, exclusions)("scope", "project", source)
+        evaluation.required_totality_observer(snapshot, "after", script, exclusions)("scope", "project", source)
         predicate = exclusions[0].predicate
         self.assertEqual(predicate.operation, "exists")
         for flags in product((False, True), repeat=3):

@@ -6,8 +6,9 @@ from unittest.mock import patch
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, smt, solver, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
-    FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows,
+    FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows, cap_scalar_tables,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import FamilyMismatch, MismatchBranch
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import (
@@ -20,6 +21,26 @@ from .test_join import SOLVER
 
 
 class ProofDomainTest(unittest.TestCase):
+    def test_only_a_database_in_the_claimed_domain_can_supply_the_residual(self):
+        bound = TableRowBounds(5, {"A": 0}, {("A", "k"): (1, 7)})
+        self.assertEqual(cap_scalar_tables(bound, frozenset({"A"})), bound)
+        script = smt.Script()
+        db = Database(_snapshot(), bound, script)
+        state = Evaluation(db, Encoder(script))
+        for broader in (5, replace(bound, caps={}), replace(bound, integer_ranges={})):
+            with self.subTest(bound=broader), self.assertRaisesRegex(verify.VerificationError, "encoded database"):
+                state.finish(discharged_mismatch(Method.BAG), broader)
+        with self.assertRaisesRegex(verify.VerificationError, "encoded database"):
+            state.finish(discharged_mismatch(Method.GUARDED), bound, method=Method.GUARDED, solver_row_bound=2)
+
+    def test_no_diagnostic_or_comparison_can_mix_scripts(self):
+        db = Database(_snapshot(), 2, smt.Script())
+        encoder = Encoder(smt.Script())
+        with self.assertRaisesRegex(verify.VerificationError, "share one script"):
+            Evaluation(db, encoder)
+        with self.assertRaisesRegex(verify.VerificationError, "share one script"):
+            diagnostic_problem(db, encoder, MismatchBranch("diagnostic", smt.FALSE))
+
     def test_a_proof_for_an_empty_table_cannot_be_reported_for_two_rows(self):
         before, after = _snapshot(), _snapshot(staged=True)
         scan, keep = after.plan.nodes

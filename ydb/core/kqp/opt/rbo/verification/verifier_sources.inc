@@ -1,6 +1,7 @@
 # Shared by the qualified library and the standalone offline program.
 SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/__init__.py
+    rbo_verifier/admission.py
     rbo_verifier/aggregate.py
     rbo_verifier/aggregate_inputs.py
     rbo_verifier/aggregate_stability.py
@@ -21,6 +22,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/double_reductions.py
     rbo_verifier/endpoint_probe.py
     rbo_verifier/errors.py
+    rbo_verifier/evaluation.py
     rbo_verifier/floating.py
     rbo_verifier/full_join.py
     rbo_verifier/global_scalar.py

@@ -387,24 +387,11 @@ class TerminalOrderAdmissionTest(unittest.TestCase):
 
 class TerminalOrderBuilderScopeTest(unittest.TestCase):
     def test_certified_endpoint_keeps_normal_verdict_json_fields(self):
-        # Mock the symbolic/solver phases only to exercise endpoint metadata;
-        # this test does not claim a proof or construct a formula.
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, smt, terminal_order, verify
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, terminal_order, verify
         before, after = (plan.snapshot for plan in _plans())
-        problem = verify.Problem(script=object(), witness={})
-        scalar = SimpleNamespace(register_parameters=lambda value: None, semantic_mode=None, binary64=None,
-                                 uses_abstract_udf=False, uses_abstract_integral_average=False, text_functions={}, parameters={}, list_parameters={})
-        with mock.patch.object(smt, "Script", return_value=object()), \
-                mock.patch.object(verify, "Database", return_value=SimpleNamespace(witness={}, has_abstract_inputs=False)), \
-                mock.patch.object(verify, "ScalarEncoder", return_value=scalar), \
-                mock.patch.object(verify, "Router", return_value=object()), \
-                mock.patch.object(verify, "_evaluate_boundary", return_value=object()), \
-                mock.patch.object(verify, "family_mismatch", return_value=object()), \
-                mock.patch.object(verify, "assemble_problem", return_value=problem), \
-                mock.patch.object(terminal_order, "certify", wraps=terminal_order.certify) as inspected:
+        with mock.patch.object(terminal_order, "certify", wraps=terminal_order.certify) as inspected:
             built = verify.build_problem(before, after, 2)
             inspected.assert_called_once()
-        self.assertIs(built, problem)
         self.assertIsNone(built.observation_kind)
         for status in ("VERIFIED_BOUNDED", "COUNTEREXAMPLE"):
             output = io.StringIO()

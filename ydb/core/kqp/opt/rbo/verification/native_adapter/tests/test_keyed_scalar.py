@@ -25,7 +25,7 @@ from rbo_verifier.keyed_scalar import guard_reduction, keyed_scalar_equivalent, 
 from rbo_verifier.logical_congruence import input_cardinality_bound
 from rbo_verifier.relation import Database
 from rbo_verifier.scalar import Encoder
-from rbo_verifier.stages import Router
+from rbo_verifier.evaluation import Evaluation
 
 
 SOLVER = os.environ.get("RBO_Z3")
@@ -1128,9 +1128,8 @@ class KeyedScalarTests(unittest.TestCase):
         script = smt.Script(10000)
         db = Database(plan, 3, script, logical_key_compaction=True)
         guards = []
-        result = verify._evaluate_boundary(
-            plan, ValidatedPlan(plan), db, Encoder(script), Router(script),
-            "after", guards, model_scalar_demand=True)
+        result = Evaluation(db, Encoder(script), guards).boundary(
+            ValidatedPlan(plan), "after", model_scalar_demand=True)
         outcome, = result.outcomes
         exclusion, = guards
         self.assertEqual(outcome.enabled, smt.TRUE)
@@ -1263,9 +1262,8 @@ class KeyedScalarTests(unittest.TestCase):
             guards = []
             page = change(sorted_prefix(lookup, top=False, count=replace(ONE, value=count)),
                           "take", offset=replace(ONE, value=skip))
-            result = verify._evaluate_boundary(
-                lookup, ValidatedPlan(lookup), db, Encoder(script), Router(script),
-                "after", guards, model_scalar_demand=True, complete_output=False, page_source=page)
+            result = Evaluation(db, Encoder(script), guards).boundary(
+                ValidatedPlan(lookup), "after", model_scalar_demand=True, complete_output=False, page_source=page)
             outcome, = result.outcomes
             exclusion, = guards
             self.assertIsNone(exclusion.logical_guard_node)

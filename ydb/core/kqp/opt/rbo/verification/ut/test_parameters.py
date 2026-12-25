@@ -107,7 +107,7 @@ class ParameterAdmissionTest(unittest.TestCase):
         before = parse_snapshot(snapshot(literal(7), parameter()))
         after = parse_snapshot(snapshot(literal(7)))
         conflict = parse_snapshot(snapshot(literal(7), parameter(scalar_type="Uint32")))
-        with mock.patch.object(bundle, "_check_boundary_roles"):
+        with mock.patch.object(bundle, "check_boundary_roles"):
             built = bundle.build_bundle_problem(((before, after), (before, after)), 2)
             self.assertEqual(set(built.parameters), {"$p"})
             self.assertIn(built.parameters["$p"].value, built.witness_values())

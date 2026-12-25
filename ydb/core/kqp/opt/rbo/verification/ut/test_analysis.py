@@ -187,6 +187,27 @@ class AnalyzedPlanTest(unittest.TestCase):
             verify.build_problem(before, after, 1)
         self.assertEqual(validate.call_count, 2)
 
+    def test_separate_observation_is_validated_once_and_does_not_constrain_the_input(self):
+        before, after = _snapshot(), _snapshot()
+        scan, keep = before.plan.nodes
+        discard = replace(keep, predicate=replace(keep.predicate, value=False))
+        anchor = replace(before, plan=replace(before.plan, nodes=(scan, discard)))
+        with patch.object(analysis, "validate_snapshot", wraps=analysis.validate_snapshot) as validate:
+            problem = verify.build_transformation_pair_problem(
+                before, after, 1, observation_snapshot=anchor, explicit_rows=True)
+        self.assertEqual([call.args[0] for call in validate.call_args_list], [before, after, anchor])
+        reference = verify.build_transformation_pair_problem(
+            before, after, 1, observation_snapshot=before, explicit_rows=True)
+        self.assertEqual(problem.formula(), reference.formula())
+
+    def test_endpoint_and_pair_reject_contradictory_evaluation_modes(self):
+        logical, staged = _snapshot(), _snapshot(staged=True)
+        with self.assertRaisesRegex(verify.VerificationError, "structural-only"):
+            verify.build_problem(logical, staged, 1, structural_only=True, explicit_rows=True)
+        with self.assertRaisesRegex(verify.VerificationError, "structural-only"):
+            verify.build_transformation_pair_problem(
+                logical, logical, 1, observation_snapshot=logical, structural_only=True, explicit_rows=True)
+
     def test_facts_are_deeply_read_only(self):
         validated = analysis.ValidatedPlan(_snapshot())
         facts = analysis.analyze_validated(validated)

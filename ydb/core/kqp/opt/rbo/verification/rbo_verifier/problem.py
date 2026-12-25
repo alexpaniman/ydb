@@ -281,6 +281,8 @@ class Result:
 
 def diagnostic_problem(database: Database, scalar: Encoder, branch: MismatchBranch) -> Problem:
     """Search for a predicate on the given inputs, without an equivalence claim."""
+    if database.script is not scalar.script:
+        raise VerificationError("database and scalar encoder must share one script")
     scalar.script.assert_obligation(branch.predicate)
     return Problem(
         scalar.script, database.witness, diagnostic_only=True, semantic_mismatch=branch,
@@ -291,9 +293,10 @@ def diagnostic_problem(database: Database, scalar: Encoder, branch: MismatchBran
     )
 
 
-def certified_problem(snapshot, row_bound, script, scalar, method: Method) -> Problem:
-    return discharged_problem(script, _LazyInputs(snapshot, row_bound, script), method, scalar.semantic_mode, row_bound,
-                               parameters=scalar.parameters, list_parameters=scalar.list_parameters)
+def certified_problem(snapshot: Snapshot, row_bound: RowBound, scalar: Encoder, method: Method) -> Problem:
+    inputs = _LazyInputs(snapshot, row_bound, scalar.script)
+    return discharged_problem(scalar.script, inputs, method, scalar.semantic_mode, row_bound,
+                              parameters=scalar.parameters, list_parameters=scalar.list_parameters)
 
 
 def discharged_mismatch(method: Method) -> FamilyMismatch:

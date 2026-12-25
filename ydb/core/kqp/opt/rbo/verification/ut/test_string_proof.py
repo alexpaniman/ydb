@@ -492,6 +492,25 @@ class ResultConcatTest(unittest.TestCase):
                 self.assertEqual([b.name for b in problem.soundness_exclusions], ["text_result_size"])
                 self.assertEqual(solve(problem, SOLVER, 1, 5000).status, "UNKNOWN")
 
+    def test_endpoint_and_buffered_slots_keep_the_same_text_size_obligation(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import build_bundle_problem
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Stage, StageGraph, StageOutput
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_problem
+
+        before = self.snapshot(output="keep")
+        after = replace(before, stage_graph=StageGraph("result", (
+            Stage("source", ("s",), (), (StageOutput(0, "s"),), "row"),
+            Stage("result", ("p",), ("s",), (StageOutput(0, "p"),), None),
+        ), (StageEdge("edge", "source", "result", 0, 0, 0, "map"),)))
+        restricted = TableRowBounds(1, {}, text_byte_limits={("T", "x"): 32})
+        for bound, sites, status in ((1, ["text_result_size"], "UNKNOWN"), (restricted, [], "VERIFIED_BOUNDED")):
+            for problem in (build_problem(before, after, bound),
+                            build_bundle_problem(((before, after),), bound),
+                            build_bundle_problem(((before, after),) * 2, bound)):
+                self.assertEqual([b.name for b in problem.soundness_exclusions], sites)
+                self.assertEqual(solve(problem, SOLVER, timeout_ms=5000).status, status)
+
     def test_observing_one_copy_does_not_discharge_a_hidden_copy(self):
         plan = self.snapshot()
         scan, producer = plan.plan.nodes

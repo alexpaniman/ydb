@@ -4,6 +4,7 @@ from dataclasses import replace
 
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import analyze_validated
+from rbo_verifier.admission import validate_transformation
 from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
 from rbo_verifier.methods import Method
 from rbo_verifier.problem import diagnostic_problem
@@ -212,7 +213,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
     with _construction_deadline(construction_ms):
         if any(s.stage_graph is not None or s.semantic_mode is not None for s in (before, after, observation)):
             raise ValueError("scalar timing requires logical plans in the default scalar mode")
-        left, right, anchor = verify._validate_transformation(before, after, observation, bound)
+        left, right, anchor = validate_transformation(before, after, observation, bound)
         if not all(_has_only_blocking_limits(s) for s in (before, after)):
             raise ValueError("streaming limits can suppress scalar evaluation")
         ordered = analyze_validated(anchor).logical_result_ordered()

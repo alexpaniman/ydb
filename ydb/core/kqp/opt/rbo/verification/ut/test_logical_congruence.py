@@ -2088,7 +2088,8 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertIn("model-domain exclusion is reachable", verdict.reason)
 
     def assert_agrees_with_rows(self, before, after, status, bound=2):
-        with mock.patch.object(verify, "_evaluate_boundary", wraps=verify._evaluate_boundary) as evaluate:
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
+        with mock.patch.object(Evaluation, "boundary", autospec=True, side_effect=Evaluation.boundary) as evaluate:
             actual = build_transformation_pair_problem(before, after, bound, 5000, observation_snapshot=before)
             self.assertEqual(evaluate.called, status != "VERIFIED_BOUNDED")
         self.assertEqual(solve(actual, SOLVER, bound, 5000).status, status)

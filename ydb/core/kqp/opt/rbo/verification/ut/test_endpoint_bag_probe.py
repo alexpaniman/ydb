@@ -1,4 +1,4 @@
-"""Tiny independent bag oracle and mocked protocol checks; no real SMT AST."""
+"""Tiny independent bag oracle and checks of the public verification paths."""
 
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -284,60 +284,61 @@ class EndpointBagProbeTests(unittest.TestCase):
 
 class EndpointProbeHookTests(unittest.TestCase):
     def test_endpoint_and_logical_observation_allow_standalone_probe(self):
-        with patch.object(verify, "_check_boundary_roles"), patch.object(verify, "_build_problem") as build:
-            verify.build_problem(object(), object(), 2)
-            self.assertIs(build.call_args.kwargs["allow_endpoint_bag_probe"], True)
-            source = SimpleNamespace(stage_graph=None, unordered_result=False)
-            verify.build_transformation_pair_problem(source, source, 2, observation_snapshot=source)
-            self.assertIs(build.call_args.kwargs["allow_endpoint_bag_probe"], True)
-            self.assertIs(build.call_args.kwargs["separate_stage_choices"], True)
+        from .test_analysis import _snapshot
+        before, after = _snapshot(), _snapshot(staged=True)
+        for build in (
+            lambda: verify.build_problem(before, after, 1),
+            lambda: verify.build_transformation_pair_problem(before, before, 1, observation_snapshot=before),
+        ):
+            with (patch.object(verify.LogicalComparison, "prove_algebra", return_value=None),
+                  patch.object(verify.LogicalComparison, "prove_layout", return_value=None),
+                  patch.object(verify.LogicalComparison, "in_domain_method", return_value=None),
+                  patch.object(verify, "_endpoint_bag_mismatch", return_value=None) as probe,
+                  patch.object(verify, "family_mismatch", wraps=rel.family_mismatch) as generic):
+                problem = build()
+                probe.assert_called_once()
+                generic.assert_called_once()
+                self.assertIsNotNone(problem.semantic_mismatch)
 
-    def test_observers_diagnostics_certificates_and_declined_probe_keep_generic_path(self):
+    def test_observers_explicit_rows_and_terminal_certificates_keep_generic_path(self):
+        from .test_analysis import _snapshot
+        from .test_terminal_order import _plans
+        before, after = _snapshot(), _snapshot(staged=True)
         names = ("before_node_observer", "after_node_observer", "after_edge_observer",
                  "boundary_observer", "comparison_observer")
-        cases = [(False, None, None, False, False), (True, None, None, False, False)]
-        cases += [(True, name, None, False, False) for name in names]
-        cases.append((True, None, False, False, False))  # Explicit diagnostic observation.
-        cases.append((True, None, None, True, False))  # An ineligible endpoint retains generic comparison.
-        cases.append((True, None, None, False, True))  # A terminal order certificate stays separate.
-        for enabled, observer, observed_order, declined, certified in cases:
-            source = SimpleNamespace(semantic_mode=None, unordered_result=False)
-            enc = SimpleNamespace(register_parameters=Mock(), semantic_mode=None, binary64=None,
-                                  uses_abstract_udf=False, uses_abstract_integral_average=False, text_functions={}, parameters={}, list_parameters={})
-            exclusion = object()
-            roots = iter((object(), object()))
+        with patch.object(verify, "_endpoint_bag_mismatch", side_effect=AssertionError("unexpected bag probe")):
+            for name in names:
+                observer = Mock()
+                verify.build_problem(before, after, 1, **{name: observer})
+                self.assertTrue(observer.called, name)
+            verify.build_problem(before, after, 1, explicit_rows=True)
+            verify.build_problem(replace(before, unordered_result=True), after, 1)
+            verify.build_transformation_prefix_problem(before, after, 1)
+            verify.build_problem(*(p.snapshot for p in _plans()), 1)
 
-            def boundary(*args, **kwargs):
-                args[6].append(exclusion)
-                return next(roots)
-            kwargs = {name: Mock() if name == observer else None for name in names}
-            probe_result, generic_result = object(), object()
-            certificate = SimpleNamespace(before=SimpleNamespace(snapshot=source),
-                                          after=SimpleNamespace(snapshot=source))
-            with (
-                patch.multiple(
-                    verify,
-                    _problem_snapshots=lambda snapshots, *, required_mode=None: snapshots,
-                    _validate_pair=Mock(return_value=(object(), object())),
-                    Database=Mock(), ScalarEncoder=Mock(return_value=enc), Router=Mock(),
-                    query_parameters=Mock(return_value={}), _evaluate_boundary=boundary,
-                    smt=SimpleNamespace(Script=Mock(), SmtError=ValueError),
-                ),
-                patch.object(verify, "_endpoint_bag_mismatch", return_value=None if declined else probe_result) as probe,
-                patch.object(verify, "family_mismatch", return_value=generic_result),
-                patch.object(verify, "compare_families", return_value=SimpleNamespace(mismatch=generic_result)),
-                patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order.certify", return_value=certificate),
-                patch.object(verify, "assemble_problem") as finish,
-            ):
-                verify._build_problem(source, source, 2, 100, **kwargs,
-                                      allow_endpoint_bag_probe=enabled, observed_order=observed_order,
-                                      allow_terminal_order_certificate=certified)
-                accepted = enabled and observer is None and observed_order is None and not certified
-                self.assertEqual(probe.call_count, int(accepted))
-                self.assertIs(finish.call_args.args[2], probe_result if accepted and not declined else generic_result)
-                self.assertEqual(finish.call_args.args[3], [exclusion, exclusion])
-                self.assertIs(finish.call_args.kwargs["parameters"], enc.parameters)
-                self.assertIs(finish.call_args.kwargs["list_parameters"], enc.list_parameters)
+    def test_probe_keeps_guards_and_parameters_for_both_sides(self):
+        from .test_analysis import _snapshot
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import evaluation, smt
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import FamilyMismatch, MismatchBranch
+
+        original = evaluation.Evaluation.boundary
+
+        def observe(state, *args, **kwargs):
+            state.exclusions.append(MismatchBranch("guard", smt.TRUE))
+            return original(state, *args, **kwargs)
+
+        branch = MismatchBranch("probe", smt.FALSE)
+        mismatch = FamilyMismatch(smt.FALSE, (branch,))
+        with (patch.object(evaluation.Evaluation, "boundary", observe),
+              patch.object(verify, "_endpoint_bag_mismatch", return_value=mismatch),
+              patch.object(evaluation, "assemble_problem", wraps=assemble_problem) as finish):
+            built = verify.build_problem(_snapshot(), _snapshot(staged=True), 1)
+        self.assertIs(finish.call_args.args[2], mismatch)
+        self.assertEqual(len(built.soundness_exclusions), 2)
+        self.assertEqual(built.soundness_exclusion.predicate, smt.TRUE)
+        self.assertEqual(finish.call_args.kwargs["parameters"], built.parameters)
+        self.assertEqual(finish.call_args.kwargs["list_parameters"], built.list_parameters)
 
 
 if __name__ == "__main__":
