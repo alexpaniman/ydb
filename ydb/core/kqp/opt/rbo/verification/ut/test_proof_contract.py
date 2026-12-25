@@ -64,6 +64,8 @@ class ProofDomainTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.VerificationError, "extra assumptions"):
             verify.solve(restricted, SOLVER)
         with self.assertRaisesRegex(verify.VerificationError, "extra assumptions"):
+            solver.solve_observed(restricted, SOLVER, (), 5000, fixed_input=False)
+        with self.assertRaisesRegex(verify.VerificationError, "extra assumptions"):
             verify.replay_input(restricted, SOLVER, difference.witness)
 
     def test_arbitrary_post_construction_assumptions_only_allow_diagnostics(self):

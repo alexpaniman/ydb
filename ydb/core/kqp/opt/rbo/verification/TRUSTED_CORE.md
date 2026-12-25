@@ -547,6 +547,13 @@ as it declares any opaque application or checked-concatenation failure.
 Both native and semantic inputs use this rule. The fingerprint determines
 which calls must agree. It cannot certify which results they return.
 
+The [inspector](inspector/trace.py) uses the same verdict conversion. It
+can request intermediate values from the candidate model. Only database
+and parameter values enter the second check. On a confirmed abstract
+witness, `trace_scope: "one_model"` marks the displayed intermediate
+values as one possible execution. The difference is forced even if an
+intermediate value can change.
+
 For example, an unrequested lookup key can have two matching rows.
 That makes scalar error timing relevant on some databases. The witness
 search can still select a database where the query actually reads the

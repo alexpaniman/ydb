@@ -1,4 +1,4 @@
-"""Concrete counterexample traces from the verifier's exact SAT obligation."""
+"""Inspect one execution of a counterexample confirmed by the verifier."""
 
 from __future__ import annotations
 
@@ -15,14 +15,12 @@ from ..rbo_verifier.scalar import (
     Value,
     average_metadata_terms,
 )
-from ..rbo_verifier.stages import TASKS
+from ..rbo_verifier.solver import solve_observed
 from ..rbo_verifier.types import STRING_TYPES
 from ..rbo_verifier.verify import (
     Problem,
     build_problem,
     decode_string_atom,
-    decode_witness,
-    query_solver,
     term_value,
 )
 from .plan import InspectionError, snapshot_digest
@@ -150,7 +148,6 @@ class Probes:
 class PreparedInspection:
     before: ir.Snapshot
     after: ir.Snapshot
-    row_bound: int
     problem: Problem
     observation: Observation
     probes: Probes
@@ -164,37 +161,27 @@ class PreparedInspection:
             raise InspectionError(
                 "UNSUPPORTED_PARAMETER_REPLAY: query parameter values cannot yet be fixed in a concrete trace"
             )
-        requested = tuple(
-            dict.fromkeys(self.problem.witness_values() + self.probes.requested)
+        result, values = solve_observed(
+            self.problem, solver, self.probes.requested, timeout_ms,
+            fixed_input=self.fixed_witness is not None,
         )
-        query = query_solver(self.problem, solver, requested, timeout_ms)
-        common: dict[str, Any] = {
+        common = {
             "format": TRACE_FORMAT,
             "version": TRACE_VERSION,
-            "row_bound": self.row_bound,
-            "task_bound": TASKS,
+            **result.to_json(),
             "inputs": {
                 "before_semantic_sha256": snapshot_digest(self.before),
                 "after_semantic_sha256": snapshot_digest(self.after),
             },
         }
-        if query.status == "unsat":
-            if self.fixed_witness is not None:
-                return common | {
-                    "status": "WITNESS_NOT_REPRODUCED",
-                    "reason": "the saved verifier witness makes the counterexample obligation unsatisfiable",
-                }
-            return common | {"status": "VERIFIED_BOUNDED"}
-        if query.status == "unknown":
-            if query.phase == "model":
-                return common | {
-                    "status": "COUNTEREXAMPLE",
-                    "trace_status": "UNKNOWN",
-                    "reason": query.reason,
-                }
-            return common | {"status": "UNKNOWN", "reason": query.reason}
-        if query.status != "sat":
-            raise InspectionError(f"unexpected solver status {query.status!r}")
+        if result.status == "WITNESS_NOT_REPRODUCED":
+            return common | {"reason": "the saved verifier witness makes the counterexample obligation unsatisfiable"}
+        if result.status != "COUNTEREXAMPLE":
+            return common
+        if result.witness is None:
+            return common | {"trace_status": "UNKNOWN"}
+        if result.witness_method is not None:
+            common["trace_scope"] = "one_model"
 
         comparison = self.observation.comparison
         before_boundary = self.observation.boundaries.get("before")
@@ -202,15 +189,12 @@ class PreparedInspection:
         if comparison is None or before_boundary is None or after_boundary is None:
             raise InspectionError("verification did not emit all boundary observations")
         literals = self.problem.script.string_literals
-        mismatches = _mismatches(comparison, self.probes, query.values)
+        mismatches = _mismatches(comparison, self.probes, values)
         if not mismatches:
             raise InspectionError("SAT model has no unmatched root outcome")
-        witness = decode_witness(self.problem.witness, query.values, literals)
-        if self.fixed_witness is not None and witness != self.fixed_witness:
+        if self.fixed_witness is not None and result.witness != self.fixed_witness:
             raise InspectionError("solver model differs from the fixed verifier witness")
         return common | {
-            "status": "COUNTEREXAMPLE",
-            "witness": witness,
             "mismatches": mismatches,
             "trace": {
                 "before": _execution_json(
@@ -218,7 +202,7 @@ class PreparedInspection:
                     self.observation.before,
                     before_boundary,
                     self.probes,
-                    query.values,
+                    values,
                     literals,
                 ),
                 "after": _execution_json(
@@ -226,16 +210,16 @@ class PreparedInspection:
                     self.observation.after,
                     after_boundary,
                     self.probes,
-                    query.values,
+                    values,
                     literals,
                 ),
                 "comparison": {
                     "semantics": "sequence" if comparison.ordered else "bag",
                     "before": _family_json(
-                        comparison.left, self.probes, query.values, literals
+                        comparison.left, self.probes, values, literals
                     ),
                     "after": _family_json(
-                        comparison.right, self.probes, query.values, literals
+                        comparison.right, self.probes, values, literals
                     ),
                 },
             },
@@ -294,7 +278,6 @@ def prepare(
     return PreparedInspection(
         before,
         after,
-        row_bound,
         problem,
         observation,
         probes,

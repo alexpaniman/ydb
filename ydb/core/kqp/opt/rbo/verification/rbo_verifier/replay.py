@@ -251,9 +251,9 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
                     nulls.append(cell.is_null)
                 elif not concrete(cell):
                     return None
-    inputs = problem.witness_values()
-    if not set(requested).issubset(inputs):
-        return None
+    # A trace may ask to observe intermediate values in the candidate model.
+    # Only input_constraints below decides which values can cross into replay.
+    observations = tuple(dict.fromkeys((*problem.witness_values(), *requested)))
     mismatch = problem.semantic_mismatch
     # In binary64 mode the negation of the universal difference is too
     # weak for replay. It can miss an agreeing pair among other outcomes.
@@ -264,7 +264,7 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
         return None
 
     def find_input(probe):
-        return smt_process.query_obligation(problem.probe(probe), solver, inputs, budget, probe)
+        return smt_process.query_obligation(problem.probe(probe), solver, observations, budget, probe)
 
     def candidates():
         if ground_hint is not None:

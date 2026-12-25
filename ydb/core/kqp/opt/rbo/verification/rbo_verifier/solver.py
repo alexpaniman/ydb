@@ -319,6 +319,30 @@ def replay_input(
     return _solve(problem, solver, bound, timeout_ms, fixed_input=True)
 
 
+def solve_observed(
+    problem: Problem,
+    solver: str | Path,
+    observations: Iterable[smt.Term],
+    timeout_ms: int | None,
+    *,
+    fixed_input: bool,
+) -> tuple[Result, Mapping[str, bool | int | str]]:
+    """Return one model for inspection, with the same verdict rules as solve.
+
+    An observer may read more terms than a witness contains. These values
+    describe one execution only. In particular a confirmed difference need
+    not force any particular intermediate function result.
+    """
+    if not fixed_input:
+        problem.require_original_domain()
+    bound = problem.checked_bound(None)
+    if problem.list_parameters:
+        raise VerificationError("model inspection does not support list parameters")
+    requested = tuple(dict.fromkeys((*problem.witness_values(), *observations)))
+    query = query_solver(problem, solver, requested, timeout_ms)
+    return _verdict(problem, query, bound, fixed_input=fixed_input), query.values
+
+
 def _solve(problem: Problem, solver: str | Path, row_bound: RowBound, timeout_ms: int | None, *,
            fixed_input: bool) -> Result:
     # Even a constant query with no input columns may have status flags
@@ -327,6 +351,11 @@ def _solve(problem: Problem, solver: str | Path, row_bound: RowBound, timeout_ms
                      or (problem.witness_errors is not None and not (problem.abstract_udf or problem.abstract_text)))
     requested = problem.witness_values if defer_witness else problem.witness_values()
     query = query_solver(problem, solver, requested, timeout_ms)
+    return _verdict(problem, query, row_bound, fixed_input=fixed_input)
+
+
+def _verdict(problem: Problem, query: SolverQuery, row_bound: RowBound, *, fixed_input: bool) -> Result:
+    """The sole conversion from solver evidence to a comparison verdict."""
     if query.status == "unsat":
         if fixed_input:
             return Result("WITNESS_NOT_REPRODUCED", row_bound, semantic_mode=problem.semantic_mode)

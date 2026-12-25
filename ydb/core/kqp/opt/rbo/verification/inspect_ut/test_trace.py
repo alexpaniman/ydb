@@ -306,9 +306,9 @@ class ObserverTest(unittest.TestCase):
                 prepare(before, after, 2)
             build.assert_not_called()
         prepared = PreparedInspection(
-            before, after, 2, mock.Mock(parameters={"$p": object()}), mock.Mock(), mock.Mock()
+            before, after, mock.Mock(parameters={"$p": object()}), mock.Mock(), mock.Mock()
         )
-        with mock.patch("ydb.core.kqp.opt.rbo.verification.inspector.trace.query_solver") as solver:
+        with mock.patch("ydb.core.kqp.opt.rbo.verification.inspector.trace.solve_observed") as solver:
             with self.assertRaisesRegex(InspectionError, "UNSUPPORTED_PARAMETER_REPLAY"):
                 prepared.solve("unused-solver", 1000)
             solver.assert_not_called()
@@ -317,10 +317,10 @@ class ObserverTest(unittest.TestCase):
         expression = {"kind": "column", "column": "x"}
         before, after = _logical(expression), _staged(expression)
         prepared = PreparedInspection(
-            before, after, 2,
+            before, after,
             mock.Mock(parameters={}, list_parameters={"$list": object()}), mock.Mock(), mock.Mock(),
         )
-        with mock.patch("ydb.core.kqp.opt.rbo.verification.inspector.trace.query_solver") as solver:
+        with mock.patch("ydb.core.kqp.opt.rbo.verification.inspector.trace.solve_observed") as solver:
             with self.assertRaisesRegex(InspectionError, "UNSUPPORTED_PARAMETER_REPLAY"):
                 prepared.solve("unused-solver", 1000)
             solver.assert_not_called()
@@ -757,14 +757,35 @@ class ConcreteTraceTest(unittest.TestCase):
         self.assertEqual(result["status"], "WITNESS_NOT_REPRODUCED")
         self.assertNotIn("trace", result)
 
-    def test_nullable_opaque_string_is_decoded_from_the_trace_model(self):
+    def test_observing_an_opaque_function_cannot_fix_its_result_during_replay(self):
         result = prepare(
             _logical(OPAQUE_STRING, "String", True),
             _staged(NULL_STRING, scalar_type="String", nullable=True),
             1,
             10_000,
         ).solve(SOLVER, 10_000)
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertIn("uninterpreted function", result["reason"])
+        self.assertNotIn("witness", result)
+        self.assertNotIn("trace", result)
+
+    def test_forced_difference_can_show_one_possible_opaque_value(self):
+        # A required String differs from NULL for every interpretation.
+        # Its precise spelling belongs only to the illustrative execution.
+        present = {
+            "kind": "if", "condition": {"kind": "literal", "type": "Bool", "value": True},
+            "then": dict(OPAQUE_STRING, nullable=False, fingerprint="non_null_string($0)"),
+            "else": NULL_STRING, "type": "String", "nullable": True,
+        }
+        result = prepare(
+            _logical(present, "String", True),
+            _staged(NULL_STRING, scalar_type="String", nullable=True),
+            1,
+            10_000,
+        ).solve(SOLVER, 10_000)
         self.assertEqual(result["status"], "COUNTEREXAMPLE")
+        self.assertEqual(result["witness_method"], "function_independent")
+        self.assertEqual(result["trace_scope"], "one_model")
         self.assertEqual(len(result["witness"]["A"]), 1)
         before = _present_values(result["trace"]["before"]["boundary"])
         after = _present_values(result["trace"]["after"]["boundary"])
