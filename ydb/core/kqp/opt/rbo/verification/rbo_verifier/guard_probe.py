@@ -8,6 +8,7 @@ from .bounds import RowBound, at_most_rows, bound_json, default_rows
 from .ir import Project, Snapshot
 from .logical_proofs import LogicalComparison, guarded_inputs
 from .methods import Method
+from .outcomes import GuardKind
 from .restricted_proof import prove_restricted_pair
 from .scalar_lookup import propose_guard_limits
 
@@ -35,9 +36,7 @@ def _scalar_sites_only(problem):
     return ((not problem.requires_replay or replayable)
             and problem.soundness_exclusion is not None
             and any(b.predicate != smt.FALSE for b in problem.soundness_exclusions)
-            and all(b.scalar_guard_side in {"before", "after"}
-                    and (b.logical_guard_node is not None or b.matched_guard_node is not None
-                         or b.page_guard_node is not None)
+            and all(b.scalar_guard is not None and b.scalar_guard.node is not None
                     for b in problem.soundness_exclusions))
 
 
@@ -71,11 +70,9 @@ def prepare_assigned_join(before, after, observation, bound, timeout_ms, boundar
     if not _scalar_sites_only(problem):
         return None
     sites = problem.soundness_exclusions
-    if len(sites) != 2 or {s.scalar_guard_side for s in sites} != {"before", "after"}:
+    matched = {g.side: g.node for site in sites if (g := site.scalar_guard) and g.kind is GuardKind.UNPROBED}
+    if len(sites) != 2 or matched.keys() != {"before", "after"}:
         return None
-    if any(s.matched_guard_node is None for s in sites):
-        return None
-    matched = {s.scalar_guard_side: s.matched_guard_node for s in sites}
     for boundary in boundaries:
         side = "before" if boundary.snapshot is before else "after" if boundary.snapshot is after else None
         if side is None or any(limit.guard_project != matched[side] for limit in boundary.group_bounds):
@@ -183,15 +180,7 @@ def check(probe, solver, bound, timeout_ms):
         return None
     inputs = verify.decode_model_inputs(problem, answer.values)
     failures = selected_sites(answer.values)
-    failed_guards = []
-    for site in failures:
-        if site.page_guard_node is not None:
-            node, condition = site.page_guard_node, "unread_page"
-        elif site.matched_guard_node is not None:
-            node, condition = site.matched_guard_node, "unprobed_group"
-        else:
-            node, condition = site.logical_guard_node, "producer_count"
-        failed_guards.append({"side": site.scalar_guard_side, "node": node, "condition": condition})
+    failed_guards = [site.scalar_guard.to_json() for site in failures]
     reasons = {site.domain_reason for site in failures}
     reason = "a model-domain exclusion is reachable within the bound"
     if len(reasons) == 1 and None not in reasons:

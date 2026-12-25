@@ -202,7 +202,10 @@ def _evaluate(plans, sites, database, scalar):
 
     failures = {}
     for exclusion in exclusions:
-        index = exclusion.scalar_guard_side, exclusion.logical_guard_node
+        guard = exclusion.scalar_guard
+        if guard is None or not guard.logical_producer:
+            raise ValueError(f"cannot isolate a scalar guard from {exclusion.name}")
+        index = guard.side, guard.node
         if index[1] not in sites.get(index[0], {}) or index in failures:
             raise ValueError(f"cannot isolate a scalar guard from {exclusion.name}")
         failures[index] = exclusion.predicate

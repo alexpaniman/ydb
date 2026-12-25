@@ -17,7 +17,7 @@ from .ir import (
 )
 from .logical_proofs import LogicalComparison
 from .methods import Method
-from .outcomes import FamilyMismatch
+from .outcomes import FamilyMismatch, Side
 from .problem import (
     Problem, Result, certified_problem, discharged_mismatch, discharged_problem, outcome_equality_metadata,
 )
@@ -363,12 +363,12 @@ def _evaluate_pair(request: _Request, inputs: _Inputs, reduction: _Reduction | N
     # sort still consumes the filter even if its output page is empty.
     demand = logical and (complete or all(map(logical_scalar.preserves_filter_demand, request.originals)))
 
-    def evaluate(index: int, side: str, node_observer, edge_observer=None) -> RelationFamily:
+    def evaluate(index: int, side: Side, node_observer, edge_observer=None) -> RelationFamily:
         original = request.originals[index]
         # Removing a safe probe can move a failure onto a page. A reduced
         # guard check must prove that it preserves the prefix on this side.
         preserve_page = reduction is None or (
-            isinstance(reduction, logical_scalar.GuardReduction) and any(s == side for s, _ in reduction.pages))
+            isinstance(reduction, logical_scalar.GuardReduction) and reduction.preserves_page(side))
         return state.boundary(
             inputs.plans[index], side, node_observer, edge_observer,
             choice_scope=side if request.transformation else None,

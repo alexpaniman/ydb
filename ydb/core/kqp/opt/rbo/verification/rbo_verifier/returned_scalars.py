@@ -18,6 +18,7 @@ from .ir import (
 from .keyed_scalar import _guards, guard_reduction as keyed_guard_reduction, keyed_scalar_equivalent
 from .keys import scan_unique_key
 from .logical_scalar import GuardReduction, _plain_projection, matched_failure
+from .outcomes import GuardKind, ScalarGuard
 from .physical_congruence import _counted_scalar
 from .relation import successful_family_reachable
 from .subquery_rules import copy_column, copy_origins, is_key_only_group
@@ -265,11 +266,10 @@ def guard_reduction(left, right, bound, originals):
     matched = set()
     width = 0
     for sub, site, a, b in _components(left, right, originals) or ():
-        matched.add((side, site.guard))
+        matched.add(ScalarGuard(side, site.guard, GuardKind.UNPROBED))
         reduce_guard = keyed_guard_reduction if sub.dependencies else global_guard_reduction
         reduction = reduce_guard(a, b, bound, (a.snapshot, b.snapshot))
-        if (reduction is None or reduction.matched != {("after", site.guard)}
-                or reduction.pages or reduction.producers):
+        if reduction is None or reduction.sites != {ScalarGuard("after", site.guard, GuardKind.UNPROBED)}:
             return None
         width = max(width, reduction.rows)
     return GuardReduction(width, frozenset(matched)) if width and len(matched) >= 2 else None

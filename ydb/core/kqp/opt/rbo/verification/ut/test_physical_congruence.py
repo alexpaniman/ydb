@@ -9,6 +9,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import checked_filter_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import GuardKind, ScalarGuard
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, EmptySource, Expr, Filter,
     InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot,
@@ -722,8 +723,8 @@ class EndpointCongruenceTest(unittest.TestCase):
             self.assertEqual(verdict.status, "UNKNOWN")
             self.assertIn("unprobed scalar group", verdict.reason)
             guard, = problem.soundness_exclusions
-            self.assertEqual(guard.matched_guard_node, checked.id)
-            self.assertIsNone(guard.logical_guard_node)
+            side = "after" if a is initial else "before"
+            self.assertEqual(guard.scalar_guard, ScalarGuard(side, checked.id, GuardKind.UNPROBED))
             self.assertEqual(verdict.to_json()["in_domain_proof_method"], "logical_guarded_congruence")
         lhs, rhs = ValidatedPlan(initial), ValidatedPlan(inlined())
         checked_nodes = {("after", checked.id)}

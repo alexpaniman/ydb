@@ -19,8 +19,9 @@ from .ir import (
     ScalarSubplan, Scan, Snapshot, Sort, SortOrder, _conjuncts, _total_probe_expression, expression_columns,
     plan_node_inputs,
 )
+from .outcomes import GuardKind, MismatchBranch, ScalarGuard, Side
 from .relation import (
-    Evaluator, MismatchBranch, Relation, RelationFamily, combine_families, slice_can_avoid, successful_family_reachable,
+    Evaluator, Relation, RelationFamily, combine_families, slice_can_avoid, successful_family_reachable,
 )
 from .scalar_decision import ReadConditions, ScalarDecision, supports_decision
 from .types import INTEGER_TYPES, family
@@ -181,23 +182,27 @@ def bounded_page(limit: Limit, top: Expr | None = None) -> bool:
                                  and type(top.value) is int and top.value > skip.value)))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GuardReduction:
     """The small database is complete only for these exact exclusions."""
     rows: int
-    matched: frozenset[tuple[str, str]]
-    producers: frozenset[tuple[str, str]] = frozenset()
-    pages: frozenset[tuple[str, str]] = frozenset()
+    sites: frozenset[ScalarGuard]
+
+    def __post_init__(self):
+        if type(self.rows) is not int or self.rows <= 0:
+            raise ValueError("a guard reduction needs positive support")
+        object.__setattr__(self, "sites", frozenset(self.sites))
+        keys = {(g.side, g.node) for g in self.sites if g.node is not None}
+        if not keys or len(keys) != len(self.sites):
+            raise ValueError("each logical producer must have exactly one residual")
+
+    def preserves_page(self, side: Side) -> bool:
+        return any(g.side == side and g.kind is GuardKind.UNREAD_PAGE for g in self.sites)
 
     def covers(self, exclusions: list[MismatchBranch]) -> bool:
-        # A matched group can be absent from a page. A producer can
-        # also fail without a match. Keep all three obligations distinct.
-        actual = {(e.scalar_guard_side, e.matched_guard_node, e.logical_guard_node, e.page_guard_node)
-                  for e in exclusions}
-        expected = {(side, node, None, None) for side, node in self.matched}
-        expected.update((side, None, node, None) for side, node in self.producers)
-        expected.update((side, None, None, node) for side, node in self.pages)
-        return bool(expected) and len(exclusions) == len(expected) and actual == expected
+        # Reject duplicates, unrelated exclusions and even a different
+        # demand condition at the very same producer.
+        return len(exclusions) == len(self.sites) and {e.scalar_guard for e in exclusions} == self.sites
 
 
 @dataclass(frozen=True)
@@ -620,26 +625,24 @@ def demanded_error(
     The producer may also enforce cardinality before any probe, so retain
     the exclusion unless some failing lookup is unconditionally consumed.
     """
-    relevant = [(i, b) for i, b in enumerate(exclusions)
-                if b.scalar_guard_side == side and b.logical_guard_node is not None]
+    relevant = [(i, b, site.node) for i, b in enumerate(exclusions) if (site := b.scalar_guard)
+                and site.side == side and site.logical_producer]
     if not relevant or evaluator.snapshot.plan.subplans:
         return result
     if len(relevant) > 1:
         if not complete_output or page is not None or global_page is not None:
             return result
         from .returned_scalars import required_failures
-        demanded = required_failures(evaluator, side, {g.logical_guard_node: g for _, g in relevant})
+        demanded = required_failures(evaluator, side, {node: g for _, g, node in relevant})
         if demanded is None:
             return result
         # A mandatory error already determines the complete result.
         # Otherwise retain every possible failure at an unused producer.
-        for index, guard in relevant:
-            exclusions[index] = replace(
-                guard, predicate=smt.and_(guard.predicate, smt.not_(demanded)), logical_guard_node=None,
-                matched_guard_node=guard.logical_guard_node, domain_reason="an unprobed scalar group may fail cardinality")
+        for index, guard, _ in relevant:
+            exclusions[index] = guard.unread_failure(demanded)
         return RelationFamily(tuple(replace(o, error=smt.or_(o.error, demanded)) for o in result.outcomes))
-    index, guard = relevant[0]
-    safe = _can_avoid_failure(evaluator, evaluator.nodes[guard.logical_guard_node], side,
+    index, guard, node = relevant[0]
+    safe = _can_avoid_failure(evaluator, evaluator.nodes[node], side,
                               complete_output, page, global_page)
     if safe is None:
         return result
@@ -649,10 +652,5 @@ def demanded_error(
     # A keyed page may hide even a matched group. Its own reduction
     # must preserve the prefix through the last requested position.
     # A global page can miss the shared value only if it is empty.
-    exclusions[index] = replace(
-        guard, predicate=smt.and_(guard.predicate, smt.not_(demanded)), logical_guard_node=None,
-        matched_guard_node=guard.logical_guard_node if page is None else None,
-        page_guard_node=guard.logical_guard_node if page is not None else None,
-        domain_reason=("an unprobed scalar group may fail cardinality" if page is None else
-                       "the result slice may omit a failing scalar group"))
+    exclusions[index] = guard.unread_failure(demanded, paged=page is not None)
     return RelationFamily(tuple(replace(o, error=smt.or_(o.error, demanded)) for o in result.outcomes))

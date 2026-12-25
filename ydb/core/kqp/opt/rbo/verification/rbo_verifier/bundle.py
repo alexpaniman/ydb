@@ -634,8 +634,11 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             ))
         if guard_search:
             exclusions = evaluation.domain_exclusions()
-            final_guards = [b.predicate for b in exclusions if b.scalar_guard_side == "after"]
-            others = [b.predicate for b in exclusions if b.scalar_guard_side != "after"]
+            final_guards, others = [], []
+            for branch in exclusions:
+                guard = branch.scalar_guard
+                target = final_guards if guard and guard.side == "after" else others
+                target.append(branch.predicate)
             # Every slot must succeed on the same database. Only the independent
             # root-local choices may differ. The final producer may still be lazy.
             check_bundle_choices(families, script)

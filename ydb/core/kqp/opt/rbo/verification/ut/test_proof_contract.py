@@ -9,8 +9,11 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
     FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows, cap_scalar_tables,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_scalar import GuardReduction
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import FamilyMismatch, MismatchBranch
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import (
+    FamilyMismatch, GuardKind, MismatchBranch, ScalarGuard,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import (
     assemble_problem, diagnostic_problem, discharged_mismatch, discharged_problem,
 )
@@ -92,6 +95,53 @@ class ProofDomainTest(unittest.TestCase):
         for bound in (True, False, -1, 1.0, None):
             with self.subTest(bound=bound), self.assertRaisesRegex(verify.VerificationError, "nonnegative integer"):
                 verify.build_transformation_pair_problem(plan, plan, bound, observation_snapshot=plan)
+
+
+class ScalarGuardTest(unittest.TestCase):
+    def test_only_a_logical_count_can_turn_into_one_residual(self):
+        guard = ScalarGuard("before", "lookup")
+        failure = MismatchBranch("count", smt.TRUE, scalar_guard=guard)
+        nested = replace(failure, scalar_guard=ScalarGuard("before", None))
+        for invalid in (nested, replace(failure, scalar_guard=None)):
+            with self.assertRaisesRegex(ValueError, "logical producer"):
+                invalid.unread_failure(smt.FALSE)
+        for paged, kind in ((False, GuardKind.UNPROBED), (True, GuardKind.UNREAD_PAGE)):
+            unused = failure.unread_failure(smt.FALSE, paged=paged)
+            self.assertEqual(unused.scalar_guard, replace(guard, kind=kind))
+            self.assertEqual(unused.predicate, smt.TRUE)
+            self.assertEqual(failure.unread_failure(smt.TRUE, paged=paged).predicate, smt.FALSE)
+            with self.assertRaisesRegex(ValueError, "logical producer"):
+                unused.unread_failure(smt.TRUE)
+            with self.assertRaisesRegex(ValueError, "logical producer"):
+                ScalarGuard("before", None, kind)
+
+    def test_small_support_must_cover_the_exact_side_node_and_condition(self):
+        for kind in GuardKind:
+            site = ScalarGuard("after", "lookup", kind)
+            reduction = GuardReduction(2, frozenset({site}))
+            branch = MismatchBranch("count", smt.TRUE, scalar_guard=site)
+            self.assertTrue(reduction.covers([branch]))
+            for other in (None, replace(site, side="before"), replace(site, node="other"),
+                          *(replace(site, kind=k) for k in GuardKind if k != kind)):
+                self.assertFalse(reduction.covers([replace(branch, scalar_guard=other)]))
+            self.assertFalse(reduction.covers([branch, branch]))
+            self.assertFalse(reduction.covers([]))
+        raw = ScalarGuard("after", "lookup")
+        for invalid in (set(), {ScalarGuard("after", None)}, {raw, replace(raw, kind=GuardKind.UNPROBED)}):
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                GuardReduction(2, frozenset(invalid))
+
+    def test_a_domain_exclusion_is_never_an_error_witness(self):
+        with self.assertRaisesRegex(ValueError, "Boolean"):
+            MismatchBranch("bad predicate", smt.ONE)
+        with self.assertRaisesRegex(ValueError, "cannot certify"):
+            MismatchBranch("bad data", smt.TRUE, "outside domain", witness_error_side="after")
+        with self.assertRaisesRegex(ValueError, "cannot certify"):
+            MismatchBranch("count", smt.TRUE, scalar_guard=ScalarGuard("before", None), witness_error_side="before")
+        with self.assertRaisesRegex(ValueError, "invalid scalar guard"):
+            ScalarGuard("other", "lookup")
+        with self.assertRaisesRegex(ValueError, "invalid scalar guard"):
+            ScalarGuard("after", "lookup", "producer_count")
 
 
 class ProofEvidenceTest(unittest.TestCase):

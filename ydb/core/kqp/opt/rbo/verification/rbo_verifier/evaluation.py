@@ -16,7 +16,7 @@ from .errors import VerificationError
 from .ir import Aggregate, INTEGRAL_DOUBLE_AVERAGE_STATE, Project, Snapshot, query_parameters
 from .methods import Method
 from .problem import Problem, assemble_problem
-from .outcomes import FamilyMismatch, MismatchBranch
+from .outcomes import FamilyMismatch, MismatchBranch, ScalarGuard, Side
 from .relation import (
     Database, Evaluator, NodeObserver, Relation, RelationError, RelationFamily, successful_family_reachable,
 )
@@ -129,7 +129,7 @@ def _integral_average_observer(
 
 def required_totality_observer(
     snapshot: Snapshot,
-    side: str,
+    side: Side,
     script: smt.Script,
     exclusions: list[MismatchBranch],
     *,
@@ -180,8 +180,9 @@ def required_totality_observer(
             # Only an unconditionally observed logical producer can bound
             # an independent scalar call elsewhere in the plan.
             root = snapshot.stage_graph is None and scope == f"{boundary}:logical"
-            exclusions.append(MismatchBranch(name, predicate, "a scalar subquery cardinality guard may fail", side,
-                                             logical_guard_node=node_id if root else None))
+            site = ScalarGuard(side, node_id if root else None)
+            exclusions.append(MismatchBranch(name, predicate, "a scalar subquery cardinality guard may fail",
+                                             scalar_guard=site))
 
     return observe
 
@@ -243,7 +244,7 @@ class Evaluation:
     def boundary(
         self,
         validated: ValidatedPlan,
-        side: str,
+        side: Side,
         node_observer: NodeObserver | None = None,
         edge_observer: EdgeObserver | None = None,
         *,

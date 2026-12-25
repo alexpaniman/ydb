@@ -19,6 +19,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import ScalarGuard
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column,
@@ -3739,8 +3740,7 @@ class BundleContractTest(unittest.TestCase):
             # One guard must fail for every interpretation of parse, but
             # which one fails can vary on exactly the same decoded input.
             conditions = (key, key) if fixed else (answer, smt.not_(answer))
-            guards = [relation_model.MismatchBranch("count", predicate, scalar_guard_side=side,
-                                                    logical_guard_node="lookup")
+            guards = [relation_model.MismatchBranch("count", predicate, scalar_guard=ScalarGuard(side, "lookup"))
                       for side, predicate in zip(("before", "after"), conditions, strict=True)]
             mismatch = relation_model.FamilyMismatch(smt.FALSE, ())
             problem = assemble_problem(script, {}, mismatch, guards, abstract_text=True,

@@ -23,6 +23,7 @@ from .logical_scalar import (
     comparison_input, filtered_lookup, preserves_filter_demand, read_conditions, result_source, returned_page,
     unordered_inputs,
 )
+from .outcomes import GuardKind, ScalarGuard, Side
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .scalar_decision import ReadConditions, ScalarDecision
 from .subquery_rules import bag_consumer, copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
@@ -388,12 +389,10 @@ def guarded_keyed_scalar(left, right, bound, originals, exclusions):
     cases, on admitted inputs, an error is equivalent to a count above
     one at some probe. The solver must still check the exclusions.
     """
-    sites = {b.scalar_guard_side: b.logical_guard_node or b.matched_guard_node or b.page_guard_node for b in exclusions}
+    sites = {g.side: g for branch in exclusions if (g := branch.scalar_guard) and g.node is not None}
     if len(sites) != len(exclusions):
         return False
-    raw = {b.scalar_guard_side for b in exclusions if b.logical_guard_node is not None}
-    pages = {b.scalar_guard_side for b in exclusions if b.page_guard_node is not None}
-    return _guarded_bags(left, right, bound, originals, sites, raw, pages)
+    return _guarded_bags(left, right, bound, originals, sites)
 
 
 def _filter_after_attachment(validated: ValidatedPlan) -> ValidatedPlan:
@@ -421,14 +420,15 @@ def _filter_after_attachment(validated: ValidatedPlan) -> ValidatedPlan:
         return validated
 
 
-def _guarded_bags(left, right, bound, originals, sites, raw, pages):
+def _guarded_bags(left, right, bound, originals, sites: dict[Side, ScalarGuard]):
     """Compare outputs and attached counts at the original bound, subject to the named exclusions."""
-    if not sites or not sites.keys() <= {"before", "after"} or any(s.semantic_mode or s.stage_graph for s in originals):
+    if not sites or any(s.semantic_mode or s.stage_graph for s in originals):
         return False
     # On a page, the evaluator excludes every producer failure unless
     # the returned rows must read a failing match. Only a separate
     # matched-filter exclusion needs a proof of pre-sort filter demand.
-    if sites.keys() - raw - pages and not all(preserves_filter_demand(s) for s in originals):
+    if (any(g.kind is GuardKind.UNPROBED for g in sites.values())
+            and not all(preserves_filter_demand(s) for s in originals)):
         return False
     try:
         obligations = []
@@ -436,10 +436,12 @@ def _guarded_bags(left, right, bound, originals, sites, raw, pages):
         for side, validated, other in (("before", left, right), ("after", right, left)):
             plan = validated.snapshot.plan
             guards = [n.id for n, _ in _guards(plan)]
-            if guards != ([sites[side]] if side in sites else []):
+            site = sites.get(side)
+            if guards != ([site.node] if site else []):
                 return False
             # Compare attached counts, as justified by the exclusions above.
-            split = _split(validated, other, bound, "consumer", raw_guard=sites[side] if side in raw else None)
+            raw_guard = site.node if site and site.logical_producer else None
+            split = _split(validated, other, bound, "consumer", raw_guard=raw_guard)
             if split is None:
                 return False
             obligations.append(split)
@@ -577,23 +579,22 @@ def guard_reduction(left, right, bound, originals) -> GuardReduction | None:
     """Keep the rows needed to preserve each possible unused failure."""
     sites = {}
     maximum = 0
-    raw, pages = set(), set()
     for side, validated, original in zip(("before", "after"), (left, right), originals, strict=True):
         support = unprobed_key_bound(validated)
         if support is None:
             # _guarded_bags rejects any guard absent from sites.
             continue
-        sites[side], width = support
+        node, width = support
+        kind = GuardKind.UNPROBED
         if page := returned_page(original):
             page_width = page_support(validated, page, width)
             if page_width is None:
-                raw.add(side)
+                kind = GuardKind.PRODUCER
             else:
                 width = page_width
-                pages.add(side)
+                kind = GuardKind.UNREAD_PAGE
+        sites[side] = ScalarGuard(side, node, kind)
         maximum = max(maximum, width)
-    if not _guarded_bags(left, right, bound, originals, sites, raw, pages):
+    if not _guarded_bags(left, right, bound, originals, sites):
         return None
-    producers = frozenset((side, sites[side]) for side in raw)
-    sliced = frozenset((side, sites[side]) for side in pages)
-    return GuardReduction(maximum, frozenset(sites.items()) - producers - sliced, producers=producers, pages=sliced)
+    return GuardReduction(maximum, frozenset(sites.values()))

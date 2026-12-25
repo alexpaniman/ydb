@@ -13,6 +13,7 @@ from native_adapter.cli import main
 from native_adapter.scalar_demand import find_demand_input
 from native_adapter.scalar_timing import verify_timing
 from rbo_verifier.bounds import TableRowBounds
+from rbo_verifier.outcomes import GuardKind, ScalarGuard
 from rbo_verifier.ir import (
     NATIVE_UDF_FINGERPRINT_PREFIX,
     Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection,
@@ -841,7 +842,9 @@ class GlobalScalarTests(unittest.TestCase):
                     self.assertEqual(p.proof_method, "logical_guarded_congruence")
                     self.assertEqual(p.solver_row_bound, 2)
                     self.assertEqual(len(p.witness["T"]), 2)
-                    self.assertEqual([e.matched_guard_node for e in p.soundness_exclusions], ["checked"])
+                    branch, = p.soundness_exclusions
+                    side = "after" if left is a else "before"
+                    self.assertEqual(branch.scalar_guard, ScalarGuard(side, "checked", GuardKind.UNPROBED))
                     self.assertEqual(verify.solve(p, SOLVER, bound, 5000).status, "VERIFIED_BOUNDED")
                 explicit = verify.build_transformation_pair_problem(
                     left, right, 3, observation_snapshot=left, explicit_rows=True)

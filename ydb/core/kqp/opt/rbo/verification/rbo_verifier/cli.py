@@ -1162,7 +1162,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
 
     verdict = _scoped(result.to_json(), comparison_scope, observation_metadata)
     lookup_diagnostic = (native and observation_options.get("use_physical_congruence")
-                         and any(site.scalar_guard_side == "after" for site in problem.soundness_exclusions))
+                         and any(g.side == "after" for b in problem.soundness_exclusions if (g := b.scalar_guard)))
     if result.status == "UNKNOWN" and (lookup_diagnostic or (pair_diagnostics and not boundaries)):
         # Structural reasoning can still prove a restricted input domain
         # or a joint subset of fields after an inconclusive row check.
@@ -1180,7 +1180,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     _explain_reductions(verdict, inputs, observation, bound)
                     from . import guard_probe, logical_scalar
                     if (guard_probe.applicable(*inputs) and any(logical_scalar.returned_page(s) for s in inputs)
-                            and any(site.scalar_guard_side for site in problem.soundness_exclusions)):
+                            and any(site.scalar_guard for site in problem.soundness_exclusions)):
                         proof = guard_probe.restricted_proof(*inputs, observation, bound, solver_ms,
                                                              options.solver, boundaries)
                         if proof is not None:

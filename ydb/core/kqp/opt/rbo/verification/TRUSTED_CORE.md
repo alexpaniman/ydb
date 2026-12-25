@@ -3241,16 +3241,22 @@ the structural proof nor explicit row SMT assumes that such a read
 occurred. When reporting an unconsumed error, the large-bound diagnostic
 rechecks the order and both interval endpoints on the original plans.
 
-For `logical_guarded_congruence`, retain the exclusions. A
-`logical_guard_node` excludes every failing group. In this case only,
+For `logical_guarded_congruence`, retain the exclusions. Each
+[`ScalarGuard`](rbo_verifier/outcomes.py) identifies a side, a logical
+producer when one exists, and a single remaining condition. Physical
+and nested checks have no independent logical producer. They cannot
+justify a reduction in the input bound.
+
+`producer_count` excludes every failing group. In this case only,
 the verifier can follow the count through the left join even when a
 conditional filter may skip the checked value. All counts are safe
 on the admitted inputs. The complete predicate still has to agree
-under the successful-value proof. A `matched_guard_node` records a
-mandatory probe error separately and
-excludes failures that no probe demands. A `page_guard_node` excludes
-failures that a permissible page can omit. A proof must preserve the
-specific kind of each exclusion. On admitted inputs all three rules
+under the successful-value proof. `unprobed_group` records a mandatory
+probe error separately and excludes failures that no probe demands.
+`unread_page` excludes failures that a permissible page can omit.
+[`GuardReduction.covers`](rbo_verifier/logical_scalar.py) requires exactly
+one exclusion per certified site with the same side, node and condition.
+On admitted inputs all three rules
 therefore agree with testing the attached counts. The count comparison
 can include extra probes discarded by a filter when it leaves the
 producer unchanged. If all producer counts pass, no additional probe

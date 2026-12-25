@@ -35,23 +35,24 @@ class Proof:
 
 def guarded_inputs(left, right, bound, originals, exclusions):
     """All exclusions must still be checked after this in-domain proof."""
-    checked = {(b.scalar_guard_side, b.logical_guard_node) for b in exclusions if b.logical_guard_node is not None}
-    if checked and all(not b.scalar_guard_side or b.logical_guard_node is not None for b in exclusions):
+    guards = [g for b in exclusions if (g := b.scalar_guard) is not None]
+    if not guards:
+        return False
+    if all(g.logical_producer for g in guards):
+        checked = {(g.side, g.node) for g in guards}
         from .physical_congruence import guarded_logical_bags
-        if guarded_logical_bags(left, right, bound, checked):
+        if len(checked) == len(guards) and guarded_logical_bags(left, right, bound, checked):
             return True
-    if any(b.scalar_guard_side for b in exclusions):
-        from .keyed_scalar import guarded_keyed_scalar
-        if guarded_keyed_scalar(left, right, bound, originals, exclusions):
+    from .keyed_scalar import guarded_keyed_scalar
+    if guarded_keyed_scalar(left, right, bound, originals, exclusions):
+        return True
+    if len(exclusions) > 1:
+        from .returned_scalars import guard_reduction
+        reduction = guard_reduction(left, right, bound, originals)
+        if reduction is not None and reduction.covers(exclusions):
             return True
-        from .global_scalar import global_scalar_equivalent
-        if len(exclusions) > 1:
-            from .returned_scalars import guard_reduction
-            reduction = guard_reduction(left, right, bound, originals)
-            if reduction is not None and reduction.covers(exclusions):
-                return True
-        return global_scalar_equivalent(left, right, bound, originals, exclusions=exclusions)
-    return False
+    from .global_scalar import global_scalar_equivalent
+    return global_scalar_equivalent(left, right, bound, originals, exclusions=exclusions)
 
 
 @dataclass(frozen=True, slots=True)

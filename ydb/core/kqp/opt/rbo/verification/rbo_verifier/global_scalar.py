@@ -18,6 +18,7 @@ from .ir import (
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import GuardReduction, _plain_projection, bounded_page, comparison_input, read_conditions
+from .outcomes import GuardKind, ScalarGuard
 from .physical_congruence import (
     _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
 )
@@ -350,9 +351,13 @@ def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tupl
 def global_scalar_equivalent(left, right, bound, originals, *, exclusions=()):
     """Without a static demand proof the caller must retain every unused-count exclusion."""
     checked = _proved_guards(left, right, bound, originals, require_probe=not exclusions)
-    return bool(checked) and (not exclusions or checked.keys() == {
-        (e.scalar_guard_side, e.matched_guard_node) for e in exclusions
-    })
+    if not exclusions:
+        return bool(checked)
+    return len(exclusions) == len(checked) and {e.scalar_guard for e in exclusions} == _unprobed(checked)
+
+
+def _unprobed(checked):
+    return frozenset(ScalarGuard(side, node, GuardKind.UNPROBED) for side, node in checked)
 
 
 def row_support(fragment: Snapshot, root: str) -> Counter[str] | None:
@@ -426,4 +431,4 @@ def guard_reduction(left, right, bound, originals) -> GuardReduction | None:
         if limit is None:
             return None
         maximum = max(maximum, limit)
-    return GuardReduction(maximum, frozenset(checked))
+    return GuardReduction(maximum, _unprobed(checked))

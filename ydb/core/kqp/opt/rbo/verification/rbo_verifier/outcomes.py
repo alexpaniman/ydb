@@ -8,8 +8,9 @@ least one execution for every legal input, even if both would return no rows.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from dataclasses import KW_ONLY, dataclass, replace
+from enum import Enum
+from typing import TYPE_CHECKING, Literal
 
 from . import smt
 from .errors import RelationError
@@ -24,6 +25,46 @@ MAX_OUTCOME_COMPARISONS = 4096
 MAX_BINARY_RESPONSE_CHOICES = 6
 
 
+class GuardKind(Enum):
+    """The remaining failure after accounting for reads that must happen."""
+
+    PRODUCER = "producer_count"   # No conclusion about which rows are consumed.
+    UNPROBED = "unprobed_group"   # A mandatory failing match is already a query error.
+    UNREAD_PAGE = "unread_page"   # Even a match can be absent from the returned page.
+
+
+Side = Literal["before", "after"]
+
+
+@dataclass(frozen=True, slots=True)
+class ScalarGuard:
+    """Only a top-level logical producer can serve as a lifting premise.
+
+    A physical or nested producer still has a side for diagnostics. Its
+    execution depends on the route or caller, so it has no logical node.
+    """
+
+    side: Side
+    node: str | None
+    kind: GuardKind = GuardKind.PRODUCER
+
+    def __post_init__(self):
+        if self.side not in ("before", "after") or not isinstance(self.kind, GuardKind):
+            raise ValueError("invalid scalar guard side or condition")
+        if self.node is None:
+            if self.kind is not GuardKind.PRODUCER:
+                raise ValueError("a demand exclusion requires a logical producer")
+        elif not isinstance(self.node, str) or not self.node:
+            raise ValueError("a logical guard needs a node ID")
+
+    @property
+    def logical_producer(self) -> bool:
+        return self.node is not None and self.kind is GuardKind.PRODUCER
+
+    def to_json(self) -> dict[str, str | None]:
+        return {"side": self.side, "node": self.node, "condition": self.kind.value}
+
+
 @dataclass(frozen=True, slots=True)
 class MismatchBranch:
     """One solver query. Its containing portfolio determines how to interpret SAT."""
@@ -31,15 +72,31 @@ class MismatchBranch:
     name: str
     predicate: smt.Term
     domain_reason: str | None = None
-    scalar_guard_side: str | None = None
-    witness_error_side: str | None = None
-    logical_guard_node: str | None = None
-    # A matched failure is now a query error. Only unused failures are
-    # excluded, so this cannot serve as a premise that all counts are safe.
-    matched_guard_node: str | None = None
-    # A returned page can omit even a matched group. Reducing this
-    # exclusion requires preserving the rows ahead of the page as well.
-    page_guard_node: str | None = None
+    _: KW_ONLY
+    scalar_guard: ScalarGuard | None = None
+    witness_error_side: Side | None = None
+
+    def __post_init__(self):
+        if self.predicate.sort != smt.BOOL:
+            raise ValueError("a solver branch needs a Boolean predicate")
+        if self.scalar_guard is not None and not isinstance(self.scalar_guard, ScalarGuard):
+            raise ValueError("a scalar exclusion needs a typed guard")
+        if self.witness_error_side is not None:
+            if self.witness_error_side not in ("before", "after"):
+                raise ValueError("invalid error witness side")
+            if self.scalar_guard is not None or self.domain_reason is not None:
+                raise ValueError("a domain exclusion cannot certify a witness")
+
+    def unread_failure(self, demanded: smt.Term, *, paged: bool = False) -> MismatchBranch:
+        """Split a count failure into a mandatory error and an unread residual."""
+        site = self.scalar_guard
+        if site is None or not site.logical_producer:
+            raise ValueError("only a logical producer count can be split by demand")
+        kind = GuardKind.UNREAD_PAGE if paged else GuardKind.UNPROBED
+        reason = ("the result slice may omit a failing scalar group" if paged else
+                  "an unprobed scalar group may fail cardinality")
+        return replace(self, predicate=smt.and_(self.predicate, smt.not_(demanded)),
+                       domain_reason=reason, scalar_guard=replace(site, kind=kind))
 
 
 @dataclass(frozen=True, slots=True)

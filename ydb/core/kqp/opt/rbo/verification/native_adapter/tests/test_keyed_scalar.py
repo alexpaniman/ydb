@@ -16,6 +16,7 @@ from native_adapter.scalar_timing import verify_timing
 from offline.witness import bind_witness
 from rbo_verifier import decimal, guard_probe, smt, verify
 from rbo_verifier.analysis import ValidatedPlan
+from rbo_verifier.outcomes import GuardKind, ScalarGuard
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, OuterBind, Plan, Project, Projection,
     NativeContextBoundary, RequiredGroupBound, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder,
@@ -903,12 +904,12 @@ class KeyedScalarTests(unittest.TestCase):
 
         a, b = self_lookup_page(-2, 1)
         reduction = LogicalComparison((ValidatedPlan(a), ValidatedPlan(b)), 10**18, True).guard_reduction()
-        self.assertEqual(reduction.pages, {("after", "checked")})
+        self.assertEqual(reduction.sites, {ScalarGuard("after", "checked", GuardKind.UNREAD_PAGE)})
         problem = verify.build_transformation_pair_problem(a, b, 10**18, 5000, observation_snapshot=a)
         guard, = problem.soundness_exclusions
         self.assertTrue(reduction.covers([guard]))
-        for other in ({"matched_guard_node": "checked"}, {"logical_guard_node": "checked"}, {}):
-            self.assertFalse(reduction.covers([replace(guard, page_guard_node=None, **other)]))
+        for other in (ScalarGuard("after", "checked", GuardKind.UNPROBED), ScalarGuard("after", "checked"), None):
+            self.assertFalse(reduction.covers([replace(guard, scalar_guard=other)]))
         for cap in (1, 2, 3, 4):
             _, trimmed = self_lookup_page(-2, 1, cap=cap, count=2)
             page = returned_page(trimmed)
@@ -1266,8 +1267,7 @@ class KeyedScalarTests(unittest.TestCase):
                 ValidatedPlan(lookup), "after", model_scalar_demand=True, complete_output=False, page_source=page)
             outcome, = result.outcomes
             exclusion, = guards
-            self.assertIsNone(exclusion.logical_guard_node)
-            self.assertIsNone(exclusion.matched_guard_node)
+            self.assertEqual(exclusion.scalar_guard, ScalarGuard("after", "checked", GuardKind.UNREAD_PAGE))
             probes = db.witness["P"]
             failures = [[] for _ in probes]
             produced = []
@@ -1456,14 +1456,14 @@ class KeyedScalarTests(unittest.TestCase):
             comparison = LogicalComparison((ValidatedPlan(a), ValidatedPlan(b)), bound, True)
             reduction = comparison.guard_reduction()
             self.assertEqual(reduction.rows, 2)
-            self.assertEqual(reduction.producers, {("after", "checked")})
-            self.assertFalse(reduction.matched)
+            self.assertEqual(reduction.sites, {ScalarGuard("after", "checked")})
             p = verify.build_transformation_pair_problem(a, b, bound, 5000, observation_snapshot=a)
             self.assertEqual(p.solver_row_bound, 2)
             guard, = p.soundness_exclusions
             self.assertTrue(reduction.covers([guard]))
             self.assertFalse(reduction.covers([guard, guard]))
-            self.assertFalse(reduction.covers([replace(guard, logical_guard_node=None, matched_guard_node="checked")]))
+            matched = ScalarGuard("after", "checked", GuardKind.UNPROBED)
+            self.assertFalse(reduction.covers([replace(guard, scalar_guard=matched)]))
             # Even a matched duplicate that would force a read with one
             # probe must stay excluded in a database shrunk for this proof.
             bind_witness(p, {"P": [dict(p=1, z=0)], "T": [dict(k=1, v=0)] * 2})
@@ -1708,8 +1708,8 @@ class KeyedScalarTests(unittest.TestCase):
         probe = guard_probe.prepare(before, after, before, bound, 5000)
         self.assertIsNotNone(probe)
         for branch in probe.problem.soundness_exclusions:
-            self.assertIsNone(branch.logical_guard_node)
-            self.assertEqual(branch.matched_guard_node, "checked")
+            self.assertEqual(branch.scalar_guard.kind, GuardKind.UNPROBED)
+            self.assertEqual(branch.scalar_guard.node, "checked")
         report = guard_probe.check(probe, SOLVER, bound, 5000)
         self.assertEqual(report["status"], "UNKNOWN")
         self.assertNotIn("proof_method", report)
@@ -1734,7 +1734,7 @@ class KeyedScalarTests(unittest.TestCase):
         probe = guard_probe.prepare(left, right, left, 10**18, 5000)
         self.assertIsNotNone(probe)
         branch, = probe.problem.soundness_exclusions
-        self.assertEqual(branch.matched_guard_node, "checked")
+        self.assertEqual(branch.scalar_guard, ScalarGuard("after", "checked", GuardKind.UNPROBED))
         self.assertEqual(guard_probe.check(probe, SOLVER, 10**18, 5000)["status"], "UNKNOWN")
 
         # A missing failing key can only affect the wider comparison
