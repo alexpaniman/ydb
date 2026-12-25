@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Iterator, Mapping, Sequence, TypeAlias
 
 from . import decimal
@@ -384,6 +385,12 @@ class VarianceStateType:
     mean_type: str = DOUBLE
     count_type: str = DOUBLE
     m2_type: str = DOUBLE
+
+
+# A state descriptor is mandatory for these reductions and forbidden
+# for every other function, in both semantic snapshots and typed plans.
+AGGREGATE_STATES = MappingProxyType({"avg": AverageStateType, "stddev_samp": VarianceStateType})
+AGGREGATE_FUNCTIONS = frozenset({"count", "distinct", "max", "min", "some", "sum", *AGGREGATE_STATES})
 
 
 @dataclass(frozen=True, slots=True)

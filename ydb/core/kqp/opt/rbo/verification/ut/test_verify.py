@@ -8785,9 +8785,13 @@ class StageGraphRestrictedModelTest(unittest.TestCase):
             "aggregate",
             ["result"],
         )
-        snapshot = parse_snapshot(raw)
-        with self.assertRaisesRegex(VerificationError, "not modeled: median"):
-            build_logical_kernel_problem_for_tests(snapshot, snapshot, 1)
+        with self.assertRaisesRegex(SnapshotError, "not modeled: median"):
+            parse_snapshot(raw)
+        group = value.plan.nodes[-1]
+        changed = replace(group, aggregates=(replace(trait, function="median"),))
+        invalid = replace(value, plan=replace(value.plan, nodes=(*value.plan.nodes[:-1], changed)))
+        with self.assertRaisesRegex(SnapshotError, "not modeled: median"):
+            verifier.build_transformation_pair_problem(invalid, invalid, 2, observation_snapshot=invalid, structural_only=True)
 
     def test_two_task_map_and_hash_shuffle_preserve_rows(self):
         logical = passthrough_stage_snapshot()

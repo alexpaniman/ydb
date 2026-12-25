@@ -16,6 +16,7 @@ from .types import (
     UNICODE_CASE, UNICODE_TEXT, VOID, integer_bounds, is_scalar_type, supports_parameter, supports_stable_pickle,
 )
 from .ir import (
+    AGGREGATE_STATES,
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column,
     DOUBLE_UNARY, EmptySource, ExistsSubplan, Expr, FORMAT, Filter, HASH_FUNCTIONS, INTEGRAL_AVG_RANK_COMPARISON,
     INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, LateralApply, Limit, LookupKey, MAX_BOUND_DEPTH,
@@ -942,7 +943,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             fields = {
                 "input", "function", "output", "type", "nullable", "distinct", "unwrap"
             }
-            if trait.get("function") in {"avg", "stddev_samp"}:
+            if trait.get("function") in AGGREGATE_STATES:
                 fields.add("state")
             _keys(
                 trait,

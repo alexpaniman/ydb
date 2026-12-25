@@ -13,7 +13,7 @@ from . import logical_scalar, smt
 from .analysis import ValidatedPlan, analyze_validated
 from .bounds import RowBound, at_most_rows, cap_scalar_tables
 from .errors import VerificationError
-from .ir import Aggregate, INTEGRAL_DOUBLE_AVERAGE_STATE, Project, Snapshot, query_parameters
+from .ir import Aggregate, Project, Snapshot, query_parameters
 from .methods import Method
 from .problem import Problem, assemble_problem
 from .outcomes import FamilyMismatch, MismatchBranch, ScalarGuard, Side
@@ -72,8 +72,7 @@ def _integral_average_observer(
     outputs_by_node = {}
     for node in snapshot.plan.nodes:
         if isinstance(node, Aggregate) and node.phase != "intermediate":
-            outputs = tuple(t.output for t in node.aggregates
-                            if t.state is not None and t.state.kind == INTEGRAL_DOUBLE_AVERAGE_STATE.kind)
+            outputs = tuple(t.output for t in node.aggregates if t.integral_average)
         elif isinstance(node, Project) and node.logical_window:
             # A complete frame produces its own certificate for each row.
             # Observe it before the Project's consumers can discard that row.

@@ -1529,31 +1529,13 @@ class Evaluator:
                        choices=_merge_choices(outcome.choices, choices))
 
     def _aggregate(self, node: Aggregate, source: Relation, schedule: _FloatingSchedule | None = None) -> Relation:
-        modeled_functions = (
-            {"distinct"}
-            if node.distinct_all
-            else {"avg", "count", "max", "min", "some", "sum", "stddev_samp"}
-        )
-        unsupported = sorted(
-            {trait.function for trait in node.aggregates}
-            - modeled_functions
-        )
-        if unsupported:
-            raise RelationError(
-                f"aggregate functions are not modeled: {', '.join(unsupported)}"
-            )
-
-        rows: list[Row] = []
-        if node.distinct_all:
-            if not node.keys or {trait.input for trait in node.aggregates} != set(node.keys):
-                raise RelationError(
-                    "DistinctAll requires aliases covering exactly its nonempty grouping keys"
-                )
-            rows.extend(self._grouped_aggregate_rows(node, source, schedule))
-        elif not node.keys:
+        # Admission checks all functions and requires keys for DistinctAll.
+        if node.keys:
+            rows = self._grouped_aggregate_rows(node, source, schedule)
+        else:
             matches = tuple(row.present for row in source.rows)
             present = smt.or_(*matches) if node.phase == "intermediate" else smt.TRUE
-            rows.append(
+            rows = (
                 Row(
                     present,
                     self._aggregate_values(node, source, matches, None, schedule=schedule),
@@ -1563,13 +1545,11 @@ class Evaluator:
                         if node.phase == "intermediate"
                         else frozenset()
                     ),
-                )
+                ),
             )
-        else:
-            rows.extend(self._grouped_aggregate_rows(node, source, schedule))
         return Relation(
             self._columns(node.id),
-            tuple(rows),
+            rows,
             null_safe_unique_key=key_facts.aggregate_unique_key(node),
             task_partition_key=key_facts.aggregate_partition_key(
                 node,

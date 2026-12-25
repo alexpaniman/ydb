@@ -881,6 +881,16 @@ class SnapshotTest(unittest.TestCase):
                 nodes = (scan, replace(keep, predicate=bad))
                 validate_snapshot(replace(source, plan=replace(source.plan, nodes=nodes)))
 
+    def test_in_memory_aggregate_state_must_belong_to_its_function(self):
+        source = parse_snapshot(count_star_snapshot())
+        group = source.plan.nodes[-1]
+        count, = group.aggregates
+        for trait in (replace(count, state=INTEGRAL_DOUBLE_AVERAGE_STATE), replace(count, function="avg"),
+                      replace(count, function="stddev_samp", state=INTEGRAL_DOUBLE_AVERAGE_STATE)):
+            nodes = (*source.plan.nodes[:-1], replace(group, aggregates=(trait,)))
+            with self.subTest(trait=trait), self.assertRaisesRegex(SnapshotError, "state|descriptor"):
+                validate_snapshot(replace(source, plan=replace(source.plan, nodes=nodes)))
+
     def test_binary64_mode_is_explicit_and_scalar_types_remain_strict(self):
         value = minimal_snapshot()
         value["semantic_mode"] = BINARY64_SEMANTIC_MODE

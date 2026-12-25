@@ -10,8 +10,7 @@ AVG_INPUT_CONDITION = "integral_avg_final_mean_v2"
 
 
 def integral_average_input(trait, *, allow_distinct=False):
-    return (trait.function == "avg" and not trait.unwrap and (allow_distinct or not trait.distinct)
-            and trait.state is not None and trait.state.kind == "integral_double_v1"
+    return (trait.integral_average and not trait.unwrap and (allow_distinct or not trait.distinct)
             and trait.state.source_type in INTEGER_TYPES)
 
 

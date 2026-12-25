@@ -14,9 +14,31 @@ from .types import (
     DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, VOID, integer_bounds, is_exact_group_type, sum_result_type,
 )
 from .ir import (
+    AGGREGATE_FUNCTIONS, AGGREGATE_STATES,
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, INTEGRAL_DOUBLE_AVERAGE_STATE,
-    PlanNode, Snapshot, UnionAll, VarianceStateType, _fail, _unique, binary64_average_state,
+    PlanNode, Snapshot, UnionAll, VarianceStateType, _bool, _fail, _string, _unique, binary64_average_state,
 )
+
+
+def validate_aggregate_options(node: Aggregate, path: str) -> None:
+    """A structural proof and the row evaluator admit exactly the same functions."""
+    _bool(node.distinct_all, f"{path}.distinct_all")
+    for index, trait in enumerate(node.aggregates):
+        location = f"{path}.aggregates[{index}]"
+        function = _string(trait.function, f"{location}.function")
+        if function not in AGGREGATE_FUNCTIONS:
+            _fail(location, f"aggregate function is not modeled: {function}")
+        _bool(trait.distinct, f"{location}.distinct")
+        _bool(trait.unwrap, f"{location}.unwrap")
+        _bool(trait.output_nullable, f"{location}.nullable")
+        descriptor = AGGREGATE_STATES.get(function)
+        if descriptor is None:
+            if trait.state is not None:
+                _fail(location, f"{function} cannot consume aggregate state")
+        elif not isinstance(trait.state, descriptor):
+            _fail(location, f"{function} requires a {descriptor.__name__} descriptor")
+        else:
+            _bool(trait.state.nullable, f"{location}.state.nullable")
 
 
 def infer_aggregate_schema(
@@ -341,15 +363,13 @@ def _result_column(
                     "avg output nullability does not match its input, phase, and keys",
                 )
 
+    else:
+        _fail(trait_path, f"missing result type rule for {trait.function!r}")
+
     return Column(
-        trait.output,
-        trait.output_type,
-        False
-        if exact_scalar_uint64_unwrap
-        else trait.output_nullable,
-        integral_avg_rank=(
-            integral_average and node.phase != "intermediate"
-        ),
+        trait.output, trait.output_type,
+        False if exact_scalar_uint64_unwrap else trait.output_nullable,
+        integral_avg_rank=integral_average and node.phase != "intermediate",
     )
 
 

@@ -176,7 +176,7 @@ def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts):
         stable_triple = max_rows <= 3 and (facts.three_point_span or facts.at_most_two_values) and units <= 1 << 52
         return not trait.distinct and (max_rows <= 2 or stable_triple or zero_only
                                        or constant_input and exact_constant_variance(max_rows, units))
-    if trait.function == "avg" and trait.state is not None and trait.state.kind == "integral_double_v1":
+    if trait.integral_average:
         return stable_integer_average(max_rows, units, constant_input)
     if trait.function == "avg" and trait.state is not None and trait.state.kind == "decimal" and max_rows < 1 << 64:
         # The count cannot wrap, so a common sum gives a common quotient

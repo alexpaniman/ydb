@@ -17,7 +17,7 @@ from .ir import (
     OPERATOR_PHASES, OuterBind, PlanNode, PointLookup, Project, Scan, Snapshot, Sort, Table, UnionAll, ValueType,
     _bool, _fail, _string, _unique, _validate_limit_literal,
 )
-from .aggregate_types import infer_aggregate_schema
+from .aggregate_types import infer_aggregate_schema, validate_aggregate_options
 
 
 def validate_node_options(node: PlanNode, path: str) -> None:
@@ -47,11 +47,7 @@ def validate_node_options(node: PlanNode, path: str) -> None:
         _bool(node.ordered, f"{path}.ordered")
         _bool(node.logical_window, f"{path}.logical_window")
     elif isinstance(node, Aggregate):
-        _bool(node.distinct_all, f"{path}.distinct_all")
-        for trait in node.aggregates:
-            _bool(trait.distinct, f"{path}.distinct")
-            _bool(trait.unwrap, f"{path}.unwrap")
-            _bool(trait.output_nullable, f"{path}.output_nullable")
+        validate_aggregate_options(node, path)
     elif isinstance(node, UnionAll):
         _bool(node.ordered, f"{path}.ordered")
         if len(node.inputs) < 2:

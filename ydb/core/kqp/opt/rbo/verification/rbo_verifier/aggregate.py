@@ -307,7 +307,7 @@ def reduce(
         )
     if trait.function == "avg":
         assert trait.state is not None
-        if trait.state.kind == "integral_double_v1":
+        if trait.integral_average:
             return integral_average_value(trait, phase, values, guards, integral_average)
         return decimal_average_value(trait, phase, values, guards)
     raise AssertionError(f"unsupported aggregate function {trait.function!r}")
@@ -854,7 +854,7 @@ def integral_average_value(
     """Retain physical state for partial AVG, proof certificate otherwise."""
 
     assert trait.state is not None
-    assert trait.state.kind == "integral_double_v1"
+    assert trait.integral_average
     assert trait.state.exact_when_count_at_most == 2
     count_terms: list[smt.Term] = []
     sum_terms: list[smt.Term] = []
