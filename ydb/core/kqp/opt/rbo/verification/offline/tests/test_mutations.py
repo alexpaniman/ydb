@@ -14,7 +14,7 @@ from native_adapter.lower import lower
 from native_adapter.tests.test_adapter import Fixture, row_type
 from native_adapter.tests.test_udfs import Calls
 from rbo_verifier.ir import parse_snapshot
-from rbo_verifier.verify import Result, build_transformation_pair_problem, solve
+from rbo_verifier.verify import Result, build_transformation_pair_problem, replay_input, solve
 
 
 SOLVER = os.environ.get("RBO_Z3")
@@ -67,8 +67,8 @@ class MutationTest(unittest.TestCase):
         for value, expected in (("0000000000000000", "COUNTEREXAMPLE"), ("3ff0000000000000", "UNKNOWN")):
             p = build_transformation_pair_problem(
                 original, removed.after, 1, 5000, observation_snapshot=original, explicit_rows=True)
-            bind_witness(p, {"T": [{"k": 31, "x": {"bits": value}}]})
-            self.assertEqual(solve(p, SOLVER, 1, 5000).status, expected)
+            result = replay_input(p, SOLVER, {"T": [{"k": 31, "x": {"bits": value}}]}, timeout_ms=5000)
+            self.assertEqual(result.status, expected)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_disjoint_witness_replays_exact_double_bits(self):
@@ -78,21 +78,22 @@ class MutationTest(unittest.TestCase):
         self.assertEqual(_outcome(report), "DETECTED", report)
         self.assertEqual(report["verdict"]["witness_method"], "disjoint_outcomes")
 
-        def fresh(value):
-            p = build_transformation_pair_problem(
+        def fresh():
+            return build_transformation_pair_problem(
                 original, removed.after, 1, 5000, observation_snapshot=original, explicit_rows=True)
-            bind_witness(p, {"T": [{"k": 1, "x": value}]})
-            return p
+
+        def replay_bits(bits):
+            return replay_input(fresh(), SOLVER, {"T": [{"k": 1, "x": {"bits": bits}}]}, timeout_ms=5000)
 
         for invalid in (0, 0.0, "0", {"bits": "0"}, {"bits": "A" * 16}, {"bits": "0" * 16, "extra": 0}):
             with self.assertRaises(OfflineError):
-                fresh(invalid)
+                bind_witness(fresh(), {"T": [{"k": 1, "x": invalid}]})
         for bits in ("0000000000000000", "8000000000000000", "fff0000000000000"):
-            result = solve(fresh({"bits": bits}), SOLVER, 1, 5000)
+            result = replay_bits(bits)
             self.assertEqual(result.status, "COUNTEREXAMPLE")
             self.assertEqual(result.witness["T"][0]["x"], {"bits": bits})
         # A NaN passes both filters, including one with a noncanonical payload.
-        self.assertEqual(solve(fresh({"bits": "fff8000000001234"}), SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
+        self.assertEqual(replay_bits("fff8000000001234").status, "WITNESS_NOT_REPRODUCED")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_function_independent_witness_replays_with_exact_scalar_parameter(self):
@@ -126,8 +127,8 @@ class MutationTest(unittest.TestCase):
                 bind_witness(fresh(), verdict["witness"], invalid)
         # The same rows agree when the parameter selects the retained date.
         problem = fresh()
-        bind_witness(problem, verdict["witness"], {"$text": "20240229"})
-        self.assertEqual(solve(problem, SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
+        result = replay_input(problem, SOLVER, verdict["witness"], {"$text": "20240229"}, timeout_ms=5000)
+        self.assertEqual(result.status, "WITNESS_NOT_REPRODUCED")
 
     def test_controls_cover_each_change_and_optional_inputs(self):
         cases = Counter(m.kind for _, _, m in controls())
@@ -158,7 +159,8 @@ class MutationTest(unittest.TestCase):
             with self.subTest(source=source, passed=passed), tempfile.TemporaryDirectory() as temp:
                 report = Path(temp) / "report.json"
                 with mock.patch("offline.mutations.controls", return_value=[control]), \
-                        mock.patch("offline.mutations.verify.solve", side_effect=answers):
+                        mock.patch("offline.mutations.verify.solve", side_effect=answers[:2]), \
+                        mock.patch("offline.mutations.verify.replay_input", side_effect=answers[2:]):
                     summary = run_mutations(report, Path(__file__))
                 self.assertEqual(summary["passed"], passed)
                 row, = read_json(report)["controls"]["results"]

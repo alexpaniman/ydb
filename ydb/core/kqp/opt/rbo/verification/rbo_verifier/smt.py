@@ -10,6 +10,7 @@ import json
 import re
 import sys
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Iterator, Mapping, Sequence, TypeAlias
 
@@ -1226,6 +1227,32 @@ class Script:
         self._string_universe: StringOrderUniverse | None = None
         self._quantified_choices: dict[SymbolKey, tuple[Term, int]] = {}
         self._obligation_index: int | None = None
+        self._restricted = False
+
+    @property
+    def restricted(self) -> bool:
+        """A caller added assumptions after the comparison was constructed.
+
+        Such a script can answer diagnostic questions. Its UNSAT result
+        cannot establish the original bounded theorem.
+        """
+        return self._restricted
+
+    def _record_assumption(self) -> None:
+        if self._obligation_index is not None:
+            self._restricted = True
+
+    @contextmanager
+    def _realize_declared_domain(self) -> Iterator[None]:
+        """Finish a domain the builder already chose before marking the goal.
+
+        Only the registered text universe and the lazy, original catalog
+        use this path. Preserve any caller restrictions. A failed operation
+        that partially added constraints leaves the script restricted.
+        """
+        previously_restricted = self._restricted
+        yield
+        self._restricted = previously_restricted
 
     def bit_inputs(self, candidates: Iterable[Term]) -> set[Term]:
         """Find input symbols involved in bit operations for witness search."""
@@ -1372,6 +1399,7 @@ class Script:
 
     def assert_term(self, term: Term) -> None:
         _require(term, BOOL)
+        self._record_assumption()
         self._assertions.append(term)
         self._ordinary_assertions.append(term)
 
@@ -1392,6 +1420,7 @@ class Script:
         Keep domains and catalog invariants honest by rejecting that shape.
         """
 
+        self._record_assumption()
         _require(term, BOOL)
         if _depends_on(term, set(self._quantified_choices)):
             raise SmtError(
@@ -1411,6 +1440,7 @@ class Script:
         for a domain invariant over every bounded input instance.
         """
 
+        self._record_assumption()
         _require(term, BOOL)
         dependencies = _dependencies(
             term,
@@ -1439,6 +1469,18 @@ class Script:
         )
         self._assertions.append(guarded)
         self._global_assertions.append(guarded)
+
+    def model_alias(self, hint: str, term: Term) -> Term:
+        """Name a term for get-value without restricting the old variables."""
+        alias = self.fresh_constant(hint, term.sort)
+        if _depends_on(term, {_symbol_key(alias)}):
+            raise SmtError("a model alias cannot depend on itself")
+        # A fresh variable has exactly one extension at each valuation.
+        # Keep the equality outside the replaceable comparison predicate.
+        definition = eq(alias, term)
+        self._ordinary_assertions.append(definition)
+        self._assertions.append(definition)
+        return alias
 
     def string_atom(self, value: str) -> Term:
         """Return one deferred rank constant for a concrete byte-string value."""
@@ -1482,6 +1524,7 @@ class Script:
         return TRUE if left_value == right_value else FALSE
 
     def restrict_input_text(self, present: Term, is_null: Term, value: Term, width: int) -> None:
+        self._record_assumption()
         self.bounded_text_inputs.append((present, is_null, value, width))
         if width == 0:
             self.assert_global(or_(not_(present), is_null, eq(value, self.string_atom(""))))
@@ -1493,6 +1536,7 @@ class Script:
         identity = id(term)
         if identity in self._string_terms:
             return
+        self._record_assumption()
         if self._string_universe is not None:
             raise SmtError("cannot register a new string term after the order universe is sealed")
         # Retaining the value makes the identity key stable until exact
@@ -1596,7 +1640,11 @@ class Script:
             )
         except ValueError as error:
             raise SmtError(f"cannot construct string order universe: {error}") from error
+        with self._realize_declared_domain():
+            self._assert_string_domain(universe)
         self._string_universe = universe
+
+    def _assert_string_domain(self, universe: StringOrderUniverse) -> None:
         for value, term in self._string_literals.items():
             self.assert_global(eq(term, int_value(universe.rank(value))))
         # Literals keep their actual bytes. Other ranks stand for an open

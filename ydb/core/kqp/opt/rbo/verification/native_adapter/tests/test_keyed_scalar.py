@@ -13,7 +13,6 @@ from unittest import mock
 from native_adapter.cli import main
 from native_adapter.scalar_demand import _search, find_demand_input
 from native_adapter.scalar_timing import verify_timing
-from offline.witness import bind_witness
 from rbo_verifier import decimal, guard_probe, smt, verify
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.outcomes import GuardKind, ScalarGuard
@@ -1033,11 +1032,10 @@ class KeyedScalarTests(unittest.TestCase):
             lost = change(after, "attach", keys=(JoinKey("p", "arg"),))
             self.assertTrue(proves(before, exact))
             self.assertFalse(proves(before, lost))
-            for other, expected in ((exact, "VERIFIED_BOUNDED"), (lost, "COUNTEREXAMPLE")):
+            for other, expected in ((exact, "WITNESS_NOT_REPRODUCED"), (lost, "COUNTEREXAMPLE")):
                 p = verify.build_transformation_pair_problem(
                     before, other, 2, 5000, observation_snapshot=before, explicit_rows=True)
-                bind_witness(p, rows)
-                self.assertEqual(verify.solve(p, SOLVER, 2, 5000).status, expected)
+                self.assertEqual(verify.replay_input(p, SOLVER, rows, timeout_ms=5000).status, expected)
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_keyed_singleton_keeps_the_complete_payload_type(self):
@@ -1242,8 +1240,7 @@ class KeyedScalarTests(unittest.TestCase):
                 a, b = sliced(lookup), sliced(deduplicate_lookup(lookup))
                 problem = verify.build_transformation_pair_problem(
                     a, b, 2, 5000, observation_snapshot=a, explicit_rows=explicit)
-                bind_witness(problem, rows)
-                result = verify.solve(problem, SOLVER, 2, 5000)
+                result = verify.replay_input(problem, SOLVER, rows, timeout_ms=5000)
                 self.assertEqual(result.status, status, (probes, skip, count, explicit))
                 if status == "COUNTEREXAMPLE":
                     self.assertEqual(result.witness_error_side, "before")
@@ -1362,8 +1359,9 @@ class KeyedScalarTests(unittest.TestCase):
                 p = verify.build_transformation_pair_problem(
                     left, other, 2, 5000, observation_snapshot=left, explicit_rows=True)
                 if expected == "COUNTEREXAMPLE":
-                    bind_witness(p, rows)
-                result = verify.solve(p, SOLVER, 2, 5000)
+                    result = verify.replay_input(p, SOLVER, rows, timeout_ms=5000)
+                else:
+                    result = verify.solve(p, SOLVER, 2, 5000)
                 self.assertEqual(result.status, expected, test)
                 if expected == "COUNTEREXAMPLE":
                     self.assertEqual(result.witness_error_side, "before")
@@ -1385,8 +1383,7 @@ class KeyedScalarTests(unittest.TestCase):
             right = deduplicate_lookup(left)
             p = verify.build_transformation_pair_problem(
                 left, right, 2, 5000, observation_snapshot=left, explicit_rows=True)
-            bind_witness(p, rows)
-            self.assertEqual(verify.solve(p, SOLVER, 2, 5000).status, "UNKNOWN", test)
+            self.assertEqual(verify.replay_input(p, SOLVER, rows, timeout_ms=5000).status, "UNKNOWN", test)
 
     def test_nullable_operand_is_required_on_every_failing_key(self):
         test = Expr("gt", (col("p"), col("s")))
@@ -1466,8 +1463,8 @@ class KeyedScalarTests(unittest.TestCase):
             self.assertFalse(reduction.covers([replace(guard, scalar_guard=matched)]))
             # Even a matched duplicate that would force a read with one
             # probe must stay excluded in a database shrunk for this proof.
-            bind_witness(p, {"P": [dict(p=1, z=0)], "T": [dict(k=1, v=0)] * 2})
-            self.assertEqual(verify.solve(p, SOLVER, bound, 5000).status, "UNKNOWN")
+            rows = {"P": [dict(p=1, z=0)], "T": [dict(k=1, v=0)] * 2}
+            self.assertEqual(verify.replay_input(p, SOLVER, rows, timeout_ms=5000).status, "UNKNOWN")
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_returned_page_rechecks_the_restriction_at_the_requested_bound(self):
@@ -1540,8 +1537,7 @@ class KeyedScalarTests(unittest.TestCase):
             left, right = (sorted_prefix(s, top=top) for s in (lookup, deduplicate_lookup(lookup)))
             problem = verify.build_transformation_pair_problem(
                 left, right, 3, 5000, observation_snapshot=left, explicit_rows=True)
-            bind_witness(problem, rows)
-            result = verify.solve(problem, SOLVER, 3, 5000)
+            result = verify.replay_input(problem, SOLVER, rows, timeout_ms=5000)
             self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
@@ -1556,7 +1552,7 @@ class KeyedScalarTests(unittest.TestCase):
         def explicit(a, b, rows=None):
             p = verify.build_transformation_pair_problem(a, b, 2, 5000, observation_snapshot=a, explicit_rows=True)
             if rows is not None:
-                bind_witness(p, rows)
+                return verify.replay_input(p, SOLVER, rows, timeout_ms=5000)
             return verify.solve(p, SOLVER, 2, 5000)
 
         before, lookup = pair()
@@ -1672,8 +1668,8 @@ class KeyedScalarTests(unittest.TestCase):
             # changes the mandatory error into a successful empty result.
             problem = verify.build_transformation_pair_problem(
                 b, deduplicate_lookup(b), 2, 5000, observation_snapshot=a, explicit_rows=True)
-            bind_witness(problem, {"P": [dict(p=1, z=0)], "T": [dict(k=1, v=0)] * 2})
-            result = verify.solve(problem, SOLVER, 2, 5000)
+            rows = {"P": [dict(p=1, z=0)], "T": [dict(k=1, v=0)] * 2}
+            result = verify.replay_input(problem, SOLVER, rows, timeout_ms=5000)
             self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")

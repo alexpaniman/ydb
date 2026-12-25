@@ -29,13 +29,13 @@ from .row_lifting import bag_shape, single_row_shape
 from .scalar import Encoder as ScalarEncoder
 from .stages import EdgeObserver, StageError
 from .smt_process import SolverQuery
-from .solver import query_diagnostic_obligations, query_solver, solve
+from .solver import query_diagnostic_obligations, query_solver, replay_input, solve
 from .witness import decode_model_inputs, decode_parameters, decode_string_atom, decode_witness, term_value
 
 __all__ = [
     "Problem", "Result", "SolverQuery", "VerificationError", "SchemaMismatch", "ObservationSchemaMismatch",
     "WindowBoundError", "SolverError", "build_problem", "build_transformation_pair_problem",
-    "build_transformation_prefix_problem", "native_context_requirement", "solve", "query_solver",
+    "build_transformation_prefix_problem", "native_context_requirement", "solve", "replay_input", "query_solver",
     "query_diagnostic_obligations", "decode_model_inputs", "decode_parameters", "decode_string_atom",
     "decode_witness", "term_value", "outcome_equality_metadata", "INTEGRAL_AVG_EXCLUSION",
 ]

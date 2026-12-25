@@ -125,11 +125,7 @@ class Probes:
                 bound = term
                 self._requested.append(bound)
             else:
-                bound = self.script.fresh_constant(
-                    f"concrete_trace_probe:{len(bound_by_structure)}",
-                    term.sort,
-                )
-                self.script.assert_term(smt.eq(bound, term))
+                bound = self.script.model_alias(f"concrete_trace_probe:{len(bound_by_structure)}", term)
                 self._requested.append(bound)
             bound_by_structure[structural_id] = bound
         self._bound = {

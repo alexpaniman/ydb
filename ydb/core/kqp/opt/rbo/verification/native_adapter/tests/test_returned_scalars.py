@@ -3,7 +3,6 @@
 from dataclasses import replace
 import unittest
 
-from offline.witness import bind_witness
 from rbo_verifier import guard_probe, verify
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.bundle import build_bundle_problem
@@ -12,6 +11,7 @@ from rbo_verifier.ir import (
     ScanColumn, Stage, StageEdge, StageOutput, SubplanOutput, UniqueKey,
 )
 from rbo_verifier.physical_congruence import proves_endpoint
+from rbo_verifier.outcomes import GuardKind, ScalarGuard
 from rbo_verifier.physical_scalar import returned_join_guards, witness_bound
 from rbo_verifier.returned_scalars import guard_reduction, returned_scalars
 
@@ -90,7 +90,7 @@ def compare(a, b, bound=10**18):
 def explicit(a, b, rows=None):
     problem = verify.build_transformation_pair_problem(a, b, 2, 10000, observation_snapshot=a, explicit_rows=True)
     if rows is not None:
-        bind_witness(problem, rows)
+        return verify.replay_input(problem, SOLVER, rows, timeout_ms=10000)
     return verify.solve(problem, SOLVER, 2, 10000)
 
 
@@ -116,8 +116,8 @@ class ReturnedScalarTests(unittest.TestCase):
         # its key. Keep the global lookup at exactly one matching row.
         rows = [dict(p=7, z=1, v=None), dict(p=7, z=0, v=None), dict(p=0, z=0, v=1)]
         problem = build_bundle_problem(((a, b),), 3, 10000)
-        bind_witness(problem, {"P": rows})
-        self.assertEqual(verify.solve(problem, SOLVER, 3, 10000).witness_error_side, "after")
+        result = verify.replay_input(problem, SOLVER, {"P": rows}, timeout_ms=10000)
+        self.assertEqual(result.witness_error_side, "after")
 
     def test_routing_key_must_survive_the_projection(self):
         from rbo_verifier.physical_congruence import _logical_endpoint
@@ -142,8 +142,8 @@ class ReturnedScalarTests(unittest.TestCase):
                 graph = replace(graph, native_block_joins=graph.native_block_joins - {blocked})
                 other = replace(b, stage_graph=graph)
                 problem = build_bundle_problem(((a, other),), 2, 10000, use_physical_congruence=True)
-                bind_witness(problem, {"P": [], "T": [dict(k=1, v=None)] * 2})
-                result = verify.solve(problem, SOLVER, 2, 10000)
+                rows = {"P": [], "T": [dict(k=1, v=None)] * 2}
+                result = verify.replay_input(problem, SOLVER, rows, timeout_ms=10000)
                 if blocked is None:
                     self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "after"))
                 else:
@@ -192,7 +192,9 @@ class ReturnedScalarTests(unittest.TestCase):
         for left, right, side in ((a, b, "after"), (b, a, "before")):
             reduced = guard_reduction(ValidatedPlan(left), ValidatedPlan(right), 10**18, (left, right))
             self.assertEqual(reduced.rows, 2)
-            self.assertEqual(reduced.matched, {(side, "guard"), (side, "checked")})
+            self.assertEqual(reduced.sites, {
+                ScalarGuard(side, name, GuardKind.UNPROBED) for name in ("guard", "checked")
+            })
             problem = verify.build_transformation_pair_problem(left, right, 10**18, 10000, observation_snapshot=a)
             self.assertEqual(problem.solver_row_bound, 2)
             self.assertEqual(verify.solve(problem, SOLVER, 10**18, 10000).status, "UNKNOWN")
@@ -203,7 +205,7 @@ class ReturnedScalarTests(unittest.TestCase):
         # The global failure is mandatory. An unused failing group can no
         # longer affect whether this complete result raises an error.
         rows = {"P": [dict(p=1, z=2)] * 2, "T": [dict(k=7, v=None)] * 2}
-        self.assertEqual(explicit(a, b, rows).status, "VERIFIED_BOUNDED")
+        self.assertEqual(explicit(a, b, rows).status, "WITNESS_NOT_REPRODUCED")
 
     def test_hidden_columns_pages_and_overflow_block_the_rule(self):
         a, b = mixed()

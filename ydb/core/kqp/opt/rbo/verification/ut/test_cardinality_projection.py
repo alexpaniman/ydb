@@ -244,7 +244,7 @@ class CardinalityProjectionObligationTest(unittest.TestCase):
         # agree on the empty table. That still leaves the failure unresolved.
         r, = problem.witness["T"]
         problem.script.assert_global(smt.or_(smt.not_(r.present), smt.lt(smt.ONE, r.cells["n"].value)))
-        self.assertEqual(verify.solve(problem, SOLVER, 1, 2000).status, "UNKNOWN")
+        self.assertEqual(verify.query_solver(problem, SOLVER, timeout_ms=2000).status, "unknown")
 
 
 if __name__ == "__main__":

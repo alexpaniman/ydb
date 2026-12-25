@@ -97,10 +97,8 @@ def prepare_witnesses(script: smt.Script, parameters: Mapping[str, ListParameter
                 # External names are unbounded source strings. Repeating one
                 # in every declaration hint can bypass the dense witness byte
                 # budget; the internal UF identifier is short and unique.
-                alias = script.fresh_constant(f"list:{parameter.membership.name}:rank:{rank}", smt.BOOL)
-                script.assert_global(smt.eq(alias, smt.and_(parameter.has_non_null,
-                                                            parameter.membership(smt.int_value(rank)))))
-                aliases.append(alias)
+                membership = smt.and_(parameter.has_non_null, parameter.membership(smt.int_value(rank)))
+                aliases.append(script.model_alias(f"list:{parameter.membership.name}:rank:{rank}", membership))
             parameter.rank_values = tuple(aliases)
         elif len(parameter.rank_values) != len(ranks):
             raise ListWitnessError("List parameter witness universe changed after sealing")

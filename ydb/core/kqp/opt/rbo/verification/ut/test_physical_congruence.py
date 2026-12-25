@@ -1058,8 +1058,8 @@ class EndpointCongruenceTest(unittest.TestCase):
                             coefficient = number if dtype == low else number * 10
                             problem.script.assert_global(row.present)
                             problem.script.assert_global(smt.eq(row.cells["k"].value, smt.int_value(coefficient)))
-                        self.assertEqual(verify.solve(problem, SOLVER, 1, 4000).status,
-                                         "COUNTEREXAMPLE" if split else "VERIFIED_BOUNDED")
+                        self.assertEqual(verify.query_solver(problem, SOLVER, timeout_ms=4000).status,
+                                         "sat" if split else "unsat")
 
     def test_column_store_shuffle_uses_the_mapped_scans_ordered_catalog_keys(self):
         logical, staged = joined("inner", ("hash_shuffle", "map"), ("ColumnShardHashV1", None))
@@ -1374,8 +1374,8 @@ class EndpointCongruenceTest(unittest.TestCase):
                         problem.script.assert_global(smt.eq(row.cells["k"].value, smt.int_value(i)))
                         payload = int(table == "L") if proved else 1 - i
                         problem.script.assert_global(smt.eq(row.cells["x"].value, smt.int_value(payload)))
-                expected = "VERIFIED_BOUNDED" if field == "k" else "COUNTEREXAMPLE"
-                self.assertEqual(verify.solve(problem, SOLVER, bound, 4000).status, expected)
+                expected = "unsat" if field == "k" else "sat"
+                self.assertEqual(verify.query_solver(problem, SOLVER, timeout_ms=4000).status, expected)
 
     def test_unordered_local_take_before_gather(self):
         base = _snapshot(unique=False)

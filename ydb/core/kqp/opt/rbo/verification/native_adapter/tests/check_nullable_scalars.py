@@ -8,7 +8,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from native_adapter.cli import load_for_verification
-from offline.witness import bind_witness
 from rbo_verifier import decimal, guard_probe, verify
 from rbo_verifier.ir import Aggregate, Expr, Filter, Join, Project, decode_table_identity
 from tools.regression_inputs import SCALAR_SUITES
@@ -143,8 +142,7 @@ def check(path, case, solver, suite):
         if problem(x, y) is not None:
             raise AssertionError((path, reverse, "proved a lost cardinality check"))
         replay = problem(x, y, explicit=True)
-        bind_witness(replay, rows)
-        result = verify.solve(replay, solver, 2, TIMEOUT)
+        result = verify.replay_input(replay, solver, rows, timeout_ms=TIMEOUT)
         if not required:
             if result.status != "UNKNOWN":
                 raise AssertionError((path, reverse, "potentially masked error", result.status))
@@ -159,8 +157,7 @@ def check(path, case, solver, suite):
                 if problem(x, y) is not None:
                     raise AssertionError((path, reverse, "proved a lost parameter match"))
                 replay = problem(x, y, explicit=True)
-                bind_witness(replay, inputs)
-                result = verify.solve(replay, solver, 2, TIMEOUT)
+                result = verify.replay_input(replay, solver, inputs, timeout_ms=TIMEOUT)
                 if result.status != "COUNTEREXAMPLE" or result.witness_error_side is not None:
                     raise AssertionError((path, reverse, result.status, result.witness_error_side))
                 outcomes["lost_match_counterexample"] += 1

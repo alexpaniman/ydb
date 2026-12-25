@@ -14,6 +14,7 @@ from ydb.core.kqp.opt.rbo.verification.inspector.witness import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import DATE_TIME_BOUNDS
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     Problem,
     decode_witness,
@@ -142,6 +143,24 @@ class WitnessBindingTest(unittest.TestCase):
             with self.subTest(reason=reason):
                 with self.assertRaisesRegex(InvalidWitness, reason):
                     bind_witness(self.problem(), witness)
+
+    def test_each_temporal_type_uses_its_own_input_domain(self):
+        snapshot = _snapshot()
+        table, = snapshot.tables
+        for dtype, (lower, upper) in DATE_TIME_BOUNDS.items():
+            columns = tuple(replace(c, type=dtype) if c.name == "d" else c for c in table.columns)
+            source = replace(snapshot, tables=(replace(table, columns=columns),))
+            for value in (lower - 1, lower, upper - 1, upper):
+                with self.subTest(dtype=dtype, value=value):
+                    script = smt.Script()
+                    problem = Problem(script, Database(source, 1, script).witness)
+                    rows = self.witness()
+                    rows["A"][0]["d"] = value
+                    if lower <= value < upper:
+                        self.assertEqual(bind_witness(problem, rows), rows)
+                    else:
+                        with self.assertRaisesRegex(InvalidWitness, f"outside {dtype}"):
+                            bind_witness(problem, rows)
 
     def test_rejection_is_atomic(self):
         problem = self.problem()

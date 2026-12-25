@@ -22,6 +22,22 @@ byte and absolute sum limits, and functional dependencies. A witness found
 in a smaller domain also works in the larger one. A proof in a smaller
 domain needs a separate lifting argument to cover the larger one.
 
+Use `replay_input(problem, solver, tables, parameters, timeout_ms=...)`
+on a fresh comparison to recheck one proposed counterexample. It binds
+all base rows and scalar parameters. Function interpretations and local
+choices stay free. A successful replay returns `COUNTEREXAMPLE`.
+`WITNESS_NOT_REPRODUCED` means the mismatch was unsatisfiable on this
+input, which can also happen for an infeasible input. An unresolved
+check returns `UNKNOWN`. Replay never issues a bounded proof.
+
+The [script](../rbo_verifier/smt.py) records when a caller adds constraints
+after the [builder](../rbo_verifier/problem.py) marks the comparison.
+`solve` rejects that script. `query_solver` still answers the restricted
+question with a raw solver status. Adding a trace alias preserves every
+valuation because the alias is fresh and equal to an existing term.
+Sealing the string universe only realizes the already registered domains.
+See the [contract regressions](../ut/test_proof_contract.py).
+
 Native snapshots use numeric plan-local IDs for internal bindings and an explicit
 ordered result projection. Its output names include the result position and
 client label; repeated bindings and labels therefore retain distinct tuple

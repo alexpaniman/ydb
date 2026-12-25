@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from . import replay, smt, smt_process
 from .bounds import RowBound
@@ -19,7 +19,7 @@ from .methods import Method
 from .outcomes import MismatchBranch
 from .problem import Problem, Result
 from .smt_process import RequestedValues, SolverBudget, SolverQuery
-from .witness import decode_model_inputs, text_witness_error
+from .witness import bind_input, decode_model_inputs, text_witness_error
 
 
 def _schedule_residual(
@@ -239,7 +239,7 @@ def query_solver(
     requested_values: RequestedValues = (),
     timeout_ms: int | None = None,
 ) -> SolverQuery:
-    """Follow the proof obligations in order before returning a conclusion."""
+    """Check the current script, including any extra assumptions, without issuing a verdict."""
     problem.require_comparison()
     session = _ComparisonSolver(problem, solver, requested_values, timeout_ms)
     if (answer := session.check_domain()) is not None:
@@ -295,8 +295,32 @@ def solve(
     row_bound: RowBound | None = None,
     timeout_ms: int | None = None,
 ) -> Result:
-    problem.require_comparison()
-    row_bound = problem.checked_bound(row_bound)
+    """Classify the full comparison. Only its original domain supports a proof."""
+    problem.require_original_domain()
+    return _solve(problem, solver, problem.checked_bound(row_bound), timeout_ms, fixed_input=False)
+
+
+def replay_input(
+    problem: Problem,
+    solver: str | Path,
+    tables: Mapping[str, list[dict[str, Any]]],
+    parameters: Mapping[str, Any] | None = None,
+    *,
+    timeout_ms: int | None = None,
+) -> Result:
+    """Consume one fresh comparison to recheck a single proposed counterexample.
+
+    The input may be infeasible, or no mismatch may exist for that input.
+    Either way an UNSAT answer here says nothing about other databases.
+    """
+    problem.require_original_domain()
+    bound = problem.checked_bound(None)
+    bind_input(problem, tables, parameters)
+    return _solve(problem, solver, bound, timeout_ms, fixed_input=True)
+
+
+def _solve(problem: Problem, solver: str | Path, row_bound: RowBound, timeout_ms: int | None, *,
+           fixed_input: bool) -> Result:
     # Even a constant query with no input columns may have status flags
     # to read on SAT. Abstract function replay needs the input terms alone.
     defer_witness = (problem.list_parameters or problem.semantic_proof
@@ -304,6 +328,9 @@ def solve(
     requested = problem.witness_values if defer_witness else problem.witness_values()
     query = query_solver(problem, solver, requested, timeout_ms)
     if query.status == "unsat":
+        if fixed_input:
+            return Result("WITNESS_NOT_REPRODUCED", row_bound, semantic_mode=problem.semantic_mode)
+        problem.require_original_domain()
         if problem.semantic_mode is not None and problem.uses_structural_reduction:
             return Result("VERIFIED_BOUNDED", row_bound, input_semantic_mode=problem.semantic_mode)
         return Result("VERIFIED_BOUNDED", row_bound, semantic_mode=problem.semantic_mode)

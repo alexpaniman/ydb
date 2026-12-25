@@ -24,6 +24,69 @@ from .test_join import SOLVER
 
 
 class ProofDomainTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_fixed_input_agreement_cannot_be_presented_as_a_general_proof(self):
+        before, after = _snapshot(), _snapshot(staged=True)
+        scan, keep = after.plan.nodes
+        discard = replace(keep, predicate=replace(keep.predicate, value=False))
+        after = replace(after, plan=replace(after.plan, nodes=(scan, discard)))
+
+        def fresh():
+            return verify.build_problem(before, after, 2, 5000)
+
+        difference = verify.solve(fresh(), SOLVER)
+        self.assertEqual(difference.status, "COUNTEREXAMPLE")
+        self.assertEqual(verify.replay_input(fresh(), SOLVER, difference.witness).status, "COUNTEREXAMPLE")
+        restricted = fresh()
+        answer = verify.replay_input(restricted, SOLVER, {"A": []})
+        self.assertEqual(answer.to_json()["status"], "WITNESS_NOT_REPRODUCED")
+        self.assertEqual(verify.query_solver(restricted, SOLVER).status, "unsat")
+        with self.assertRaisesRegex(verify.VerificationError, "extra assumptions"):
+            verify.solve(restricted, SOLVER)
+        with self.assertRaisesRegex(verify.VerificationError, "extra assumptions"):
+            verify.replay_input(restricted, SOLVER, difference.witness)
+
+    def test_arbitrary_post_construction_assumptions_only_allow_diagnostics(self):
+        for operation in ("assert_global", "assert_term", "assert_choice_invariant", "register_string_term"):
+            problem = verify.build_problem(_snapshot(), _snapshot(staged=True), 2)
+            argument = smt.ONE if operation == "register_string_term" else smt.FALSE
+            getattr(problem.script, operation)(argument)
+            with self.subTest(op=operation), self.assertRaisesRegex(verify.VerificationError, "extra assumptions"):
+                verify.solve(problem, "unused")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_observing_the_same_script_twice_keeps_the_original_domain(self):
+        problem = verify.build_problem(_snapshot(), _snapshot(staged=True), 2)
+        problem.script.model_alias("present", problem.witness["A"][0].present)
+        for _ in range(2):
+            problem.formula()
+            self.assertFalse(problem.script.restricted)
+            self.assertEqual(verify.solve(problem, SOLVER, timeout_ms=5000).status, "VERIFIED_BOUNDED")
+
+    def test_materializing_a_certified_catalog_keeps_prior_restrictions(self):
+        source = _snapshot()
+        for restricted in (False, True):
+            problem = verify.build_transformation_pair_problem(source, source, 2, observation_snapshot=source)
+            self.assertTrue(problem.unconditional_certificate)
+            if restricted:
+                problem.script.assert_global(smt.FALSE)
+            self.assertEqual(len(problem.witness["A"]), 2)
+            self.assertEqual(problem.script.restricted, restricted)
+            if restricted:
+                with self.assertRaisesRegex(verify.VerificationError, "extra assumptions"):
+                    verify.solve(problem, "unused")
+            else:
+                self.assertEqual(verify.solve(problem, "unused").status, "VERIFIED_BOUNDED")
+
+    def test_invalid_last_row_does_not_constrain_a_reusable_comparison(self):
+        problem = verify.build_problem(_snapshot(), _snapshot(staged=True), 2)
+        before = problem.script.assertions
+        for invalid in (False, 1 << 64, None, "1"):
+            with self.subTest(value=invalid), self.assertRaises(verify.VerificationError):
+                verify.replay_input(problem, "unused", {"A": [{"k": 0}, {"k": invalid}]})
+            self.assertEqual(problem.script.assertions, before)
+            self.assertFalse(problem.script.restricted)
+
     def test_only_a_database_in_the_claimed_domain_can_supply_the_residual(self):
         bound = TableRowBounds(5, {"A": 0}, {("A", "k"): (1, 7)})
         self.assertEqual(cap_scalar_tables(bound, frozenset({"A"})), bound)

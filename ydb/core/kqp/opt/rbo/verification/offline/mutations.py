@@ -14,7 +14,6 @@ from rbo_verifier.ir import (
 )
 from .corpus import OfflineError, atomic_json, digest, load_corpus, relative_file
 from .runner import source_identity
-from .witness import bind_witness
 
 
 @dataclass(frozen=True)
@@ -124,7 +123,8 @@ def check(before, mutant, observation, rows, solver, timeout_ms):
             if candidate is not None:
                 if problem.list_parameters:
                     return {"status": "UNKNOWN", "reason": "list parameter replay unavailable"}
-                bind_witness(problem, candidate["witness"], candidate.get("parameters"))
+                return verify.replay_input(problem, solver, candidate["witness"], candidate.get("parameters"),
+                                           timeout_ms=timeout_ms).to_json()
             result = verify.solve(problem, solver, rows, timeout_ms).to_json()
             if problem.proof_method:
                 result["proof_method"] = problem.proof_method

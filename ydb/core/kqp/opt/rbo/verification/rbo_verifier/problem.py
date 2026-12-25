@@ -36,7 +36,8 @@ class _LazyInputs(Mapping[str, tuple[WitnessRow, ...]]):
         # No table slots are needed for UNSAT. Materializing slots on demand
         # still goes through Database's ordinary allocation and resource checks.
         try:
-            return Database(self.snapshot, self.row_bound, self.script).witness
+            with self.script._realize_declared_domain():
+                return Database(self.snapshot, self.row_bound, self.script).witness
         except RelationError as error:
             raise VerificationError(str(error)) from error
 
@@ -133,6 +134,14 @@ class Problem:
     def require_comparison(self) -> None:
         if self.diagnostic_only:
             raise VerificationError("a diagnostic search has no equivalence verdict")
+
+    def require_original_domain(self) -> None:
+        self.require_comparison()
+        if self.script.restricted:
+            raise VerificationError(
+                "comparison has extra assumptions. Use query_solver for diagnostics "
+                "or replay_input on a fresh comparison for a fixed witness"
+            )
 
     def probe(self, branch: MismatchBranch) -> Problem:
         """A temporary predicate on this database cannot inherit its proof."""
@@ -239,7 +248,8 @@ class Problem:
 class Result:
     """The public conclusion about one bounded comparison, after replay."""
 
-    status: Literal["VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "COUNTEREXAMPLE", "UNKNOWN"]
+    status: Literal["VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "COUNTEREXAMPLE", "UNKNOWN",
+                    "WITNESS_NOT_REPRODUCED"]
     row_bound: RowBound
     task_bound: int = TASKS
     witness: Mapping[str, list[dict[str, Any]]] | None = None
