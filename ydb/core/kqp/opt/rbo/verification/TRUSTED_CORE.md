@@ -1949,8 +1949,13 @@ stay identical. Top-K elimination only crosses row-wise projections.
 For an unordered global LIMIT with OFFSET over a serial gather, each task can
 keep a local cap of at least LIMIT + OFFSET. The gather still has enough
 rows to skip, and every allowed returned subset can be included in the
-local selections. This applies to an unordered scan, aggregate or join and
-to a pushed ColumnShard scan cap. A global count of zero observes an empty
+local selections. The input may be an unordered scan, aggregate, join,
+mark join or unordered union. A total filter or a total row-wise projection
+below the local cap leaves the choice of qualifying occurrences unrestricted.
+Moving a filter above that cap could discard the entire prefix and is not
+covered. A sort or window can also constrain the local choice. The same
+size argument applies to a pushed ColumnShard scan cap.
+A global count of zero observes an empty
 result for any local cap. The proof still checks the operators below the cap.
 
 The scan request carries a 64-bit ItemsLimit. ColumnShard converts it to a

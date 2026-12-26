@@ -740,6 +740,30 @@ class EndpointCongruenceTest(unittest.TestCase):
         self.assertFalse(physical_congruence.guarded_logical_bags(lhs, rhs, 2, set()))
         self.assertFalse(physical_congruence.guarded_logical_bags(lhs, rhs, 2**64, checked_nodes))
         self.assertTrue(physical_congruence.guarded_logical_bags(lhs, rhs, 2**64 - 1, checked_nodes))
+        # Two uses of one table can trade positions during inlining. Rename
+        # both scans so only the checked inputs and outputs identify them.
+        lookup = replace(probe, table="A")
+        shared = replace(initial, plan=replace(initial.plan, nodes=(values, lookup, use)))
+        totals = Aggregate("counts", "other", (), (
+            replace(count, input="id"), replace(minimum, input="value")), "undefined", False)
+        other = replace(values, id="other", columns=(ScanColumn("k", "id"), ScanColumn("v", "value")))
+        outer = replace(lookup, id="outer", columns=(ScanColumn("k", "key"),))
+        check = replace(checked, input=totals.id)
+        product = replace(cross, left=check.id, right=outer.id)
+
+        def reordered(comparison):
+            selected = replace(use, input=product.id, predicate=Expr(comparison, (col("key"), col("scalar"))))
+            plan = Plan((other, totals, check, outer, product, selected), selected.id, ("key",), ())
+            return ValidatedPlan(Snapshot(tables, plan))
+
+        def compare(operator, checked_sites):
+            return physical_congruence.guarded_logical_bags(
+                ValidatedPlan(shared), reordered(operator), 10**18, checked_sites)
+
+        self.assertTrue(compare("eq", checked_nodes))
+        self.assertFalse(compare("eq", set()))
+        self.assertFalse(compare("gt", checked_nodes))
+
         # The two-row example must respect the smaller caps and ranges,
         # even when the requested bound is too large to allocate.
         bound = TableRowBounds(10**18, {"B": 0}, integer_ranges={("A", "k"): (7, 7)})
@@ -1290,6 +1314,37 @@ class EndpointCongruenceTest(unittest.TestCase):
                 after = replace(before, plan=replace(before.plan, nodes=(*local, end)), stage_graph=graph)
                 with self.subTest(pushed=pushed, cap=cap):
                     self.compare((before, after), "VERIFIED_BOUNDED" if cap >= 2 else "COUNTEREXAMPLE", proved=cap >= 2)
+
+    def test_local_cap_after_filtered_mark_join_keeps_each_selected_occurrence(self):
+        base, routed = joined("inner", ("map", "broadcast"))
+        left, right, join = base.plan.nodes
+        mark = MarkJoin(join.id, left.id, right.id, join.keys, (), "hit")
+        keep = Filter("selected", mark.id, Expr("column", column="hit"))
+        k = Expr("literal", result_type="Uint64", nullable=False, value=2)
+        end = Limit("global", keep.id, k, None, "undefined")
+        head = (left, right, mark)
+        before = replace(base, plan=Plan((*head, keep, end), end.id, ("L.k",), ()))
+
+        def physical(cap, *, above=True):
+            take = Limit("take", keep.id if above else mark.id, replace(k, value=cap), None, "intermediate")
+            local = (keep, take) if above else (take, replace(keep, input=take.id))
+            final = replace(end, input=local[-1].id, phase="final")
+            graph = routed.stage_graph
+            stages = (*graph.stages[:-1], stage("root", [mark.id, *(q.id for q in local)], [left.id, right.id]),
+                      stage("client", [final.id], [final.input]))
+            edge = StageEdge("gather", "root", "client", 0, 0, 0, "union_all", parallel=False)
+            plan = replace(before.plan, nodes=(*head, *local, final))
+            return replace(before, plan=plan, stage_graph=StageGraph("client", stages, (*graph.edges, edge)))
+
+        for cap in (1, 2):
+            after = physical(cap)
+            safe = cap == 2
+            self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18), safe)
+            self.compare((before, after), "VERIFIED_BOUNDED" if safe else "COUNTEREXAMPLE", proved=safe)
+        # A filter above the cap can discard all the selected rows.
+        flipped = physical(2, above=False)
+        self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(flipped), 10**18))
+        self.compare((before, physical(1, above=False)), "COUNTEREXAMPLE", proved=False)
 
     def test_global_count_of_gathered_prefix_requires_enough_rows_per_shard(self):
         base = _snapshot(unique=False)

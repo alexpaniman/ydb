@@ -320,6 +320,22 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         outputs = tuple(Projection(name, Expr("column", column=name)) for name in schemas[node.input])
         return Project(node.id, node.input, outputs, True)
 
+    def unordered_input(limit):
+        # A local cap on a bag can choose any occurrences in that task.
+        # Row-wise operators below it keep the same qualifying occurrences
+        # on both sides. A Window or Sort could expose a specific prefix.
+        source = nodes[limit.input]
+        while True:
+            if isinstance(source, Limit) and source.offset is None and not source.ensure_at_most_one:
+                source = nodes[source.input]
+            elif isinstance(source, Filter) and _total_probe_expression(source.predicate):
+                source = nodes[source.input]
+            elif total_projection(source):
+                source = nodes[source.input]
+            else:
+                return (isinstance(source, (Scan, Aggregate, Join, MarkJoin))
+                        or (isinstance(source, UnionAll) and not source.ordered))
+
     def unordered_local_limit(node, count):
         # To produce an unordered global Take(K) after Skip(S), each task
         # only needs K+S occurrences. Any permitted global subset can be
@@ -457,16 +473,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                 return None
             if count != 1 or locations[node.id] not in terminal_stages:
                 # Zero is order-insensitive but still removes every row.
-                source = nodes[node.input]
-                while isinstance(source, Limit) and source.offset is None and not source.ensure_at_most_one:
-                    source = nodes[source.input]
-                # The local cap applies to qualifying join occurrences. A
-                # total filter leaves the input unordered. It stays below
-                # both prefixes when the local cap is removed.
-                if (isinstance(source, Filter) and _total_probe_expression(source.predicate)
-                        and isinstance(nodes[source.input], Join)):
-                    source = nodes[source.input]
-                local_prefix = (node.offset is None and isinstance(source, (Scan, Aggregate, Join))
+                local_prefix = (node.offset is None and unordered_input(node)
                                 and unordered_local_limit(node, node.count))
                 if schemas is None or not ((node.count.value != 0 and node.id in inert_limits) or local_prefix):
                     return None
@@ -763,8 +770,11 @@ def guarded_logical_bags(before, after, row_bound, checked=frozenset(), *, allow
         return False
     if lhs is None or rhs is None:
         return False
+    # Inlining can move one use of a shared table in front of other
+    # occurrences of that table. The bag proof can re-pair them, but
+    # still checks every normalized lookup and the complete consumer.
     if proven_observation(lhs.snapshot, rhs.snapshot, before_evaluation=True, row_bound=row_bound,
-                          schemas=(lhs.schemas, rhs.schemas)) is not None:
+                          schemas=(lhs.schemas, rhs.schemas), preserve_scan_order=False) is not None:
         return True
     from .global_scalar import matching_scalar_visits
     from .subquery_congruence import correlated_bag_observation
