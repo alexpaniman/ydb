@@ -2,12 +2,13 @@
 
 from collections import Counter
 from dataclasses import dataclass, replace
+from functools import cache
 
 from .aggregate_inputs import fold_argument_deduplication
 from .analysis import ValidatedPlan, _order_insensitive_limits, project_effects, analyze_validated
 from .bounds import table_rows
 from .subquery_congruence import subquery_observation
-from .subquery_rules import copy_column, is_key_only_group, simplify_probe_inputs
+from .subquery_rules import is_key_only_group, simplify_probe_inputs
 from .distinct_unwrap import common_success
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
@@ -15,6 +16,7 @@ from .ir import (
     _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, column_shard_routes, plan_node_inputs,
     snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
+from .join import Payload, shape
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .output_contract import padded_column
 from .types import INTEGER_TYPES, STRING_TYPES, is_decimal_type, is_exact_group_type, shuffle_key_type
@@ -193,6 +195,46 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
 
     shard_routes = column_shard_routes(snapshot, schemas) if schemas is not None else {}
 
+    def real_inputs(node):
+        # A NULL-padded tuple can occur on multiple tasks. Only a side
+        # that contributes a real row on every output carries its route.
+        if isinstance(node, MarkJoin):
+            return (0,)
+        if isinstance(node, Join):
+            return tuple(i for i, payload in enumerate(shape(node.kind).payloads) if payload is Payload.PRESENT)
+        return ()
+
+    @cache
+    def forwarded_hash(key):
+        """Recover the ordered hash vector of rows forwarded by a Map.
+
+        A preceding shuffle can be reused by several probes. Walk only
+        local or one-to-one edges. Broadcast, merge and union lose ownership.
+        Column-store routers are scan-specific and checked separately below.
+        """
+        node = nodes[key]
+        if isinstance(node, (Project, Filter, Aggregate)):
+            ports = (0,)
+        else:
+            ports = real_inputs(node)
+        for index in ports:
+            route = routes.get((key, index))
+            if route is None or route.kind == "map":
+                route = forwarded_hash(plan_node_inputs(node)[index])
+            if not route or route.kind != "hash_shuffle" or route.hash_function == "ColumnShardHashV1":
+                continue
+            if isinstance(node, Project):
+                copies = {c.expression.column: c.output for c in node.columns
+                          if c.expression.kind == "column" and not c.error_on_null and not c.require_total
+                          and c.require_at_most_one is None}
+                if node.logical_window or not all(k in copies for k in route.keys):
+                    continue
+                route = replace(route, keys=tuple(copies[k] for k in route.keys))
+            if isinstance(node, Aggregate) and (node.distinct_all or not set(route.keys).issubset(node.keys)):
+                continue
+            return route
+        return None
+
     def hash_partition(edge, child, other):
         if edge is None or edge.kind == "hash_shuffle":
             return edge
@@ -201,21 +243,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
             # every step back to the scan owning the destination layout.
             _, keys = shard_routes[other.id]
             return replace(other, keys=keys)
-        # A local projection can add a scalar check between a final group
-        # and a Map edge. Require an unchanged copy of every routing key.
-        projection = None
-        if (edge.kind == "map" and isinstance(child, Project) and not child.logical_window
-                and locations[child.input] == locations[child.id]):
-            projection = child
-            child = nodes[child.input]
-        if edge.kind == "map" and isinstance(child, Aggregate) and child.phase == "final" and not child.distinct_all:
-            incoming = routes.get((child.id, 0))
-            if (incoming and incoming.kind == "hash_shuffle" and incoming.hash_function != "ColumnShardHashV1"
-                    and set(incoming.keys).issubset(child.keys)):
-                if projection is not None and any(copy_column(k, k) not in projection.columns for k in incoming.keys):
-                    return None
-                return incoming
-        return None
+        return forwarded_hash(child.id) if edge.kind == "map" else None
 
     def distributed_join(node):
         edges = [routes.get((node.id, i)) for i in (0, 1)]
@@ -339,13 +367,11 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         if isinstance(child, Aggregate) and child.keys:
             fields = ({t.input for t in child.aggregates if t.output in keys} if child.distinct_all else keys)
             return colocated_input(child, 0, fields.intersection(child.keys))
-        if isinstance(child, Join) and schemas is not None:
-            # Every emitted row has a real input on this side. Multiple matches
-            # can copy its key within a task. A broadcast edge breaks ownership.
-            for side, source, kept in ((0, child.left, "left"), (1, child.right, "right")):
-                if child.kind in {"inner", "cross", kept, kept + "_semi", kept + "_anti"}:
-                    if colocated_input(child, side, keys.intersection(schemas[source])):
-                        return True
+        if schemas is not None:
+            for side in real_inputs(child):
+                source = plan_node_inputs(child)[side]
+                if colocated_input(child, side, keys.intersection(schemas[source])):
+                    return True
         return False
 
     terminal_sorts = {source for source, stage in merged_sources if stage in terminal_stages

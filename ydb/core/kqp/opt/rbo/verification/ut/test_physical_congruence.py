@@ -13,7 +13,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import c
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import GuardKind, ScalarGuard
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, EmptySource, Expr, Filter,
-    InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot,
+    InSubplan, Join, JoinKey, Limit, MarkJoin, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot,
     SnapshotError, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table, UnionAll,
     UnionInput, UniqueKey, WINDOW_RANK_FRAME, parse_snapshot,
 )
@@ -1181,6 +1181,40 @@ class EndpointCongruenceTest(unittest.TestCase):
                 self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 1000), expected)
                 problem = verify.build_problem(before, after, 1, 4000)
                 self.assertEqual(verify.solve(problem, SOLVER, 1, 4000).status, "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_second_probe_can_reuse_a_hash_only_on_the_original_key(self):
+        for mark in (False, True):
+            logical, physical = joined("left_semi", ("hash_shuffle", "hash_shuffle"))
+            a, b, first = logical.plan.nodes
+            tables = (*logical.tables, replace(logical.tables[1], name="T"))
+            tables = (replace(tables[0], columns=(*tables[0].columns, Column("v", "Int64", True))), *tables[1:])
+            a = replace(a, columns=(*a.columns, ScanColumn("v", "L.v")))
+            third = Scan("T", "T", (ScanColumn("k", "T.k"),), None, None)
+            probe = replace(first, id="second", left="carry", right=third.id, kind="left_anti",
+                            keys=(JoinKey("alias", "T.k"),))
+            if mark:
+                first = MarkJoin(first.id, first.left, first.right, first.keys, (), "hit")
+            stages = (*physical.stage_graph.stages[:2],
+                      stage("first", [first.id, "carry"], [a.id, b.id]),
+                      stage("third", [third.id], storage="column"), stage("root", [probe.id], ["carry", third.id]))
+            edges = tuple(replace(e, consumer="first") for e in physical.stage_graph.edges)
+            mapped = StageEdge("mapped", "first", "root", 0, 0, 0, "map")
+            for key, version, expected in (("L.k", "HashV1", True), ("L.v", "HashV1", False), ("L.k", "HashV2", False)):
+                with self.subTest(mark=mark, key=key, version=version):
+                    columns = (Projection("alias", Expr("column", column=key)),)
+                    if mark:
+                        columns += (Projection("seen", Expr("column", column="hit")),)
+                    carry = Project("carry", first.id, columns, False)
+                    plan = Plan((a, b, first, carry, third, probe), probe.id, tuple(c.output for c in columns), ())
+                    before = Snapshot(tables, plan, unordered_result=True)
+                    routed = replace(edges[1], id="last", producer="third", consumer="root", keys=("T.k",), hash_function=version)
+                    after = replace(before, stage_graph=StageGraph("root", stages, (*edges, mapped, routed)))
+                    self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18),
+                                     expected)
+                    problem = verify.build_problem(before, after, 1, 5000)
+                    self.assertEqual(verify.solve(problem, SOLVER, 1, 5000).status,
+                                     "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
 
     def test_semijoin_needs_a_representative_for_every_probe_key(self):
         for numbered in (False, True):
