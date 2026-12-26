@@ -23,6 +23,7 @@ def _choose_sort_encoding(
     *,
     compact_prefix: bool,
     requested: sort_strategy.Encoding,
+    nested: bool = False,
 ) -> sort_strategy.Plan:
     """Measure the input without allocating symbols; delegate policy decisions."""
 
@@ -44,7 +45,8 @@ def _choose_sort_encoding(
         ),
         key_columns=len(order),
         unique_order=unique_order,
-        enumerated=len(source.outcomes) == 1 and ordering.use_enumerated_sequences(source),
+        enumerated=(len(source.outcomes) == 1 and ordering.use_enumerated_sequences(source)
+                    and (not nested or requested == "enumerated")),
         trivial=trivial,
         # The modeled StageGraph has two producer tasks. This is a cost hint,
         # not a Sort semantic assumption: a compact prefix reduces Merge work.
@@ -70,6 +72,7 @@ def sort_family(
     decision: str,
     *,
     compact_prefix: bool = False,
+    nested: bool = False,
     encoding: sort_strategy.Encoding = "auto",
 ) -> RelationFamily:
     """All tie-respecting sequences, with an independently selected exact encoding.
@@ -79,7 +82,10 @@ def sort_family(
     unique-key certificate permits deterministic predecessor ranks instead.
     """
 
-    plan = _choose_sort_encoding(source, order, compact_prefix=compact_prefix, requested=encoding)
+    # Local TopSort permutations multiply across producers at Merge.
+    # Bounded ordinals avoid copying those combinations into a later
+    # union or sort. Keep tiny terminal orders quantifier-free.
+    plan = _choose_sort_encoding(source, order, compact_prefix=compact_prefix, requested=encoding, nested=nested)
     if plan.encoding == "trivial":
         return map_family(source, lambda relation: Relation(
             relation.columns, relation.rows, sequence=True, order=order,

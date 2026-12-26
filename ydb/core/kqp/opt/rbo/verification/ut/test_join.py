@@ -12,7 +12,7 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import join, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import join, smt, stages
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, Expr, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UniqueKey,
 )
@@ -242,6 +242,53 @@ class JoinEncodingTest(unittest.TestCase):
             result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
                                     timeout=30, check=True)
             self.assertEqual(result.stdout.strip(), "unsat", result.stderr)
+
+    @unittest.skipUnless(SOLVER, "set RBO_Z3 to audit routed probes")
+    def test_broadcast_probe_recovers_only_a_matched_global_key_route(self):
+        for kind in ("inner", "left"):
+            script, scalar, evaluator, node = _evaluator(_snapshot(kind))
+            left, right = (evaluator.node(name).certain() for name in ("L", "R"))
+            bits = tuple(script.fresh_constant("destination", smt.BOOL) for _ in right.rows)
+            copies = []
+            baseline = []
+            violations = []
+            for side in (False, True):
+                rows = tuple(replace(
+                    row, present=smt.and_(row.present, bit if side else smt.not_(bit)),
+                    partition_facts=frozenset((PartitionFact(bit, side),)),
+                ) for row, bit in zip(right.rows, bits))
+                part = replace(right, rows=rows)
+                baseline.extend(evaluator._join(node, left, part, encoding="baseline").rows)
+                for row in evaluator._join(node, left, part, encoding="compact").rows:
+                    copies.append(row)
+                    if kind == "inner":
+                        fact, = row.partition_facts
+                        self.assertEqual(fact.value, side)
+                        violations.append(smt.and_(row.present, smt.not_(fact.term) if side else fact.term))
+                    else:
+                        self.assertFalse(row.partition_facts)
+            columns = evaluator._columns(node.id)
+            merged = stages._compact_exclusive_rows(tuple(copies), columns)
+            self.assertEqual(len(merged), 2 if kind == "inner" else 4)
+            violations.append(smt.not_(bag_equal(Relation(columns, tuple(baseline)), Relation(columns, merged), scalar)))
+            script.assert_term(smt.or_(*violations))
+            solved = subprocess.run([SOLVER, "-in"], input=script.render(), text=True,
+                                    capture_output=True, timeout=30, check=True)
+            self.assertEqual(solved.stdout.strip(), "unsat", solved.stderr)
+
+    def test_task_local_key_cannot_supply_a_global_route(self):
+        snapshot = _snapshot(unique=False)
+        script = smt.Script()
+        evaluator = Evaluator(snapshot, Database(snapshot, 2, script, logical_key_compaction=True), Encoder(script))
+        left, right = (evaluator.node(name).certain() for name in ("L", "R"))
+        bit = script.fresh_constant("task", smt.BOOL)
+        row = right.rows[0]
+        part = replace(right, rows=(replace(row, present=smt.and_(row.present, bit),
+                                            partition_facts=frozenset((PartitionFact(bit, True),))),),
+                       null_safe_unique_key=frozenset(("R.k",)))
+        result = evaluator._join(snapshot.plan.node_map()["join"], left, part)
+        self.assertEqual(len(result.rows), len(left.rows))
+        self.assertTrue(all(not row.partition_facts for row in result.rows))
 
     def test_forced_compact_requires_both_shape_and_row_admission(self):
         for kind, unique in (("right", True), ("full", True), ("inner", False)):

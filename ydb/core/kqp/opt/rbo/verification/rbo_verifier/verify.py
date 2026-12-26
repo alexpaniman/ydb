@@ -439,7 +439,9 @@ def _compare_rows(
 def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) -> Problem | None:
     reduction = _row_reduction(request, inputs)
     bound = request.bound if reduction is None else at_most_rows(request.bound, reduction.rows)
-    compact = request.transformation and all(p.snapshot.stage_graph is None for p in inputs.plans)
+    # Direct kernel checks and observer diagnostics retain the reference
+    # row layout. Endpoint and rewrite checks can use propagated keys.
+    compact = request.scope is not _Scope.DIRECT and not request.observers.active
     database = Database(inputs.plans[0].snapshot, bound, scalar.script, logical_key_compaction=compact)
     state = evaluation.Evaluation(database, scalar)
     families = _evaluate_pair(request, inputs, reduction, state)

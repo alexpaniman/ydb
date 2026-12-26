@@ -109,6 +109,19 @@ class AnalyzedPlan:
     project_effects: Mapping[str, ProjectEffects]
     lateral_closed_inputs: Mapping[str, tuple[str, ...]]
 
+    def feeds_another_sort_or_union(self, node: Sort) -> bool:
+        """A cost hint only. Reusing an enumerated family multiplies alternatives."""
+        pending = list(self.parents[node.id])
+        seen = set()
+        while pending:
+            parent = pending.pop()
+            if isinstance(self.nodes[parent], (Sort, UnionAll)):
+                return True
+            if parent not in seen:
+                seen.add(parent)
+                pending.extend(self.parents[parent])
+        return False
+
     def logical_result_ordered(self) -> bool:
         """Recover the logical evaluator's root observation without constructing rows."""
         if self.snapshot.stage_graph is not None:

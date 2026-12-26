@@ -97,6 +97,9 @@ class Database:
         validate_domain(row_bound, tables)
         self.row_bound = row_bound
         self.script = script
+        # Use stored and propagated keys inside logical and physical
+        # operators. Compacting across tasks additionally needs an
+        # independent proof of mutually exclusive routing.
         self.logical_key_compaction = logical_key_compaction
         self.has_abstract_inputs = any(c.type in OPAQUE_INPUT_TYPES for t in tables for c in t.columns)
 

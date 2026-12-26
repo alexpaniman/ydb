@@ -61,10 +61,34 @@ __all__ = [
 
 @dataclass(frozen=True, slots=True)
 class _DirectUniqueRhs:
-    """Admission tied to the exact join and provenance-checked RHS rows."""
+    """A checked key certifies at most one matching RHS row for each probe."""
 
     node: Join
     right: Relation
+    # Slot presence before partitioning, only for a checked catalog key.
+    source_guards: tuple[smt.Term, ...] = ()
+
+    def routing_facts(self, conditions: tuple[smt.Term, ...]) -> frozenset[PartitionFact]:
+        """Recover the matched source slot's task for a broadcast probe.
+
+        With an exact stored key at most one *global* slot can both exist
+        and match, even before routing. On an INNER result one of them
+        must. Its routing bit therefore equals the OR of the guarded bits.
+        This implication does not hold on an outer miss or a local key.
+        """
+        if self.node.kind != "inner" or not self.source_guards:
+            return frozenset()
+        rows = self.right.rows
+        if len(conditions) != len(rows) or len(self.source_guards) != len(rows):
+            raise RelationError("lookup provenance must align with the matched source slots")
+        if any(len(row.partition_facts) != 1 for row in rows):
+            return frozenset()
+        facts = tuple(next(iter(row.partition_facts)) for row in rows)
+        if any(f.value != facts[0].value for f in facts):
+            return frozenset()
+        task = smt.or_(*(smt.and_(present, matches, fact.term)
+                         for present, matches, fact in zip(self.source_guards, conditions, facts)))
+        return frozenset((PartitionFact(task, facts[0].value),))
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +113,7 @@ def _live_join_input(relation: Relation) -> Relation:
             relation.columns,
             tuple(relation.rows[index] for index in indices),
             null_safe_unique_key=relation.null_safe_unique_key,
+            task_partition_key=relation.task_partition_key,
         )
     )
 
@@ -377,6 +402,7 @@ class Evaluator:
             node.order,
             self.scalar.script,
             f"{self.choice_scope}:sort:{node.id}",
+            nested=node.phase == "intermediate" and self._context.feeds_another_sort_or_union(node),
             compact_prefix=(
                 node.limit is not None
                 and node.phase == "intermediate"
@@ -1004,14 +1030,15 @@ class Evaluator:
             context = self._context if self.snapshot.stage_graph is None else None
             side = key_facts.unique_lookup_side(node, left, right, context)
             if side == "right":
-                admission = _DirectUniqueRhs(node, right)
+                admission = admission or _DirectUniqueRhs(node, right)
             elif side == "left":
                 reversed_node = replace(
                     node, left=node.right, right=node.left,
                     kind="inner" if node.kind == "inner" else "left",
                     keys=tuple(JoinKey(k.right, k.left, k.equal_nulls) for k in node.keys))
                 return self._compact_direct_unique_rhs_join(
-                    _DirectUniqueRhs(reversed_node, left), right, self._join_conditions(reversed_node, right, left),
+                    self._admit_direct_unique_rhs(reversed_node, left) or _DirectUniqueRhs(reversed_node, left),
+                    right, self._join_conditions(reversed_node, right, left),
                     self._columns(node.id) if output_columns is None else output_columns)
         if encoding == "compact" and admission is None:
             raise RelationError("compact join requires a provenance-checked unique RHS")
@@ -1150,6 +1177,7 @@ class Evaluator:
         source = self.database.relations[right_node.table]
         expected_outputs = {column.name for column in expected_columns}
         seen_slots: set[int] = set()
+        guards = []
         for row in right.rows:
             if row.present == smt.FALSE:
                 continue
@@ -1169,6 +1197,7 @@ class Evaluator:
                 return None
             seen_slots.add(slot)
             source_row = source.rows[slot]
+            guards.append(source_row.present)
             if not _syntactically_implies(row.present, source_row.present):
                 return None
             for mapping in right_node.columns:
@@ -1177,7 +1206,10 @@ class Evaluator:
                     expected = stored_text_value(expected, right_node.storage)
                 if row.values.get(mapping.output) != expected:
                     return None
-        return _DirectUniqueRhs(node, right)
+        # direct_unique_rhs_scan checks one complete, non-null stored
+        # key with no coercions. Local uniqueness alone cannot tell us
+        # whether a match in another task is possible.
+        return _DirectUniqueRhs(node, right, tuple(guards) if len(guards) == len(right.rows) else ())
 
     def _compact_direct_unique_rhs_join(
         self,
@@ -1225,13 +1257,15 @@ class Evaluator:
                         node.id,
                         left_row.occurrence,
                     ),
-                    left_row.partition_facts,
+                    left_row.partition_facts | admission.routing_facts(conditions[left_index]),
                 )
             )
         partition = key_facts.join_partition_key(node.kind, left.task_partition_key, right.task_partition_key)
+        names = tuple(c.name for c in columns)
+        unique = left.null_safe_unique_key if self.database.logical_key_compaction else None
         return Relation(columns, tuple(rows),
-                        null_safe_unique_key=left.null_safe_unique_key if self.database.logical_key_compaction else None,
-                        task_partition_key=key_facts.retained_key(partition, tuple(c.name for c in columns)))
+                        null_safe_unique_key=key_facts.retained_key(unique, names),
+                        task_partition_key=key_facts.retained_key(partition, names))
 
     def _columns(self, node_id: str) -> tuple[Column, ...]:
         return tuple(self.schemas[node_id].values())

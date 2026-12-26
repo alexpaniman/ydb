@@ -197,7 +197,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             common_errors = {i: _common_error_kind(validated[i][1].snapshot) for i in certified}
             omitted_text_error = "text_size" in common_errors.values()
             remaining = [i for i in remaining if i not in certified or common_errors[i] == "modeled"]
-        database = Database(admitted, input_bound, script)
+        database = Database(admitted, input_bound, script, logical_key_compaction=boundary_observer is None)
         evaluation = Evaluation(database, scalar)
         families = []
         for index in remaining:

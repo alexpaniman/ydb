@@ -2661,14 +2661,14 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             self.assertTrue(_ground(sort_network_rows._sort_keys_equal(first, second, order[:1]), {}))
             self.assertTrue(_ground(ordering.row_less(second, first, order), {}))
             self.assertFalse(_ground(ordering.row_less(first, second, order), {}))
-        for keys in (order[:1], order):
+        for order_keys in (order[:1], order):
             script = smt.Script()
-            outcome = sort_network_rows.network_family(single(Relation(columns, rows)), keys, script, "bits").outcomes[0]
+            outcome = sort_network_rows.network_family(single(Relation(columns, rows)), order_keys, script, "bits").outcomes[0]
             for priorities in permutations(range(4)):
                 constants = {choice.term.atom: priority for choice, priority in zip(outcome.choices, priorities)}
                 actual = tuple(_ground(row.values["id"].value, constants, script) for row in outcome.relation.rows)
-                expected = (1, 0, 3, 2) if len(keys) == 2 else tuple(sorted(range(4), key=lambda i: (i // 2, priorities[i])))
-                self.assertEqual(actual, expected, (keys, priorities))
+                expected = (1, 0, 3, 2) if len(order_keys) == 2 else tuple(sorted(range(4), key=lambda i: (i // 2, priorities[i])))
+                self.assertEqual(actual, expected, (order_keys, priorities))
 
     def test_aggregate_visitation_preserves_order_and_complete_binary64_states(self):
         columns = (Column("id", "Int64", False), Column("var", "Double", True), Column("avg", "Double", True))
@@ -2944,6 +2944,28 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                         _reference_sequences(rows, raw_order),
                         rows,
                     )
+
+    def test_tiny_local_top_keeps_every_tie_without_multiplying_merge_outcomes(self):
+        order = [order_item("a.k1")]
+        parsed = logical_sort(order, top_limit=2, phase="intermediate")
+        script = smt.Script()
+        database = Database(parsed, 3, script)
+        evaluator = RelationEvaluator(parsed, database, ScalarEncoder(script))
+        top = parsed.plan.node_map()[parsed.plan.root]
+        source = evaluator.node(top.input)
+        sorted_rows = relation.sort_family(source, top.order, script, "nested", compact_prefix=True, nested=True)
+        family = relation.limit_family(sorted_rows, top.limit, None, script, "take")
+        self.assertEqual(len(family.outcomes), 1)
+        self.assertGreater(len(evaluator.root().outcomes), 1)
+        for rows in (
+            ((0, 0, 0), (0, 0, 1), (0, 0, 2)),
+            ((None, 0, 0), (1, 0, 1), (1, 0, 2)),
+            ((None, 0, 0), ABSENT, (None, 0, 2)),
+        ):
+            self.assertEqual(
+                _sequences(family, _database_constants(database, rows), script),
+                {sequence[:2] for sequence in _reference_sequences(rows, order)},
+            )
 
     def test_top_sort_network_materializes_only_the_selected_prefix(self):
         order = [order_item("a.k1")]

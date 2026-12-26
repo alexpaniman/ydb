@@ -139,6 +139,7 @@ def projected_key(
         if (
             expression.kind == "column"
             and expression.column is not None
+            and expression.depth is None
             and not projection.error_on_null
         ):
             aliases.setdefault(expression.column, []).append(projection.output)
