@@ -146,6 +146,33 @@ class TextFunctionTest(unittest.TestCase):
         p = build_transformation_pair_problem(a, b, 1, 5000, observation_snapshot=a, explicit_rows=True)
         return solve(p, SOLVER, 1, 5000)
 
+    def test_date_parse_replays_canonical_days_but_leaves_other_spellings_open(self):
+        for iso, days in (("1970-01-01", 0), ("2000-02-29", 11016), ("2001-01-12", 11334)):
+            exact = _text_call("ParseDate", _literal(iso), kind="Date", nullable=True)
+            valid = Expr("eq", (exact, _literal(days, "Date")), null_safe=True)
+            self.assertEqual(self.compare(valid, _literal(True, "Bool")).status, "VERIFIED_BOUNDED")
+        for value, expected in (("", "VERIFIED_BOUNDED"), ("2001-02-29", "UNKNOWN"), ("+000000", "UNKNOWN")):
+            parsed = _text_call("ParseDate", _literal(value), kind="Date", nullable=True)
+            self.assertEqual(self.compare(Expr("exists", (parsed,)), _literal(False, "Bool")).status, expected)
+        parsed = _text_call("ParseDate", Expr("column", column="x"), kind="Date", nullable=True)
+        for dtype in ("String", "Utf8"):
+            match = Expr("eq", (parsed, _literal(11334, "Date")), null_safe=True)
+            result = self.compare(match, _literal(False, "Bool"), x_type=dtype)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+            self.assertEqual(result.witness["T"][0]["x"], "2001-01-12")
+
+    def test_like_conjunction_can_replay_a_row_matching_both_patterns(self):
+        text = Expr("utf8_bytes", (Expr("column", column="y"),), result_type="String", nullable=True)
+
+        def like(pattern):
+            return _text_call("Like", text, _literal(pattern, "String"), kind="Bool")
+
+        left = Expr("and", (like("%a%b%"), like("%x%y%")))
+        right = Expr("and", (like("%a%c%"), like("%x%y%")))
+        result = self.compare(left, right)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertIn(result.witness["T"][0]["y"], ("abxy", "xyab", "acxy", "xyac"))
+
     def test_integer_round_trip_requires_destination_range(self):
         x = Expr("column", column="x")
         for source in ("Int64", "Uint64"):

@@ -232,7 +232,11 @@ class Scan:
     storage: str | None = None
 
     @property
-    def column_items_limit(self) -> Expr | None:
+    def task_items_limit(self) -> Expr | None:
+        # The row source passes the full Uint64 limit and sets SequentialInFlight
+        # to one, so the task consumes one prefix across its assigned shards.
+        if self.storage == "row":
+            return self.pushed_limit
         # TEvKqpScan carries ui64, but ColumnShard's TScannerConstructorContext
         # takes ui32. TReadMetadataBase::SetRequestedLimit treats zero as absent.
         if self.pushed_limit is None:
@@ -1169,13 +1173,22 @@ def stage_input_slots(plan: Plan, stage: Stage) -> tuple[tuple[str, int, str], .
 def _shard_origin(graph, stages, nodes, mapped, node_id, path):
     """Trace task ownership back to a scan without inventing a distribution.
 
-    Only local selection and a broadcast Cross on the right can intervene.
-    Both keep the left fields verbatim on their original task. In particular
-    an outer join, a renamed key or a second layout cannot enter this proof.
+    A local selection, an identity Replicate port and a broadcast Cross on
+    the right all keep the probe fields on their original task. A renamed
+    key, an outer join or a second layout cannot enter this proof.
     """
     source = stages[mapped.producer]
     node = nodes[node_id]
     while True:
+        if (isinstance(node, Project) and node.input in source.nodes and node.ordered and not node.logical_window
+                and all(c.expression.kind == "column" and c.expression.column == c.output
+                        and not c.error_on_null and not c.require_total and c.require_at_most_one is None
+                        for c in node.columns)):
+            # Stage validation has checked the private Replicate branch.
+            # Only the underlying scan determines its partition function.
+            node = nodes[node.input]
+            if isinstance(node, Scan):
+                break
         if len(source.outputs) != 1:
             _fail(path, "ColumnShardHashV1 requires a single-output Map path")
         if isinstance(node, Filter) and node.input in source.nodes:

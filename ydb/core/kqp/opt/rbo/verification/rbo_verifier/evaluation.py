@@ -227,7 +227,7 @@ class Evaluation:
         scalar = self.scalar
         if scalar.text_functions:
             from .text_facts import constrain_literals
-            constrain_literals(scalar.script, scalar.text_functions)
+            constrain_literals(scalar.script, scalar.text_functions, date_literals=scalar.date_literals)
         return assemble_problem(
             scalar.script, self.database.witness, mismatch, self.domain_exclusions(),
             row_bound=row_bound, method=method, solver_row_bound=solver_row_bound,

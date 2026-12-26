@@ -5,12 +5,12 @@ Only terms created by Script.string_atom denote known bytes.
 """
 
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from itertools import islice
 from typing import Mapping
 
 from . import regexp, smt
-from .types import ASCII_CASE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT, is_ascii_needle
+from .types import ASCII_CASE, MAX_DATE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT, is_ascii_needle
 
 
 # Binary tables cost at most 256 applications per function. Leaving out a
@@ -215,10 +215,15 @@ def _like_facts(script, functions):
         pattern = regexp.parse_like(text)
         if pattern is not None:
             patterns.append((term, pattern, regexp.parse_like(text.lower())))
-    for _, pattern, _ in patterns[:4]:
-        example = pattern.example()
+    examples = [pattern.example() for _, pattern, _ in patterns[:4]]
+    for example in examples:
         script.string_atom(example)
         script.string_atom(example.swapcase())
+    # One row may have to satisfy two predicates in a conjunction. These
+    # are only literal candidates. Match each one against the actual regex.
+    for i, example in enumerate(examples):
+        for other in examples[:i]:
+            script.string_atom(example + other)
     remaining = 1_000_000
     for text, left in islice(script.literal_atoms(), _MAX_ATOMS):
         if len(text) > _MAX_CHARS or not text.isascii() or not text.isprintable():
@@ -233,11 +238,37 @@ def _like_facts(script, functions):
                 script.assert_global(smt.eq(fn(left, right), smt.bool_value(result)))
 
 
-def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]) -> None:
+def _date_facts(script, functions, days):
+    """FromString<Date> parses canonical ISO days and rejects empty bytes.
+
+    Do not infer the result for other spellings, timestamps or invalid
+    calendar dates. Even a concrete noncanonical string stays abstract.
+    """
+    if "ParseDate" not in functions:
+        return
+    valid, value = functions["ParseDate:valid"], functions["ParseDate"]
+    epoch = date(1970, 1, 1)
+    script.assert_global(smt.not_(valid(script.string_atom(""))))
+    for day in sorted({0, MAX_DATE - 1, *days}):
+        script.string_atom((epoch + timedelta(days=day)).isoformat())
+    for text, term in islice(script.literal_atoms(), _MAX_ATOMS):
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+            continue
+        try:
+            index = (date.fromisoformat(text) - epoch).days
+        except ValueError:
+            continue
+        if 0 <= index < MAX_DATE:
+            script.assert_global(valid(term))
+            script.assert_global(smt.eq(value(term), smt.int_value(index)))
+
+
+def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function], *, date_literals=()) -> None:
     """Constrain deterministic functions on a small set of exact byte arguments."""
     cases = [name for name in ASCII_CASE if name in functions]
     _regexp_facts(script, functions)
     _like_facts(script, functions)
+    _date_facts(script, functions, date_literals)
     # Provide concrete witness candidates even for plans without literals.
     # Other byte values remain in the model as order representatives.
     if "Integer:value" in functions:

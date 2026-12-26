@@ -79,7 +79,8 @@ class Fixture:
     def op(node_id, kind, children, annotation, fields, expressions):
         kinds = {"EmptySource": 0, "Read": 1, "Map": 2, "AddDependencies": 3, "Filter": 4, "Join": 5, "Aggregate": 7,
                  "DependentJoin": 6, "GroupingSets": 8, "Window": 9, "Limit": 10, "Sort": 11, "TopSort": 11,
-                 "UnionAll": 12, "CBOTree": 15, "Root": 17, "Replicate": 18}
+                 "UnionAll": 12, "TableLookupJoin": 13, "IndexLookupJoin": 14,
+                 "CBOTree": 15, "Root": 17, "Replicate": 18}
         return {"id": node_id, "kind": kind, "native_kind": kinds[kind],
                 "complete": True, "type": annotation,
                 "children": children, "fields": fields, "expressions": expressions,
@@ -767,6 +768,96 @@ class AdapterTest(unittest.TestCase):
         scan["storage"] = "column"
         stage["nodes"].remove("o1")
         with self.assertRaisesRegex(AdapterError, "incomplete routed stage"):
+            lower(f.raw)
+
+    def test_stream_lookup_join_keeps_probe_nulls_and_checks_the_physical_pair(self):
+        for kind in ("Left", "Inner"):
+            f = Fixture(nullable=True)
+            root, _, read = f.raw["operators"]
+            scan = lower(f.raw)["plan"]["nodes"][0]
+            table = f.expr("Atom", "U")
+            setting = f.expr("List", children=[
+                f.expr("List", children=[f.expr("Atom", name), f.expr("Atom", value)])
+                for name, value in (("Strategy", "LookupJoinRows"), ("AllowNullKeysPrefixSize", "0"))])
+            f.raw["registry"][2]["column_hex"] = hx("k")
+            f.raw["catalog"]["tables"].append({
+                "name": "U", "columns": [{"name": "k", "type": "Int32", "nullable": False}],
+                "primary_key": ["k"], "unique_keys": [{"columns": ["k"], "nulls_distinct": False}]})
+            pair = "Tuple<Struct<'0':Int32,'1':Int32?>,Struct<'2':Int32>?,Uint64>"
+            signature = {"kind": 5, "text": f"List<{pair}>", "flags": 0, "item": {"kind": 2, "text": pair, "flags": 0}}
+            fields = {"table_identity": "U", "sys_view_hex": "", "columns": ["2"], "strategy": 1,
+                      "prefix": None, "source_read": None, "allow_null_keys": False, "keys_from_input_lookup": False,
+                      "join_kind": kind, "residual_keys": [], "keys": [{"input": "1", "column_hex": hx("k")}]}
+            target = f.op("o3", "TableLookupJoin", ["o2"], signature, fields,
+                          [{"role": "table", "root": table}, {"role": "filter", "root": None}])
+            output = row_type({**f.scope, "2": ("Int32", kind == "Left")})
+            join = f.op("o1", "IndexLookupJoin", ["o3"], output,
+                        {"join_kind": kind, "keys": [{"left": "1", "right": "2", "equal_nulls": False}]}, [])
+            root["fields"]["columns"].append({"id": "2", "label_hex": hx("matched")})
+            read["stage_id"], target["stage_id"], join["stage_id"] = 0, 1, 1
+            f.raw.update(operators=[root, join, read, target], stage_graph_present=True, logical_complete=False)
+            link = {"from": 0, "to": 1, "output_index": 0, "kind": "StreamLookup", "used_ids": [],
+                    "table": table, "columns": None, "input_type": None, "settings": setting}
+            f.raw["stage_graph"].update(stage_ids=[0, 1], connections=[link])
+            stages = [{"id": "s0", "inputs": [], "nodes": ["o2"], "source_storage": "row",
+                       "outputs": [{"index": 0, "node": "o2"}]},
+                      {"id": "s1", "inputs": ["o2"], "nodes": ["o3", "o1", "o0"], "source_storage": None,
+                       "outputs": [{"index": 0, "node": "o0"}]}]
+            edge = {"id": "e0", "producer": "s0", "producer_output": 0, "consumer": "s1", "consumer_input": 0,
+                    "occurrence": 0, "kind": "stream_lookup"}
+            f.raw["execution"] = {"reads": {"o2": scan}, "graph": {
+                "assumptions": [], "root_stage": "s1", "stages": stages, "edges": [edge]}}
+            parsed = parse_snapshot(lower(f.raw))
+            self.assertEqual(["map", "broadcast"], [e.kind for e in parsed.stage_graph.edges])
+            self.assertEqual(kind.lower(), parsed.plan.node_map()["o1"].kind)
+            self.assertFalse(parsed.plan.node_map()["o1"].keys[0].equal_nulls)
+            for record, key, wrong in (
+                (fields, "allow_null_keys", True), (fields, "strategy", 0), (fields, "keys", []),
+                (fields, "join_kind", "LeftSemi"), (fields, "prefix", {}), (fields, "residual_keys", [{}]),
+                (link, "input_type", table), (link, "table", setting), (link, "settings", table),
+                (join["fields"]["keys"][0], "equal_nulls", True), (join["fields"]["keys"][0], "left", "0"),
+                (join, "stage_id", 0), (signature["item"], "text", "Tuple<>"), (edge, "kind", "map"),
+            ):
+                with self.subTest(field=key, kind=kind), mock.patch.dict(record, {key: wrong}):
+                    with self.assertRaises((AdapterError, SnapshotError)):
+                        lower(f.raw)
+
+    def test_ordered_row_limit_preserves_the_full_count_and_the_physical_key(self):
+        f = Fixture()
+        _, select, read = f.raw["operators"]
+        scan = lower(f.raw)["plan"]["nodes"][0]
+        table = f.raw["catalog"]["tables"][0]
+        table.update(primary_key=["k"], unique_keys=[{"columns": ["k"], "nulls_distinct": False}])
+        count = 2 ** 32 + 3
+        bound = f.call("Uint64", [f.expr("Atom", str(count))], data_type("Uint64"))
+        next(r for r in read["expressions"] if r["role"] == "limit")["root"] = bound
+        read["fields"]["sort_direction"] = 1
+        scan.update(native_sort_direction=1, pushed_limit={"kind": "literal", "type": "Uint64", "value": count})
+        read["stage_id"], select["stage_id"] = 0, 1
+        f.raw.update(stage_graph_present=True, logical_complete=False)
+        f.raw["stage_graph"].update(stage_ids=[0, 1], connections=[
+            {"from": 0, "to": 1, "output_index": 0, "kind": "Merge", "used_ids": ["0"]}])
+        stages = [{"id": "s0", "inputs": [], "nodes": ["o2"], "source_storage": "row",
+                   "outputs": [{"index": 0, "node": "o2"}]},
+                  {"id": "s1", "inputs": ["o2"], "nodes": ["o1", "o0"], "source_storage": None,
+                   "outputs": [{"index": 0, "node": "o0"}]}]
+        key = {"column": "0", "ascending": True, "nulls_first": False}
+        edge = {"id": "e0", "producer": "s0", "producer_output": 0, "consumer": "s1", "consumer_input": 0,
+                "occurrence": 0, "kind": "merge", "order": [key]}
+        f.raw["execution"] = {"reads": {"o2": scan}, "graph": {
+            "assumptions": [], "root_stage": "s1", "stages": stages, "edges": [edge]}}
+        nodes = parse_snapshot(lower(f.raw)).plan.node_map()
+        self.assertIsNone(nodes[nodes["o2"].input].pushed_limit)
+        self.assertEqual(nodes["o2"].limit.value, count)
+        key["ascending"] = False
+        with self.assertRaisesRegex(AdapterError, "row sort direction"):
+            lower(f.raw)
+        key.update(ascending=True, column="1")
+        with self.assertRaisesRegex(AdapterError, "complete required integer primary key"):
+            lower(f.raw)
+        key["column"] = "0"
+        scan["pushed_limit"]["value"] = 3
+        with self.assertRaisesRegex(AdapterError, "limit differs"):
             lower(f.raw)
 
     def test_ordered_shard_prefix_and_local_top_must_agree(self):
@@ -2723,7 +2814,9 @@ class SolverTest(unittest.TestCase):
             return f.call("SqlIn", [collection, lookup, f.expr("List")], data_type("Bool", True))
         f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(condition, data_type("Bool", True))
         self.assertEqual(self.verdict(f.raw, f.raw), "VERIFIED_BOUNDED")
-        self.assertEqual(self.verdict(f.drop_filter(), f.raw), "UNKNOWN")
+        # A well-formed ISO date outside the two literals is an executable
+        # counterexample. An unconstrained parse result alone cannot show it.
+        self.assertEqual(self.verdict(f.drop_filter(), f.raw), "COUNTEREXAMPLE")
         call = next(n for n in f.expressions if n["content_hex"] == hx("Coalesce"))
         call["children"][1] = call["children"][0]
         with self.assertRaisesRegex(AdapterError, "Unwrap"):

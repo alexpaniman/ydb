@@ -517,7 +517,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(example["witness"]["T"][0], {"k": '{"item":10000000000}', "extra": 0})
         self.assertEqual(example["output_bags"]["after"], ["10000000000", "10000000001"])
         scan["pushed_limit"] = {"kind": "literal", "type": "Uint64", "value": 1}
-        with self.assertRaisesRegex(AdapterError, "full or ordered read"):
+        with self.assertRaisesRegex(AdapterError, "physical read limit differs"):
             lower(raw)
         scan["pushed_limit"] = None
         scan["predicate_columns"][0]["source"] = "missing"

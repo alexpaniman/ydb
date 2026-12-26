@@ -291,7 +291,7 @@ class Evaluator:
             )
             for task in range(TASKS)
         )
-        items_limit = scan.column_items_limit
+        items_limit = scan.task_items_limit
         if items_limit is not None:
             scan_partitions = tuple(
                 limit_family(

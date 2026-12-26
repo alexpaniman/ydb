@@ -1262,7 +1262,7 @@ class EndpointCongruenceTest(unittest.TestCase):
             self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18), safe)
             self.compare((before, after), "VERIFIED_BOUNDED" if safe else "COUNTEREXAMPLE", proved=safe)
 
-    def test_column_items_limit_uses_the_shard_reader_width(self):
+    def test_task_items_limit_uses_the_shard_reader_width(self):
         base = _snapshot(unique=False)
         scan = base.plan.nodes[0]
         for cap, effective, expected in ((2**32 - 1, 2**32 - 1, "VERIFIED_BOUNDED"),
@@ -1275,7 +1275,7 @@ class EndpointCongruenceTest(unittest.TestCase):
                                (StageEdge("gather", "source", "root", 0, 0, 0, "union_all", parallel=False),))
             after = replace(before, plan=replace(before.plan, nodes=(read, replace(top, phase="final"))), stage_graph=graph)
             with self.subTest(cap=cap):
-                self.assertEqual(read.column_items_limit.value if read.column_items_limit else None, effective)
+                self.assertEqual(read.task_items_limit.value if read.task_items_limit else None, effective)
                 self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
             if cap == 2**32 + 1:
                 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds

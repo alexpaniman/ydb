@@ -2454,6 +2454,9 @@ std::pair<TSemanticSnapshotExportResult, TSemanticSnapshotExportResult> NativeDe
     bool extraDistinct, bool corruptCount = false, bool staged = true, ui32 malformedFinal = 0)
 {
     TFixture fixture;
+    // This synthetic plan skips metadata inference. Exercise the shuffle
+    // itself and keep elimination tests on plans with real metadata.
+    fixture.Config->OptShuffleElimination = false;
     const auto pos = TPositionHandle();
     auto read = fixture.Read();
     read->GetColumns().Add(fixture.Price);
@@ -4477,8 +4480,10 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
                 join->Props.JoinAlgo = algo;
                 join->ComputeMetadata(f.RboCtx, f.Props);
                 const bool bothSidesNullable = kind == "Full" || kind == "Exclusion";
-                const auto expected = bothSidesNullable || (kind == "Right" && algo == EJoinAlgoType::MapJoin)
-                    ? TOrderedIUs<>{} : TOrderedIUs<>{kind == "Right" ? rightKey : leftKey};
+                std::optional<TOrderedIUs<>> expected;
+                if (!bothSidesNullable && (kind != "Right" || algo != EJoinAlgoType::MapJoin)) {
+                    expected = TOrderedIUs<>{kind == "Right" ? rightKey : leftKey};
+                }
                 UNIT_ASSERT_C(join->Props.Metadata->ShuffledByColumns == expected,
                     kind << " advertises a distribution that unmatched rows need not preserve");
                 if (bothSidesNullable) {

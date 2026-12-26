@@ -87,7 +87,7 @@ def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks):
         scan = nodes[limit.input]
         if not isinstance(scan, Scan) or any(uses[n.id] != 1 for n in (scan, limit, prefix)):
             continue
-        local = scan.column_items_limit
+        local = scan.task_items_limit
         if local is not None and local.value < limit.count.value:
             continue
         # A local LIMIT or a per-task COUNT can multiply the cap. Require
@@ -388,7 +388,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                 return None
         elif isinstance(node, Scan):
             if node.pushed_limit is not None:
-                effective = node.column_items_limit
+                effective = node.task_items_limit
                 if effective is not None:
                     # Every shard reads a subset of this same bounded table.
                     table = snapshot.table_map()[node.table]

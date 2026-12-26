@@ -231,6 +231,7 @@ class Encoder:
         self.binary64 = floating.Kernel(script) if semantic_mode is not None else None
         self._opaque: dict[tuple[object, ...], _OpaqueFunctions] = {}
         self.text_functions: dict[str, smt.Function] = {}
+        self.date_literals: set[int] = set()
         self.text_size_exclusions = text_size_exclusions
         self._stable_pickle = stable_pickle.Kernel(script)
         self._checked_concat_failure: dict[tuple[object, ...], smt.Function] = {}
@@ -1073,6 +1074,11 @@ class Encoder:
             if self.binary64 is None:
                 raise smt.SmtError("Double literal requires explicit binary64 semantic mode")
             return floating.literal_bits(value).bits
+        if scalar_type == "Date" and len(self.date_literals) < 6:
+            # Seed concrete parser inputs only if this comparison also
+            # contains a byte-to-Date conversion.
+            assert type(value) is int
+            self.date_literals.add(value)
         if scalar_type in STRING_TYPES:
             assert isinstance(value, str)
             return self.script.string_atom(value)

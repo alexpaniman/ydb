@@ -547,9 +547,9 @@ class LimitIrTest(unittest.TestCase):
                 with self.assertRaisesRegex(SnapshotError, message):
                     parse_snapshot(value)
 
-    def test_pushed_limit_is_only_valid_on_a_column_source(self):
+    def test_pushed_limit_requires_a_physical_source_with_known_count_width(self):
         logical = snapshot([scan(uint64(1))], "scan")
-        with self.assertRaisesRegex(SnapshotError, "column-storage source stage"):
+        with self.assertRaisesRegex(SnapshotError, "physical source stage"):
             parse_snapshot(logical)
 
         invalid_literal = snapshot([scan(uint64(-1))], "scan")
@@ -575,7 +575,7 @@ class LimitIrTest(unittest.TestCase):
                 "assumptions": [],
             },
         )
-        with self.assertRaisesRegex(SnapshotError, "requires column storage"):
+        with self.assertRaisesRegex(SnapshotError, "explicit row storage"):
             parse_snapshot(raw_row)
         self.assertIsNotNone(column.plan.nodes[0].pushed_limit)
 

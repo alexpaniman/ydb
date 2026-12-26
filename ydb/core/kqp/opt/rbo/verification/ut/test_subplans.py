@@ -3311,7 +3311,7 @@ class CorrelatedScalarSubplanValidationTest(unittest.TestCase):
             if node["id"] == "inner_scan"
         )
         inner_scan["pushed_limit"] = _literal("Uint64", 1)
-        with self.assertRaisesRegex(SnapshotError, "pushed scan limit requires a column-storage source stage"):
+        with self.assertRaisesRegex(SnapshotError, "pushed scan limit requires a physical source stage"):
             parse_snapshot(raw)
 
     def test_correlation_predicate_is_checked_in_the_bound_input_schema(self):
@@ -5221,7 +5221,7 @@ class ExistsSubplanValidationTest(unittest.TestCase):
         # scans in this logical snapshot.
         with self.assertRaisesRegex(
             SnapshotError,
-            "requires a column-storage source stage",
+            "requires a physical source stage",
         ):
             parse_snapshot(uncorrelated_pushed_limit)
 

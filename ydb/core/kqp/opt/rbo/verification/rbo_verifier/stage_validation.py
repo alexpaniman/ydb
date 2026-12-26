@@ -13,7 +13,7 @@ from . import decimal
 from .types import BOOL, DOUBLE, VOID
 from .expression_types import validate_order_column
 from .ir import (
-    Aggregate, Column, Expr, HASH_FUNCTIONS, Join, MarkJoin, Plan, PointLookup, Project, STAGE_CONNECTION_FIELDS,
+    Aggregate, Column, Expr, Filter, HASH_FUNCTIONS, Join, MarkJoin, Plan, PointLookup, Project, STAGE_CONNECTION_FIELDS,
     Scan, Snapshot, SortOrder, Stage, StageEdge, StageGraph, StageOutput, UnionAll, _bool, _fail, _index, _string,
     _unique, column_shard_routes, plan_node_inputs, stage_input_slots,
 )
@@ -239,7 +239,7 @@ def validate_stage_graph(
         ):
             _fail(
                 "snapshot.stage_graph",
-                "a pushed scan limit requires a column-storage source stage",
+                "a pushed scan limit requires a physical source stage",
             )
         # A reviewed row-local predicate has the same bag semantics before
         # stage assignment. Pushed limits still need task-local selection.
@@ -280,12 +280,12 @@ def validate_stage_graph(
 
         sinks = [node_id for node_id, parents in same_stage_parents.items() if parents == 0]
         # A native Replicate copies one shared producer through passive rename
-        # ports. A partial aggregate may consume its port in this same task.
+        # ports. A filter or partial aggregate can consume a port in the same task.
         port_input = None
         if sinks:
             ports = [plan_nodes[node_id] for node_id in sinks]
-            ports = [plan_nodes[n.input] if isinstance(n, Aggregate) and n.phase == "intermediate" and n.input in members
-                     else n for n in ports]
+            ports = [plan_nodes[n.input] if (isinstance(n, Filter) or isinstance(n, Aggregate) and n.phase == "intermediate")
+                     and n.input in members else n for n in ports]
             if (len({p.id for p in ports}) == len(ports)
                     and all(isinstance(port, Project) and port.ordered and port.columns for port in ports)):
                 candidate = ports[0].input
@@ -332,7 +332,8 @@ def validate_stage_graph(
             if scans[0].storage is not None and scans[0].storage != stage.source_storage:
                 _fail(f"{stage_path}.source_storage", "source storage disagrees with the scan")
         if scans and scans[0].pushed_limit is not None and stage.source_storage != "column":
-            _fail(f"{stage_path}.source_storage", "a pushed scan limit requires column storage")
+            if scans[0].storage != "row" or not scans[0].pushed_limit.value:
+                _fail(f"{stage_path}.source_storage", "a pushed row limit requires explicit row storage and a positive count")
         if scans and scans[0].predicate is not None and stage.source_storage == "row":
             _validate_row_read_range_predicate(
                 snapshot, scans[0], f"{stage_path}.source_storage")

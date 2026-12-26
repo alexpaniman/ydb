@@ -420,8 +420,18 @@ def validate_error_projection_dataflow(snapshot: Snapshot) -> None:
             continue
 
         node_consumers = consumers[node.id]
+        # The result labels are a separate ordered Project in native plans.
+        # A direct copy demanded by the result consumes the checked value
+        # on exactly the same rows. No filter, limit or computed use may
+        # intervene between UNWRAP and that observation.
         if node.id not in subplan_nodes and len(node_consumers) == 1:
             consumer = node_consumers[0]
+            if (isinstance(consumer, Project) and consumer.id == snapshot.plan.root
+                    and consumer.ordered and not consumer.logical_window
+                    and all(c.expression.kind == "column" and not c.error_on_null
+                            and not c.require_total and c.require_at_most_one is None for c in consumer.columns)
+                    and set(marked) <= {c.expression.column for c in consumer.columns if c.output in snapshot.plan.output}):
+                continue
             if (
                 isinstance(consumer, Join)
                 and consumer.kind == "left_semi"
@@ -435,7 +445,7 @@ def validate_error_projection_dataflow(snapshot: Snapshot) -> None:
         _fail(
             f"node {node.id!r}.columns",
             "error_on_null Project must be the result root with every "
-            "marked output observed, or the private direct right input "
+            "marked output observed directly or through a result rename, or the private direct right input "
             "of one keyed left_semi Join with every marked output used "
             "as an exact right key",
         )

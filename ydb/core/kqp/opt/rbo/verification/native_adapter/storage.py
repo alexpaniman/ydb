@@ -14,6 +14,33 @@ from .olap_predicates import olap_predicates
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
 
 
+def ordered_row_read(reader, scan, schema, direction):
+    """Expose the ordered row reader as a task-local sort before its Merge."""
+    node_id = scan["id"]
+    graph = reader.execution["graph"]
+    owners = [s for s in graph["stages"] if node_id in s["nodes"]]
+    require(len(owners) == 1 and owners[0]["nodes"] == [node_id] and owners[0]["source_storage"] == "row"
+            and owners[0]["outputs"] == [{"node": node_id, "index": 0}],
+            "ordered row scan must be a private source")
+    edges = [e for e in graph["edges"] if e["producer"] == owners[0]["id"]]
+    require(len(edges) == 1 and edges[0]["kind"] == "merge", "ordered row scan must feed a single merge")
+    order = edges[0]["order"]
+    table = reader.tables[scan["table"]]
+    key = table.get("primary_key")
+    columns = {c["name"]: c for c in table["columns"]}
+    names = {c["output"]: c["source"] for c in scan["columns"]}
+    require(key and [names.get(o["column"]) for o in order] == key
+            and all(columns[k]["type"] in INTEGER_TYPES and not columns[k]["nullable"] for k in key)
+            and all(o["ascending"] == (direction == 1) for o in order),
+            "row sort direction and merge must match the complete required integer primary key")
+    # Row-store range validation checks that filtering is a total predicate
+    # on this key. SequentialInFlight=1 applies the cap to the ordered task.
+    source = reader.internal_node({**scan, "pushed_limit": None}, schema)
+    reader.stage_expansions[node_id] = [source]
+    return {"id": node_id, "op": "sort", "phase": "intermediate", "input": source,
+            "order": order, "limit": scan["pushed_limit"]}
+
+
 def check_ordered_reads(snapshot, directions):
     """Prove that the next local sort absorbs each ordered ColumnShard prefix."""
     graph = snapshot.stage_graph
@@ -70,7 +97,7 @@ def check_ordered_reads(snapshot, directions):
         # A row outside its shard's first J has at least J better rows in the
         # same task. It cannot reach the local top K when J >= K, even when
         # several shards feed one task. The full primary key excludes ties.
-        limit = scan.column_items_limit
+        limit = scan.task_items_limit
         require(limit is None or (sort.limit is not None and sort.limit.value <= limit.value),
                 "ordered shard prefix is smaller than the task-local sort requires")
         require(scan.predicate is None or total(scan.predicate), "ordered read predicate may fail")

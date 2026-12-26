@@ -15,13 +15,13 @@ from rbo_verifier.types import (
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
-from . import cbo, decimal_states, relational, table_parameters
+from . import cbo, decimal_states, lookup, relational, table_parameters
 from .contracts import abstract_cast, dynumber_equal, json_member, total_call
 from .scalars import (
     COMPARISON_CALLS, DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, decimal_literal, double_literal,
     float_literal, numeric_cast, tuple_comparison,
 )
-from .storage import check_ordered_reads, storage_range, olap_filter, olap_json_projection, storage_predicate
+from .storage import check_ordered_reads, ordered_row_read, storage_range, olap_filter, olap_json_projection, storage_predicate
 from .subplans import Subplans
 from .udfs import UdfCalls
 
@@ -35,7 +35,8 @@ SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool", "Dou
 NATIVE_KINDS = {
     "EmptySource": 0, "Read": 1, "Map": 2, "AddDependencies": 3, "Filter": 4, "Join": 5,
     "DependentJoin": 6, "Aggregate": 7, "GroupingSets": 8, "Window": 9, "Limit": 10, "Sort": 11, "TopSort": 11,
-    "UnionAll": 12, "TableLookup": 13, "CBOTree": 15, "Root": 17, "Replicate": 18,
+    "UnionAll": 12, "TableLookup": 13, "TableLookupJoin": 13, "IndexLookupJoin": 14,
+    "CBOTree": 15, "Root": 17, "Replicate": 18,
 }
 JOIN_KINDS = {
     "Cross": "cross", "Inner": "inner", "Left": "left", "Right": "right", "Full": "full",
@@ -1079,7 +1080,8 @@ class Lowerer:
                     logical and not node["physical_properties_present"]),
                     "incomplete or physically assigned operator")
         else:
-            require(kind in {"Root", "Read", "EmptySource", "Map", "Filter", "Join", "Aggregate", "Window", "Replicate", "Sort", "TopSort", "Limit", "UnionAll"},
+            require(kind in {"Root", "Read", "EmptySource", "Map", "Filter", "Join", "Aggregate", "Window", "Replicate",
+                             "Sort", "TopSort", "Limit", "UnionAll", "TableLookup", "TableLookupJoin", "IndexLookupJoin"},
                     f"unsupported physical operator {kind}")
         require(kind in NATIVE_KINDS, f"unsupported native operator {kind}")
         require(node["native_kind"] == NATIVE_KINDS[kind], "native operator kind/name disagree")
@@ -1114,7 +1116,12 @@ class Lowerer:
         if kind == "Aggregate" and _key_only_group(fields):
             counts = Counter(array(fields["keys"]))
             self.repeated_keys.update(k for k, n in counts.items() if n > 1 and k in source)
-        if kind == "Read" and self.execution is not None:
+        if kind == "TableLookupJoin":
+            semantic, schema = lookup.target_scan(self, node, source)
+        elif kind == "IndexLookupJoin":
+            semantic = lookup.join(self, node)
+            schema = row_type(node["type"])
+        elif kind == "Read" and self.execution is not None:
             semantic = self.execution["reads"][node_id]
             require(semantic.get("id") == node_id and semantic.get("op") == "scan"
                     and semantic.get("table") == fields["table_identity"]
@@ -1132,10 +1139,12 @@ class Lowerer:
                 require(fields["require_sorted_read"] is True and direction, "invalid sorted-read requirement")
             if direction:
                 semantic = dict(semantic)
-                self.read_directions[node_id] = semantic.pop("native_sort_direction")
-                roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
-                limit = self.scalar(roles["limit"], None, {}).expression if roles["limit"] is not None else None
-                require(limit == semantic["pushed_limit"], "ordered read limit differs from native expression")
+                semantic.pop("native_sort_direction")
+                if semantic["storage"] == "column":
+                    self.read_directions[node_id] = direction
+            roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
+            limit = self.scalar(roles["limit"], None, {}).expression if roles["limit"] is not None else None
+            require(limit == semantic["pushed_limit"], "physical read limit differs from native expression")
             if semantic.get("predicate") is not None:
                 semantic = {**semantic, "predicate": storage_predicate(semantic["predicate"], schema)}
             if "native_olap_filter" in semantic:
@@ -1151,6 +1160,8 @@ class Lowerer:
                 ranges = storage_range(self, node, semantic, self.tables[semantic["table"]])
                 residual = semantic.get("predicate")
                 semantic["predicate"] = ranges if residual is None else {"kind": "and", "args": [ranges, residual]}
+            if direction and semantic.get("storage") == "row":
+                semantic = ordered_row_read(self, semantic, schema, direction)
         elif kind == "Read":
             filtered = node_id in self.unstaged_filtered_reads
             ranged = boolean(fields["has_range_info"])
@@ -1291,7 +1302,7 @@ class Lowerer:
                 schema = row_type(node["type"], self.carriers, self.repeated_keys)
             require(schema.keys() <= self.archive.registry.keys(), f"{kind} has an unregistered output IU")
             semantic = {"id": node_id, **self.analytical(node, sources, schema)}
-        if kind != "Root" and node["type"] is not None:
+        if kind not in {"Root", "TableLookupJoin"} and node["type"] is not None:
             recorded = row_type(node["type"], self.carriers, self.repeated_keys)
             if node_id in self.omitted_copies:
                 for name, signature in self.omitted_copies[node_id].items():
@@ -1330,7 +1341,7 @@ class Lowerer:
         require(len(ids) == len(set(ids)) == len(routed["stages"]), "inconsistent native stage membership")
         stage_ids = {f"s{i}": value for i, value in enumerate(ids)}
         kinds = {"map": "Map", "broadcast": "Broadcast", "merge": "Merge",
-                 "union_all": "UnionAll", "hash_shuffle": "HashShuffle"}
+                 "union_all": "UnionAll", "hash_shuffle": "HashShuffle", "stream_lookup": "StreamLookup"}
         hashes = {"HashV1": 0, "HashV2": 2, "ColumnShardHashV1": 1}
 
         def captured(edge):
@@ -1360,7 +1371,8 @@ class Lowerer:
             if ports:
                 for output in stage["outputs"]:
                     sink = self.archive.operators[output["node"]]
-                    if sink["kind"] == "Aggregate" and sink["fields"]["phase"] == "Intermediate":
+                    if (sink["kind"] == "Filter" or
+                            sink["kind"] == "Aggregate" and sink["fields"]["phase"] == "Intermediate"):
                         sink = self.archive.operators[sink["children"][0]]
                     require(sink["id"] in ports and sink["fields"]["index"] == uint(output["index"]),
                             "stage output differs from native Replicate port")
@@ -1369,7 +1381,7 @@ class Lowerer:
             stages.append({**stage, "nodes": expanded})
         require(len(members) == len(set(members)) and set(members) == self.reachable,
                 "incomplete routed stage membership")
-        return {**routed, "stages": stages}
+        return lookup.expand_routes({**routed, "stages": stages}, self.nodes, self.archive.operators)
 
     def prepare(self):
         if "execution_error" in self.raw:

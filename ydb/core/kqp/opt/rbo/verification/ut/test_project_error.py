@@ -446,6 +446,20 @@ class ErrorOnNullTopologyTest(unittest.TestCase):
 
         self.assert_rejected(raw)
 
+    def test_result_rename_must_observe_all_checked_values(self):
+        raw = _snapshot()
+        root = {"id": "result_labels", "input": "project", "op": "project", "ordered": True,
+                "columns": [{"output": "label", "expression": _column("result")}]}
+        raw["plan"]["nodes"].append(root)
+        raw["plan"].update(root=root["id"], output=["label"])
+        parse_snapshot(raw)
+        root["columns"][0]["expression"] = _literal("String", "unused")
+        self.assert_rejected(raw)
+        root["columns"][0]["expression"] = _column("result")
+        raw["plan"]["nodes"][1]["columns"].append({
+            "output": "unused", "expression": _column("a.text"), "error_on_null": True})
+        self.assert_rejected(raw)
+
     def test_filter_and_limit_consumers_are_rejected(self):
         filter_raw = _snapshot()
         filter_raw["plan"]["nodes"].append(

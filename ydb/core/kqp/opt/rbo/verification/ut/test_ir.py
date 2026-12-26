@@ -1828,7 +1828,15 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(parse_snapshot(row_source).plan.nodes[0].predicate.kind, "gte")
         row_source["plan"]["nodes"][0]["pushed_limit"] = {
             "kind": "literal", "type": "Uint64", "value": 1}
-        with self.assertRaisesRegex(SnapshotError, "pushed scan limit requires column storage"):
+        with self.assertRaisesRegex(SnapshotError, "explicit row storage"):
+            parse_snapshot(row_source)
+        raw_scan = row_source["plan"]["nodes"][0]
+        raw_scan["storage"] = "row"
+        for count in (1, 2 ** 32, 2 ** 32 + 3, 2 ** 64 - 1):
+            raw_scan["pushed_limit"]["value"] = count
+            self.assertEqual(parse_snapshot(row_source).plan.nodes[0].task_items_limit.value, count)
+        raw_scan["pushed_limit"]["value"] = 0
+        with self.assertRaisesRegex(SnapshotError, "positive count"):
             parse_snapshot(row_source)
 
         unavailable = copy.deepcopy(value)

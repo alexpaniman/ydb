@@ -198,6 +198,20 @@ void CheckPointLookupShape(const TOpTableLookup& lookup) {
     // not execute it. Executed predicates remain on the probe subtree.
 }
 
+// LookupJoinRows returns probe/match pairs consumed by IndexLookupJoin.
+// The typed reader checks the key against the captured table and validates
+// both row schemas. Only a filter evaluated on the fetched row is admitted.
+void CheckLookupJoinShape(const TOpTableLookup& lookup) {
+    if (lookup.Strategy != ELookupStrategy::LookupJoinRows ||
+        (lookup.JoinKind != "Inner" && lookup.JoinKind != "Left") ||
+        lookup.Prefix || !lookup.ResidualJoinKeys.Items().empty() ||
+        lookup.AllowNullKeys || lookup.KeysFromInputLookup || lookup.KeepRowsOrder || lookup.MaxRowsProcessing ||
+        lookup.LookupKeys.Items().empty())
+    {
+        Unsupported("TableLookupJoin requires plain Inner or Left LookupJoinRows");
+    }
+}
+
 void VisitOperators(
     const TIntrusivePtr<IOperator>& op,
     THashSet<const IOperator*>& visited,
@@ -231,8 +245,24 @@ void ValidateOperatorArity(IOperator& op, bool allowRoot) {
             if (children != 1) {
                 Unsupported("TableLookup must have one probe input");
             }
-            CheckPointLookupShape(static_cast<const TOpTableLookup&>(op));
+            if (const auto& lookup = static_cast<const TOpTableLookup&>(op); lookup.IsJoin()) {
+                CheckLookupJoinShape(lookup);
+            } else {
+                CheckPointLookupShape(lookup);
+            }
             return;
+
+        case EOperator::IndexLookupJoin: {
+            if (children != 1 || !op.GetChild(0) || op.GetChild(0)->GetKind() != EOperator::TableLookup) {
+                Unsupported("IndexLookupJoin requires one TableLookupJoin input");
+            }
+            const auto& join = static_cast<const TOpIndexLookupJoin&>(op);
+            const auto& lookup = static_cast<const TOpTableLookup&>(*op.GetChild(0));
+            if (!lookup.IsJoin() || lookup.JoinKind != join.JoinKind || join.SatisfiesTopSort) {
+                Unsupported("IndexLookupJoin has inconsistent join kind or relies on lookup order");
+            }
+            return;
+        }
 
         case EOperator::Replicate:
             if (children != 1) {
@@ -659,7 +689,8 @@ void AuditExactScalarExpression(const NJson::TJsonValue& root) {
         }
         if (kind == "not" || kind == "exists" || kind == "cast_decimal" ||
             kind == "cast_integral" || kind == "stable_pickle" || kind == "decimal_abs" ||
-            kind == "cast_double" || kind == "sqrt_double" || kind == "is_nan_double")
+            kind == "cast_double" || kind == "sqrt_double" || kind == "is_nan_double" ||
+            kind == "temporal_to_int" || kind == "int_to_utc" || kind == "utf8_bytes")
         {
             push(expression["arg"]);
             continue;
@@ -3940,8 +3971,39 @@ bool IsCompiledLikeApplyCandidate(const TExprNode& node) {
 
 NJson::TJsonValue CompiledLikeIfPresentExpr(
     NJson::TJsonValue optional,
-    TStringBuf pattern)
+    TStringBuf pattern,
+    TStringBuf type)
 {
+    // Use the same typed operation as the native adapter. Its replay
+    // evaluator knows printable ASCII on this exact no-escape grammar.
+    if (!pattern.empty() && std::all_of(pattern.begin(), pattern.end(), [](char c) {
+            return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+                ('0' <= c && c <= '9') || TStringBuf("%_ ():-").find(c) != TStringBuf::npos;
+        }))
+    {
+        if (type == "Utf8") {
+            auto bytes = JsonMap();
+            bytes["kind"] = "utf8_bytes";
+            bytes["type"] = "String";
+            bytes["nullable"] = true;
+            bytes["arg"] = std::move(optional);
+            optional = std::move(bytes);
+        }
+        auto literal = JsonMap();
+        literal["kind"] = "literal";
+        literal["type"] = "String";
+        literal["value"] = TString(pattern);
+        auto result = JsonMap();
+        result["kind"] = "text_call";
+        result["name"] = "Like";
+        result["type"] = "Bool";
+        result["nullable"] = false;
+        result["args"] = JsonArray();
+        result["args"].AppendValue(std::move(optional));
+        result["args"].AppendValue(std::move(literal));
+        return result;
+    }
+
     TStringBuilder fingerprint;
     AppendIdentityField(
         fingerprint, "format", "yql-re2-pattern-from-like-match-v1");
@@ -3997,7 +4059,7 @@ NJson::TJsonValue CompiledLikeExpr(
         budget.Charge(normalizedDepth + 2, 3);
         argument = AlwaysPresentOptionalExpr(std::move(argument), like.Type);
     }
-    return CompiledLikeIfPresentExpr(std::move(argument), like.Pattern);
+    return CompiledLikeIfPresentExpr(std::move(argument), like.Pattern, like.Type);
 }
 
 i32 ParseExactInt32Literal(const TExprNode& node, TStringBuf label) {
@@ -4109,13 +4171,13 @@ NJson::TJsonValue ConstantDateValue(std::optional<ui16> value) {
 
 NJson::TJsonValue DynamicStringDateSafeCastExpr(NJson::TJsonValue source, bool nullable) {
     // FromString<false> is total: NULL and malformed input return NULL.
-    // Keep parsing as a shared nullable UF over present bytes. This proves
-    // equivalence for every deterministic parser; a SAT model needs replay.
+    // The typed parser can replay exact ISO dates. All other present
+    // bytes remain subject to a shared nullable parser.
     auto arguments = JsonArray();
     arguments.AppendValue(nullable ? BoundExpr(0) : source);
     auto present = JsonMap();
-    present["kind"] = "opaque";
-    present["fingerprint"] = "yql-string-date-safe-cast-v1";
+    present["kind"] = "text_call";
+    present["name"] = "ParseDate";
     present["type"] = "Date";
     present["nullable"] = true;
     present["args"] = std::move(arguments);
@@ -4404,25 +4466,30 @@ NJson::TJsonValue DynamicDateIntervalFromDaysExpr(
     }
 
     const i32 days = ParseDynamicIntervalFromDays(*node.Child(1));
-    TStringBuilder fingerprint;
-    AppendIdentityField(
-        fingerprint, "format", "yql-date-interval-from-days-v1");
-    AppendIdentityField(fingerprint, "operation", node.Content());
-    AppendIdentityField(fingerprint, "days", ToString(days));
-
-    // The source Optional<Date> fixes the outer NULL case exactly.  The
-    // present branch remains opaque because Date overflow can still yield
-    // NULL, but its argument is now a proven-present Date value.
-    budget.Charge(argumentDepth, 2); // Opaque result and typed NULL.
-    budget.Charge(argumentDepth + 1); // Bound Date argument to the opaque call.
-    auto opaqueArguments = JsonArray();
-    opaqueArguments.AppendValue(BoundExpr(0));
+    // Date is a day index. The checked IntervalFromDays input is in
+    // [-MAX_DATE+1, MAX_DATE-1], so this signed sum fits in Int64.
+    // The narrowing cast returns NULL on either side of the Date domain.
+    budget.Charge(argumentDepth, 2);
+    budget.Charge(argumentDepth + 1);
+    budget.Charge(argumentDepth + 2, 2);
+    budget.Charge(argumentDepth + 3);
+    auto index = JsonMap();
+    index["kind"] = "temporal_to_int";
+    index["arg"] = BoundExpr(0);
+    index["type"] = "Int64";
+    index["nullable"] = false;
+    auto delta = JsonMap();
+    delta["kind"] = "literal";
+    delta["type"] = "Int64";
+    delta["value"] = node.IsCallable("+") ? static_cast<i64>(days) : -static_cast<i64>(days);
+    auto sum = BinaryExpr("add", std::move(index), std::move(delta));
+    sum["type"] = "Int64";
+    sum["nullable"] = false;
     auto present = JsonMap();
-    present["kind"] = "opaque";
-    present["fingerprint"] = TString(fingerprint);
+    present["kind"] = "int_to_utc";
+    present["arg"] = std::move(sum);
     present["type"] = "Date";
     present["nullable"] = true;
-    present["args"] = std::move(opaqueArguments);
 
     auto result = JsonMap();
     result["kind"] = "if_present";
@@ -8217,7 +8284,7 @@ NJson::TJsonValue ExportOlapCompiledLike(
             budget.Charge(ifPresentDepth + 2, 3);
             argument = AlwaysPresentOptionalExpr(std::move(argument), like.Type);
         }
-        auto result = CompiledLikeIfPresentExpr(std::move(argument), like.Pattern);
+        auto result = CompiledLikeIfPresentExpr(std::move(argument), like.Pattern, like.Type);
         return like.Negated
             ? NotExpr(std::move(result))
             : std::move(result);
@@ -8745,6 +8812,7 @@ TString JoinKind(TStringBuf kind) {
         {"Right", "right"},
         {"Full", "full"},
         {"LeftSemi", "left_semi"},
+        {"LeftMark", "left_mark"},
         {"RightSemi", "right_semi"},
         {"LeftOnly", "left_anti"},
         {"RightOnly", "right_anti"},
@@ -12274,7 +12342,7 @@ private:
                 const bool keepLeft =
                     kind != "right_semi" && kind != "right_anti";
                 const bool keepRight =
-                    kind != "left_semi" && kind != "left_anti";
+                    kind != "left_semi" && kind != "left_anti" && kind != "left_mark";
                 const bool nullableLeft =
                     kind == "right" || kind == "full" || kind == "exclusion";
                 const bool nullableRight =
@@ -12469,7 +12537,7 @@ private:
                 const bool keepLeft =
                     kind != "right_semi" && kind != "right_anti";
                 const bool keepRight =
-                    kind != "left_semi" && kind != "left_anti";
+                    kind != "left_semi" && kind != "left_anti" && kind != "left_mark";
                 const auto outputs = OutputNames(join);
                 const auto propagate = [&](
                     IOperator& input,
@@ -12932,8 +13000,10 @@ private:
                 {
                     Unsupported("Read pushed predicate is supported only for column storage");
                 }
-                if (read.Limit && read.StorageType != NYql::EStorageType::ColumnStorage) {
-                    Unsupported("Read pushed limit is supported only for column storage");
+                if (read.Limit && read.StorageType != NYql::EStorageType::ColumnStorage &&
+                    read.StorageType != NYql::EStorageType::RowStorage)
+                {
+                    Unsupported("Read pushed limit requires an audited row or column source");
                 }
                 if (read.Limit && !StageGraphPresent) {
                     Unsupported("Read pushed limit requires a StageGraph source boundary");
@@ -13790,6 +13860,52 @@ private:
                     keys.AppendValue(std::move(key));
                 }
 
+                if (kind == "left_mark") {
+                    if (!join.MarkOutput || !join.JoinFilters.empty() ||
+                        (join.JoinKeys.Items().empty() && join.MarkKeys.Items().empty()) ||
+                        join.MarkKeys.Items().size() > 32)
+                    {
+                        Unsupported("LeftMark needs grouped membership keys without residual filters");
+                    }
+                    const TString output = ToString(*join.MarkOutput);
+                    bool nullable = false;
+                    if (leftNames.contains(output) || rightNames.contains(output) ||
+                        TypeName(OutputType(join, output), &nullable) != "Bool" || !nullable)
+                    {
+                        Unsupported("LeftMark needs a fresh Optional<Bool> output");
+                    }
+                    auto marks = JsonArray();
+                    for (const auto& pair : join.MarkKeys.Items()) {
+                        const TString left = ToString(pair.first);
+                        const TString right = ToString(pair.second);
+                        if (pair.EqualNulls || !leftNames.contains(left) || !rightNames.contains(right)) {
+                            Unsupported("LeftMark needs ordinary SQL equality on opposite inputs");
+                        }
+                        const auto type = TypeName(OutputType(*join.GetLeftInput(), left));
+                        if (type != TypeName(OutputType(*join.GetRightInput(), right)) ||
+                            (StageGraphPresent && type.StartsWith("Decimal(")))
+                        {
+                            Unsupported("LeftMark keys must agree on a reviewed scalar type");
+                        }
+                        budget.Charge(1);
+                        budget.Charge(2, 2);
+                        auto key = JsonMap();
+                        key["left"] = left;
+                        key["right"] = right;
+                        marks.AppendValue(std::move(key));
+                    }
+                    node["op"] = "mark_join";
+                    node["left"] = children[0];
+                    node["right"] = children[1];
+                    node["keys"] = std::move(keys);
+                    node["mark_keys"] = std::move(marks);
+                    node["output"] = output;
+                    return node;
+                }
+                if (join.MarkOutput || !join.MarkKeys.Items().empty()) {
+                    Unsupported("Mark fields on an ordinary join");
+                }
+
                 size_t residualDepth = 1;
                 if (!SnapshotJoinKeys(join).empty()) {
                     // Join matching is the effective conjunction of the
@@ -14075,8 +14191,9 @@ private:
 
     static const TOpReplicate* ReplicatePortAtSink(const IOperator& sink) {
         const auto* op = &sink;
-        if (op->GetKind() == EOperator::Aggregate &&
-            static_cast<const TOpAggregate&>(*op).GetAggregationPhase() == EOpPhase::Intermediate)
+        if (op->GetKind() == EOperator::Filter ||
+            (op->GetKind() == EOperator::Aggregate &&
+             static_cast<const TOpAggregate&>(*op).GetAggregationPhase() == EOpPhase::Intermediate))
         {
             op = op->GetChild(0).Get();
         }
@@ -14113,8 +14230,8 @@ private:
                 Unsupported("Native Replicate contains a port outside its exported stage");
             }
         }
-        // Physical conversion can apply a partial aggregate to one Switch
-        // branch in the producer task. Its result occupies that port's slot.
+        // A branch-local filter or partial aggregate stays in the producer
+        // task. Its result occupies the corresponding Switch port's slot.
         for (auto* op : StageNodes[stageId]) {
             if (sameStageParents.at(op) == 0) {
                 if (!ports.erase(ReplicatePortAtSink(*op))) {
@@ -14138,7 +14255,9 @@ private:
             if (node->GetKind() == EOperator::Source) {
                 return static_cast<const TOpRead*>(node);
             }
-            if (node->GetKind() == EOperator::Filter) {
+            if (node->GetKind() == EOperator::Filter ||
+                (node->GetKind() == EOperator::Replicate && static_cast<const TOpReplicate&>(*node).IsPrimary()))
+            {
                 if (OperatorStage(*node->GetChild(0)) != OperatorStage(*node)) {
                     return nullptr;
                 }
@@ -14177,7 +14296,7 @@ private:
         }
         const auto* read = ColumnShardOrigin(*join.GetChild(mapSide));
         if (!read || read->StorageType != NYql::EStorageType::ColumnStorage || read->SortDir != ESortDir::None ||
-            read->Limit || read->RangeInfo || read->OlapFilterLambda)
+            read->Limit || read->RangeInfo)
         {
             return false;
         }
@@ -14471,17 +14590,28 @@ private:
                 Unsupported("StreamLookup must be the sole input of its TableLookup stage");
             }
             auto& lookup = static_cast<TOpTableLookup&>(*boundary.ConsumerNode);
-            CheckPointLookupShape(lookup);
             if (stream->Table != lookup.Table || stream->MaterializeKeys ||
-                !stream->Settings || !stream->Settings->IsList() || stream->Settings->ChildrenSize() != 1)
+                !stream->Settings || !stream->Settings->IsList())
             {
                 Unsupported("StreamLookup connection has mismatched table or noncanonical settings");
             }
-            const auto& setting = *stream->Settings->Child(0);
-            if (!setting.IsList() || setting.ChildrenSize() != 2 || !setting.Child(0)->IsAtom() ||
-                !setting.Child(1)->IsAtom() || setting.Child(0)->Content() != "Strategy" ||
-                setting.Child(1)->Content() != "LookupRows")
-            {
+            const auto matches = [&](size_t index, TStringBuf name, TStringBuf value) {
+                const auto& setting = *stream->Settings->Child(index);
+                return setting.IsList() && setting.ChildrenSize() == 2 && setting.Child(0)->IsAtom() &&
+                    setting.Child(1)->IsAtom() && setting.Child(0)->Content() == name && setting.Child(1)->Content() == value;
+            };
+            if (lookup.IsJoin()) {
+                CheckLookupJoinShape(lookup);
+                if (stream->Columns || stream->InputType || stream->Settings->ChildrenSize() != 2 ||
+                    !matches(0, "Strategy", "LookupJoinRows") || !matches(1, "AllowNullKeysPrefixSize", "0"))
+                {
+                    Unsupported("StreamLookup join requires the deferred ordinary-equality settings");
+                }
+                edge["kind"] = "stream_lookup";
+                return edge;
+            }
+            CheckPointLookupShape(lookup);
+            if (stream->Settings->ChildrenSize() != 1 || !matches(0, "Strategy", "LookupRows")) {
                 Unsupported("StreamLookup supports exactly the LookupRows strategy setting");
             }
             // Physical conversion sets both descriptors after the Final boundary.
