@@ -138,7 +138,7 @@ class CardinalityProjectionObligationTest(unittest.TestCase):
         for empty, expected in ((False, "COUNTEREXAMPLE"), (True, "UNKNOWN")):
             left, right = (lookup(g, empty=empty) for g in (False, True))
             problem = verify.build_transformation_pair_problem(left, right, 2, observation_snapshot=left,
-                                                               boundary_observer=lambda *_: None)
+                                                               explicit_rows=True)
             result = verify.solve(problem, SOLVER, 2, 3000)
             self.assertEqual(result.status, expected)
             if not empty:

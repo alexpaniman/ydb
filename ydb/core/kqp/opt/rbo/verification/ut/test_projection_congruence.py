@@ -457,11 +457,11 @@ class ProjectionCongruenceTest(unittest.TestCase):
         before, after = pair((ordered,))
         self.assertEqual(proof(before, after), "sequence")
         if SOLVER:
-            # The observer forces the full SMT comparison of both outcome families.
+            # Check the full SMT comparison of both outcome families.
             timeout_ms = 10_000
-            observed = build_transformation_pair_problem(before, after, 2, timeout_ms, observation_snapshot=before,
-                                                         boundary_observer=lambda *_: None)
-            result = solve(observed, SOLVER, 2, timeout_ms)
+            explicit = build_transformation_pair_problem(before, after, 2, timeout_ms, observation_snapshot=before,
+                                                         explicit_rows=True)
+            result = solve(explicit, SOLVER, 2, timeout_ms)
             self.assertEqual(result.status, "VERIFIED_BOUNDED", result.reason)
         for wrong in ((JoinKey("a", "d"), JoinKey("b", "c")), (JoinKey("a", "c", True), JoinKey("b", "d")),
                       (JoinKey("b", "d"), JoinKey("b", "d"))):
@@ -658,7 +658,7 @@ class ProjectionCongruenceTest(unittest.TestCase):
         if SOLVER:
             for other, expected in ((after, "VERIFIED_BOUNDED"), (mutant, "COUNTEREXAMPLE")):
                 p = build_transformation_pair_problem(
-                    before, other, 2, 2000, observation_snapshot=before, boundary_observer=lambda *_: None)
+                    before, other, 2, 2000, observation_snapshot=before, explicit_rows=True)
                 self.assertEqual(solve(p, SOLVER, 2, 2000).status, expected)
 
     def test_subplan_roots_captures_and_consumers_survive_pruning(self):
@@ -675,7 +675,7 @@ class ProjectionCongruenceTest(unittest.TestCase):
                 self.assertEqual(proof(original, pruned), "bag")
                 if SOLVER:
                     p = build_transformation_pair_problem(original, pruned, 1, 2000, observation_snapshot=original,
-                                                          boundary_observer=lambda *_: None)
+                                                          explicit_rows=True)
                     self.assertEqual(solve(p, SOLVER, 1, 2000).status, "VERIFIED_BOUNDED")
 
     def test_shared_scan_in_correlated_exists_uses_distinct_outer_and_inner_rows(self):
@@ -712,7 +712,7 @@ class ProjectionCongruenceTest(unittest.TestCase):
             self.assertIsNone(proof(before, changed))
             if SOLVER:
                 p = build_transformation_pair_problem(before, changed, 1, 3000, observation_snapshot=before,
-                                                      boundary_observer=lambda *_: None)
+                                                      explicit_rows=True)
                 self.assertEqual(solve(p, SOLVER, 1, 3000).status, "COUNTEREXAMPLE")
 
         body = next(n for n in s["nodes"] if n["id"] == "scalar_filter")
@@ -762,7 +762,7 @@ class ProjectionCongruenceTest(unittest.TestCase):
         if SOLVER:
             for other, expected in ((matched, "VERIFIED_BOUNDED"), (wrong, "COUNTEREXAMPLE"), (shadowed, "COUNTEREXAMPLE")):
                 p = build_transformation_pair_problem(
-                    before, other, 2, 3000, observation_snapshot=before, boundary_observer=lambda *_: None)
+                    before, other, 2, 3000, observation_snapshot=before, explicit_rows=True)
                 self.assertEqual(solve(p, SOLVER, 2, 3000).status, expected)
 
     def test_duplicate_decimal_definitions_beside_a_partial_value(self):
@@ -788,5 +788,5 @@ class ProjectionCongruenceTest(unittest.TestCase):
         self.assertIsNone(proof(*versions("g")))
         if SOLVER:
             p = build_transformation_pair_problem(before, after, 1, 2000, observation_snapshot=before,
-                                                  boundary_observer=lambda *_: None)
+                                                  explicit_rows=True)
             self.assertEqual(solve(p, SOLVER, 1, 2000).status, "VERIFIED_BOUNDED")

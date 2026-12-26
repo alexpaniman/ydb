@@ -2136,7 +2136,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertIsNone(proven_observation(late, early, before_evaluation=True, row_bound=2))
         for left, right, expected in ((before, same, "VERIFIED_BOUNDED"), (late, early, "COUNTEREXAMPLE")):
             problem = build_transformation_pair_problem(left, right, 2, 5000, observation_snapshot=left,
-                                                        boundary_observer=lambda *_: None)
+                                                        explicit_rows=True)
             self.assertEqual(solve(problem, SOLVER, 2, 5000).status, expected)
 
     @unittest.skipUnless(SOLVER, "requires Z3")

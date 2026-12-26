@@ -113,7 +113,7 @@ def check(before, mutant, observation, rows, solver, timeout_ms):
         with _construction_deadline(timeout_ms):
             return verify.build_transformation_pair_problem(
                 before, mutant.after, rows, timeout_ms, observation_snapshot=observation,
-                boundary_observer=(lambda *_: None) if explicit else None)
+                explicit_rows=explicit)
 
     def evaluate(explicit, candidate=None):
         try:
