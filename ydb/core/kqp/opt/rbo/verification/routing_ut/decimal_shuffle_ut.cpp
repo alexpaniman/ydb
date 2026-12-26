@@ -5,6 +5,7 @@
 #include <ydb/library/yql/dq/runtime/dq_output_channel.h>
 #include <ydb/library/yql/dq/runtime/dq_output_consumer.h>
 
+#include <yql/essentials/minikql/mkql_mem_info.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
 #include <yql/essentials/public/decimal/yql_decimal.h>
@@ -20,7 +21,7 @@ using namespace NYql::NDq;
 ui32 DecimalTask(ui8 precision, ui8 scale, NDecimal::TInt128 coefficient) {
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     NMiniKQL::TTypeEnvironment env(alloc);
-    NMiniKQL::TMemoryUsageInfo memory("Decimal partitioning");
+    NMiniKQL::TMemoryUsageHolder memory("Decimal partitioning");
     NMiniKQL::THolderFactory holders(alloc.Ref(), memory);
     NMiniKQL::TType* key = NMiniKQL::TDataDecimalType::Create(precision, scale, env);
     auto* row = NMiniKQL::TMultiType::Create(1, &key, env);

@@ -1,4 +1,5 @@
 #include <library/cpp/testing/unittest/registar.h>
+#include <yql/essentials/minikql/mkql_mem_info.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
 #include <yql/essentials/minikql/mkql_alloc.h>
@@ -39,7 +40,7 @@ template <typename T>
 void CheckStableScalarPacking(NUdf::EDataSlot slot, TVector<T> values) {
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     NMiniKQL::TTypeEnvironment environment(alloc);
-    NMiniKQL::TMemoryUsageInfo memory("StablePickle contract");
+    NMiniKQL::TMemoryUsageHolder memory("StablePickle contract");
     NMiniKQL::THolderFactory holders(alloc.Ref(), memory);
     auto* type = NMiniKQL::TDataType::Create(NUdf::GetDataTypeInfo(slot).TypeId, environment);
     CheckScalarCodes(type, environment, holders, values);
@@ -48,7 +49,7 @@ void CheckStableScalarPacking(NUdf::EDataSlot slot, TVector<T> values) {
 void CheckStableTextPacking(NUdf::EDataSlot slot) {
     NMiniKQL::TScopedAlloc alloc(__LOCATION__);
     NMiniKQL::TTypeEnvironment environment(alloc);
-    NMiniKQL::TMemoryUsageInfo memory("StablePickle text contract");
+    NMiniKQL::TMemoryUsageHolder memory("StablePickle text contract");
     NMiniKQL::THolderFactory holders(alloc.Ref(), memory);
     auto* type = NMiniKQL::TDataType::Create(NUdf::GetDataTypeInfo(slot).TypeId, environment);
     auto* optionalType = NMiniKQL::TOptionalType::Create(type, environment);
@@ -112,7 +113,7 @@ Y_UNIT_TEST_SUITE(TStablePickleContract) {
         using namespace NYql::NDecimal;
         NMiniKQL::TScopedAlloc alloc(__LOCATION__);
         NMiniKQL::TTypeEnvironment environment(alloc);
-        NMiniKQL::TMemoryUsageInfo memory("StablePickle Decimal contract");
+        NMiniKQL::TMemoryUsageHolder memory("StablePickle Decimal contract");
         NMiniKQL::THolderFactory holders(alloc.Ref(), memory);
 
         // Equality of the serialized codes is reflexive even for NaN.
