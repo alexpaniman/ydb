@@ -32,16 +32,16 @@ __all__ = [
 ]
 
 
-def _padding_filters(plan, schemas):
-    """Find filter uses that discard every NULL-extended row of an outer join."""
-    joins = {n.id: n for n in plan.nodes if isinstance(n, Join) and n.kind in {"left", "right", "full"}}
-    if not joins:
-        return set()
-    # A subquery bound at the filter can fail on an unmatched row even
-    # when a different conjunct would discard that row.
+def _padding_filters(plan):
+    """Required columns at filters over joins, scoped to this consumer."""
+    if not any(isinstance(n, Join) and n.kind in {"left", "right", "full"} for n in plan.nodes):
+        return {}
+    # Evaluating a subquery at the filter can fail on the padded row.
     calls = {c for s in plan.subplans for c in s.consumers}
-    return {f.id for f in plan.nodes if isinstance(f, Filter) and f.input in joins and f.id not in calls
-            and _total_probe_expression(f.predicate) and _rejects_padding(joins[f.input], f.predicate, schemas)}
+    joins = {n.id for n in plan.nodes if isinstance(n, Join)}
+    return {f.id: frozenset(columns) for f in plan.nodes
+            if isinstance(f, Filter) and f.input in joins and f.id not in calls
+            and (columns := required_filter_columns(f.predicate)) and _total_probe_expression(f.predicate)}
 
 
 def required_filter_columns(predicate):
@@ -53,12 +53,6 @@ def required_filter_columns(predicate):
             for a in term.args if a.kind == "column"}
 
 
-def _rejects_padding(join, predicate, schemas):
-    required = required_filter_columns(predicate)
-    return ((join.kind == "left" or not required.isdisjoint(schemas[join.left]))
-            and (join.kind == "right" or not required.isdisjoint(schemas[join.right])))
-
-
 def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors):
     """Compare complete results after discarding provably rejected padding.
 
@@ -66,7 +60,7 @@ def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors
     lies immediately below it. Each reduction is valid on its own side.
     Try both together, then either alone. Never search subsets of sites.
     """
-    filters = tuple(_padding_filters(s.plan, schema) for s, schema in zip(plans, schemas))
+    filters = tuple(_padding_filters(s.plan) for s in plans)
     if not any(filters):
         return None
 
@@ -83,7 +77,7 @@ def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors
         return reduced[0].observation
     if all(filters):
         for i, result in enumerate(reduced):
-            if result is not None and result == signature(1 - i, ()):
+            if result is not None and result == signature(1 - i, None):
                 return result.observation
     return None
 

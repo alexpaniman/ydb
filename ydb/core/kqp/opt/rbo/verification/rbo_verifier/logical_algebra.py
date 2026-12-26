@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
-from typing import Collection, Mapping, NamedTuple
+from typing import Mapping, NamedTuple
 
 from . import decimal
 from .aggregate_inputs import fold_argument_deduplication
@@ -48,7 +48,7 @@ class RewriteRules:
     fold_distinct: bool = False
     fold_deviation: bool = False
     fold_partition_joins: bool = False
-    padding_filters: Collection[str] = ()
+    padding_filters: Mapping[str, frozenset[str]] | None = None
     match_scalar_errors: bool = False
 
 
@@ -326,6 +326,7 @@ class _Algebra:
         self.joint_reductions = joint_reductions
         self.instances = Counter()
         self.running_windows = set()
+        self.window_counts = {}
         self.bound_group, self.fixed_keys = None, ()
         self.source_key_bound = None
         self.checked_counts = {
@@ -468,7 +469,7 @@ class _Algebra:
         if self.remaining_visits < 0:
             raise OutsideAlgebra
 
-    def visit(self, node_id: str, *, matched_only=False) -> LogicalRows:
+    def visit(self, node_id: str, *, required=frozenset()) -> LogicalRows:
         if node_id in self.alias_chains:
             source, names = self.alias_chains[node_id]
             # A non-topological snapshot can leave another alias at the end of
@@ -479,10 +480,6 @@ class _Algebra:
                                               for name, k in names.items()})
         self._charge_visit()
         node = self.nodes[node_id]
-        if matched_only:
-            # Only this use discards every unmatched row. Keep the original
-            # join for other consumers and the complete filter for matches.
-            node = replace(node, kind="inner")
         partition_join = False
         if (self.rules.fold_partition_joins and isinstance(node, Join) and node.predicate == TRUE
                 and (node.kind == "inner" or node.kind == "cross" and not node.keys)):
@@ -506,7 +503,7 @@ class _Algebra:
         if isinstance(node, UnionAll) and not node.ordered:
             return self.union_rows(node)
         if isinstance(node, (Join, MarkJoin)):
-            return self.join_rows(node)
+            return self.join_rows(node, required)
         if isinstance(node, Aggregate) and node.phase in {"undefined", "final"}:
             return self.group_rows(node)
         if isinstance(node, Sort) and node.phase == "undefined":
@@ -655,7 +652,13 @@ class _Algebra:
             # choices; leave that DAG to the reference evaluator.
             if not self.before_evaluation or node.id in self.running_windows:
                 raise OutsideAlgebra
-            choice = len(self.running_windows)
+            # The input bag is already part of every ROWS term. Number
+            # independent choices within that bag so visiting the other
+            # side of a join first cannot rename them. Two windows on
+            # the same bag still get distinct choices.
+            bag = source.bag()
+            choice = self.window_counts.get(bag, 0)
+            self.window_counts[bag] = choice + 1
             self.running_windows.add(node.id)
 
         contexts = (self.text.contexts(source.predicates, self.counts, self.conditions)
@@ -750,7 +753,9 @@ class _Algebra:
         return self.normalized(rows)
 
     def filter_rows(self, node: Filter) -> LogicalRows:
-        source = self.visit(node.input, matched_only=node.id in self.rules.padding_filters)
+        filters = self.rules.padding_filters
+        required = filters.get(node.id, frozenset()) if filters else frozenset()
+        source = self.visit(node.input, required=required)
         source.bag()
         source, columns = self.bind_subplans(node, source)
         rows = replace(source, predicates=source.predicates | self.terms.conjuncts(node.predicate, columns),
@@ -838,8 +843,22 @@ class _Algebra:
                      for k, v in right.columns.items()}
         return replace(left, columns=left.columns | projected)
 
-    def join_rows(self, node: Join | MarkJoin) -> LogicalRows:
-        left, right = self.visit(node.left), self.visit(node.right)
+    def join_rows(self, node: Join | MarkJoin, required=frozenset()) -> LogicalRows:
+        child_required = frozenset()
+        if required and isinstance(node, Join) and node.id not in self.bindings:
+            # Inner joins and products only pair rows. A NULL-extended
+            # column still fails the strict filter above them, provided
+            # the intervening predicates cannot fail on the way there.
+            if node.kind in {"inner", "cross"} and _total_probe_expression(node.predicate):
+                child_required = required
+            elif (node.kind in {"left", "right", "full"} and self.schemas is not None
+                  and (node.kind == "left" or not required.isdisjoint(self.schemas[node.left]))
+                  and (node.kind == "right" or not required.isdisjoint(self.schemas[node.right]))):
+                # Stop here. The other input may introduce its own padding.
+                # Other consumers keep the original outer join.
+                node = replace(node, kind="inner")
+        left = self.visit(node.left, required=child_required)
+        right = self.visit(node.right, required=child_required)
         lvars, lp = left.bag()
         rvars, rp = right.bag()
         if lvars & rvars:

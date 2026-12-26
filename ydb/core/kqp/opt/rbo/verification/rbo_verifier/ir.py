@@ -1334,6 +1334,10 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
         term = pending.pop()
         if term.kind not in {"column", "literal", "null", "parameter", "eq", "lt", "lte", "gt", "gte", "in",
                              "and", "or", "not", "exists", "if", "if_present", "bound"} and not (
+            # A validated weak Decimal cast propagates NULL and saturates
+            # overflow to signed infinity, including on an integral input.
+            term.kind == "cast_decimal"
+        ) and not (
             # Integral / and % return NULL on a bad divisor. They cannot raise.
             term.kind in {"add", "sub", "mul", "div", "rem", "cast_integral", "widen_integral", "wrap_integral",
                           "temporal_to_int", "decimal_to_int"}

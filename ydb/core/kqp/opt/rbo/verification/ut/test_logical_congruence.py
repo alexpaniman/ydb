@@ -762,7 +762,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         equal = Expr("eq", (a, b))
         positive = Expr("gt", (b, zero))
 
-        def plan(kind, predicate, *, shared=False, scalar=False):
+        def plan(kind, predicate, *, shared=False, scalar=False, through=None):
             join = Join("pairs", "a", "b", kind, (JoinKey("ak", "bk"),), true)
             nodes = [*scans, join]
             calls = ()
@@ -773,7 +773,11 @@ class LogicalCongruenceTest(unittest.TestCase):
                 nodes.append(lookup)
                 calls = (ScalarSubplan("s", lookup.id, SubplanOutput("x", "Int64", True), ("keep",)),)
                 predicate = Expr("and", (predicate, Expr("eq", (a, Expr("column", column="s")))))
-            nodes.append(Filter("keep", join.id, predicate))
+            if through:
+                probe = Scan("probe", "a", (ScanColumn("k", "id"),), None, None)
+                keys = () if through == "cross" else (JoinKey("ak", "id"),)
+                nodes.extend((probe, Join("product", join.id, probe.id, through, keys, true)))
+            nodes.append(Filter("keep", "product" if through else join.id, predicate))
             if shared:
                 arms = (UnionInput("keep", output), UnionInput(join.id, output))
                 nodes.append(UnionAll("also_unfiltered", arms, output, False))
@@ -798,6 +802,15 @@ class LogicalCongruenceTest(unittest.TestCase):
         check("left", Expr("or", (positive, true)), "COUNTEREXAMPLE")
         check("left", equal, "COUNTEREXAMPLE", shared=True)
         check("left", positive, "COUNTEREXAMPLE", scalar=True)
+
+        # INNER and CROSS pass the padding through to the strict filter.
+        check("left", positive, "VERIFIED_BOUNDED", through="cross")
+        check("full", equal, "VERIFIED_BOUNDED", through="inner")
+        check("left", Expr("or", (positive, true)), "COUNTEREXAMPLE", through="cross")
+        check("left", positive, "COUNTEREXAMPLE", through="cross", shared=True)
+        check("left", positive, "COUNTEREXAMPLE", through="cross", scalar=True)
+        # A filter on the other branch says nothing about b.
+        check("left", Expr("gt", (Expr("column", column="id"), zero)), "COUNTEREXAMPLE", through="inner")
 
         # A forwarding map separates just one filter from its join. Their
         # original outer-join signatures still agree without the reduction.
@@ -2132,6 +2145,36 @@ class LogicalCongruenceTest(unittest.TestCase):
                         return_value=None):
             reference = build_transformation_pair_problem(before, after, bound, 5000, observation_snapshot=before)
         self.assertEqual(solve(reference, SOLVER, bound, 5000).status, status)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_running_window_choices_are_local_to_each_input_bag(self):
+        base = _snapshot("inner", unique=False)
+        left, right, join = base.plan.nodes
+
+        def numbered(scan, ascending=True):
+            key = scan.columns[0].output
+            number = Expr("window_row_number", result_type="Uint64", nullable=False,
+                          partition_by=(), order_by=(SortOrder(key, ascending, ascending),),
+                          window_frame="rows_unbounded_preceding_current_row",
+                          window_name="ordinal", execution_order=0)
+            return Project(scan.id + "_numbered", scan.id, (
+                Projection(key, Expr("column", column=key)),
+                Projection(scan.id + "_n", number),
+            ), ordered=False, logical_window=True)
+
+        def plan(swap, ascending=True):
+            a, b = numbered(left, ascending), numbered(right)
+            inputs = (b, a) if swap else (a, b)
+            product = Join("pairs", inputs[0].id, inputs[1].id, "cross", (), join.predicate)
+            return replace(base, plan=Plan((left, right, a, b, product), product.id, ("L.k", "L_n", "R.k", "R_n"), ()))
+
+        before = plan(False)
+        for after, expected in ((plan(True), "VERIFIED_BOUNDED"), (plan(True, False), "COUNTEREXAMPLE")):
+            kind = proven_observation(before, after, before_evaluation=True, row_bound=2)
+            self.assertEqual(kind, "bag" if expected == "VERIFIED_BOUNDED" else None)
+            problem = build_transformation_pair_problem(before, after, 2, 5000, observation_snapshot=before,
+                                                        explicit_rows=True)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status, expected)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_row_number_certificate_preserves_input_bag_and_peer_keys(self):
