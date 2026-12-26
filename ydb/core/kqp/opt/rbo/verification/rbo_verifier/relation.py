@@ -315,7 +315,12 @@ class Evaluator:
         unique = None
         if self.database.logical_key_compaction:
             unique = key_facts.scan_unique_key(node, self.snapshot.table_map()[node.table])
-        family = single(Relation(columns, tuple(rows), null_safe_unique_key=unique))
+        relation = Relation(columns, tuple(rows), null_safe_unique_key=unique)
+        if node.open_error is None:
+            family = single(relation)
+        else:
+            error = self.scalar.is_true(self.scalar.evaluate(node.open_error, {}))
+            family = RelationFamily((Outcome(smt.TRUE, relation, error),))
         if node.pushed_limit is not None and not self.defer_pushed_limits:
             raise RelationError(
                 "pushed scan limits must be evaluated per column-source task"

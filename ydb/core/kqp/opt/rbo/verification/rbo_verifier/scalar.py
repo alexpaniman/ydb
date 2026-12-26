@@ -397,6 +397,13 @@ class Encoder:
             return self.conjunction(arguments) if expression.kind == "and" else self.disjunction(arguments)
         raise smt.SmtError(f"unknown expression kind {expression.kind!r}")
 
+    def _encode_decimal_key_order(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        left, right = (self._evaluate(arg, row, bindings) for arg in expression.args)
+        if left.type != right.type or not decimal.is_type(left.type):
+            raise smt.SmtError("expected Decimal operands of identical type")
+        compare = decimal.column_key_less if expression.kind == "decimal_column_lt" else decimal.sort_less
+        return Value(BOOL, smt.or_(left.is_null, right.is_null), compare(left.value, right.value))
+
     def _encode_comparison(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
         left = self._evaluate(expression.args[0], row, bindings)
         right = self._evaluate(expression.args[1], row, bindings)
@@ -1219,6 +1226,7 @@ VALUE_HANDLERS: Mapping[str, Callable[[Encoder, Expr, RowValues, _Bindings], Val
     Rule.INPUT: Encoder._encode_input,
     Rule.LOGIC: Encoder._encode_logic,
     Rule.COMPARISON: Encoder._encode_comparison,
+    Rule.DECIMAL_KEY_ORDER: Encoder._encode_decimal_key_order,
     Rule.MEMBERSHIP: Encoder._encode_membership,
     Rule.CONDITIONAL: Encoder._encode_conditional,
     Rule.ARITHMETIC: Encoder._encode_arithmetic,

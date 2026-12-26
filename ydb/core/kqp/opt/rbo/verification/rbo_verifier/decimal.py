@@ -223,6 +223,21 @@ def sort_less(left: smt.Term, right: smt.Term) -> smt.Term:
     return smt.lt(left, right)
 
 
+def column_key_less(left: smt.Term, right: smt.Term) -> smt.Term:
+    """Compare the two Decimal128Array::GetView strings byte by byte.
+
+    Arrow stores a signed 128-bit code little endian on the captured target.
+    The least significant byte is the first byte compared. Integer div and
+    mod by positive constants also extract two's complement bytes below zero.
+    """
+    less = smt.FALSE
+    for shift in range(120, -1, -8):
+        a = smt.mod(smt.div(left, 1 << shift), 256)
+        b = smt.mod(smt.div(right, 1 << shift), 256)
+        less = smt.ite(smt.eq(a, b), less, smt.lt(a, b))
+    return less
+
+
 def aggregate_max(
     guarded_values: tuple[tuple[smt.Term, smt.Term], ...],
 ) -> smt.Term:

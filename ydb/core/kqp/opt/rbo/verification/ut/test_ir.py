@@ -1913,6 +1913,41 @@ class SnapshotTest(unittest.TestCase):
             with self.subTest(candidate=candidate), self.assertRaises(SnapshotError):
                 parse_snapshot(candidate)
 
+    def test_scan_open_error_has_no_access_to_rows(self):
+        raw = minimal_snapshot()
+        scan = raw["plan"]["nodes"][0]
+        scan.update(storage="column", open_error={"kind": "literal", "type": "Bool", "value": False})
+        parse_snapshot(raw)
+        for changes in ({"storage": "row"},
+                        {"pushed_limit": {"kind": "literal", "type": "Uint64", "value": 1}},
+                        {"open_error": {"kind": "column", "column": "a.flag"}},
+                        {"open_error": {"kind": "null", "type": "Bool"}},
+                        {"open_error": {"kind": "literal", "type": "Int64", "value": 0}}):
+            with self.subTest(changes=changes):
+                changed = copy.deepcopy(raw)
+                changed["plan"]["nodes"][0].update(changes)
+                with self.assertRaises(SnapshotError):
+                    parse_snapshot(changed)
+
+    def test_decimal_key_order_is_separate_from_sql_comparison(self):
+        raw = minimal_snapshot()
+        dtype = "Decimal(10,0)"
+        raw["schema"]["tables"][0]["columns"][0]["type"] = dtype
+        term = {"kind": "decimal_row_lt", "left": {"kind": "column", "column": "a.k"},
+                "right": {"kind": "parameter", "type": dtype, "name": "$p", "nullable": False}}
+        raw["plan"]["nodes"][1]["predicate"] = term
+        for kind in ("decimal_row_lt", "decimal_column_lt"):
+            term["kind"] = kind
+            parse_snapshot(raw)
+            for changes in ({"null_safe": False}, {"right": dict(term["right"], nullable=True)},
+                            {"right": dict(term["right"], type="Decimal(10,1)")},
+                            {"right": dict(term["right"], type="Int32")}):
+                with self.subTest(kind=kind, changes=changes):
+                    changed = copy.deepcopy(raw)
+                    changed["plan"]["nodes"][1]["predicate"].update(changes)
+                    with self.assertRaises(SnapshotError):
+                        parse_snapshot(changed)
+
     def test_row_range_stage_checks_decimal_membership_and_composite_key_order(self):
         value = minimal_snapshot()
         table = value["schema"]["tables"][0]
@@ -1934,6 +1969,14 @@ class SnapshotTest(unittest.TestCase):
         for kind in ("eq", "lt", "gt", "lte", "gte"):
             scan["predicate"] = compare(kind, "k", "Decimal(10,0)")
             parse_snapshot(value)
+        upper = compare("decimal_row_lt", "k", "Decimal(10,0)")
+        lower = {"kind": "not", "arg": upper}
+        scan["predicate"] = {"kind": "and", "args": [lower, upper]}
+        parse_snapshot(value)
+        for bad in ([upper, lower], [lower, lower], [dict(upper, kind="decimal_column_lt"), upper]):
+            scan["predicate"]["args"] = bad
+            with self.assertRaises(SnapshotError):
+                parse_snapshot(value)
         scan["predicate"] = {"kind": "not", "arg": compare("eq", "k", "Decimal(10,0)")}
         parse_snapshot(value)
         scan["predicate"]["arg"]["null_safe"] = True

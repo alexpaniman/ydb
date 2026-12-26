@@ -1196,7 +1196,7 @@ class Lowerer:
                         "invalid native range reference")
                 semantic = dict(semantic)
                 del semantic["native_range"]
-                ranges = storage_range(self, node, semantic, self.tables[semantic["table"]])
+                ranges = storage_range(self, node, semantic, self.tables[semantic["table"]]).bind(semantic)
                 residual = semantic.get("predicate")
                 semantic["predicate"] = ranges if residual is None else {"kind": "and", "args": [ranges, residual]}
             if direction and semantic.get("storage") == "row":
@@ -1257,7 +1257,7 @@ class Lowerer:
                               enumerate(table.get("primary_key", [])[:uint(fields["range_used_prefix_len"])]) if key not in first]
                     if hidden:
                         semantic["predicate_columns"] = hidden
-                    predicates.append(storage_range(self, node, semantic, table))
+                    predicates.append(storage_range(self, node, semantic, table).bind(semantic))
                 root = roles["olap_filter"]
                 projection = None
                 if root is not None and not ranged:

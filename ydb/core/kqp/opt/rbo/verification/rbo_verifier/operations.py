@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import Mapping, TypeVar
 
 from .ir import (
-    BINARY64_ORDER_COMPARISON, DOUBLE_UNARY, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS,
+    BINARY64_ORDER_COMPARISON, DECIMAL_KEY_ORDERS, DOUBLE_UNARY, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS,
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS,
     WINDOW_RANK_FRAME, WINDOW_RANK_RESULT_TYPE, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
     Expr, SortOrder, WindowFrame, _bool, _fail, _index, _string, _unique,
@@ -52,6 +52,7 @@ class Rule(Enum):
     INPUT = auto()
     LOGIC = auto()
     COMPARISON = auto()
+    DECIMAL_KEY_ORDER = auto()
     MEMBERSHIP = auto()
     CONDITIONAL = auto()
     ARITHMETIC = auto()
@@ -87,6 +88,7 @@ SIGNATURES = (
     Signature(Rule.LOGIC, "Boolean folds", frozenset({"and", "or"}), 1, MAX_EXPR_NODES - 1, False),
     Signature(Rule.LOGIC, "Boolean tests", frozenset({"exists", "not"}), 1, 1, False),
     Signature(Rule.COMPARISON, "Comparisons", COMPARISONS, 2, 2, False),
+    Signature(Rule.DECIMAL_KEY_ORDER, "Decimal storage order", DECIMAL_KEY_ORDERS, 2, 2, False),
     Signature(Rule.MEMBERSHIP, "Static membership", frozenset({"in"}), 2, MAX_STATIC_IN_ITEMS + 1, False),
     Signature(Rule.MEMBERSHIP, "List membership", frozenset({"in_parameter"}), 1, 1),
     Signature(Rule.CONDITIONAL, "Branches", frozenset({"if", "if_present"}), 3, 3),

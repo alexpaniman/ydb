@@ -183,11 +183,11 @@ def _validate_row_read_range_predicate(snapshot: Snapshot, scan: Scan, path: str
     predicate = scan.predicate
     assert predicate is not None
 
-    def check(comparison: Expr, key: Column, operators: set[str]) -> None:
+    def check(comparison: Expr, key: Column, operators: set[str], *, reversed_args: bool = False) -> None:
         if comparison.kind not in operators or comparison.null_safe or len(comparison.args) != 2:
             _fail(path, "unexpected row range comparison")
         bindings = [c.output for c in scan.columns + scan.predicate_columns if c.source == key.name]
-        source, bound = comparison.args
+        source, bound = reversed(comparison.args) if reversed_args else comparison.args
         if len(bindings) != 1 or source.kind != "column" or source.column != bindings[0]:
             _fail(path, "row read range comparison must use its physical primary key")
         literal = decimal.Literal if decimal.is_type(key.type) else int
@@ -196,13 +196,27 @@ def _validate_row_read_range_predicate(snapshot: Snapshot, scan: Scan, path: str
                 or (bound.kind == "parameter" and bound.nullable is not False)):
             _fail(path, "row read range bound must be an exact required key literal or parameter")
 
-    # This is the membership predicate computed by ExpandRangeFor. A raw
-    # Decimal storage point would have different behavior for NaN.
     if len(keys) == 1 and decimal.is_type(keys[0].type) and not keys[0].nullable:
-        if predicate.kind == "not":
+        # Keep the declared predicate of a semantic snapshot. Native row
+        # boundaries use signed key order and can include a NaN endpoint.
+        if predicate.kind == "not" and predicate.args[0].kind == "eq":
             check(predicate.args[0], keys[0], {"eq"})
-        else:
-            check(predicate, keys[0], {"eq", "gt", "gte", "lt", "lte"})
+            return
+        if predicate.kind in {"eq", "gt", "gte", "lt", "lte"}:
+            check(predicate, keys[0], {predicate.kind})
+            return
+        terms = predicate.args if predicate.kind == "and" else (predicate,)
+        if not 1 <= len(terms) <= 2:
+            _fail(path, "expected one Decimal interval")
+        for index, term in enumerate(terms):
+            negated = term.kind == "not"
+            order = term.args[0] if negated else term
+            reversed_args = bool(order.args) and order.args[0].kind != "column"
+            check(order, keys[0], {"decimal_row_lt"}, reversed_args=reversed_args)
+            # lower < key and NOT (key < lower) are the two lower bounds.
+            lower = reversed_args != negated
+            if len(terms) == 2 and lower != (index == 0):
+                _fail(path, "expected Decimal lower then upper bound")
         return
 
     if any(key.type not in {"Int32", "Int64"} or key.nullable for key in keys):

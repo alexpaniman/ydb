@@ -9071,6 +9071,36 @@ class StageGraphRestrictedModelTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3 for solver tests")
 class VerificationTest(unittest.TestCase):
+    def test_column_range_error_is_observed_even_on_an_empty_table(self):
+        def snapshot(operand=None):
+            scan = dict(copy.deepcopy(SCAN_A), storage="column")
+            stages = None
+            if operand is not None:
+                scan["open_error"] = {
+                    "kind": "decimal_column_lt",
+                    "left": {"kind": "literal", "type": "Decimal(10,0)", "value": {"kind": "nan"}},
+                    "right": {"kind": "literal", "type": "Decimal(10,0)",
+                              "value": {"kind": "finite", "scaled": str(operand)}},
+                }
+                stages = [_stage("source", ["a"], [], ["a"], "column")]
+            return parse_snapshot(_snapshot_with_stage_graph(
+                _stage_schema("A"), [scan], "a", ["a.x"], stages, []))
+
+        before = snapshot()
+        for value, fails in ((-1, True), (255, True), (256, False), (257, True)):
+            after = snapshot(value)
+            for rows in (0, 2, 10**18):
+                with self.subTest(value=value, rows=rows):
+                    problem = build_problem(before, after, rows, 5000, use_physical_congruence=True)
+                    result = solve(problem, SOLVER, rows, 5000)
+                    self.assertEqual(result.status, "COUNTEREXAMPLE" if fails else "VERIFIED_BOUNDED")
+                    self.assertEqual(result.witness_error_side, "after" if fails else None)
+            for enabled in (False, True):
+                pair = before, after
+                problem = bundle.build_bundle_problem((pair, pair), 1, 5000, use_physical_congruence=enabled)
+                result = solve(problem, SOLVER, 1, 5000)
+                self.assertEqual(result.status, "COUNTEREXAMPLE" if fails else "VERIFIED_BOUNDED")
+
     def test_pruned_scan_predicate_preserves_nulls_and_payload_free_multiplicity(self):
         for nullable, payload, staged in product((False, True), repeat=3):
             def snapshot(pushed, threshold=0):

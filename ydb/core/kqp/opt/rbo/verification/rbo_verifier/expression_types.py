@@ -22,7 +22,7 @@ from .types import (
     temporal_int_fits, temporal_result,
 )
 from .ir import (
-    BINARY64_ORDER_COMPARISON, Column, DOUBLE_TESTS, Expr, INTEGRAL_AVG_RANK_COMPARISON,
+    BINARY64_ORDER_COMPARISON, Column, DECIMAL_KEY_ORDERS, DOUBLE_TESTS, Expr, INTEGRAL_AVG_RANK_COMPARISON,
     OPAQUE_DOUBLE_FINGERPRINT_PREFIX, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, SortOrder, ValueType,
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS, WINDOW_PARTITION_KINDS,
     WINDOW_ROWS_KINDS, _bool, _fail, _string, _validate_literal,
@@ -74,7 +74,7 @@ class _Scope(NamedTuple):
             return self.bindings[candidate.depth].name
         if candidate.kind == "void":
             return VOID
-        if candidate.kind in COMPARISONS or candidate.kind in {"and", "or", "not", "exists", "in"}:
+        if candidate.kind in COMPARISONS or candidate.kind in {"and", "or", "not", "exists", "in", *DECIMAL_KEY_ORDERS}:
             return BOOL
         return candidate.result_type
 
@@ -121,6 +121,13 @@ class _Scope(NamedTuple):
             self.infer(expr.args[0], f"{path}.arg")
             return ValueType(BOOL, False)
         _fail(path, f"unsupported expression kind {expr.kind!r}")
+
+    def _check_decimal_key_order(self, expr: Expr, path: str) -> ValueType:
+        left = self.infer(expr.args[0], f"{path}.left")
+        right = self.infer(expr.args[1], f"{path}.right")
+        if left != right or left.nullable or not decimal.is_type(left.name):
+            _fail(path, "storage order needs two required Decimals of the same type")
+        return ValueType(BOOL, False)
 
     def _check_comparison(self, expr: Expr, path: str) -> ValueType:
         left = self.infer(expr.args[0], f"{path}.left")
@@ -629,6 +636,7 @@ TYPE_HANDLERS: Mapping[str, Callable[[_Scope, Expr, str], ValueType]] = bind_han
     Rule.INPUT: _Scope._check_input,
     Rule.LOGIC: _Scope._check_logic,
     Rule.COMPARISON: _Scope._check_comparison,
+    Rule.DECIMAL_KEY_ORDER: _Scope._check_decimal_key_order,
     Rule.MEMBERSHIP: _Scope._check_membership,
     Rule.CONDITIONAL: _Scope._check_conditional,
     Rule.ARITHMETIC: _Scope._check_arithmetic,

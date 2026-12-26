@@ -16,7 +16,7 @@ from .operations import COMPARISONS, OPAQUE_CALLS, SOURCE_TYPED, TYPED_BINARY, T
 from .ir import (
     AGGREGATE_STATES,
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column,
-    EmptySource, ExistsSubplan, Expr, FORMAT, Filter, INTEGRAL_AVG_RANK_COMPARISON,
+    DECIMAL_KEY_ORDERS, EmptySource, ExistsSubplan, Expr, FORMAT, Filter, INTEGRAL_AVG_RANK_COMPARISON,
     INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, LateralApply, Limit, LookupKey, MarkJoin, MAX_BOUND_DEPTH,
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS, OPAQUE_DOUBLE_FINGERPRINT_PREFIX, OuterBind, Plan,
     PlanNode, PointLookup, Project, Projection, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, STAGE_CONNECTION_FIELDS,
@@ -355,7 +355,7 @@ def parse_expression(
             ),
         )
 
-    if kind in COMPARISONS:
+    if kind in COMPARISONS or kind in DECIMAL_KEY_ORDERS:
         _keys(obj, {"kind", "left", "right"}, path, {"null_safe"})
         if kind != "eq" and "null_safe" in obj:
             _fail(f"{path}.null_safe", "is valid only for equality")
@@ -609,7 +609,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             obj,
             {"id", "op", "table", "columns"},
             path,
-            {"predicate", "pushed_limit", "predicate_columns", "storage"},
+            {"predicate", "pushed_limit", "predicate_columns", "storage", "open_error"},
         )
         columns: list[ScanColumn] = []
         for index, raw_column in enumerate(_array(obj["columns"], f"{path}.columns")):
@@ -641,6 +641,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             columns=tuple(columns),
             predicate_columns=tuple(predicate_columns),
             storage=storage,
+            open_error=parse_expression(obj["open_error"], f"{path}.open_error") if "open_error" in obj else None,
             predicate=(
                 None
                 if obj.get("predicate") is None

@@ -17,7 +17,7 @@ from .join import Payload, shape
 from .ir import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, EmptySource, Filter, JOIN_KINDS, Join, JoinKey, LateralApply, Limit, MarkJoin,
     OPERATOR_PHASES, OuterBind, PlanNode, PointLookup, Project, Scan, Snapshot, Sort, Table, UnionAll, ValueType,
-    _bool, _fail, _string, _unique, _validate_limit_literal,
+    _bool, _fail, _string, _total_probe_expression, _unique, _validate_limit_literal,
 )
 from .aggregate_types import infer_aggregate_schema, validate_aggregate_options
 
@@ -71,6 +71,12 @@ def infer_plan_schemas(
     virtual_columns: Mapping[str, Mapping[str, Column]],
 ) -> dict[str, dict[str, Column]]:
     """Infer a schema exactly once per reachable node, including every subplan root."""
+    if snapshot.has_scan_error:
+        # A scan may not be opened under a skipped subplan or an early
+        # limit. Only the unconditional single-source contract is covered.
+        if (snapshot.plan.subplans or any(not isinstance(node, (Scan, Filter, Project)) for node in nodes.values())
+                or sum(isinstance(node, Scan) for node in nodes.values()) != 1):
+            _fail("snapshot.plan", "scan opening errors require a single unconditional read with filters and maps")
     binary64_mode = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
     schemas: dict[str, dict[str, Column]] = {}
     visiting: set[str] = set()
@@ -172,6 +178,15 @@ def _scan(node: Scan, tables: Mapping[str, Table], binary64_mode: bool) -> dict[
     if table is None:
         _fail(f"node {node.id!r}", f"unknown table {node.table!r}")
     table_columns = table.column_map()
+    if node.open_error is not None:
+        path = f"node {node.id!r}.open_error"
+        if node.storage != "column" or node.pushed_limit is not None or table.derived_from is not None:
+            _fail(path, "scan opening error requires an uncapped column table read")
+        # No row bindings are in scope. This test must have a definite
+        # value on every input, including a database with no rows.
+        result_type = infer_expression(node.open_error, {}, path, binary64_mode=binary64_mode)
+        if result_type != ValueType(BOOL, False) or not _total_probe_expression(node.open_error):
+            _fail(path, "scan opening error must be a total required Boolean")
     if node.predicate_columns and node.predicate is None:
         _fail(f"node {node.id!r}", "private scan inputs require a pushed predicate")
     mappings = node.columns + node.predicate_columns

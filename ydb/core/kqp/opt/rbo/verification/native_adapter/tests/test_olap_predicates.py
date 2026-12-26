@@ -202,7 +202,7 @@ class PredicateTest(unittest.TestCase):
             root = f.call("RangeFinalize", [f.call("RangeMultiply", [cap, term], None)], None)
             next(r for r in read["expressions"] if r["role"] == "ranges")["root"] = root
             if slot == "Timestamp":
-                result = storage_range(Lowerer(f.raw), read, scan, table)
+                result = storage_range(Lowerer(f.raw), read, scan, table).predicate
                 self.assertEqual(result["right"], {"kind": "literal", "type": "Timestamp", "value": 3000001})
             else:
                 with self.assertRaisesRegex(AdapterError, "literal of the key type"):

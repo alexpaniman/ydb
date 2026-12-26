@@ -1,6 +1,7 @@
 """Interpret pushed-down scalar predicates using their audited capture identities."""
 
 import re
+from dataclasses import dataclass
 
 from rbo_verifier import regexp
 from rbo_verifier.snapshot_reader import parse_expression
@@ -229,7 +230,29 @@ def _key_comparison(op, binding, value):
     return {"kind": "not", "arg": comparison} if op == "!=" else comparison
 
 
-def _decimal_range(reader, wrapper, union, dtype, binding):
+@dataclass(frozen=True)
+class StorageRange:
+    """A per-row test and an optional failure independent of the scanned rows."""
+
+    predicate: dict
+    open_error: dict | None = None
+
+    def bind(self, scan):
+        if self.open_error is not None:
+            require("open_error" not in scan, "duplicate storage opening error")
+            scan["open_error"] = self.open_error
+        return self.predicate
+
+
+def _decimal_bound(storage, binding, op, value):
+    """Inclusive endpoints negate a strict key order, even at NaN."""
+    key = {"kind": "column", "column": binding}
+    left, right = (key, value) if op in {"lt", "gte"} else (value, key)
+    compare = {"kind": "decimal_row_lt" if storage == 1 else "decimal_column_lt", "left": left, "right": right}
+    return {"kind": "not", "arg": compare} if op in {"gte", "lte"} else compare
+
+
+def _decimal_range(reader, wrapper, union, dtype, binding, storage):
     """A single RangeFor over one non-optional, identically typed key."""
     term, = wrapper(union, "RangeUnion", 1, 1)
     op, operand, descriptor = wrapper(term, "RangeFor", 3, 3)
@@ -241,10 +264,24 @@ def _decimal_range(reader, wrapper, union, dtype, binding):
     value = reader.scalar(operand, None, {})
     require(value.signature == (dtype, False) and value.expression["kind"] in {"literal", "parameter"},
             "Decimal range requires a literal or parameter of exactly the key type")
-    # ExpandRangeFor normalizes === to ordinary equality for Decimal.
-    # Its ordered ranges exclude NaN on either side. For !=, the
-    # expander includes the NaN point even when the operand is NaN.
-    return _key_comparison(op, binding, value.expression)
+    # BuildNormalRangeLambdaRaw intersects a point with the non-NaN
+    # domain. Its complement includes NaN even for a NaN operand.
+    if op in {"==", "===", "!="}:
+        return StorageRange(_key_comparison(op, binding, value.expression))
+    bound = _decimal_bound(storage, binding, _COMPARISONS[op], value.expression)
+    if op in {"<", "<="}:
+        return StorageRange(bound)
+    # BuildPlusInf ends the interval just before the NaN key. Both
+    # boundaries are compared by storage after materialization.
+    nan = {"kind": "literal", "type": dtype, "value": {"kind": "nan"}}
+    predicate = {"kind": "and", "args": [bound, _decimal_bound(storage, binding, "lt", nan)]}
+    # RangeFinalize drops the empty interval when the operand is NaN.
+    # A *strictly* reversed interval under Arrow's byte comparison reaches
+    # TPKRangeFilter::Build and fails before the first row is read.
+    error = None
+    if storage == 2:
+        error = {"kind": "decimal_column_lt", "left": nan, "right": value.expression}
+    return StorageRange(predicate, error)
 
 
 def _row_literal_range(reader, root, key, catalog, used, scan_columns):
@@ -254,19 +291,22 @@ def _row_literal_range(reader, root, key, catalog, used, scan_columns):
     reader.safe(pair)
     require(pair["kind"] == "List" and pair["type"] is None and len(pair["children"]) == 2,
             "expected an unannotated pair of literal row boundaries")
-    require(all(catalog[k]["type"] in {"Int32", "Int64"} for k in key),
+    decimal = len(key) == 1 and is_decimal_type(catalog[key[0]]["type"])
+    require(decimal or all(catalog[k]["type"] in {"Int32", "Int64"} for k in key),
             "unsupported literal override for row key")
 
     def boundary(root):
         bound = nodes[root]
         reader.safe(bound)
         name = unhex(bound["content_hex"])
+        unbounded = decimal and not bound["children"] and name == "KqlKeyInc"
         require(bound["kind"] == "Callable" and bound["type"] is None and name in {"KqlKeyInc", "KqlKeyExc"}
-                and len(bound["children"]) == used, "unexpected row boundary shape")
+                and (unbounded or len(bound["children"]) == used), "unexpected row boundary shape")
         values = []
         for field, term in zip(key, bound["children"]):
             dtype = catalog[field]["type"]
-            require(unhex(nodes[term]["content_hex"]) in {dtype, "Parameter"}, "unsupported row boundary expression")
+            literal = "Decimal" if decimal else dtype
+            require(unhex(nodes[term]["content_hex"]) in {literal, "Parameter"}, "unsupported row boundary expression")
             value = reader.scalar(term, None, {})
             require(value.signature == (dtype, False) and value.expression["kind"] in {"literal", "parameter"},
                     "row boundary has to match its required key type")
@@ -275,6 +315,7 @@ def _row_literal_range(reader, root, key, catalog, used, scan_columns):
 
     lo, lo_inclusive = boundary(pair["children"][0])
     hi, hi_inclusive = boundary(pair["children"][1])
+    require(lo or hi, "missing both row boundaries")
     require(lo[:-1] == hi[:-1], "row interval needs an identical point prefix")
 
     # MakeKeyRange pads an inclusive lower or exclusive upper prefix with
@@ -283,16 +324,20 @@ def _row_literal_range(reader, root, key, catalog, used, scan_columns):
     def compare(field, op, value):
         bindings = [c["output"] for c in scan_columns if c["source"] == field]
         require(len(bindings) == 1, "row range key needs a unique binding")
+        if decimal:
+            return _decimal_bound(1, bindings[0], op, value)
         return {"kind": op, "left": {"kind": "column", "column": bindings[0]}, "right": value}
 
     terms = [compare(k, "eq", x) for k, x in zip(key, lo[:-1])]
-    terms.append(compare(key[used - 1], "gte" if lo_inclusive else "gt", lo[-1]))
-    terms.append(compare(key[used - 1], "lte" if hi_inclusive else "lt", hi[-1]))
-    return {"kind": "and", "args": terms}
+    if lo:
+        terms.append(compare(key[used - 1], "gte" if lo_inclusive else "gt", lo[-1]))
+    if hi:
+        terms.append(compare(key[used - 1], "lte" if hi_inclusive else "lt", hi[-1]))
+    return terms[0] if len(terms) == 1 else {"kind": "and", "args": terms}
 
 
-def storage_range(reader, node, scan, table):
-    """Choose the physical source's range, then interpret its membership test."""
+def storage_range(reader, node, scan, table) -> StorageRange:
+    """Choose the physical source's range and interpret both opening and membership."""
     fields = node["fields"]
     keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info",
                   "range_key_columns_hex", "range_used_prefix_len", "range_point_prefix_len", "range_expected_max_ranges",
@@ -325,9 +370,9 @@ def storage_range(reader, node, scan, table):
                 and len(source["children"]) == 4 and reader.atom(source["children"][2]) == "",
                 "expected a row table without a system view")
         if roles["literal_range"] is not None:
-            require(not decimal_key and fields["range_expected_max_ranges"] == 1,
+            require(nodes[roles["literal_range"]]["kind"] == "List" and fields["range_expected_max_ranges"] == 1,
                     "unsupported literal override on row read")
-            return _row_literal_range(reader, roles["literal_range"], key, catalog, used, scan_columns)
+            return StorageRange(_row_literal_range(reader, roles["literal_range"], key, catalog, used, scan_columns))
         require(decimal_key, "unsupported computed row range")
 
     def wrapper(root, name, minimum, maximum):
@@ -343,12 +388,12 @@ def storage_range(reader, node, scan, table):
     count, = wrapper(cap, "Uint64", 1, 1)
     require(reader.atom(count) == "10000", "unexpected RangeMultiply cap")
     if used > 1:
-        return _closed_composite_range(reader, union, key, catalog, scan_columns, wrapper)
+        return StorageRange(_closed_composite_range(reader, union, key, catalog, scan_columns, wrapper))
     column = catalog[key[0]]
     bindings = [c["output"] for c in scan_columns if c["source"] == key[0]]
     require(len(bindings) == 1, "range key has no unique storage binding")
     if decimal_key:
-        return _decimal_range(reader, wrapper, union, column["type"], bindings[0])
+        return _decimal_range(reader, wrapper, union, column["type"], bindings[0], storage)
 
     def comparison(root):
         op, operand, descriptor = wrapper(root, "RangeFor", 3, 3)
@@ -501,7 +546,7 @@ def storage_range(reader, node, scan, table):
             return terms[0]
         return {"kind": "or" if name == "RangeUnion" else "and", "args": terms}
 
-    return predicate(union, 0)
+    return StorageRange(predicate(union, 0))
 
 
 def olap_json_projection(reader, node, root, schema, outputs):

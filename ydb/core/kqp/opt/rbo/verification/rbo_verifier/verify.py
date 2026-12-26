@@ -291,7 +291,9 @@ class _Inputs:
 
 
 def _select_inputs(request: _Request) -> _Inputs:
-    if request.can_reduce:
+    # Algebraic rewrites assume total reads. A row-independent opening
+    # error is safe for singleton SMT, which still checks the empty input.
+    if request.can_reduce and not any(s.has_scan_error for s in request.originals):
         if request.transformation:
             logical = LogicalComparison(request.roots, request.bound, request.ordered)
             return _Inputs(logical.inputs, logical.input_order, logical)
@@ -498,6 +500,8 @@ def _same_native_shape(before, after):
 
 
 def _native_context_problem(before, after, row_bound, timeout_ms, prover, observation, boundaries=()):
+    if before.has_scan_error or after.has_scan_error:
+        return None
     method = prover() if prover is not None and _same_native_shape(before, after) else None
     if method is None:
         from . import grouped_join

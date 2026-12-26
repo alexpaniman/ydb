@@ -48,6 +48,7 @@ STAGE_CONNECTION_KINDS = frozenset(STAGE_CONNECTION_FIELDS)
 HASH_FUNCTIONS = frozenset({"HashV1", "HashV2", "ColumnShardHashV1"})
 OPERATOR_PHASES = frozenset({"undefined", "intermediate", "final"})
 INTEGRAL_AVG_RANK_COMPARISON = "integral_avg_rank_v1"
+DECIMAL_KEY_ORDERS = frozenset({"decimal_row_lt", "decimal_column_lt"})
 DOUBLE_TESTS = frozenset({"is_nan_double", "is_inf_double", "is_finite_double"})
 DOUBLE_UNARY = DOUBLE_TESTS | {
     "negate_double", "abs_double", "sqrt_double", "floor_double", "ceil_double", "trunc_double",
@@ -236,6 +237,8 @@ class Scan:
     # Physical inputs available only while evaluating the pushed predicate.
     predicate_columns: tuple[ScanColumn, ...] = ()
     storage: str | None = None
+    # Evaluated once, independently of the table contents and row predicate.
+    open_error: Expr | None = None
 
     @property
     def task_items_limit(self) -> Expr | None:
@@ -696,6 +699,10 @@ class Snapshot:
     def table_map(self) -> dict[str, Table]:
         return {table.name: table for table in self.tables}
 
+    @property
+    def has_scan_error(self) -> bool:
+        return any(isinstance(n, Scan) and n.open_error is not None for n in self.plan.nodes)
+
     def output_schema(self) -> tuple[Column, ...]:
         schemas = validate_snapshot(self)
         root_schema = schemas[self.plan.root]
@@ -910,7 +917,7 @@ def _node_expressions(node: PlanNode) -> tuple[Expr, ...]:
     if isinstance(node, Scan):
         return tuple(
             expression
-            for expression in (node.predicate, node.pushed_limit)
+            for expression in (node.predicate, node.pushed_limit, node.open_error)
             if expression is not None
         )
     if isinstance(node, Project):
@@ -1339,7 +1346,7 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
     while pending:
         term = pending.pop()
         if term.kind not in {"column", "literal", "null", "void", "parameter", "eq", "lt", "lte", "gt", "gte", "in",
-                             "and", "or", "not", "exists", "if", "if_present", "bound"} and not (
+                             "and", "or", "not", "exists", "if", "if_present", "bound", *DECIMAL_KEY_ORDERS} and not (
             # A validated weak Decimal cast propagates NULL and saturates
             # overflow to signed infinity, including on an integral input.
             term.kind == "cast_decimal"
