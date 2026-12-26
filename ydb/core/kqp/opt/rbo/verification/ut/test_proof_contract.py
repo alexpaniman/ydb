@@ -5,6 +5,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, smt, solver, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
     FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows, cap_scalar_tables, resolve_table_bounds,
 )
@@ -12,6 +13,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, Expr, Limit, ResultObservation, SnapshotError, UniqueKey, ValueType, parse_snapshot,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_algebra import input_cardinality_bound, moment_summary
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_premises import GroupPremises, InitialInputs, RecordedInputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_scalar import GuardReduction
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_terms import (
@@ -364,6 +366,17 @@ class LogicalSignatureTest(unittest.TestCase):
         for invalid in (-1, True, 0.5):
             with self.assertRaisesRegex(verify.VerificationError, "nonnegative integer"):
                 InitialInputs(group_limit=invalid)
+
+    def test_producer_facts_belong_to_one_node_and_one_question(self):
+        from .test_integral_average import snapshot
+
+        plan = parse_snapshot(snapshot("Int64", True, grouped=True, binary64=True))
+        side = ValidatedPlan(plan)
+        scan, group = plan.plan.nodes
+        self.assertEqual(moment_summary(side, group, 2).unstable, frozenset())
+        self.assertIsNone(moment_summary(side, replace(group, keys=()), 2))
+        with self.assertRaisesRegex(ValueError, "checked prefix or a grouping tuple"):
+            input_cardinality_bound(plan, scan.id, 2, side.schemas, checked_columns=("v",), group_columns=("k",))
 
     def test_signature_includes_multiplicity_predicates_errors_order_and_slice(self):
         signature = ResultSignature(frozenset({1}), frozenset({2}), (3, 4), frozenset({5}), None, None)

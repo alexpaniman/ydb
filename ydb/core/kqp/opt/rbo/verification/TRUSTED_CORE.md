@@ -808,7 +808,7 @@ For integer operands, `NOT (a > b)` and `a <= b` both yield UNKNOWN
 on a NULL operand. The same holds for the other three order comparisons.
 The [complement rule](rbo_verifier/predicate_facts.py) checks the operand
 types before reversing the comparison. Floating-point NaNs would invalidate
-this step. A separate [scalar rule](rbo_verifier/logical_congruence.py)
+this step. A separate [scalar rule](rbo_verifier/logical_terms.py)
 can replace `f(x) = f(x)` by TRUE for a required pure call returning
 an integer, string or supported temporal type. Both argument trees must
 pass evaluation checks and the typed calls and bindings must match.
@@ -1906,7 +1906,7 @@ A grouping set `()` without any measures emits one zero-column row even
 on empty input. Each occurrence contributes its own row to UNION ALL.
 The [adapter](native_adapter/relational.py) keeps the input on each scalar
 aggregate. Only an unstaged logical aggregate may have both lists empty.
-The [structural proof](rbo_verifier/logical_congruence.py) can replace it
+The [structural proof](rbo_verifier/logical_algebra.py) can replace it
 by the unit bag when the producer passes the closed, total input check.
 Otherwise the producer's errors still matter. The [row tests](ut/test_key_only_aggregate.py)
 exercise an input that fails on the second row.
@@ -3870,7 +3870,7 @@ argument changes the overall verdict. For a terminal ordered page, the
 endpoints of the slice after composing literal limits and offsets. Matching
 sequences then yield matching slices even when a boundary cuts a tie.
 
-[Logical congruence](rbo_verifier/logical_congruence.py) binds every key
+[The logical traversal](rbo_verifier/logical_algebra.py) binds every key
 and typed aggregate argument to the **same input tuple**. It compares all
 input factors and predicates before moving any key predicates above the
 group. Equal bags give a bijection of tuple occurrences including duplicates
@@ -3951,7 +3951,7 @@ UNION ALL down to the first reconstructed or single-phase group on each branch. 
 affected nodes must form a private tree. A second consumer, a subplan
 binding or a shared result inside that tree prevents erasure. Inputs
 below the groups can still contain shared producers and subqueries.
-The [group analysis](rbo_verifier/logical_congruence.py) uses the input
+The [group analysis](rbo_verifier/logical_reductions.py) uses the input
 predicates, integer ranges and per-key multiplicities to classify
 integral AVG, sample deviation and Decimal SUM and AVG separately for every argument.
 This analysis returns a row bound and the fields that might round

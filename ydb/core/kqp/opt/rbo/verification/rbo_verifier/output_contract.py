@@ -21,6 +21,12 @@ def without_optional_lift(expr):
     return expr
 
 
+def padded_column(expr: Expr) -> Expr | None:
+    """A direct field or NULL padding, allowing the adapter's optional lift."""
+    expr = without_optional_lift(expr)
+    return expr if expr.kind in {"column", "null"} else None
+
+
 def _restore(snapshot, expected):
     actual = ValidatedPlan(snapshot).output_schema
     if len(actual) != len(expected):

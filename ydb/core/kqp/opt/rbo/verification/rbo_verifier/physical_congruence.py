@@ -14,7 +14,8 @@ from .ir import (
     ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
     _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, column_shard_routes, plan_node_inputs, snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
-from .logical_congruence import _padded_column, input_cardinality_bound, proven_observation
+from .logical_congruence import input_cardinality_bound, proven_observation
+from .output_contract import padded_column
 from .types import INTEGER_TYPES, STRING_TYPES, is_decimal_type, is_exact_group_type, shuffle_key_type
 
 
@@ -1323,7 +1324,7 @@ def _split_scalar_group(left, right, left_factor, right_factor, row_bound, **con
         partial = nodes[project.input]
         if not isinstance(partial, Aggregate) or partial.phase != "intermediate" or partial.keys or partial.distinct_all:
             return False
-        values = {c.output: _padded_column(c.expression) for c in project.columns}
+        values = {c.output: padded_column(c.expression) for c in project.columns}
         if (any(v is None for v in values.values()) or any(c.error_on_null or c.require_total or c.require_at_most_one is not None
                                                            for c in project.columns)):
             return False
@@ -1515,7 +1516,7 @@ def _grouped_union_replacement(before, after, row_bound, initial_group_limit=Non
         transports = (incoming.get((project.id, 0)), incoming.get((union.id, index)), combined)
         if any(e and e.kind not in {"hash_shuffle", "union_all", "map"} for e in transports):
             return None
-        values = {c.output: _padded_column(c.expression) for c in project.columns}
+        values = {c.output: padded_column(c.expression) for c in project.columns}
         if any(v is None for v in values.values()):
             return None
         lanes = dict(zip(union.output, (values[c] for c in arm.columns)))

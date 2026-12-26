@@ -69,6 +69,30 @@ Python builders ----------------------+         |
 | Compare | [Families](rbo_verifier/family_comparison.py), [observation](rbo_verifier/observation.py), [outcomes](rbo_verifier/outcomes.py), [problem](rbo_verifier/problem.py) | Check missing executions, success versus error, multiplicity and any required ordering. Keep failures of model assumptions separate from query errors. |
 | Decide | [Solver](rbo_verifier/solver.py), [Z3 protocol](rbo_verifier/smt_process.py), [replay](rbo_verifier/replay.py), [witness decoding](rbo_verifier/witness.py) | Exclude unsupported executions first. Cover the whole difference for a proof. A witness needs only one real difference within the domain. |
 
+## How a logical proof avoids allocating rows
+
+[Logical congruence](rbo_verifier/logical_congruence.py) compares two complete
+signatures. Consider a filter `x > 5` moved into a scan of `T`. Both sides
+can describe one occurrence of `T`, the same predicate on that occurrence
+and the same returned fields. A self-join needs two independent occurrences
+of `T`. Substituting one occurrence for both would lose pairs of different
+rows. [Scan matching](rbo_verifier/scan_matching.py) can propose a renaming,
+then compares the complete signatures under that renaming.
+
+| What the checker produces | Where to check it | What it can justify |
+| --- | --- | --- |
+| A result signature | [Traversal](rbo_verifier/logical_algebra.py), [terms](rbo_verifier/logical_terms.py) | Equality requires matching row factors, predicates, output positions, scalar errors, ordering and the final slice. The two plans share term identities. Each derives its own facts. |
+| A row bound | [Cardinality](rbo_verifier/row_cardinality.py) | A bound can apply to the whole bag, one grouping tuple or the prefix needed to observe checked arguments. A filter on a consumer cannot shrink a producer used elsewhere. |
+| An arithmetic summary | [Reduction checks](rbo_verifier/logical_reductions.py), [arithmetic](rbo_verifier/aggregate_stability.py) | A summary identifies outputs that may depend on evaluation order. Only a proof of the full consumer path may rely on a later `HAVING` rejecting those outputs. |
+| An explicit input assumption | [Conditional premises](rbo_verifier/logical_premises.py) | Initial records the eligible bag and keys. The candidate must match them to use a group bound. An arithmetic premise also requires the same argument, function, input type and `DISTINCT` policy. |
+
+For example, equal input bags alone cannot justify reordering a floating
+average. A proof can establish independence from the visitation order, or
+it can match the permitted schedules on both sides when the observation
+allows this. A separate conditional check can report an assumption about
+the inputs. [The proof contract tests](ut/test_proof_contract.py) exercise
+these boundaries.
+
 ## What symbolic rows mean
 
 [Database](rbo_verifier/database.py) allocates candidate input slots once.

@@ -48,6 +48,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/lateral_expansion.py
     rbo_verifier/limit.py
     rbo_verifier/list_parameters.py
+    rbo_verifier/logical_algebra.py
     rbo_verifier/logical_congruence.py
     rbo_verifier/logical_premises.py
     rbo_verifier/logical_proofs.py

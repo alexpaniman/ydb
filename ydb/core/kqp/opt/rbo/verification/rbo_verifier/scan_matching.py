@@ -2,13 +2,14 @@
 
 Alias names and hashes only propose bijections. The caller must compare
 the complete signatures with the proposed labels. The fallback below
-rebuilds the signatures with exact interning before returning True.
+rebuilds the signatures with exact interning and returns their common value.
 """
 
 from collections import Counter, defaultdict
 from dataclasses import replace
 
 from .ir import Expr, Filter, Scan, _total_probe_expression
+from .logical_terms import ResultSignature
 
 
 def rename_predicate(expr: Expr, aliases: dict[str, str]) -> Expr:
@@ -65,7 +66,7 @@ def scan_labels_for_aliases(before, after):
     return labels
 
 
-def match_scan_occurrences(signature):
+def match_scan_occurrences(signature) -> ResultSignature | None:
     """Propose a bijection for reordered self-joins, then check both exact signatures."""
     class Symbol(int):
         pass
@@ -100,7 +101,7 @@ def match_scan_occurrences(signature):
     # One pass over the interned DAG per distinguished occurrence. Decline
     # expensive searches before building the matrix of candidate pairings.
     if not repeated or len(keys) * sum(map(len, repeated)) > 250_000:
-        return False
+        return None
 
     # Each bit identifies a scan. Record dependencies in topological order
     # so coloring one occurrence only revisits expressions that depend on it.
@@ -160,7 +161,7 @@ def match_scan_occurrences(signature):
                 rename[b] = a
                 used.add(a)
     if all(a == b for a, b in rename.items()):
-        return False
+        return None
 
     # Hashes only choose a permutation. It cannot identify two independent
     # scan occurrences, and only structural equality can discharge the proof.
@@ -174,4 +175,5 @@ def match_scan_occurrences(signature):
             key = keys[rename[indices[key]]]
         return intern(key)
 
-    return signature(0, intern) == signature(1, renamed)
+    left = signature(0, intern)
+    return left if left == signature(1, renamed) else None

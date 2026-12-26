@@ -8,7 +8,8 @@ from .aggregate_stability import AggregateFacts, stable_aggregate
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .integral_average import integral_average_input
 from .ir import Aggregate, Expr, Filter, Project, Projection, Scan, SnapshotError, UnionAll, _total_probe_expression, plan_node_inputs
-from .logical_congruence import _padded_column, proven_observation
+from .logical_congruence import proven_observation
+from .output_contract import padded_column
 from .scan_matching import filtered_scan, rename_predicate
 from .types import DOUBLE, INTEGER_TYPES, is_exact_group_type
 
@@ -43,7 +44,7 @@ def _padded_partial(arm, union, final, take):
     if pad.logical_window or any(c.error_on_null or c.require_total or c.require_at_most_one is not None
                                  for c in pad.columns):
         raise _OutsideSplit
-    values = {c.output: _padded_column(c.expression) for c in pad.columns}
+    values = {c.output: padded_column(c.expression) for c in pad.columns}
     if None in values.values():
         raise _OutsideSplit
     lanes = dict(zip(union.output, (values[c] for c in arm.columns)))
