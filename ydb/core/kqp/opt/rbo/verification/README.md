@@ -291,9 +291,10 @@ To audit a physical rewrite, pass the Initial and routed Final archives
 or the complete capture. Both commands keep the actual two-task routing.
 
 ```bash
-"$v/bin/kqp_rbo_verify" --native-endpoint initial.json final.json \
+v=ydb/core/kqp/opt/rbo/verification
+PYTHONPATH="$v" python3 "$v/bin" --native-endpoint initial.json final.json \
   --explicit-rows --rows 2 --solver /path/to/z3 --timeout-ms 60000
-"$v/bin/kqp_rbo_verify" --native-endpoint --capture attempt.json \
+PYTHONPATH="$v" python3 "$v/bin" --native-endpoint --capture attempt.json \
   --explicit-rows --row-bounds 1 2 --solver /path/to/z3 --timeout-ms 60000
 ```
 
@@ -302,7 +303,8 @@ This mode evaluates both original plans, including their sorts, without
 the structural proof or a reduced row bound. It can expose a mistake in
 a proof rule. Both paths share the adapter and scalar interpretation,
 and agreement at two rows only checks that bound. A solver timeout leaves
-the cross-check open.
+the cross-check open. The [cross-check results](BENCHMARK_COVERAGE.md#offline-refactor-cross-check)
+separate successful rechecks from unknowns and context-only cases.
 
 For example, the [window expansion walkthrough](offline/README.md#check-window-expansion)
 checks integer AVG over grouped sums. At three rows a singleton range
@@ -374,19 +376,25 @@ cases once; Python encoding and solver iteration should reuse existing exports.
 
 ## Build and test
 
-From the repository root. On this memory-constrained development host, use
-[the Linux build guard](tools/run_limited.py) with `RBO_BUILD_CPUS=1`: it restricts
-CPU affinity to one CPU, sets a hard 8 GiB data/allocation cap per process, and stops the process tree
-when sampled aggregate RSS exceeds 16 GiB or host available memory falls below
-16 GiB. The aggregate cutoff is monitored, not a kernel cgroup limit. Keep the
-explicit worker limits too; `ya --memory-limit` alone is not a hard memory cap.
-Virtual address space is capped separately at 64 GiB so the linker can map
-read-only archives and debug sections; those mappings still count toward the
-aggregate RSS guard when resident. Keep one build/link/test worker and reuse
-the existing compilation cache. On this host, run native builds through
-`~/projects/clang-balancer/balance` as well; its scheduler complements the hard
-per-process limits and sampled tree guard. `YA_BUILD_THREADS=1` prevents the
-balancer from supplying a larger automatic build-worker count.
+For a verifier-only change, start with [the offline tests](#develop-from-exports).
+The full Python suite uses saved fixtures and an existing Z3 executable.
+Run this at the repository root with `RBO_Z3` set.
+
+```bash
+python3 ydb/core/kqp/opt/rbo/verification/dev.py --suite all --require-solver
+```
+
+For native builds and tests, run `balance ./ya make` in the worktree root.
+Keep `balance` for filtered tests and retries too. These can compile and
+link dependencies even when the test itself is small.
+
+On memory-constrained Linux hosts [the local build guard](tools/run_limited.py)
+can also cap the local process tree. With `RBO_BUILD_CPUS=1` it pins that
+tree to one CPU, sets an 8 GiB data limit and a 64 GiB address-space limit
+per process, and samples memory usage. It stops the tree if aggregate RSS
+exceeds 16 GiB or host available memory drops below 16 GiB. Sampling can
+miss short spikes. The scheduler still controls compiler and linker admission.
+
 For `native_cpp_ut` and the server-sized `integration_ut`, `benchmark_ut`, `prefix_capture/bin`, and `ydb/core/kqp/ut/rbo`
 executables on Linux, add `-DRBO_LOW_MEMORY_LINK=yes`. This opt-in setting strips
 debug sections only when linking these executables and disables their GDB
@@ -400,16 +408,14 @@ large allocation:
 python3 -m unittest ydb.core.kqp.opt.rbo.verification.tools.test_run_limited
 ```
 
-Use `dev.py` above for Python tests. The local balancer currently supports
-build-only `ya` invocations; do not pass test flags, including the combined
-`-tA` spelling. Build the native executable first, then run selected tests
-separately. This also avoids building the full native test suite's Z3/verifier
-dependencies when only structural export fixtures are selected.
+When checking only the structural export fixtures, build the executable
+once and run the selected fixture directly. This avoids compiling the
+full native suite's Z3 and verifier dependencies.
 
 ```bash
 set -o pipefail
 RBO_BUILD_CPUS=1 YA_BUILD_THREADS=1 python3 ydb/core/kqp/opt/rbo/verification/tools/run_limited.py \
-  ~/projects/clang-balancer/balance ./ya make --build relwithdebinfo --threads=1 --link-threads=1 \
+  balance ./ya make --build relwithdebinfo --threads=1 --link-threads=1 \
   --test-threads=1 --dist-store-threads=1 --memory-limit=48GB \
   -DRBO_LOW_MEMORY_LINK=yes \
   ydb/core/kqp/opt/rbo/verification/native_cpp_ut 2>&1 | tail -n 100

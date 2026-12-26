@@ -275,12 +275,13 @@ finding-only reproduction is commit `6a2c3acb29b`; the exclusive-ownership fix
 and direct rule regression are commit `98176b0b48c`. The normal nonmanual
 runtime regression is commit `4f73b38aaaf`.
 
-Run the paired regression directly:
+Run the paired regression from the repository root.
 
 ```bash
-./ya make --build relwithdebinfo -tA --test-tag ya:manual \
+set -o pipefail
+balance ./ya make --build relwithdebinfo -tA --test-tag ya:manual \
   ydb/core/kqp/opt/rbo/verification/runtime_ut \
-  -F '*StringInRuntimeDiagnostic*'
+  -F '*StringInRuntimeDiagnostic*' 2>&1 | tail -n 100
 ```
 
 The expected result after the fix is one passing test: both optimizers return
@@ -293,11 +294,12 @@ column-table partitioning. It puts exactly the same complete rows in one- and
 two-partition tables and runs them through both the new RBO with fallback
 disabled and the legacy/YQL optimizer.
 
-Run the full manual target:
+Run the full manual target from the repository root.
 
 ```bash
-./ya make --build relwithdebinfo -tA --test-tag ya:manual \
-  ydb/core/kqp/opt/rbo/verification/runtime_ut
+set -o pipefail
+balance ./ya make --build relwithdebinfo -tA --test-tag ya:manual \
+  ydb/core/kqp/opt/rbo/verification/runtime_ut 2>&1 | tail -n 100
 ```
 
 The current expected outcome is a deliberate `CONFIRMED_MISMATCH` failure. A

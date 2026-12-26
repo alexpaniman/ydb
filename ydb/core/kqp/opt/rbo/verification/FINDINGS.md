@@ -1719,23 +1719,24 @@ overflow domain; its bounded proofs do not certify this witness.
 
 ## Fixed production optimizer defects
 
-The eleven historically runtime-confirmed defects remain grouped by root cause
-below. “Fixed” records the repair and retained regression, not a universal proof
-or a claim that every listed runtime test ran in the latest verifier gate.
-The production tests below live in [KqpRboYql](../../../ut/rbo/kqp_rbo_yql_ut.cpp).
-The correlated-rule and stage-assignment C++ fixture files named below are
-absent after the native API migration. They are historical evidence, not current
-coverage; their replacements still need to be restored. The surviving older
-`cpp_ut` target also requires migration.
+The eleven historically runtime-confirmed defects are grouped by root
+cause below. The table distinguishes the fixtures in this checkout from
+historical test names. It does not claim that every test ran in the latest
+verifier check. The production `KqpRboYql` tests now live in separate
+[subquery](../../../ut/rbo/subqueries/kqp_rbo_yql_subqueries_ut.cpp) and
+[join](../../../ut/rbo/joins/kqp_rbo_yql_joins_ut.cpp) suites.
+The correlated-rule and stage-assignment fixtures named below predate
+the native API migration. The surviving older `cpp_ut` target also
+requires migration.
 
-| Historical cases | Retained focused regression / detector |
+| Historical cases | Focused regression or historical detector |
 |---|---|
 | 1: unrelated `NOT flag` leaked negation into a later positive `EXISTS` (`95a2afad1d3`). | `KqpRboYql::ExpressionSubquery`, the `NOT bar.flag AND EXISTS` case, checks the expected row. |
 | 2–6: scalar multirow cardinality; lost subplan binding discovery; unlowered scalar projection; invalid empty optional branch; eager local cardinality error with an empty consumer (`e1e3419012c`, `52a1d7c4084`, `9e50d234264`). | `KqpRboYql::ExpressionSubquery` checks aggregate/singleton/computed projections, typed NULL, same-IU bindings, multirow errors, and empty-consumer success. [ScalarSubplanEvaluationTest](ut/test_subplans.py) separately checks model cardinality and demand. |
 | 7: CBO/input order suppressed an inherited nested-scalar error when the top-level consumer was empty (`cab0dd1e89c`; model repairs `125962c87df`, `1aaf281c07a`). | `KqpRboYql::ExpressionSubquery`, `nestedMultirowScalarWithEmptyConsumer`; [limit rules](cpp_ut/limit_pushdown_rules_ut.cpp) `KeepsMarkedJoinOutsideCboWhileOptimizingBothSides` / `DoesNotConvertMarkedCrossJoinThroughFilterPushdown`; model `test_inherited_scalar_error_is_observed_without_a_consumer_input_row`. |
-| 8: correlation pull-up changed empty keyless `COUNT(*)` from zero to NULL. | `KqpRboYql::CorrelatedSubquery` checks projection, Filter consumption, and the originally grouped negative case. Historical correlated-rule fixture `InlineDirectCountAddsExactOptionalZeroRepair` checked the repair. The [integration](integration_ut/optimizer_snapshot_pair_ut.cpp) `RealHostFindsCorrelatedScalarCountEmptyInputBug` retains the historical detector; its current StablePickle admission failure and old verdict expectation are recorded above. |
+| 8: correlation pull-up changed empty keyless `COUNT(*)` from zero to NULL. | `KqpRboYql::Decorrelation` checks a filter comparing a correlated count to zero. [Integration](integration_ut/optimizer_snapshot_pair_ut.cpp) `RealHostVerifiesCorrelatedScalarCountOnEmptyInput` expects a bounded proof at two rows. `InlineDirectCountAddsExactOptionalZeroRepair` and `RealHostFindsCorrelatedScalarCountEmptyInputBug` are historical names. |
 | 9: shared-IU equality was consumed as an invalid semi-join key, losing q56/q60 rows (`98176b0b48c`, `4f73b38aaaf`). | Paired String-IN diagnostic above; `KqpRboYql::SharedIUStringInPreservesFactJoinPredicate`; [limit rules](cpp_ut/limit_pushdown_rules_ut.cpp) `PushesSharedIUPredicateToLeftOfLeftSemiJoin`. The two workload candidates shared this one root cause. |
-| 10–11: computed Map/`UNWRAP` crossed TopSort, Filter, or Join and evaluated discarded rows (`c2c66fb1d7b`, `564010e2e4e`). | [Runtime integration](integration_ut/optimizer_snapshot_pair_ut.cpp) `RealRuntimeStringUnwrapOrderLimitDemand` / `RealRuntimeStringUnwrapJoinDemand`; `KqpRboYql::PushAppendKeepsComputedExpressionAboveFilter` / `PushAppendKeepsComputedExpressionAboveJoin`; [limit rules](cpp_ut/limit_pushdown_rules_ut.cpp) `DelaysPureProjectionUntilAfterTopSort`. |
+| 10–11: computed Map/`UNWRAP` crossed TopSort, Filter, or Join and evaluated discarded rows (`c2c66fb1d7b`, `564010e2e4e`). | [Runtime integration](integration_ut/optimizer_snapshot_pair_ut.cpp) `RealRuntimeStringUnwrapOrderLimitDemand` and [limit rules](cpp_ut/limit_pushdown_rules_ut.cpp) `DelaysPureProjectionUntilAfterTopSort` cover ordered selection. The old filter and join tests `PushAppendKeepsComputedExpressionAboveFilter`, `PushAppendKeepsComputedExpressionAboveJoin` and `RealRuntimeStringUnwrapJoinDemand` are absent in this checkout. |
 
 ## Bounded routing findings and robustness repairs
 
@@ -1797,7 +1798,7 @@ targets (the test owns its embedded instances):
 ```bash
 set -o pipefail
 python3 ydb/core/kqp/opt/rbo/verification/tools/run_limited.py \
-  ./ya make --build relwithdebinfo --threads=2 --link-threads=1 \
+  balance ./ya make --build relwithdebinfo --threads=2 --link-threads=1 \
   --test-threads=1 --dist-store-threads=1 --memory-limit=48GB \
   -tA --test-tag ya:manual \
   ydb/core/kqp/opt/rbo/verification/runtime_ut \
@@ -1805,14 +1806,13 @@ python3 ydb/core/kqp/opt/rbo/verification/tools/run_limited.py \
 ```
 
 Use `-F '*StringInRuntimeDiagnostic*'` for the passing paired fix regression.
-For the fixed scalar group, use target `ydb/core/kqp/ut/rbo` and
-`-F '*KqpRboYql::ExpressionSubquery'`; use `'*KqpRboYql::CorrelatedSubquery'`
-for the COUNT cases. Other exact test names above work with their existing
-`cpp_ut`, `integration_ut`, or `ut` targets; no extra runner or fixture copy is
-needed. Manual runtime tests and `KqpRboYql` are outside the recursive verifier
-gate. Preserve a dated result before changing a finding's status; a green
-formula dashboard, finite-domain differential test, or `UNKNOWN` cannot replace
-runtime confirmation. Tests at these different evidence layers are not duplicates.
+For the fixed scalar group, use target `ydb/core/kqp/ut/rbo/subqueries`
+and `-F '*KqpRboYql::ExpressionSubquery'`. The correlated count filters
+use `-F '*KqpRboYql::Decorrelation*'` in that target. The shared-IU test
+is in `ydb/core/kqp/ut/rbo/joins`. Manual runtime tests and `KqpRboYql` are
+outside the recursive verifier gate. Preserve a dated runtime result before
+changing a finding's status. Formula coverage, differential tests on a
+finite domain and `UNKNOWN` cannot establish runtime behavior.
 
 ## Q39 on TPC-DS SF1 inventory
 

@@ -3413,6 +3413,50 @@ Two independent checks exercised the boundary of these optimizations.
 
 ### Checking the original plans with explicit rows
 
+#### Offline refactor cross-check
+
+At `a3f028b1158`, the [explicit row check](README.md#cross-check-a-structural-proof-with-z3)
+ran on 7,313 saved comparisons with Z3 4.16.0 and two rows per table.
+The middle columns count ordinary proofs and the subset also proved by
+constructing the original row obligations. No explicit witness contradicted
+a proof and no explicit proof contradicted a witness.
+
+| Saved comparisons | Cases | Ordinary proofs | Also proved by explicit SMT | Open cross-checks of proofs |
+|---|---:|---:|---:|---:|
+| Frozen rewrites | 886 | 879 | 751 | 128 |
+| Whole logical results | 389 | 386 | 263 | 123 |
+| Whole physical queries | 386 | 382 | 295 | 87 |
+| Adjacent optimizer events | 3,348 | 3,340 | 3,255 | 85 |
+| Generated pairs | 2,304 | 2,144 | 2,144 | 0 |
+| **Total** | **7,313** | **7,131** | **6,708** | **423** |
+
+The first pass allowed 30 seconds for construction and 10 for solving.
+Selected slow or failed cases got 60 seconds for each phase, including
+110 rewrites, 163 whole logical results and 139 physical queries.
+Two physical checks needed isolated retries. The table counts each case
+once. Of the 423 open checks, 411 returned `UNKNOWN` and 12 required
+native join context unavailable to explicit rows. All 64 generated
+schema mismatches agreed.
+
+The explicit search found each of the three TPC-DS differences on logical
+rewrites and two of them on physical queries. Physical Q14 timed out.
+At `9c0eb45fd01` the saved inputs for Q6, Q14 and Q54 all reproduced a
+difference in both logical and physical row evaluation. A pinned replay
+checks only that input. Both paths share the adapter, type checker and
+scalar semantics.
+
+The same revision matched all 16,442 saved verdict records across bounds,
+including witnesses and repeated cases. This covers 15,188 logical
+records, 1,158 physical records and 96 generated controls. Among the
+two-row comparisons above, all 637
+[archive identity proofs](TRUSTED_CORE.md#native-archive-evidence) had
+byte-identical before and after archives. The 31 expression proofs
+rejected reversed archives when given the original ordered hashes.
+With `RBO_Z3` set, `python3 dev.py --suite all --require-solver` passed
+all 2,625 Python tests without skips.
+
+#### Earlier logical cross-checks
+
 At `962c7cb109b` the two-row audit compared every captured pair in
 the three sets below. It kept the original archive hashes and used
 a 10-second solver deadline. For comparison with `5ebbd6e5450` the
@@ -6321,21 +6365,21 @@ executability or correctness of later lowering/runtime behavior.
 ```bash
 set -o pipefail
 python3 ydb/core/kqp/opt/rbo/verification/tools/run_limited.py \
-  ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes --threads=2 --link-threads=1 \
+  balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes --threads=2 --link-threads=1 \
   --test-threads=1 --dist-store-threads=2 --memory-limit=48GB -tA \
   ydb/core/kqp/opt/rbo/verification/benchmark_ut \
   -F '*::TPCH' --test-env=RBO_COVERAGE_USE_SOLVER=0 \
   2>&1 | tail -n 100
 
 python3 ydb/core/kqp/opt/rbo/verification/tools/run_limited.py \
-  ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes --threads=2 --link-threads=1 \
+  balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes --threads=2 --link-threads=1 \
   --test-threads=1 --dist-store-threads=2 --memory-limit=48GB -tA \
   ydb/core/kqp/opt/rbo/verification/benchmark_ut \
   -F '*::TPCDS' --test-env=RBO_COVERAGE_USE_SOLVER=0 \
   2>&1 | tail -n 100
 
 python3 ydb/core/kqp/opt/rbo/verification/tools/run_limited.py \
-  ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes --threads=2 --link-threads=1 \
+  balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes --threads=2 --link-threads=1 \
   --test-threads=1 --dist-store-threads=2 --memory-limit=48GB -tA \
   ydb/core/kqp/opt/rbo/verification/benchmark_ut \
   -F '*ProofFloor*' 2>&1 | tail -n 100
@@ -6436,7 +6480,7 @@ floor evaluation, and policy-report rendering. Its
 
 ```bash
 python3 ydb/core/kqp/opt/rbo/verification/tools/run_limited.py \
-  ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes --threads=2 --link-threads=1 \
+  balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes --threads=2 --link-threads=1 \
   --test-threads=1 --dist-store-threads=2 --memory-limit=48GB -tA \
   ydb/core/kqp/opt/rbo/verification/benchmark_policy/ut 2>&1 | tail -n 100
 ```
