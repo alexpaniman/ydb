@@ -81,6 +81,12 @@ decision for every slot at its original ordinal. An empty set of required
 inputs on a proved slot can mean the slot is unconditional. A missing slot
 can never establish anything about the complete query.
 
+The [native condition commands](native_adapter/endpoints.py) first check
+the plans. A separate CSV pass can then establish specific input premises
+on the supplied exports. For example, a group size measurement leaves an
+explicit integer range conditional. It also cannot establish any assumption
+about matching reduction schedules.
+
 | Step | Where to read | What a reviewer should check |
 | --- | --- | --- |
 | Decode | [Native adapter](native_adapter/lower.py), [JSON reader](rbo_verifier/snapshot_reader.py) | The exporter preserves a typed program. Lowering must justify the interpretation of each callable, binding, state and operator. |

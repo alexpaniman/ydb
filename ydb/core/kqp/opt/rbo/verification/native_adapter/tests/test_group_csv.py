@@ -349,6 +349,29 @@ class LogicalAggregateInputsTest(unittest.TestCase):
             self.assertIn("reduction stability for avg at g", unstable["reason"])
             self.assertFalse(unstable["source_csv_check"]["satisfied"])
 
+    def test_source_data_only_discharges_the_premises_it_checks(self):
+        with tempfile.TemporaryDirectory() as work:
+            sales, items = Path(work) / "sales.csv", Path(work) / "items.csv"
+            sales.write_text("k,v\n1,2\n1,4\n")
+            items.write_text("k\n1\n")
+            args = ["verify-group-bound", *self.args, "--rows", "20",
+                    "--source-utf8-csv", "sales", str(sales), "--source-utf8-csv", "items", str(items)]
+            with patch("native_adapter.endpoints._measure") as measure:
+                self.check(*args, "--max-group-rows", "3", status="UNKNOWN")
+                measure.assert_not_called()
+            args += ["--max-group-rows", "2"]
+            proven = self.check(*args, status="VERIFIED_BOUNDED_FOR_SOURCE_CSV")
+            self.assertEqual(proven["scope"], "logical_pair_with_csv_source_tables")
+            # The group check establishes multiplicity. It says nothing
+            # about an additional value restriction on sales.v.
+            limited = self.check(*args, "--integer-range", "sales.v=5..9")
+            self.assertTrue(limited["source_csv_check"]["satisfied"])
+            self.assertEqual(limited["scope"], "logical_pair_with_before_group_limit")
+            items.write_text("k\n1\n1\n")
+            failed = self.check(*args, status="UNKNOWN")
+            self.assertIn("group size", failed["reason"])
+            self.assertNotIn("proof_obligation", failed)
+
     def test_group_condition_refers_to_joined_before_rows_even_with_separate_anchor(self):
         report = self.check("verify-group-bound", *self.args, "--max-group-rows", "2", "--rows", str(10**18))
         self.assertEqual(report["before_aggregates"], [{"input": "f", "node": "g", "keys": ["k"]}])
