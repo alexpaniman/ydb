@@ -10,84 +10,38 @@ equality, including the complete scalar operation and its argument bindings.
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
-from functools import cache
-from math import prod
 
-from . import decimal, smt
-from .output_contract import without_optional_lift
-from .predicate_facts import PredicateFacts, integer_comparison_interval
-from .row_cardinality import RowCardinality, grouping_subset, outer_join_bound
+from . import decimal
 from .aggregate_inputs import fold_argument_deduplication, moment_kind
 from .aggregate_stability import (
-    AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, decimal_reduction, power_of_two_divisor, stable_aggregate,
-    stable_decimal_sum,
+    AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, decimal_reduction,
+    power_of_two_divisor, stable_aggregate, stable_decimal_sum,
 )
-from .bounds import column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds, table_rows
-from .group_cardinality import (
-    coefficient_filter_rejects, companion_group_rows, singleton_numbered_group,
+from .bounds import (
+    column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds,
+    table_rows,
 )
-from .integral_average import group_profile, integral_average_input, rounded_integer
+from .group_cardinality import coefficient_filter_rejects, companion_group_rows, singleton_numbered_group
+from .integral_average import group_profile, integral_average_input
 from .integral_variance import integral_deviation_input, stable_variance_domain
-from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
-from .scan_matching import match_scan_occurrences, scan_labels_for_aliases
-from .text_bounds import TextBounds
-from .types import (
-    BIT_OPERATIONS,
-    SCALAR_EXTREMA,
-    TEMPORAL_UNARY,
-    TEXT_CONVERSIONS,
-    TOTAL_TEXT_PREDICATES,
-    UNICODE_CASE,
-    UNICODE_TEXT,
-    DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STORED_TEXT_BYTES, STRING_TYPES, VOID,
-    integer_bounds, is_exact_group_type, key_matches_itself, partition_reduction_type,
-)
 from .ir import (
-    DOUBLE_UNARY,
-    Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, Limit, OuterBind, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS,
-    WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS,
-    _closed_probe_input, _conjuncts, _disjuncts,
-    _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns, has_bound_body, plan_node_inputs,
-    snapshot_expressions,
+    Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan,
+    Join, Limit, OuterBind, Project, Projection, ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll,
+    WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS, _closed_probe_input,
+    _conjuncts, _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns,
+    has_bound_body, plan_node_inputs, snapshot_expressions,
 )
-
-
-class _OutsideAlgebra(Exception):
-    pass
-
-
-# The post-evaluation signature may use operations whose domain was checked by
-# the row evaluator. The pre-evaluation signature admits a narrower fragment.
-_PURE = frozenset({
-    *BIT_OPERATIONS,
-    *SCALAR_EXTREMA,
-    "literal", "null", "void", "parameter", "bound", "exists", "not", "and", "or", "eq",
-    "lt", "lte", "gt", "gte", "in", "add", "sub", "mul", "div", "rem", "if", "if_present",
-    "utf8_bytes", "widen_integral", "wrap_integral", "cast_integral", "decimal_to_int", "decimal_abs", "integer_abs",
-    "cast_decimal", *TEMPORAL_UNARY, "stable_pickle", "cast_double", *DOUBLE_UNARY, "opaque_double",
-    "double_to_int", "round_double",
-})
-_TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
-_VOID = Expr("void", result_type=VOID, nullable=False)
-_FALSE = replace(_TRUE, value=False)
-_TRANSITIVE_TYPES = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys()
-
-
-@dataclass(frozen=True)
-class _Rows:
-    factors: frozenset[int]
-    predicates: frozenset[int]
-    columns: dict[str, int]
-    max_rows: int
-    order: tuple | None = None
-    limit: tuple | None = None
-    exactly_one: bool = False
-
-    def bag(self):
-        if self.order is not None or self.limit is not None:
-            raise _OutsideAlgebra
-        return self.factors, self.predicates
+from .logical_terms import (
+    LogicalRows, LogicalTerms, OutsideAlgebra, ResultSignature, TRANSITIVE_TYPES, TRUE, UNFILTERED_TEXT,
+    VOID_LITERAL,
+)
+from .output_contract import without_optional_lift
+from .row_cardinality import grouping_subset, outer_join_bound
+from .scan_matching import match_scan_occurrences, scan_labels_for_aliases
+from .types import (
+    DOUBLE, INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_exact_group_type,
+    key_matches_itself, partition_reduction_type,
+)
 
 
 def _outer_join_fields(intern, kind, left, right, left_domain, right_domain, matches):
@@ -182,16 +136,16 @@ def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors
             return _signature(plans[side], intern, before_evaluation=True, fold_distinct=True, row_bound=row_bound,
                               schemas=schemas[side], padding_filters=sites,
                               match_scalar_errors=match_scalar_errors)
-        except _OutsideAlgebra:
+        except OutsideAlgebra:
             return None
 
     reduced = tuple(signature(i, sites) for i, sites in enumerate(filters))
     if reduced[0] is not None and reduced[0] == reduced[1]:
-        return "sequence" if reduced[0][-2] is not None else "bag"
+        return reduced[0].observation
     if all(filters):
         for i, result in enumerate(reduced):
             if result is not None and result == signature(1 - i, ()):
-                return "sequence" if result[-2] is not None else "bag"
+                return result.observation
     return None
 
 
@@ -254,7 +208,7 @@ def _partition_window_join(join, group, row_input, aliases, schemas):
                 or not key_matches_itself(column.type, column.nullable, equal_nulls=link.equal_nulls)):
             return None
     partition = tuple(grouped[key] for key in group.keys)
-    columns = {name: _VOID if value is None else Expr("column", column=value) for name, value in rows.items()}
+    columns = {name: VOID_LITERAL if value is None else Expr("column", column=value) for name, value in rows.items()}
     columns.update((key, Expr("column", column=grouped[key])) for key in group.keys)
     for trait in group.aggregates:
         column = schemas[group.input][trait.input]
@@ -325,18 +279,18 @@ def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, sche
     """Describe the complete deterministic result bag and bound its size for one argument tuple."""
     inside = _plan_descendants(nodes, subplan.root)
     if inside & sites:
-        raise _OutsideAlgebra
+        raise OutsideAlgebra
     body_nodes = tuple(n for n in snapshot.plan.nodes if n.id in inside)
     if any(not isinstance(n, (OuterBind, Scan, EmptySource, Project, Filter, Join, Aggregate, UnionAll))
            or isinstance(n, Project) and n.logical_window
            or isinstance(n, Aggregate) and n.phase != "undefined" for n in body_nodes):
-        raise _OutsideAlgebra
+        raise OutsideAlgebra
     plan = replace(snapshot.plan, nodes=body_nodes, subplans=(), root=subplan.root, output=(subplan.output.column,))
     body = replace(snapshot, plan=plan)
     if any(e.kind == "checked_concat" or e.kind.startswith("window_") for e in snapshot_expressions(body)):
         # Matching observable failures or choices on one call cannot justify
         # moving that call to a different set of outer rows.
-        raise _OutsideAlgebra
+        raise OutsideAlgebra
     formal = {field: i for i, field in enumerate(subplan.dependencies)}
     # Isolate all row, equality and numeric facts from the calling relation.
     # In particular, a filter in the body places no condition on an outer row.
@@ -382,7 +336,7 @@ class _ScheduledReductions:
 
     def record(self, group, node_id, lanes):
         if group in self.matches:
-            raise _OutsideAlgebra
+            raise OutsideAlgebra
         self.matches[group] = node_id, lanes
 
 
@@ -392,7 +346,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False,
                formal_bindings=None, padding_filters=(), joint_reductions=None, summarize_moments=False):
     if snapshot.stage_graph is not None:
-        raise _OutsideAlgebra
+        raise OutsideAlgebra
     if fold_partition_joins:
         snapshot, schemas = _share_full_scans(snapshot, schemas)
     instances = Counter()
@@ -411,7 +365,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
     for subplan in snapshot.plan.subplans:
         if has_bound_body(subplan):
             if not before_evaluation or schemas is None or not isinstance(subplan, ScalarSubplan):
-                raise _OutsideAlgebra
+                raise OutsideAlgebra
             scalar_bodies[subplan.binding] = _correlated_scalar_body(snapshot, nodes, subplan, virtual_sites, intern, row_bound, schemas)
         # A projected scalar can be shared across many outer rows. Its value
         # must be deterministic before replacing the binding with a product.
@@ -423,13 +377,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 and (not isinstance(subplan, InSubplan) or subplan.element is None or _total_probe_expression(subplan.element)))):
             consumers = (Project, Filter)
         if any(not isinstance(nodes[c], consumers) for c in subplan.consumers):
-            raise _OutsideAlgebra
+            raise OutsideAlgebra
         for consumer in subplan.consumers:
             bindings[consumer].append(subplan)
     if snapshot.semantic_mode is not None:
         if not before_evaluation or (any(c.type == DOUBLE for t in snapshot.tables for c in t.columns)
                                      and not _passive_storage_double(nodes, schemas)):
-            raise _OutsideAlgebra
+            raise OutsideAlgebra
         # A computed Double can occur even with an all-integer catalog.
         # Grouping may choose different payloads for the same key. The
         # exact-value bag algebra cannot substitute one for another.
@@ -437,47 +391,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 isinstance(n, Aggregate) and any(schemas[n.input][k].type == DOUBLE
                     for k in (*n.keys, *(t.input for t in n.aggregates if t.distinct)))
                 for n in nodes.values()):
-            raise _OutsideAlgebra
-    literal_encoder = Encoder(smt.Script())
-    conditions = PredicateFacts()
-    counts = RowCardinality(conditions, before_evaluation)
-    finite_bounds = {}
-    finite_totals = {}
-    absolute_decimals = set()
-    finite_decimals = set()
-    sum_bound_terms = {}
+            raise OutsideAlgebra
+    terms = LogicalTerms(intern, before_evaluation, schemas)
+    conditions, counts, text = terms.conditions, terms.counts, terms.text
     union_layouts = {}
     catalog = snapshot.table_map()
     companion_bounds = {}
     deduplications = {}
-    markers = {}
-    count_presence = {}
-    empty_count_tests = {}
-    text = TextBounds()
-    integral_magnitudes = {}
-    stored_integer_intervals = {}
-    integral_divisors = {}
-    converted_constants = {}
-    predicate_divisors = {}
-    group_key_choices = {}
-
-    def integer_choices(field, predicates):
-        choices = group_key_choices.get(field)
-        for predicate in conditions.disjunctions.keys() & predicates:
-            arms = conditions.disjunctions[predicate]
-            if len(arms) > 128:
-                continue
-            values = set()
-            for arm in arms:
-                if len(arm) != 1:
-                    break
-                interval = conditions.integer_ranges.get(next(iter(arm)))
-                if interval is None or interval[0] != field or interval[2] != interval[1] + 1:
-                    break
-                values.add(interval[1])
-            else:
-                choices = values if choices is None else choices & values
-        return choices
 
     # Each input reference binds its own row occurrence. Allow for explicit
     # fan-out while keeping visits linear in the stored graph, even if a
@@ -497,7 +417,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         matched, present = set(), set()
         for key in node.keys:
             lcol, rcol = schemas[node.left][key.left], schemas[node.right][key.right]
-            if lcol.type != rcol.type or lcol.type not in _TRANSITIVE_TYPES:
+            if lcol.type != rcol.type or lcol.type not in TRANSITIVE_TYPES:
                 continue
             column = lcol if lookup_left else rcol
             value = lookup.columns[column.name]
@@ -509,14 +429,6 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
         return any(set(key) <= (present if nulls_distinct else matched)
                    for key, nulls_distinct in counts.unique_keys.get(factor, {}).items())
 
-    def finite_bound(source, node_id, name):
-        if schemas is None:
-            return None
-        kind = decimal.parse_type(schemas[node_id][name].type)
-        if kind is None:
-            return None
-        return finite_bounds.get(source.columns[name], 10**kind.precision - 1)
-
     def rejected_variance_group(group, source, intervals, count, group_constants):
         ranges = {}
         for trait in group.aggregates:
@@ -525,381 +437,16 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 continue
             field = source.columns[trait.input]
             low, end = integer_bounds(trait.state.source_type)
-            lo, hi = stored_integer_intervals.get(field, (low, end - 1))
+            lo, hi = terms.stored_integer_intervals.get(field, (low, end - 1))
             start, stop = intervals.get(field, (low, end))
             ranges[trait.input] = max(lo, start), min(hi, stop - 1)
         constants = {name for name in ranges if source.columns[name] in group_constants}
         return bool(ranges) and coefficient_filter_rejects(snapshot.plan, nodes, group, ranges, count, constants)
 
-    def one_sided_sum(value, predicates, keys):
-        # A group constant has just one sign. Abs also permits NaN, which
-        # absorbs every addition. Once all other terms have the same sign,
-        # overflow can only saturate in that direction, in any merge tree.
-        if value in keys or value in conditions.literals or value in absolute_decimals:
-            return True
-        for predicate in predicates:
-            if predicate not in conditions.comparisons:
-                continue
-            op, (left, right) = conditions.comparisons[predicate]
-            if op.null_safe or value not in (left, right):
-                continue
-            other = conditions.literals.get(right if left == value else left)
-            if other is None or not isinstance(other.value, decimal.Literal) or other.value.kind != decimal.FINITE:
-                continue
-            lower = op.kind in {"gt", "gte"} if left == value else op.kind in {"lt", "lte"}
-            upper = op.kind in {"lt", "lte"} if left == value else op.kind in {"gt", "gte"}
-            if op.kind == "eq" or (lower and other.value.scaled >= 0) or (upper and other.value.scaled <= 0):
-                return True
-        return False
-
-    def finite_sum_bound(source, node_id, name):
-        bound = finite_bound(source, node_id, name)
-        if bound is None:
-            return None
-
-        @cache
-        def total(value, magnitude):
-            upper = source.max_rows * magnitude
-            for factor in source.factors:
-                amount = finite_totals.get((factor, value))
-                if amount is not None:
-                    # In a product each occurrence can repeat at most once
-                    # per tuple of rows from the other factors.
-                    copies = prod(counts.factor_bounds.get(f, source.max_rows) for f in source.factors if f != factor)
-                    if before_evaluation and copies > 1 and len(source.factors) > 1 and source.predicates:
-                        # Fix the contributing row. Joins to unique keys
-                        # still supply at most one copy through each lookup.
-                        copies = min(copies, counts.joined_row_bound(source, fixed_factor=factor))
-                    upper = min(upper, amount * copies)
-            if value in sum_bound_terms:
-                upper = min(upper, sum(total(v, finite_bounds[v]) for v in sum_bound_terms[value]))
-            return upper
-
-        return total(source.columns[name], bound)
-
-    def call(expr, args, input_schema=None):
-        if expr.kind == "not" and args[0] in empty_count_tests:
-            return empty_count_tests[args[0]]
-        if count_presence and expr.kind in {"eq", "gt", "lt"} and not expr.null_safe:
-            value, zero = args if args[0] in count_presence else args[::-1]
-            literal = conditions.literals.get(zero)
-            if value in count_presence and literal and literal.result_type in INTEGER_TYPES and literal.value == 0:
-                present = count_presence[value]
-                if expr.kind == "eq":
-                    empty = call(Expr("not"), (present,))
-                    empty_count_tests[empty] = present
-                    return empty
-                if expr.kind == ("gt" if value == args[0] else "lt"):
-                    return present
-        if before_evaluation and expr.kind in {"eq", "lt", "lte", "gt", "gte"} and not expr.null_safe:
-            left, right = args
-            if left in conditions.literals and right not in conditions.literals:
-                reverse = {"eq": "eq", "lt": "gt", "lte": "gte", "gt": "lt", "gte": "lte"}
-                if (conditions.literals[left].result_type in INTEGER_TYPES
-                        and conditions.equality_types.get(right) in INTEGER_TYPES):
-                    expr, args = replace(expr, kind=reverse[expr.kind]), (right, left)
-            field, literal = args
-            key_type = conditions.equality_types.get(field)
-            value = conditions.literals.get(literal)
-            if (field not in conditions.literals and key_type in INTEGER_TYPES and value is not None
-                    and value.result_type in INTEGER_TYPES and value.result_type != key_type):
-                low, end = integer_bounds(key_type)
-                if low <= value.value < end:
-                    # Ordinary integer comparisons use mathematical values.
-                    # A physical key range may carry the literal at key width.
-                    args = field, call(replace(value, result_type=key_type), ())
-                elif field in counts.required_values:
-                    # A nullable key can still return UNKNOWN in a scalar
-                    # observation. Fold only when it is known present.
-                    matches = expr.kind in {"lt", "lte"} if value.value >= end else expr.kind in {"gt", "gte"}
-                    return call(_TRUE if matches else _FALSE, ())
-        if expr.kind == "eq":
-            args = tuple(sorted(args))
-        key = intern(("call", replace(expr, args=()), args))
-        conditions.record_test(key, expr, args)
-        if expr.kind in {"add", "sub", "mul"} and expr.result_type in INTEGER_TYPES:
-            left, right = (integral_divisors.get(a, 1) for a in args)
-            # Wrapping to the result width preserves these factors of two.
-            divisor = min(left * right, 1 << 64) if expr.kind == "mul" else min(left, right)
-            if divisor > 1:
-                integral_divisors[key] = divisor
-        if expr.kind in {"add", "sub"} and expr.result_type in INTEGER_TYPES:
-            for source, constant in (args, args[::-1]):
-                if constant in conditions.literals and conditions.literals[constant].result_type in INTEGER_TYPES:
-                    # Including overflow and NULL, a deterministic image of one
-                    # column cannot contain more distinct values than its input.
-                    counts.integer_images[key] = counts.integer_images.get(source, source)
-        if before_evaluation and expr.kind in {"utf8_bytes", "if_present", "text_call", "widen_integral", "add"}:
-            text.record(key, expr, args, conditions.literals)
-        if expr.kind == "text_call" and expr.fingerprint == "Size":
-            field = text.sources.get(args[0], args[0])
-            if field in text.stored:
-                integral_magnitudes[key] = text.stored[field]
-        if expr.kind in {"eq", "lt", "lte", "gt", "gte"}:
-            conditions.comparisons[key] = (expr, args)
-            if all(conditions.equality_types.get(a) in INTEGER_TYPES
-                   and (a in counts.required_values or a in conditions.literals) for a in args):
-                counts.required_values.add(key)
-            if before_evaluation and expr.kind != "eq":
-                for field, literal, reverse in ((*args, False), (*args[::-1], True)):
-                    if (field not in conditions.literals and conditions.equality_types.get(field) in INTEGER_TYPES
-                            and literal in conditions.literals
-                            and conditions.literals[literal].result_type in INTEGER_TYPES):
-                        low, high = integer_comparison_interval(
-                            conditions.equality_types[field], expr.kind, conditions.literals[literal].value,
-                            reverse=reverse)
-                        conditions.integer_ranges[key] = field, low, high
-        if expr.result_type in _TRANSITIVE_TYPES:
-            conditions.equality_types[key] = expr.result_type
-        kind = decimal.parse_type(expr.result_type) if expr.result_type is not None else None
-        if kind is not None:
-            if expr.kind == "decimal_abs":
-                absolute_decimals.add(key)
-                # Taking the absolute value preserves each finite magnitude
-                # and the sum of those magnitudes over the same occurrences.
-                if args[0] in finite_bounds:
-                    finite_bounds[key] = finite_bounds[args[0]]
-                    sum_bound_terms[key] = args
-                if args[0] in finite_decimals:
-                    finite_decimals.add(key)
-            elif expr.kind == "literal":
-                finite_bounds[key] = abs(expr.value.scaled) if expr.value.kind == decimal.FINITE else 0
-                if expr.value.kind == decimal.FINITE:
-                    finite_decimals.add(key)
-            elif expr.kind == "null":
-                finite_bounds[key] = 0
-                finite_decimals.add(key)
-            elif expr.kind in {"add", "sub"} and all(a in finite_bounds for a in args):
-                sum_bound_terms[key] = args
-                finite_bounds[key] = decimal_additive_finite_abs_bound(
-                    finite_bounds[args[0]], finite_bounds[args[1]], expr.result_type)
-            elif expr.kind == "rem":
-                divisor = conditions.literals.get(args[1])
-                literal = divisor.value if divisor is not None and divisor.result_type in INTEGER_TYPES else None
-                finite_bounds[key] = decimal.remainder_bound(
-                    expr.result_type, finite_bounds.get(args[0]), finite_bounds.get(args[1]), literal)
-                if args[0] in finite_bounds:
-                    sum_bound_terms[key] = (args[0],)
-            elif expr.kind in {"mul", "div"}:
-                right = expr.args[1]
-                right_type = input_schema[right.column].type if input_schema is not None and right.kind == "column" else right.result_type
-                bound = decimal_integral_arithmetic_finite_abs_bound(
-                    expr.kind, finite_bounds.get(args[0]), right_type, expr.result_type)
-                if bound is not None:
-                    finite_bounds[key] = bound
-                    if expr.kind == "div":
-                        sum_bound_terms[key] = (args[0],)
-            elif expr.kind in {"if", "if_present"}:
-                present = args[0] if expr.kind == "if_present" and expr.args[1] == Expr("bound", depth=0) else args[1]
-                if present in finite_bounds and args[2] in finite_bounds:
-                    finite_bounds[key] = max(finite_bounds[present], finite_bounds[args[2]])
-                    # Selecting a finite value or zero cannot increase the
-                    # sum of absolute contributions from that value.
-                    if finite_bounds[args[2]] == 0:
-                        sum_bound_terms[key] = (present,)
-                    elif finite_bounds[present] == 0:
-                        sum_bound_terms[key] = (args[2],)
-        if expr.kind == "literal":
-            conditions.literals[key] = expr
-            if expr.result_type in INTEGER_TYPES:
-                integral_magnitudes[key] = abs(expr.value)
-                integral_divisors[key] = power_of_two_divisor(expr.value)
-                converted_constants[key] = rounded_integer(expr.value)
-        elif expr.kind == "eq" and expr.null_safe:
-            counts.null_safe_equalities[key] = args
-        elif expr.kind == "eq":
-            conditions.equalities[key] = args
-            if before_evaluation:
-                for field, literal in (args, args[::-1]):
-                    if literal not in conditions.literals:
-                        continue
-                    kind = conditions.equality_types.get(field)
-                    literal_type = conditions.literals[literal].result_type
-                    if (kind in INTEGER_TYPES and literal_type in INTEGER_TYPES
-                            or kind in _TRANSITIVE_TYPES and literal_type == kind):
-                        counts.finite_key_domains[key] = (field, 1)
-                        if kind in INTEGER_TYPES and field not in conditions.literals:
-                            value = conditions.literals[literal].value
-                            conditions.integer_ranges[key] = field, value, value + 1
-                            predicate_divisors[key] = field, power_of_two_divisor(value)
-        return key
-
-    unfiltered_text = (((), {}),)
-
-    def scalar(expr, columns, project_window=None, input_schema=None, contexts=unfiltered_text):
-        if project_window is not None and expr.kind in WINDOW_PARTITION_KINDS | {"window_rank"}:
-            return project_window(expr)
-        if expr.kind == "column":
-            return columns[expr.column]
-        pure_text = expr.kind == "text_call" and expr.fingerprint in {
-            "StartsWith", "EndsWith", "StringContains", "Substring", "Size", "ValidateUtf8",
-            "ParseDate", "ParseTimestamp", *TOTAL_TEXT_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}
-        if expr.kind == "text_call" and expr.fingerprint in UNICODE_CASE:
-            # A stored string is at most 2**31-1 bytes. Changing the case of a valid
-            # Utf8 input can at most double its byte length.
-            arg, = expr.args
-            pure_text = not before_evaluation or all(text.bound(arg, columns, env, limits) <= MAX_STORED_TEXT_BYTES
-                                                     for env, limits in contexts)
-        if expr.kind == "text_call" and expr.fingerprint == "Concat":
-            # Before evaluation, every admitted result must fit the native ui32 length.
-            pure_text = not before_evaluation or all(text.concat_fits(expr, columns, env, limits)
-                                                     for env, limits in contexts)
-        # Validated opaque calls use one deterministic function per typed
-        # fingerprint. The call signature retains all operands and their scope.
-        if expr.kind not in _PURE and not pure_text and expr.kind != "opaque":
-            raise _OutsideAlgebra
-        if expr.kind == "if_present":
-            optional, present, missing = expr.args
-            known = tuple(((text.bound(optional, columns, env, limits), *env), limits) for env, limits in contexts)
-            args = (scalar(optional, columns, project_window, input_schema, contexts),
-                    scalar(present, columns, project_window, input_schema, known),
-                    scalar(missing, columns, project_window, input_schema, contexts))
-        else:
-            args = tuple(scalar(arg, columns, project_window, input_schema, contexts) for arg in expr.args)
-        if expr.kind == "eq":
-            # Only after checking both argument trees for admissible evaluation.
-            # A total, required pure call is reflexive on these exact types.
-            # Nullable results can be UNKNOWN and NaN need not equal itself.
-            left, right = expr.args
-            if (left.kind == right.kind == "column" and args[0] == args[1]
-                    and args[0] in counts.required_values
-                    and conditions.equality_types.get(args[0]) in _TRANSITIVE_TYPES):
-                return call(_TRUE, ())
-            if (left.kind == "opaque" and left == right and args[0] == args[1] and left.nullable is False
-                    and left.result_type in _TRANSITIVE_TYPES):
-                return call(_TRUE, ())
-        if expr.kind == "exists" and args[0] in markers:
-            return markers[args[0]]
-        if (expr.kind == "if_present" and args[0] in markers
-                and expr.args[1] == Expr("bound", depth=0) and expr.args[2] == _FALSE):
-            return markers[args[0]]
-        if expr.kind == "if_present" and args[0] in counts.required_values and expr.args[1] == Expr("bound", depth=0):
-            return args[0]
-        if expr.kind == "exists" and args[0] in counts.required_values:
-            return call(_TRUE, ())
-        if (expr.kind in {"add", "sub", "mul", "div", "rem", "widen_integral", "wrap_integral",
-                          "cast_integral", "cast_decimal"}
-                and (expr.result_type in INTEGER_TYPES or expr.result_type in DATE_TIME_BOUNDS
-                     or (expr.result_type is not None and decimal.is_type(expr.result_type)))
-                and all(a in conditions.literals for a in args)):
-            value = literal_encoder.evaluate(replace(expr, args=tuple(conditions.literals[a] for a in args)), {})
-            if value.is_null == smt.FALSE and value.value.operation == "int":
-                literal = value.value.atom
-                kind = decimal.parse_type(expr.result_type)
-                if kind is not None:
-                    if abs(literal) >= 10**kind.precision:
-                        return call(expr, args)
-                    literal = decimal.Literal(decimal.FINITE, literal)
-                return call(Expr("literal", value=literal, result_type=expr.result_type, nullable=False), ())
-        if expr.kind == "if" and conditions.literals.get(args[0]) == _TRUE:
-            return args[1]
-        return call(expr, args, input_schema)
-
-    def conjuncts(expr, columns, positive=True):
-        # A filter observes SQL TRUE. In negative positions it needs SQL FALSE,
-        # which still excludes UNKNOWN. A Boolean default can be elided only
-        # when that default would fail the observation at this position.
-        if expr.kind == "not":
-            return conjuncts(expr.args[0], columns, not positive)
-        # A checked cast preserves membership in a list of integers within
-        # its target range at positive filter polarity. Missing and
-        # out-of-range operands both fail the guarded predicate.
-        if positive and expr.kind == "if" and expr.args[0].kind == "exists" and expr.args[2] == _FALSE:
-            original, = expr.args[0].args
-            guarded = expr.args[1]
-            if guarded.kind == "if_present" and guarded.args[2] == _FALSE:
-                optional, test, _ = guarded.args
-                if (test.kind == "in" and test.args[0] == Expr("bound", depth=0)
-                        and all(x.kind == "literal" for x in test.args[1:])
-                        and (optional == original or (
-                            optional.kind == "cast_integral" and optional.args == (original,)
-                            and all(x.result_type == optional.result_type for x in test.args[1:])))):
-                    expr = replace(test, args=(original, *test.args[1:]))
-        if expr.kind == "in":
-            lookup, *items = expr.args
-            folded = [conditions.literals.get(scalar(item, columns)) for item in items]
-            if all(x is not None and x.result_type in INTEGER_TYPES | {"String", "Utf8"} for x in folded):
-                expr = Expr("or", args=tuple(Expr("eq", args=(lookup, item)) for item in folded))
-        if expr.kind in {"and", "or"}:
-            # Factor common terms after collecting all branches of the same
-            # connective, independently of the parser's binary grouping.
-            operands = _disjuncts(expr) if expr.kind == "or" else _conjuncts(expr)
-            parts = [conjuncts(arg, columns, positive) for arg in operands]
-            if (expr.kind == "and") == positive:
-                return frozenset().union(*parts)
-            alternatives = set()
-            for part in parts:
-                if not part:
-                    return frozenset()
-                nested = conditions.disjunctions.get(next(iter(part))) if len(part) == 1 else None
-                alternatives.update(nested if nested is not None else (part,))
-            if not alternatives:
-                return frozenset((call(_FALSE, ()),))
-            common = frozenset.intersection(*alternatives)
-            terms = frozenset(part - common for part in alternatives)
-            if frozenset() in terms:
-                return common
-            terms = frozenset(nested for part in terms for nested in (
-                conditions.disjunctions.get(next(iter(part)), (part,)) if len(part) == 1 else (part,)
-            ))
-            union = intern(("any condition", terms))
-            conditions.disjunctions[union] = terms
-            if before_evaluation and all(len(part) == 1 for part in terms):
-                choices = [counts.finite_key_domains[p] for part in terms for p in part if p in counts.finite_key_domains]
-                if len(choices) == len(terms) and len({field for field, _ in choices}) == 1:
-                    counts.finite_key_domains[union] = (choices[0][0], sum(size for _, size in choices))
-                intervals = [conditions.integer_ranges[p] for part in terms for p in part if p in conditions.integer_ranges]
-                if len(intervals) == len(terms) and len({field for field, _, _ in intervals}) == 1:
-                    conditions.integer_ranges[union] = (intervals[0][0], min(low for _, low, _ in intervals),
-                                             max(high for _, _, high in intervals))
-                    divisor = min(predicate_divisors.get(p, (None, 1))[1] for part in terms for p in part)
-                    if divisor > 1:
-                        predicate_divisors[union] = intervals[0][0], divisor
-            return common | {union}
-        if expr.kind == "if_present":
-            optional, present, missing = expr.args
-            if (present == Expr("bound", depth=0) and missing.kind == "literal"
-                    and missing.result_type == "Bool" and missing.value is not positive):
-                return conjuncts(optional, columns, positive)
-        if expr.kind == "literal" and expr.result_type == "Bool" and expr.value is positive:
-            return frozenset()
-        value = scalar(expr, columns)
-        if positive and value in markers:
-            return frozenset((markers[value],))
-        if positive and conditions.literals.get(value) == _TRUE:
-            return frozenset()
-        if positive:
-            predicate = value
-        elif (inverse := conditions.integer_complement(value)) is not None:
-            predicate = call(*inverse)
-        else:
-            predicate = call(Expr("not"), (value,))
-        if before_evaluation:
-            if expr.kind == "column":
-                # WHERE b and WHERE NOT b each select one present Boolean.
-                counts.finite_key_domains.setdefault(predicate, (value, 1))
-            elif expr.kind == "exists" and not positive:
-                # GROUP BY includes one NULL group. Nullable UNIQUE keys
-                # can admit many NULL rows, so keep this out of key_domains.
-                counts.null_conditions[predicate] = scalar(expr.args[0], columns)
-        return frozenset((predicate,))
-
-    def normalize_equalities(rows):
-        normalized = conditions.normalize(rows.predicates, call, propagate_ranges=before_evaluation)
-        return replace(rows, predicates=normalized)
-
-    def projected_predicates(predicates, aliases):
-        return frozenset(test.project(aliases, conditions.literals, call) for test in predicates)
-
-    def exists(inner, matches):
-        rows = normalize_equalities(replace(inner, predicates=inner.predicates | matches))
-        factors, predicates = rows.bag()
-        return intern(("exists rows", factors, predicates))
-
     def marked_left_join(node, left, right):
         # A left join against DISTINCT on exactly its join keys emits one row
         # per left row. A projected TRUE from the right becomes NULL on misses.
-        if schemas is None or node.kind != "left" or node.predicate != _TRUE or len(right.factors) != 1:
+        if schemas is None or node.kind != "left" or node.predicate != TRUE or len(right.factors) != 1:
             return None
         info = deduplications.get(next(iter(right.factors)))
         if info is None or not node.keys or any(k.equal_nulls for k in node.keys):
@@ -919,17 +466,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 return None
             links[key] = probe
         if links.keys() != grouped.keys() or any(
-                v not in grouped and conditions.literals.get(v) != _TRUE for v in right.columns.values()):
+                v not in grouped and conditions.literals.get(v) != TRUE for v in right.columns.values()):
             return None
-        matches = frozenset(call(Expr("eq"), (key, grouped[g])) for g, key in links.items())
+        matches = frozenset(terms.call(Expr("eq"), (key, grouped[g])) for g, key in links.items())
         # A filter on the distinct keys also constrains the existence probe.
         # Translate it back to the original row's fields before binding them.
         (_, residual), moved = conditions.separate(right.bag(), grouped)
         if residual:
             return None
-        hit = exists(source, matches | projected_predicates(moved, grouped))
+        hit = terms.exists(source, matches | terms.projected_predicates(moved, grouped))
         marker = intern(("optional true", hit))
-        markers[marker] = hit
+        terms.markers[marker] = hit
         projected = {k: intern(("matched field", hit, links[v])) if v in grouped else marker
                      for k, v in right.columns.items()}
         return replace(left, columns=left.columns | projected)
@@ -946,7 +493,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     if (not match_scalar_errors or len(snapshot.plan.subplans) != 1
                             or not _closed_probe_input(node.input, nodes, bindings)
                             or not _observes_scalar_site(snapshot.plan, nodes, node, sub.binding)):
-                        raise _OutsideAlgebra
+                        raise OutsideAlgebra
                     # A second matching row fails iff an actual consumer asks
                     # for this tuple. Preserve that input bag as well as the
                     # formal body and captures before comparing successful values.
@@ -956,17 +503,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             inner = visit(sub.root)
             factors, predicates = inner.bag()
             if source.factors & factors:
-                raise _OutsideAlgebra
+                raise OutsideAlgebra
             if isinstance(sub, ScalarSubplan):
                 value = inner.columns[sub.output.column]
                 if not inner.exactly_one:
                     if not before_evaluation or not is_exact_group_type(sub.output.type):
-                        raise _OutsideAlgebra
+                        raise OutsideAlgebra
                     if counts.product_bound(inner) > 1:
                         if (not match_scalar_errors or not isinstance(node, Filter) or len(bindings[node.id]) != 1
                                 or not _closed_probe_input(sub.root, nodes, bindings)
                                 or not _closed_probe_input(node.input, nodes, bindings)):
-                            raise _OutsideAlgebra
+                            raise OutsideAlgebra
                         # The local error is visible iff the closed body has
                         # multiple rows and the consumer input has any row.
                         # Errors inherited by an enclosing uncorrelated IN or
@@ -992,18 +539,18 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 columns[sub.binding] = value
             elif isinstance(sub, ExistsSubplan):
                 dependencies = {k: columns[k] for k in sub.dependencies}
-                matches = conjuncts(sub.predicate, dependencies | inner.columns) if sub.predicate else frozenset()
-                columns[sub.binding] = exists(inner, matches)
+                matches = terms.conjuncts(sub.predicate, dependencies | inner.columns) if sub.predicate else frozenset()
+                columns[sub.binding] = terms.exists(inner, matches)
             else:
                 assert isinstance(sub, InSubplan)
                 # Only a positive Filter conjunct can identify SQL UNKNOWN with FALSE.
                 # Preserve all three outcomes wherever membership itself is observed.
                 if decimal.is_type(sub.lookup.type) or sub.lookup.type == DOUBLE:
-                    raise _OutsideAlgebra
+                    raise OutsideAlgebra
                 deps = {k: columns[k] for k in sub.dependencies}
                 scope = deps | inner.columns
-                matches = conjuncts(sub.predicate, scope) if sub.predicate else frozenset()
-                element = scalar(sub.element, scope) if sub.element is not None else inner.columns[sub.output.column]
+                matches = terms.conjuncts(sub.predicate, scope) if sub.predicate else frozenset()
+                element = terms.scalar(sub.element, scope) if sub.element is not None else inner.columns[sub.output.column]
                 if sub.nullable and (sub.lookup.nullable or sub.output.nullable):
                     direct = Expr("column", column=sub.binding)
                     if not isinstance(node, Filter) or any(
@@ -1011,8 +558,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         columns[sub.binding] = intern(("nullable SQL membership", inner.bag(), matches, columns[sub.lookup.column],
                                                       element))
                         continue
-                key = call(Expr("eq"), (columns[sub.lookup.column], element))
-                columns[sub.binding] = exists(inner, matches | {key})
+                key = terms.call(Expr("eq"), (columns[sub.lookup.column], element))
+                columns[sub.binding] = terms.exists(inner, matches | {key})
         return source, columns
 
     # Compile column copies once. An unordered Map on a known bag also
@@ -1049,18 +596,18 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             # the chain. Charge the ordinary visit in that case.
             if source not in alias_chains:
                 rows = visit(source)
-                return replace(rows, columns={name: rows.columns[k] if k is not None else scalar(_VOID, {})
+                return replace(rows, columns={name: rows.columns[k] if k is not None else terms.scalar(VOID_LITERAL, {})
                                               for name, k in names.items()})
         remaining_visits -= 1
         if remaining_visits < 0:
-            raise _OutsideAlgebra
+            raise OutsideAlgebra
         node = nodes[node_id]
         if matched_only:
             # Only this use discards every unmatched row. Keep the original
             # join for other consumers and the complete filter for matches.
             node = replace(node, kind="inner")
         partition_join = False
-        if (fold_partition_joins and isinstance(node, Join) and node.predicate == _TRUE
+        if (fold_partition_joins and isinstance(node, Join) and node.predicate == TRUE
                 and (node.kind == "inner" or node.kind == "cross" and not node.keys)):
             window = (_partition_window_join(node, nodes[node.right], node.left, alias_chains, schemas)
                       or _partition_window_join(node, nodes[node.left], node.right, alias_chains, schemas))
@@ -1079,7 +626,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             factor = intern(("scan", node.table, number, None if before_evaluation else node.storage))
             table = catalog[node.table]
             maximum = table_rows(row_bound, table)
-            rows = _Rows(frozenset((factor,)), frozenset(),
+            rows = LogicalRows(frozenset((factor,)), frozenset(),
                          {c.output: intern(("field", factor, c.source)) for c in node.columns}, maximum)
             declared = table.column_map()
             counts.text_scan_factors.update((rows.columns[c.output], factor) for c in node.columns
@@ -1095,13 +642,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             for c in node.columns:
                 kind = decimal.parse_type(declared[c.source].type)
                 if kind is not None:
-                    finite_bounds[rows.columns[c.output]] = 10**kind.precision - 1
+                    terms.finite_bounds[rows.columns[c.output]] = 10**kind.precision - 1
                     cap = column_decimal_abs_sum(row_bound, table, c.source)
                     if cap is not None:
                         value = rows.columns[c.output]
-                        finite_bounds[value] = min(finite_bounds[value], cap)
-                        finite_totals[factor, value] = cap
-                        finite_decimals.add(value)
+                        terms.finite_bounds[value] = min(terms.finite_bounds[value], cap)
+                        terms.finite_totals[factor, value] = cap
+                        terms.finite_decimals.add(value)
             key_limits = table_key_row_bounds(row_bound, table)
             # Even a key column omitted by this projection has a single
             # value per base row. Its finite domain bounds the multiplicity
@@ -1112,46 +659,46 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             names.update(k for d in dependencies for k in (*d.columns, d.dependent))
             available = {name: intern(("field", factor, name)) for name in declared if name in names}
             counts.required_values.update(value for name, value in available.items() if not declared[name].nullable)
-            fields = {name: value for name, value in available.items() if declared[name].type in _TRANSITIVE_TYPES}
+            fields = {name: value for name, value in available.items() if declared[name].type in TRANSITIVE_TYPES}
             integer_fields = {name: field for name, field in fields.items() if declared[name].type in INTEGER_TYPES}
             for name, value in integer_fields.items():
                 low, high = integer_bounds(declared[name].type)
                 counts.field_domain_sizes[value] = high - low
                 interval = column_integer_range(row_bound, table, name)
                 if interval is not None:
-                    stored_integer_intervals[value] = interval
+                    terms.stored_integer_intervals[value] = interval
                     counts.field_domain_sizes[value] = interval[1] - interval[0] + 1
-                    integral_magnitudes[value] = max(abs(interval[0]), abs(interval[1]))
+                    terms.integral_magnitudes[value] = max(abs(interval[0]), abs(interval[1]))
                     converted = common_rounded_integer(*interval)
                     if converted is not None:
-                        converted_constants[value] = converted
+                        terms.converted_constants[value] = converted
                     if interval[0] == interval[1]:
-                        integral_divisors[value] = power_of_two_divisor(interval[0])
+                        terms.integral_divisors[value] = power_of_two_divisor(interval[0])
             conditions.equality_types.update({field: declared[name].type for name, field in fields.items()})
             counts.record_scan(factor, maximum, fields, integer_fields, table=table, catalog=catalog,
                                key_limits=key_limits, dependencies=dependencies)
             if node.predicate is not None:
                 private = {c.output: intern(("field", factor, c.source)) for c in node.predicate_columns}
-                rows = replace(rows, predicates=conjuncts(node.predicate, rows.columns | private))
+                rows = replace(rows, predicates=terms.conjuncts(node.predicate, rows.columns | private))
         elif isinstance(node, OuterBind) and formal_bindings is not None:
             rows = visit(node.input)
             if node.dependency not in formal_bindings:
-                raise _OutsideAlgebra
+                raise OutsideAlgebra
             value = intern(("formal scalar argument", formal_bindings[node.dependency], node.type, node.nullable))
             formal_values.add(value)
-            if node.type in _TRANSITIVE_TYPES:
+            if node.type in TRANSITIVE_TYPES:
                 conditions.equality_types[value] = node.type
             if not node.nullable:
                 counts.required_values.add(value)
             rows = replace(rows, columns=rows.columns | {node.local_column: value})
         elif isinstance(node, EmptySource):
-            rows = _Rows(frozenset(), frozenset(), {}, 1, exactly_one=True)
+            rows = LogicalRows(frozenset(), frozenset(), {}, 1, exactly_one=True)
         elif isinstance(node, Project):
             source = visit(node.input)
             if partition_join and running_windows:
                 # Reusing a row-number or ROWS result across the two input
                 # ports requires a separate proof about their peer choices.
-                raise _OutsideAlgebra
+                raise OutsideAlgebra
             if node.id in bindings:
                 source.bag()
             source, inputs = bind_subplans(node, source)
@@ -1161,11 +708,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     # A filter above this Project cannot suppress its failure.
                     value = inputs[c.expression.column]
                     if (not before_evaluation or not c.require_total or
-                            (value not in counts.required_values and call(Expr("exists"), (value,)) not in source.predicates)):
-                        raise _OutsideAlgebra
+                            (value not in counts.required_values and terms.call(Expr("exists"), (value,)) not in source.predicates)):
+                        raise OutsideAlgebra
                 if (c.require_at_most_one is not None and (node.input, c.require_at_most_one) not in singleton_counts
-                        and integral_magnitudes.get(inputs[c.require_at_most_one], 2) > 1):
-                    raise _OutsideAlgebra
+                        and terms.integral_magnitudes.get(inputs[c.require_at_most_one], 2) > 1):
+                    raise OutsideAlgebra
             schema = schemas[node.input] if schemas is not None else None
             if schema is not None and node.id in bindings:
                 schema = {**schema, **{
@@ -1180,24 +727,24 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 # shared by two consumers would have to preserve their joint
                 # choices; leave that DAG to the reference evaluator.
                 if not before_evaluation or node.id in running_windows:
-                    raise _OutsideAlgebra
+                    raise OutsideAlgebra
                 choice = len(running_windows)
                 running_windows.add(node.id)
 
             contexts = (text.contexts(source.predicates, counts, conditions)
-                        if before_evaluation and source.predicates else unfiltered_text)
+                        if before_evaluation and source.predicates else UNFILTERED_TEXT)
 
             def project(expr):
                 if expr.kind == "checked_concat":
                     if not before_evaluation or schema is None or any(a.kind != "column" for a in expr.args):
-                        raise _OutsideAlgebra
+                        raise OutsideAlgebra
                     try:
                         corridor = checked_concat_corridor(snapshot)
                     except SnapshotError:
                         # A projected subplan may omit the checked result.
-                        raise _OutsideAlgebra from None
+                        raise OutsideAlgebra from None
                     if corridor is None or corridor.producer.id != node.id:
-                        raise _OutsideAlgebra
+                        raise OutsideAlgebra
                     args = tuple((schema[a.column].type, inputs[a.column]) for a in expr.args)
                     value = intern(("checked concat", source.bag(), replace(expr, args=()), args))
                     if concat_inputs is not None:
@@ -1207,42 +754,42 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         if record_concat_inputs:
                             concat_inputs.add(value)
                         if value not in concat_inputs:
-                            raise _OutsideAlgebra
+                            raise OutsideAlgebra
                         return value
                     maximum = counts.checked_demand(source, [a.column for a in expr.args])
                     for selector in corridor.selectors:
                         limit = selector.count if isinstance(selector, Limit) else selector.limit
                         if limit is None or limit.kind != "literal" or type(limit.value) is not int or maximum > limit.value:
-                            raise _OutsideAlgebra
+                            raise OutsideAlgebra
                     # Every eligible argument tuple reaches the result at least
                     # once. Its value and failure share the same typed inputs.
                     return value
                 if expr.kind not in WINDOW_KINDS:
-                    return scalar(expr, inputs, project, schema, contexts)
+                    return terms.scalar(expr, inputs, project, schema, contexts)
                 if node.id in bindings:
-                    raise _OutsideAlgebra
+                    raise OutsideAlgebra
                 domain = source.bag()
                 partition = frozenset(source.columns[k] for k in expr.partition_by or ())
                 order = tuple((source.columns[k.column], k.ascending, k.nulls_first, k.comparison) for k in expr.order_by or ())
                 argument = source.columns[expr.window_input] if expr.window_input is not None else None
                 if expr.kind == "window_count" and argument is None:
                     # The folded lookup saw the unit on the grouped side only.
-                    argument = scalar(_VOID, {})
+                    argument = terms.scalar(VOID_LITERAL, {})
                 whole_partition = expr.kind in WINDOW_PARTITION_KINDS
                 if expr.kind in WINDOW_FRAME_KINDS or expr.kind == "window_dense_rank" or (
                         whole_partition and expr.result_type in {DOUBLE, "Interval"}):
                     # Keep frame membership, exactness and accumulator
                     # obligations in the row evaluator.
-                    raise _OutsideAlgebra
+                    raise OutsideAlgebra
                 # Rank, row numbers and COUNT restart in each partition. Even a
                 # large join can have a small bound once these keys are fixed.
                 if (before_evaluation and (not whole_partition or expr.kind == "window_count") and source.max_rows >= 1 << 64
                         and counts.joined_row_bound(source, partition) >= 1 << 64):
-                    raise _OutsideAlgebra
+                    raise OutsideAlgebra
                 if before_evaluation and expr.kind in {"window_sum", "window_avg", "window_rows_sum"}:
                     # A partition consumes a subset of the input bag. Group
                     # totals can share one absolute-sum bound over all groups.
-                    bound = finite_sum_bound(source, node.input, expr.window_input)
+                    bound = terms.finite_sum_bound(source, node.input, expr.window_input)
                     members = source.max_rows
                     count_may_wrap = expr.kind == "window_avg" and members >= 1 << 64
                     if whole_partition and bound is not None and (bound >= decimal.INF or count_may_wrap):
@@ -1250,17 +797,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         # accumulator. A unique nullable key with NULLs distinct
                         # still needs evidence of presence on each contributing row.
                         members = counts.joined_row_bound(source, partition, nonnull=(argument,))
-                        bound = min(bound, members * finite_bound(source, node.input, expr.window_input))
-                    if not stable_decimal_sum(members, bound, finite_bound(source, node.input, expr.window_input)):
-                        raise _OutsideAlgebra
+                        bound = min(bound, members * terms.finite_bound(source, node.input, expr.window_input))
+                    if not stable_decimal_sum(members, bound, terms.finite_bound(source, node.input, expr.window_input)):
+                        raise OutsideAlgebra
                     if expr.kind == "window_avg" and members >= 1 << 64:
-                        raise _OutsideAlgebra
+                        raise OutsideAlgebra
                 # ANSI Rank gives ties one rank. Whole-partition reductions
                 # depend only on this input bag and the current row's keys.
                 spec = replace(expr, partition_by=None, order_by=None, window_input=None)
                 if expr.kind in WINDOW_PEER_ORDER_KINDS:
                     if choice is None or (expr.kind == "window_row_number" and not partition and not order):
-                        raise _OutsideAlgebra
+                        raise OutsideAlgebra
                     # Couple a permutation of this exact bag within each peer
                     # group. The selected prefix includes this row occurrence.
                     spec = replace(spec, window_name=None, execution_order=None)
@@ -1283,7 +830,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             source = visit(node.input, matched_only=node.id in padding_filters)
             source.bag()
             source, columns = bind_subplans(node, source)
-            rows = replace(source, predicates=source.predicates | conjuncts(node.predicate, columns), exactly_one=False)
+            rows = replace(source, predicates=source.predicates | terms.conjuncts(node.predicate, columns), exactly_one=False)
         elif isinstance(node, UnionAll) and not node.ordered:
             sources = []
             for arm in node.inputs:
@@ -1291,21 +838,21 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 sources.append(replace(source, max_rows=counts.product_bound(source)))
             union, columns = _union_columns(node, sources, intern, union_layouts)
             for i, name in enumerate(node.output):
-                bounds = [finite_bound(source, arm.node, arm.columns[i]) for arm, source in zip(node.inputs, sources)]
+                bounds = [terms.finite_bound(source, arm.node, arm.columns[i]) for arm, source in zip(node.inputs, sources)]
                 if all(b is not None for b in bounds):
-                    finite_bounds[columns[name]] = max(bounds)
-                    if all(source.columns[arm.columns[i]] in finite_decimals for arm, source in zip(node.inputs, sources)):
-                        finite_decimals.add(columns[name])
-                    finite_totals[union, columns[name]] = sum(finite_sum_bound(source, arm.node, arm.columns[i])
+                    terms.finite_bounds[columns[name]] = max(bounds)
+                    if all(source.columns[arm.columns[i]] in terms.finite_decimals for arm, source in zip(node.inputs, sources)):
+                        terms.finite_decimals.add(columns[name])
+                    terms.finite_totals[union, columns[name]] = sum(terms.finite_sum_bound(source, arm.node, arm.columns[i])
                                                               for arm, source in zip(node.inputs, sources))
-            rows = _Rows(frozenset((union,)), frozenset(), columns, sum(s.max_rows for s in sources))
+            rows = LogicalRows(frozenset((union,)), frozenset(), columns, sum(s.max_rows for s in sources))
         elif isinstance(node, Join):
             left, right = visit(node.left), visit(node.right)
             lvars, lp = left.bag()
             rvars, rp = right.bag()
             if lvars & rvars:
                 # A collision would bind two row occurrences to one variable.
-                raise _OutsideAlgebra
+                raise OutsideAlgebra
             marked = marked_left_join(node, left, right)
             if marked is not None:
                 return marked
@@ -1327,17 +874,17 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     # inputs of this join, before either side is padded.
                     if before_evaluation and schemas is not None:
                         a, b = schemas[node.left][k.left], schemas[node.right][k.right]
-                        if (a.type == b.type and a.type in _TRANSITIVE_TYPES
+                        if (a.type == b.type and a.type in TRANSITIVE_TYPES
                                 and (not a.nullable or not b.nullable or pair[0] in present or pair[1] in present)):
-                            return call(Expr("eq"), pair)
+                            return terms.call(Expr("eq"), pair)
                     # Like a null-safe filter, this fixes one side given
                     # the other without proving that either is non-NULL.
                     key = intern(("not distinct", *sorted(pair)))
                     counts.null_safe_equalities[key] = pair
                     return key
-                return call(Expr("eq"), pair)
+                return terms.call(Expr("eq"), pair)
             keys = frozenset(join_key(k) for k in node.keys)
-            matches = keys | conjuncts(node.predicate, columns)
+            matches = keys | terms.conjuncts(node.predicate, columns)
             if node.kind in {"cross", "inner"}:
                 maximum = left.max_rows * right.max_rows
                 if before_evaluation and node.keys:
@@ -1345,12 +892,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         maximum = min(maximum, left.max_rows)
                     if unique_join_side(node, left, True):
                         maximum = min(maximum, right.max_rows)
-                rows = _Rows(lvars | rvars, lp | rp | matches, columns, maximum)
+                rows = LogicalRows(lvars | rvars, lp | rp | matches, columns, maximum)
             elif node.kind in {"left_semi", "left_anti", "right_semi", "right_anti"}:
                 outer, inner = (left, right) if node.kind.startswith("left") else (right, left)
-                retains = exists(inner, matches)
+                retains = terms.exists(inner, matches)
                 if node.kind.endswith("anti"):
-                    retains = call(Expr("not"), (retains,))
+                    retains = terms.call(Expr("not"), (retains,))
                 rows = replace(outer, predicates=outer.predicates | {retains}, exactly_one=False)
             else:
                 # Nonpreserved-side filters can enter ON. A predicate on
@@ -1378,16 +925,16 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         values = {k: intern(("lookup column", match, v)) for k, v in probe.columns.items()}
                         reverse_unique = unique_join_side(node, kept, not lookup_left)
                         for k, v in probe.columns.items():
-                            if v in finite_decimals:
-                                finite_decimals.add(values[k])
-                            if v in finite_bounds:
-                                finite_bounds[values[k]] = finite_bounds[v]
+                            if v in terms.finite_decimals:
+                                terms.finite_decimals.add(values[k])
+                            if v in terms.finite_bounds:
+                                terms.finite_bounds[values[k]] = terms.finite_bounds[v]
                                 if reverse_unique:
                                     # Each probe row supplies at most one kept
                                     # row; unmatched rows contribute NULL.
                                     factor, = kept.factors
                                     probe_id = node.left if lookup_left else node.right
-                                    finite_totals[factor, values[k]] = finite_sum_bound(probe, probe_id, k)
+                                    terms.finite_totals[factor, values[k]] = terms.finite_sum_bound(probe, probe_id, k)
                             if v in conditions.equality_types:
                                 conditions.equality_types[values[k]] = conditions.equality_types[v]
                                 if len(kept.factors) == 1:
@@ -1399,7 +946,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 if before_evaluation and node.kind == "full" and len(matches) > 1:
                     # The accepted pairs determine which rows need padding.
                     # Equality facts in ON apply only while choosing pairs.
-                    matches = conditions.normalize(matches, call, propagate_ranges=True)
+                    matches = conditions.normalize(matches, terms.call, propagate_ranges=True)
                 join, projected = _outer_join_fields(intern, node.kind, left, right, left_domain, right_domain, matches)
                 lmax, rmax = counts.product_bound(left), counts.product_bound(right)
                 bound = outer_join_bound(node.kind, lmax, rmax)
@@ -1409,23 +956,23 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 if (node.kind in {"left", "full"} and unique_join_side(node, left, True) or
                         node.kind in {"right", "full"} and unique_join_side(node, right, False)):
                     bound = min(bound, lmax + rmax)
-                lifted = (projected_predicates(moved, {v: projected[n] for n, v in preserved_columns.items()})
+                lifted = (terms.projected_predicates(moved, {v: projected[n] for n, v in preserved_columns.items()})
                           if moved else frozenset())
-                rows = _Rows(frozenset((join,)), lifted, projected, bound)
+                rows = LogicalRows(frozenset((join,)), lifted, projected, bound)
                 for side, source_id, other_max in ((left, node.left, rmax), (right, node.right, lmax)):
                     # A row supplies its value to each match or to a
                     # single unmatched row. Padding on the other side
                     # supplies NULL. EXCLUSION only emits unmatched rows.
                     copies = 1 if node.kind == "exclusion" else max(1, other_max)
                     for name, value in side.columns.items():
-                        if value in finite_decimals:
-                            finite_decimals.add(projected[name])
-                        if value in finite_bounds:
-                            finite_bounds[projected[name]] = finite_bounds[value]
+                        if value in terms.finite_decimals:
+                            terms.finite_decimals.add(projected[name])
+                        if value in terms.finite_bounds:
+                            terms.finite_bounds[projected[name]] = terms.finite_bounds[value]
                             # The join factor must keep a valid bound even
                             # before a lifted preserved-side filter runs.
-                            if not moved and (total := finite_sum_bound(side, source_id, name)) is not None:
-                                finite_totals[join, projected[name]] = copies * total
+                            if not moved and (total := terms.finite_sum_bound(side, source_id, name)) is not None:
+                                terms.finite_totals[join, projected[name]] = copies * total
                 # Each produced row fixes all its columns, including NULL extensions.
                 # Later joins to unique dimension keys can use those values without
                 # assuming that any key of either input survives the outer join.
@@ -1442,12 +989,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                            and node.aggregates and all(t.function == "count" and not t.distinct and not t.unwrap and t.state is None
                                                        and not schemas[node.input][t.input].nullable for t in node.aggregates))
             if node.phase == "final" and not counts_rows:
-                raise _OutsideAlgebra
+                raise OutsideAlgebra
             if not node.keys and not node.aggregates and _closed_probe_input(node.input, nodes, virtual_sites):
                 # The only result is one empty tuple, including on empty
                 # input. Erase only a total subtree, before numbering scans
                 # so the remaining UNION ALL arms still match their peers.
-                return _Rows(frozenset(), frozenset(), {}, 1, exactly_one=True)
+                return LogicalRows(frozenset(), frozenset(), {}, 1, exactly_one=True)
             source = visit(node.input)
             if counts_rows and source.limit is not None and source.limit[1] is None:
                 prefix = nodes[node.input]
@@ -1462,12 +1009,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     # COUNT returns one row even when the prefix is empty.
                     domain = replace(source, limit=None)
                     size = intern(("capped row count", domain.bag(), prefix.count.value))
-                    count_presence[size] = exists(domain, frozenset())
-                    integral_magnitudes[size] = prefix.count.value
+                    terms.count_presence[size] = terms.exists(domain, frozenset())
+                    terms.integral_magnitudes[size] = prefix.count.value
                     counts.required_values.add(size)
-                    return _Rows(frozenset(), frozenset(), {t.output: size for t in node.aggregates}, 1, exactly_one=True)
+                    return LogicalRows(frozenset(), frozenset(), {t.output: size for t in node.aggregates}, 1, exactly_one=True)
             if node.phase != "undefined":
-                raise _OutsideAlgebra
+                raise OutsideAlgebra
             if before_evaluation:
                 source = replace(source, max_rows=counts.product_bound(source))
             keys = frozenset(source.columns[key] for key in node.keys)
@@ -1514,8 +1061,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 divisors = {}
                 if any(t.function in {"avg", "stddev_samp"} for t in node.aggregates):
                     intervals = counts.filtered_intervals(source.predicates)
-                    for predicate in predicate_divisors.keys() & source.predicates:
-                        field, scale = predicate_divisors[predicate]
+                    for predicate in terms.predicate_divisors.keys() & source.predicates:
+                        field, scale = terms.predicate_divisors[predicate]
                         divisors[field] = max(divisors.get(field, 1), scale)
                 group_maximum = None
                 group_constants = keys
@@ -1527,13 +1074,13 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     if scheduled and _scheduled_trait(t, joint_reductions.decimal_only):
                         if t.function == "avg" and decimal_reduction(t) and source.max_rows >= 1 << 64:
                             if not keys or counts.joined_row_bound(source, keys) >= 1 << 64:
-                                raise _OutsideAlgebra
+                                raise OutsideAlgebra
                         continue
                     if moment_inputs is not None and (shape, value, moment_kind(t, include_deviation)) in moment_inputs:
                         continue
-                    magnitude = integral_magnitudes.get(value)
-                    divisor = max(integral_divisors.get(value, 1), divisors.get(value, 1))
-                    converted = converted_constants.get(value)
+                    magnitude = terms.integral_magnitudes.get(value)
+                    divisor = max(terms.integral_divisors.get(value, 1), divisors.get(value, 1))
+                    converted = terms.converted_constants.get(value)
                     # Scan sizes and half-open filter intervals both bound
                     # the number of consecutive integer positions spanned.
                     domain_size = counts.field_domain_sizes.get(value)
@@ -1550,11 +1097,11 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     constant = value in group_constants or value in conditions.literals or converted is not None
                     three_point_span = domain_size is not None and domain_size - 1 <= 2 * divisor
                     facts = AggregateFacts(
-                        finite_sum_bound=finite_sum_bound(source, node.input, t.input), units=units,
-                        finite_input_bound=finite_bound(source, node.input, t.input),
-                        constant_input=constant, three_point_span=three_point_span, finite_inputs=value in finite_decimals,
+                        finite_sum_bound=terms.finite_sum_bound(source, node.input, t.input), units=units,
+                        finite_input_bound=terms.finite_bound(source, node.input, t.input),
+                        constant_input=constant, three_point_span=three_point_span, finite_inputs=value in terms.finite_decimals,
                         one_sided=(t.function in {"sum", "avg"} and decimal.is_type(t.output_type)
-                                   and one_sided_sum(value, source.predicates, keys)),
+                                   and terms.one_sided_sum(value, source.predicates, keys)),
                     )
                     if stable_aggregate(t, source.max_rows, facts):
                         continue
@@ -1590,21 +1137,21 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         if stable_aggregate(t, maximum, facts):
                             continue
                     if bound_root is not None and unstable is None:
-                        raise _OutsideAlgebra
+                        raise OutsideAlgebra
                     average = integral_average_input(t, allow_distinct=True)
                     if average and units is not None and converted is None:
                         # DISTINCT keeps one occurrence of each source integer
                         # before conversion. Different integers can still round
                         # to the same Double and must contribute separately.
                         per_value = 1 if t.distinct else counts.joined_row_bound(source, keys | {value}, nonnull=(value,))
-                        choices = integer_choices(value, source.predicates)
+                        choices = terms.integer_choices(value, source.predicates)
                         if choices is not None and snapshot.semantic_mode is not None:
                             lo, end = integer_bounds(t.state.source_type)
                             allowed = ((x, min(per_value, maximum)) for x in choices if lo <= x < end)
                             if group_profile(t.state.source_type, allowed, subbag_row_limit=maximum)["admitted"]:
                                 continue
                         if per_value < maximum:
-                            lo, hi = stored_integer_intervals.get(value, (-units * divisor, units * divisor))
+                            lo, hi = terms.stored_integer_intervals.get(value, (-units * divisor, units * divisor))
                             start, stop = intervals.get(value, (lo, hi + 1))
                             low = max(-units, (max(lo, start) + divisor - 1) // divisor)
                             high = min(units, min(hi, stop - 1) // divisor)
@@ -1618,7 +1165,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                         continue
                     if (bound_root is not None or t.state is None or t.state.kind not in
                             {"binary64_variance_v1", "integral_double_v1"}):
-                        raise _OutsideAlgebra
+                        raise OutsideAlgebra
                     if not t.unwrap and not t.distinct:
                         if rejected is None:
                             rejected = rejected_variance_group(node, source, intervals, maximum, group_constants)
@@ -1639,9 +1186,9 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     if snapshot.semantic_mode is not None and deviation:
                         lo, end = integer_bounds(t.state.source_type)
                         start, stop = intervals.get(value, (lo, end))
-                        low, high = stored_integer_intervals.get(value, (lo, end - 1))
+                        low, high = terms.stored_integer_intervals.get(value, (lo, end - 1))
                         low, high = max(low, start), min(high, stop - 1)
-                        choices = integer_choices(value, source.predicates)
+                        choices = terms.integer_choices(value, source.predicates)
                         if choices is None and high - low < 8:
                             choices = range(low, high + 1)
                         if choices is not None and len(choices) <= 8:
@@ -1651,7 +1198,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                             copies = 1 if t.distinct else counts.joined_row_bound(source, keys | {value}, nonnull=(value,))
                             if stable_variance_domain(allowed, copies, maximum):
                                 continue
-                    raise _OutsideAlgebra
+                    raise OutsideAlgebra
                 if unstable is not None:
                     maximum = counts.joined_row_bound(source, keys) if keys else source.max_rows
                     return MomentSummary(maximum, frozenset(unstable),
@@ -1688,26 +1235,26 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             def group_key(name):
                 value = source.columns[name]
                 key = intern(("group key", group, value))
-                if value in finite_decimals:
-                    finite_decimals.add(key)
+                if value in terms.finite_decimals:
+                    terms.finite_decimals.add(key)
                 if value in text.stored:
                     text.stored[key] = text.stored[value]
                 if value in conditions.equality_types:
                     conditions.equality_types[key] = conditions.equality_types[value]
                 if value in counts.required_values:
                     counts.required_values.add(key)
-                if value in stored_integer_intervals:
-                    stored_integer_intervals[key] = stored_integer_intervals[value]
-                    integral_magnitudes[key] = integral_magnitudes[value]
+                if value in terms.stored_integer_intervals:
+                    terms.stored_integer_intervals[key] = terms.stored_integer_intervals[value]
+                    terms.integral_magnitudes[key] = terms.integral_magnitudes[value]
                 if value in counts.field_domain_sizes:
                     counts.field_domain_sizes[key] = counts.field_domain_sizes[value]
                 if before_evaluation and conditions.equality_types.get(value) in INTEGER_TYPES:
                     # Only predicates retained in this group's interned input
                     # apply to every occurrence of its key. Moved filters
                     # constrain their individual consumer bags instead.
-                    choices = integer_choices(value, domain[1])
+                    choices = terms.integer_choices(value, domain[1])
                     if choices is not None:
-                        group_key_choices[key] = choices
+                        terms.group_key_choices[key] = choices
                 return key
             columns = {} if node.distinct_all else {name: group_key(name) for name in node.keys}
             if node.keys and not node.aggregates and not node.distinct_all:
@@ -1727,27 +1274,27 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                     if trait.function == "count":
                         counts.required_values.add(output)
                         if before_evaluation and not keys:
-                            integral_magnitudes[output] = source.max_rows
+                            terms.integral_magnitudes[output] = source.max_rows
                         if (before_evaluation and (node.id, trait.output) in checked_counts
                                 and ((keys and counts.joined_row_bound(source, keys) <= 1) or singleton_numbered_group(node, nodes))):
                             # This bound holds at the actual producer and is
                             # consumed only by a directly attached guard.
                             singleton_counts.add((node.id, trait.output))
-                    bound = finite_bound(source, node.input, trait.input)
+                    bound = terms.finite_bound(source, node.input, trait.input)
                     if bound is not None and trait.function in {"sum", "avg"}:
-                        finite_bounds[output] = min(decimal.INF - 1, source.max_rows * bound)
+                        terms.finite_bounds[output] = min(decimal.INF - 1, source.max_rows * bound)
                         if trait.function == "sum":
                             # The groups partition their input bag, so the sum of
                             # their absolute finite totals cannot exceed its bound.
-                            total = finite_sum_bound(source, node.input, trait.input)
-                            finite_totals[group, output] = total
-                            if not moved and source.columns[trait.input] in finite_decimals and total < decimal.INF:
-                                finite_decimals.add(output)
+                            total = terms.finite_sum_bound(source, node.input, trait.input)
+                            terms.finite_totals[group, output] = total
+                            if not moved and source.columns[trait.input] in terms.finite_decimals and total < decimal.INF:
+                                terms.finite_decimals.add(output)
                 else:
-                    raise _OutsideAlgebra
-            lifted = (projected_predicates(moved, {source.columns[name]: group_key(name) for name in node.keys})
+                    raise OutsideAlgebra
+            lifted = (terms.projected_predicates(moved, {source.columns[name]: group_key(name) for name in node.keys})
                       if moved else frozenset())
-            rows = _Rows(frozenset((group,)), lifted, columns, source.max_rows if keys else 1, exactly_one=not keys)
+            rows = LogicalRows(frozenset((group,)), lifted, columns, source.max_rows if keys else 1, exactly_one=not keys)
             if before_evaluation and keys:
                 rows = replace(rows, max_rows=counts.group_bound(source.max_rows, keys, source.predicates))
             # A fixed tuple selects at most one group, including for NULL
@@ -1767,7 +1314,7 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             source = visit(node.input)
             source.bag()
             order = tuple((source.columns[k.column], k.ascending, k.nulls_first, k.comparison) for k in node.order)
-            limit = None if node.limit is None else (scalar(node.limit, {}), None)
+            limit = None if node.limit is None else (terms.scalar(node.limit, {}), None)
             rows = replace(source, order=order, limit=limit)
         elif isinstance(node, Limit) and node.phase == "undefined" and not node.ensure_at_most_one:
             source = visit(node.input)
@@ -1781,12 +1328,12 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                 inner = nodes[node.input]
                 if (not isinstance(inner, Limit) or inner.offset is not None or node.offset is not None
                         or inner.count.kind != "literal" or count.kind != "literal"):
-                    raise _OutsideAlgebra
+                    raise OutsideAlgebra
                 # Composing two adjacent prefixes keeps the shorter one.
                 count = min((prior, count), key=lambda literal: literal.value)
-            rows = replace(source, limit=(scalar(count, {}), scalar(node.offset, {}) if node.offset else None))
+            rows = replace(source, limit=(terms.scalar(count, {}), terms.scalar(node.offset, {}) if node.offset else None))
         else:
-            raise _OutsideAlgebra
+            raise OutsideAlgebra
         if isinstance(node, (UnionAll, Aggregate)):
             # Fixing a union or group row fixes each of its fields. It can
             # determine a unique row of another factor without a key of its own.
@@ -1801,8 +1348,8 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
                                if schemas[node.id][name].type in INTEGER_TYPES})
         if schemas is not None and isinstance(node, (UnionAll, Aggregate, Join)):
             conditions.equality_types.update({value: schemas[node.id][name].type for name, value in rows.columns.items()
-                                   if schemas[node.id][name].type in _TRANSITIVE_TYPES})
-        return normalize_equalities(rows) if len(rows.predicates) >= 2 else rows
+                                   if schemas[node.id][name].type in TRANSITIVE_TYPES})
+        return terms.normalize_equalities(rows) if len(rows.predicates) >= 2 else rows
 
     if bound_root is not None:
         rows = visit(bound_root)
@@ -1813,7 +1360,10 @@ def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False
             return maximum if source_key_bound is None else min(maximum, source_key_bound)
         return counts.checked_demand(rows, checked_columns) if checked_columns else counts.product_bound(rows)
     root = visit(snapshot.plan.root)
-    result = root.factors, root.predicates, tuple(root.columns[c] for c in snapshot.plan.output), frozenset(scalar_errors), root.order, root.limit
+    result = ResultSignature(
+        root.factors, root.predicates, tuple(root.columns[c] for c in snapshot.plan.output),
+        frozenset(scalar_errors), root.order, root.limit,
+    )
     if formal_bindings is not None:
         return result, counts.joined_row_bound(root, formal_values) <= 1
     return result
@@ -1826,7 +1376,7 @@ def moment_summary(side, group: Aggregate, bound) -> MomentSummary | None:
         return _signature(side.snapshot, lambda k: identifiers.setdefault(k, len(identifiers)),
                           before_evaluation=True, row_bound=bound, schemas=side.schemas,
                           bound_root=group.id, summarize_moments=True)
-    except _OutsideAlgebra:
+    except OutsideAlgebra:
         return None
 
 
@@ -1837,7 +1387,7 @@ def input_cardinality_bound(snapshot, node, row_bound, schemas, *, checked_colum
         return _signature(snapshot, lambda k: identifiers.setdefault(k, len(identifiers)), before_evaluation=True,
                           row_bound=row_bound, schemas=schemas, bound_root=node,
                           checked_columns=checked_columns, group_columns=group_columns)
-    except _OutsideAlgebra:
+    except OutsideAlgebra:
         return None
 
 
@@ -1890,13 +1440,13 @@ def _matching_scan_reductions(before, after, schemas, row_bound, intern, *, deci
         result = _signature(snapshot, intern, before_evaluation=True, row_bound=row_bound,
                             schemas=schema, joint_reductions=sites)
         if len(sites.matches) != 1:
-            raise _OutsideAlgebra
+            raise OutsideAlgebra
         (group, (_, lanes)), = sites.matches.items()
         return result, group, lanes
 
     try:
         return signature(before, schemas[0], first[1]) == signature(after, schemas[1], second[1])
-    except _OutsideAlgebra:
+    except OutsideAlgebra:
         return False
 
 
@@ -1966,7 +1516,7 @@ def joint_reduction_observation(left, right, row_bound):
                            joint_reductions=matched)
                 for side, names, matched in zip((left, right), pair, schedules)
             )
-        except _OutsideAlgebra:
+        except OutsideAlgebra:
             continue
         a, b = (s.matches for s in schedules)
         if first != second or a.keys() != b.keys():
@@ -1979,7 +1529,7 @@ def joint_reduction_observation(left, right, row_bound):
                 or {x for x, _ in uses} != sites[0] or {y for _, y in uses} != sites[1]
                 or any(uses[a[k][0], b[k][0]] > 1 and a[k][1] != b[k][1] for k in a)):
             continue
-        return ("sequence" if first[-2] is not None else "bag",
+        return (first.observation,
                 [{"before": x, "after": y, "uses": n} for (x, y), n in uses.items()])
     return None
 
@@ -2038,7 +1588,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                     for side, (snapshot, schema, scan_labels) in enumerate(zip((before, after), schemas, label_pair))
                 )
                 if left == right:
-                    return "sequence" if left[-2] is not None else "bag"
+                    return left.observation
         # A self-join may read a single shared scan through several ports.
         # The unlabelled signature numbers each independent row occurrence.
         if before_evaluation and not preserve_scan_order and any(
@@ -2049,8 +1599,8 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                                   match_scalar_errors=match_scalar_errors)
 
             if match_scan_occurrences(signature):
-                return "sequence" if left[-2] is not None else "bag"
-    except _OutsideAlgebra:
+                return left.observation
+    except OutsideAlgebra:
         pass
 
     if (before_evaluation and preserve_scan_order and all(s is not None for s in schemas)
@@ -2073,8 +1623,8 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                                       match_scalar_errors=match_scalar_errors)
                            for snapshot, schema in zip((before, after), schemas))
             if left == right:
-                return "sequence" if left[-2] is not None else "bag"
-        except _OutsideAlgebra:
+                return left.observation
+        except OutsideAlgebra:
             pass
     if before_evaluation and all(s is not None for s in schemas):
         return _match_filtered_joins((before, after), schemas, intern, row_bound, match_scalar_errors)

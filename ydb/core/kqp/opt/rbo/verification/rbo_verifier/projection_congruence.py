@@ -11,7 +11,8 @@ from .ir import (
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
     _total_probe_expression, expression_columns, plan_node_inputs, snapshot_expressions,
 )
-from .logical_congruence import _PURE, input_cardinality_bound, proven_observation
+from .logical_terms import PURE_OPERATIONS
+from .logical_congruence import input_cardinality_bound, proven_observation
 from .row_lifting import _pure_project
 from .subquery_rules import bag_observed_nodes
 from .types import STRING_TYPES, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES
@@ -240,7 +241,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
                 or expr.order_by is not None or expr.window_name is not None
                 or expr.execution_order is not None or expr.window_frame is not None):
             raise _OutsideProjectionProof
-        if expr.kind not in _PURE and expr.kind not in {"opaque", "text_call", "checked_concat"}:
+        if expr.kind not in PURE_OPERATIONS and expr.kind not in {"opaque", "text_call", "checked_concat"}:
             raise _OutsideProjectionProof
         args = tuple(scalar(arg, columns) for arg in expr.args)
         # Comparing an opaque call in place needs its identity and arguments.
@@ -683,7 +684,7 @@ def common_result_maps(before, after, row_bound, limit):
                 # The two occurrences have the same typed arguments on the
                 # same row, including when a native string would overflow.
                 has_call = True
-            elif expr.kind != "column" and expr.kind not in _PURE:
+            elif expr.kind != "column" and expr.kind not in PURE_OPERATIONS:
                 return False
             pending.extend(expr.args)
         a, b = nodes[0][a.input], nodes[1][b.input]

@@ -13,6 +13,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, Expr, Limit, ResultObservation, SnapshotError, UniqueKey, ValueType,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_scalar import GuardReduction
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_terms import LogicalTerms, ResultSignature
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import (
     FamilyMismatch, GuardKind, MismatchBranch, ScalarGuard,
@@ -307,6 +308,37 @@ class ProofDomainTest(unittest.TestCase):
         for bound in (True, False, -1, 1.0, None):
             with self.subTest(bound=bound), self.assertRaisesRegex(verify.VerificationError, "nonnegative integer"):
                 verify.build_transformation_pair_problem(plan, plan, bound, observation_snapshot=plan)
+
+
+class LogicalSignatureTest(unittest.TestCase):
+    def test_only_term_identity_crosses_plan_boundaries(self):
+        names = {}
+
+        def intern(key):
+            return names.setdefault(key, len(names))
+
+        first, second = (LogicalTerms(intern, True, None) for _ in range(2))
+        value = Expr("literal", result_type="Int64", nullable=False, value=9)
+        identifier = first.scalar(value, {})
+        self.assertNotIn(identifier, second.conditions.literals)
+        self.assertEqual(second.scalar(value, {}), identifier)
+        first.counts.field_domain_sizes[identifier] = 1
+        first.text.stored[identifier] = 3
+        self.assertNotIn(identifier, second.counts.field_domain_sizes)
+        self.assertNotIn(identifier, second.text.stored)
+
+    def test_signature_includes_multiplicity_predicates_errors_order_and_slice(self):
+        signature = ResultSignature(frozenset({1}), frozenset({2}), (3, 4), frozenset({5}), None, None)
+        self.assertEqual(signature.observation, "bag")
+        for field, change in (
+            ("factors", frozenset({1, 6})), ("predicates", frozenset()),
+            ("output", (4, 3)), ("scalar_errors", frozenset()),
+            ("order", ((3, True, True, None),)), ("limit", (6, None)),
+        ):
+            other = signature._replace(**{field: change})
+            with self.subTest(field=field):
+                self.assertNotEqual(signature, other)
+                self.assertEqual(other.observation, "sequence" if field == "order" else "bag")
 
 
 class ScalarGuardTest(unittest.TestCase):

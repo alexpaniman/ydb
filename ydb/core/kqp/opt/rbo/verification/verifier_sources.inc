@@ -51,6 +51,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/logical_congruence.py
     rbo_verifier/logical_proofs.py
     rbo_verifier/logical_scalar.py
+    rbo_verifier/logical_terms.py
     rbo_verifier/lookup_reduction.py
     rbo_verifier/methods.py
     rbo_verifier/moment_examples.py

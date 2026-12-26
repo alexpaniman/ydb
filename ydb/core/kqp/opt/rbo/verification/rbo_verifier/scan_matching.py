@@ -86,11 +86,16 @@ def match_scan_occurrences(signature):
 
     observations = []
     for side in (0, 1):
-        factors, predicates, columns, errors, order, _ = signature(side, record)
-        observations.append([("factor", f) for f in factors] + [("predicate", p) for p in predicates]
-                            + [("scalar error", e) for e in errors]
-                            + [(("column", i), c) for i, c in enumerate(columns)]
-                            + [(("order", i), k[0]) for i, k in enumerate(order or ())])
+        result = signature(side, record)
+        # Literal limits cannot identify a scan. The final exact comparison
+        # still checks them together with every other part of the signature.
+        observations.append(
+            [("factor", f) for f in result.factors]
+            + [("predicate", p) for p in result.predicates]
+            + [("scalar error", e) for e in result.scalar_errors]
+            + [(("column", i), c) for i, c in enumerate(result.output)]
+            + [(("order", i), k[0]) for i, k in enumerate(result.order or ())]
+        )
     repeated = [group for group in scans.values() if len(group) > 1]
     # One pass over the interned DAG per distinguished occurrence. Decline
     # expensive searches before building the matrix of candidate pairings.
