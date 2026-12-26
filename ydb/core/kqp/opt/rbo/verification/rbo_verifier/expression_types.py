@@ -56,7 +56,14 @@ class _Scope(NamedTuple):
                 _fail(path, "Double may be returned only by opaque_double or a direct column")
             if any(self._shallow_type(arg) == DOUBLE for arg in expr.args):
                 _fail(path, f"{expr.kind} may not consume Double")
-        return TYPE_HANDLERS[expr.kind](self, expr, path)
+        result = TYPE_HANDLERS[expr.kind](self, expr, path)
+        # Python callers may annotate a column, binding or predicate whose
+        # wire representation infers the result. Check every supplied fact.
+        if expr.result_type is not None and expr.result_type != result.name:
+            _fail(path, f"{expr.kind} result type disagrees with inferred {result.name}")
+        if expr.nullable is not None and expr.nullable is not result.nullable:
+            _fail(path, f"{expr.kind} nullability disagrees with inferred {result.nullable}")
+        return result
 
     def _shallow_type(self, candidate: Expr) -> str | None:
         if candidate.kind == "column":

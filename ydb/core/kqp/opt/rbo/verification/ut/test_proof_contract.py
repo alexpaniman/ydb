@@ -11,7 +11,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    BINARY64_SEMANTIC_MODE, Expr, Limit, ResultObservation, SnapshotError, UniqueKey, ValueType, parse_snapshot,
+    BINARY64_SEMANTIC_MODE, Expr, Limit, Project, Projection, ResultObservation, SnapshotError, UniqueKey, ValueType,
+    parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_algebra import input_cardinality_bound, moment_summary
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_premises import GroupPremises, InitialInputs, RecordedInputs
@@ -144,6 +145,24 @@ class ProofDomainTest(unittest.TestCase):
         bad = replace(source, tables=(replace(table, columns=(replace(column, type="Uint7"),)),))
         with self.assertRaisesRegex(SnapshotError, "Uint7"):
             verify.build_transformation_pair_problem(bad, bad, 2, observation_snapshot=bad, structural_only=True)
+
+    def test_annotations_cannot_contradict_inferred_columns_or_predicates(self):
+        source = _snapshot()
+        key = Expr("column", column="a.k")
+        predicate = Expr("exists", (key,))
+
+        def compare(value):
+            project = Project("p", "scan", (Projection("x", value),), False)
+            plan = replace(source.plan, nodes=(source.plan.nodes[0], project), root="p", output=("x",))
+            item = replace(source, plan=plan)
+            return verify.build_transformation_pair_problem(item, item, 2, observation_snapshot=item)
+
+        for expr, dtype in ((key, "Int64"), (predicate, "Bool")):
+            annotated = replace(expr, result_type=dtype, nullable=False)
+            self.assertTrue(compare(annotated).semantic_proof)
+            for metadata in (dict(result_type="String"), dict(nullable=True), dict(nullable=0)):
+                with self.subTest(expr=expr.kind, metadata=metadata), self.assertRaisesRegex(SnapshotError, "inferred"):
+                    compare(replace(annotated, **metadata))
 
     def test_equal_but_invalid_anchor_does_not_inherit_admission(self):
         source = _snapshot()
