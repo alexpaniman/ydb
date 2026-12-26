@@ -12,7 +12,7 @@ from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 
 from . import smt
-from .bounds import RowBound, bound_json, default_rows
+from .bounds import RowBound, as_table_bounds, bound_json, default_rows
 from .errors import RelationError, VerificationError
 from .ir import BINARY64_SEMANTIC_MODE
 from .list_parameters import ListParameter, prepare_witnesses
@@ -392,8 +392,12 @@ class Result:
 
     def __post_init__(self):
         default_rows(self.row_bound)
+        if type(self.task_bound) is not int or self.task_bound != TASKS:
+            raise VerificationError("a verdict must use the modeled task bound")
         if self.status not in get_args(ResultStatus):
             raise VerificationError("unknown comparison verdict")
+        if any(m not in (None, BINARY64_SEMANTIC_MODE) for m in (self.semantic_mode, self.input_semantic_mode)):
+            raise VerificationError("unknown comparison semantics")
         if self.semantic_mode is not None and self.input_semantic_mode is not None:
             raise VerificationError("a verdict must identify a single comparison semantics")
         if self.in_domain_proof_method is not None and (
@@ -410,10 +414,18 @@ class Result:
             return
         if self.status != "COUNTEREXAMPLE":
             raise VerificationError("only a counterexample may contain a witness")
+        domain = as_table_bounds(self.row_bound)
+        if (not isinstance(self.witness, Mapping) or any(
+                not isinstance(rows, list) or len(rows) > domain.caps.get(name, domain.default)
+                for name, rows in self.witness.items())):
+            raise VerificationError("witness rows must fit the declared table bounds")
         if self.witness_error_side not in (None, "before", "after"):
             raise VerificationError("unknown witness error side")
-        if self.witness_method is not None and all(m.code != self.witness_method for m in WitnessMethod):
+        replay = next((m for m in WitnessMethod if m.code == self.witness_method), None)
+        if self.witness_method is not None and replay is None:
             raise VerificationError("unknown witness method")
+        if WitnessCheck.DISJOINT.accepts(replay) != (self.input_semantic_mode is not None):
+            raise VerificationError("disjoint outcome evidence requires the binary64 outcome comparison")
         if self.parameter_types is not None and (
             self.parameters is None or self.parameters.keys() != self.parameter_types.keys()
         ):

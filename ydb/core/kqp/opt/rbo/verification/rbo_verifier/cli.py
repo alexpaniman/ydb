@@ -19,13 +19,14 @@ from .ir import (
     Aggregate, Join, Limit, NativeContextBoundary, NativeWindowProgram, Project, ResultObservation, ScalarSubplan,
     Scan, Snapshot, SnapshotError, Sort, load_snapshot, parse_snapshot, query_parameters,
 )
+from .bound_reports import implied_proof, sampled_witness, sweep_witness
 from .bounds import at_most_rows, bound_json, table_rows
 from .admission import union_catalog
 from .bundle import build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .errors import DecimalAccumulatorLimit, RowConstructionLimit
 from .input_options import (
-    COLUMN_RESTRICTIONS, RESTRICTION_FIELDS, add_input_restrictions, requested_fields,
+    RESTRICTION_FIELDS, add_input_restrictions, requested_fields,
     resolve_input_bounds, unresolved_restrictions,
 )
 from .methods import Method, ReportMethod
@@ -283,10 +284,7 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
         for bound in sorted(set(requested), reverse=True):
             # An audit must build the actual obligation at each requested bound.
             if proof is not None and not options.explicit_rows:
-                implied = {**proof, "row_bound": bound, "implied_by_row_bound": proof["row_bound"]}
-                if "table_row_bounds" in proof:
-                    implied["table_row_bounds"] = {name: min(bound, cap) for name, cap in proof["table_row_bounds"].items()}
-                results[bound] = implied
+                results[bound] = implied_proof(proof, bound)
                 continue
             settings = argparse.Namespace(**{**vars(options), "rows": bound})
             rc, verdict = check(settings)
@@ -305,16 +303,8 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
                 if options.row_bounds is not None and verdict.get("solver_row_bound") == 1:
                     verdict["witness_row_bound"] = 1
                 witness = verdict
-            elif (witness is not None and bound >= witness["row_bound"] and verdict["status"] in {"UNKNOWN", "UNSUPPORTED"}
-                  and verdict.get("native_structure_sha256")
-                  and verdict["native_structure_sha256"] == witness.get("native_structure_sha256")
-                  and verdict.get("native_capture_sha256") == witness.get("native_capture_sha256")
-                  and requested_fields(options) <= verdict.keys()
-                  and all(verdict.get(k) == witness.get(k) for k in COLUMN_RESTRICTIONS)):
-                results[bound] = {**witness, "row_bound": bound,
-                                  "witness_row_bound": witness.get("witness_row_bound", witness["row_bound"])}
-                if options.table_rows:
-                    results[bound]["table_row_bounds"] = verdict["table_row_bounds"]
+            elif witness is not None and (hit := sweep_witness(witness, verdict, requested_fields(options))) is not None:
+                results[bound] = hit
                 codes[bound] = 1
         if options.search_scalar_witness and native_scalar_timing is not None:
             _explain_scalar_timing(options, results, pair_once, native_scalar_timing)
@@ -439,8 +429,7 @@ def _explain_scalar_timing(options, results, load, explain):
             verdict["scalar_timing_example"] = example
             if proof is not None and size <= proof["row_bound"]:
                 # Only a larger proof implies another result in this sweep.
-                verdict["scalar_timing_proof"] = proof if size == proof["row_bound"] else {
-                    **proof, **bound_json(at_most_rows(domain, size)), "implied_by_row_bound": proof["row_bound"]}
+                verdict["scalar_timing_proof"] = implied_proof(proof, size)
 
 
 def _scalar_witness(options, results, load, check):
@@ -700,13 +689,7 @@ def _lookup_witness(problem, solver, sample, bound, timeout_ms):
         result = solve(problem, solver, sample, timeout_ms)
     except VerificationError:
         return None
-    if result.status != "COUNTEREXAMPLE" or result.witness is None:
-        return None
-    verdict = result.to_json()
-    verdict.pop("table_row_bounds", None)
-    verdict.update(bound_json(bound), witness_row_bound=sample.default)
-    verdict["witness_table_row_bounds"] = {name: sample.caps.get(name, sample.default) for name in result.witness}
-    return verdict
+    return sampled_witness(result, bound, sparse=True)
 
 
 def _runtime_warnings(pairs):
@@ -1054,11 +1037,11 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             # The witness must distinguish the complete original plans.
             sample, limit, report = witness_sample
             result = solve(problem, options.solver, sample, solver_ms)
-            if result.status != "COUNTEREXAMPLE" or result.witness is None:
+            verdict = sampled_witness(result, bound)
+            if verdict is None:
                 if report is not None:
                     return 2, _scoped(report, comparison_scope, observation_metadata)
                 raise VerificationError(limit)
-            verdict = {**result.to_json(), **bound_json(bound), "witness_row_bound": bound_json(sample)["row_bound"]}
             if options.diagnostic_transformation_pair and problem.observation_kind is not None:
                 verdict["observation_kind"] = problem.observation_kind
             return 1, _scoped(verdict, comparison_scope, observation_metadata)

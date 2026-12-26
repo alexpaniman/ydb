@@ -178,6 +178,13 @@ always conjoins the hint with the real mismatch and the domain checks.
 Dropping a hint can cost time. Adding a bad one can miss a witness on that
 attempt. Neither change alters the claim that a successful search must satisfy.
 
+[Bound reports](rbo_verifier/bound_reports.py) handle reuse between checks.
+A proof for ten rows also holds for two under the same assumptions. A
+two-row witness works at ten only if the decoded rows fit every table
+cap and the other [input restrictions](rbo_verifier/input_options.py)
+still match. Sweeps also match the archive hashes, including the original
+observation. A timeout before admission supplies no such identity.
+
 For a SAT result, start with the [witness requirements](rbo_verifier/witness_policy.py).
 The evaluator records the abstractions used by this particular comparison.
 The [solver](rbo_verifier/solver.py) and [replay](rbo_verifier/replay.py)

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, smt, solver, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bound_reports import implied_proof, sampled_witness, sweep_witness
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
     FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows, cap_scalar_tables, resolve_table_bounds,
 )
@@ -476,6 +477,56 @@ class ProofDomainTest(unittest.TestCase):
                 verify.build_transformation_pair_problem(plan, plan, bound, observation_snapshot=plan)
 
 
+class BoundReportTest(unittest.TestCase):
+    def test_only_a_proof_can_move_down_and_its_premises_travel_with_it(self):
+        proof = {"row_bound": 10, "status": "VERIFIED_BOUNDED_CONDITIONAL", "assumption": "consumer",
+                 "table_row_bounds": {"A": 1, "B": 6}, "key_row_bounds": [{"table": "B", "columns": ["k"], "max": 2}]}
+        smaller = implied_proof(proof, 3)
+        self.assertEqual(smaller, {**proof, "row_bound": 3, "implied_by_row_bound": 10,
+                                   "table_row_bounds": {"A": 1, "B": 3}})
+        self.assertEqual(implied_proof(smaller, 0), implied_proof(proof, 0))
+        for status in ("UNKNOWN", "UNSUPPORTED", "COUNTEREXAMPLE"):
+            with self.assertRaises(verify.VerificationError):
+                implied_proof({**proof, "status": status}, 2)
+        for size in (True, -1, 11):
+            with self.assertRaises(verify.VerificationError):
+                implied_proof(proof, size)
+
+    def test_a_sample_must_supply_a_decoded_difference_inside_the_target_domain(self):
+        bound = TableRowBounds(2, {"T": 2, "P": 0}, {("T", "k"): (1, 9)})
+        target = replace(bound, default=10**18, caps={"T": 3})
+        for status in ("UNKNOWN", "VERIFIED_BOUNDED", "COUNTEREXAMPLE"):
+            result = verify.Result(status, bound, reason="no decoded witness")
+            self.assertIsNone(sampled_witness(result, target))
+        mismatch = verify.Result("COUNTEREXAMPLE", bound, witness={"T": [{"k": 3}, {"k": 3}], "P": []})
+        self.assertIsNone(sampled_witness(mismatch, replace(target, caps={"T": 1})))
+        self.assertIsNone(sampled_witness(mismatch, replace(target, integer_ranges={})))
+        report = sampled_witness(mismatch, target, sparse=True)
+        self.assertEqual(report["table_row_bounds"], {"T": 3})
+        self.assertEqual(report["row_bound"], 10**18)
+        self.assertEqual(report["witness_table_row_bounds"], {"T": 2, "P": 0})
+        self.assertEqual(report["witness_row_bound"], 2)
+
+    def test_reuse_needs_the_same_archive_and_column_restrictions(self):
+        identity = {"native_structure_sha256": [{"before": "a", "after": "b"}], "native_capture_sha256": "c",
+                    "task_bound": 2, "observation_kind": "bag", "max_text_bytes": [{"table": "T", "column": "k", "max": 1}]}
+        candidate = {**identity, "status": "COUNTEREXAMPLE", "row_bound": 2, "witness": {"T": [{"k": "a"}]}}
+        target = {**identity, "status": "UNKNOWN", "row_bound": 5}
+        required = frozenset({"max_text_bytes"})
+        self.assertEqual(sweep_witness(candidate, target, required), {**candidate, "row_bound": 5, "witness_row_bound": 2})
+        self.assertIsNone(sweep_witness(candidate | {"witness": None}, target, required))
+        for field in ("native_capture_sha256", "native_structure_sha256", "max_text_bytes"):
+            other = {k: v for k, v in target.items() if k != field}
+            self.assertIsNone(sweep_witness(candidate, other, required))
+        for change in ({"row_bound": 1}, {"status": "VERIFIED_BOUNDED"}, {"task_bound": 1},
+                       {"observation_kind": "sequence"}, {"table_row_bounds": {"T": 0}},
+                       {"native_structure_sha256": [{"before": "a", "after": "d"}]},
+                       {"native_capture_sha256": "d"}, {"max_text_bytes": []}):
+            with self.subTest(change=change):
+                self.assertIsNone(sweep_witness(candidate, target | change, required))
+        self.assertIsNone(sweep_witness(candidate, target, required | {"integer_ranges"}))
+
+
 class LogicalSignatureTest(unittest.TestCase):
     def test_only_term_identity_crosses_plan_boundaries(self):
         names = {}
@@ -657,6 +708,11 @@ class ProofEvidenceTest(unittest.TestCase):
         for status, fields in (
             ("VERIFIED", {}),
             ("COUNTEREXAMPLE", {}),
+            ("COUNTEREXAMPLE", {"witness": {"T": [{}, {}, {}]}}),
+            ("COUNTEREXAMPLE", {"witness": {}, "witness_method": WitnessMethod.DISJOINT_OUTCOMES.code}),
+            ("COUNTEREXAMPLE", {"witness": {}, "input_semantic_mode": BINARY64_SEMANTIC_MODE}),
+            ("VERIFIED_BOUNDED", {"task_bound": 3}),
+            ("VERIFIED_BOUNDED", {"semantic_mode": "unknown"}),
             ("VERIFIED_BOUNDED", {"witness": {}}),
             ("VERIFIED_BOUNDED", {"in_domain_proof_method": Method.GUARDED.code}),
             ("UNKNOWN", {"witness_error_side": "before"}),
@@ -665,6 +721,8 @@ class ProofEvidenceTest(unittest.TestCase):
         ):
             with self.subTest(status=status, fields=fields), self.assertRaises(verify.VerificationError):
                 verify.Result(status, 2, **fields)
+        with self.assertRaisesRegex(verify.VerificationError, "declared table bounds"):
+            verify.Result("COUNTEREXAMPLE", TableRowBounds(2, {"T": 0}), witness={"T": [{}]})
 
     def test_no_diagnostic_or_replay_label_can_complete_a_certificate(self):
         for label in (*ReportMethod, *WitnessMethod):
