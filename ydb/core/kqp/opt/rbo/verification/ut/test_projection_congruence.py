@@ -190,6 +190,32 @@ class ProjectionCongruenceTest(unittest.TestCase):
         check(replace(late, plan=replace(late.plan, subplans=(sub,))),
               replace(early, plan=replace(early.plan, subplans=(sub,))), False)
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_top_sort_requires_total_nested_calls_and_the_same_payload(self):
+        table = Table("t", (Column("k", "Uint64", False), Column("url", "String", True)), ())
+        scan = Scan("read", "t", (ScanColumn("k", "k"), ScanColumn("url", "url")), None, None)
+        host = Expr("opaque", (col("url"),), result_type="String", nullable=True, fingerprint="native-pure-udf-v1:Url.GetHost")
+        key = replace(host, args=(host,), fingerprint="native-pure-udf-v1:Url.CutWWW")
+
+        def plan(expr, fused):
+            project = Project("p", scan.id, (Projection("k", col("k")), Projection("result", expr)), True)
+            one = literal("Uint64", 1)
+            sort = Sort("sorted", project.id, (SortOrder("k", True, False),), one if fused else None, "undefined")
+            nodes = (scan, project, sort) if fused else (scan, project, sort, Limit("take", sort.id, one, None, "undefined"))
+            return Snapshot((table,), Plan(nodes, nodes[-1].id, ("result",), ()))
+
+        def proof(a, b):
+            return projected_observation(ValidatedPlan(plan(a, False)), ValidatedPlan(plan(b, True)),
+                                         require_layout_change=False, expand_top_sort=True)
+
+        self.assertEqual(proof(key, key), "sequence")
+        self.assertIsNone(proof(key, replace(key, fingerprint=host.fingerprint)))
+        partial = replace(key, args=(replace(host, fingerprint="unreviewed"),))
+        self.assertIsNone(proof(partial, partial))
+        raw = build_logical_kernel_problem_for_tests(plan(key, False), plan(key, True), 2, 10000)
+        self.assertIsNone(raw.proof_method)
+        self.assertEqual(solve(raw, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+
     def _union_prefix_plans(self, output):
         key, value = Column("key", "Uint64", True), Column("value", "Uint64", False)
         tables = tuple(Table(name, (key, value), ()) for name in ("left", "right"))

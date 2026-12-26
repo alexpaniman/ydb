@@ -151,7 +151,10 @@ def _selector_payloads_total(validated):
     if snapshot.plan.subplans or any(isinstance(n, LateralApply) for n in snapshot.plan.nodes):
         return False
     for expr in snapshot_expressions(snapshot):
-        if (expr.kind in {"checked_concat", "opaque", "opaque_double"}
+        # A reviewed native UDF is total on its typed arguments. Check
+        # those recursively and keep its identity in the shared signature.
+        if (expr.kind in {"checked_concat", "opaque_double"}
+                or expr.kind == "opaque" and not _total_probe_expression(expr, native_udfs=True)
                 or expr.kind == "stable_pickle" and expr.source_type in STRING_TYPES
                 or expr.kind == "text_call" and expr.fingerprint not in {
                     "Size", "Substring", "StringContains", "EndsWith", "StartsWith", "ParseDate", "ParseTimestamp",
