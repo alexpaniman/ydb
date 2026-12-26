@@ -8,6 +8,8 @@ const TString& ToString(NKikimr::NKqp::EJoinPreparation);
 
 namespace NKikimr::NKqp {
 
+using TJoinPlan = std::shared_ptr<IBaseOptimizerNode>;
+
 bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
                      const TRelOptimizerNode& right, const TJoinColumn& rhs);
 
