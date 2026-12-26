@@ -205,5 +205,5 @@ class PredicateTest(unittest.TestCase):
                 result = storage_range(Lowerer(f.raw), read, scan, table)
                 self.assertEqual(result["right"], {"kind": "literal", "type": "Timestamp", "value": 3000001})
             else:
-                with self.assertRaisesRegex(AdapterError, "same temporal type"):
+                with self.assertRaisesRegex(AdapterError, "literal of the key type"):
                     storage_range(Lowerer(f.raw), read, scan, table)

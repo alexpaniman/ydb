@@ -1256,7 +1256,8 @@ class AdapterTest(unittest.TestCase):
         original = list(reader.archive.expressions[point]["children"])
         for op, kind, n, expected in (("==", "Uint64", 7, None), ("<", "Uint64", 2**31, True),
                                       (">=", "Uint64", 2**31, False), ("===", "Uint64", 2**31, False),
-                                      (">", "Int64", -2**31 - 1, True), ("<=", "Int64", -2**31 - 1, False)):
+                                      (">", "Int64", -2**31 - 1, True), ("<=", "Int64", -2**31 - 1, False),
+                                      ("!=", "Uint64", 2**31, True), ("!=", "Int64", -2**31 - 1, True)):
             operand = f.call(kind, [f.expr("Atom", str(n))], data_type(kind))
             changed = Lowerer(NativeArchive(copy.deepcopy(f.raw)))
             term = changed.archive.expressions[point]
@@ -1274,6 +1275,41 @@ class AdapterTest(unittest.TestCase):
         reader.archive.expressions[point]["has_side_effects"] = True
         with self.assertRaisesRegex(AdapterError, "unsafe scalar"):
             storage_range(reader, read, scan, table)
+
+    def test_range_excludes_one_key_and_preserves_every_suffix(self):
+        from native_adapter.lower import Lowerer
+        from native_adapter.storage import storage_range
+
+        for kind, value in (("Int32", -(2**31)), ("Utf8", "кот"), ("String", "skip")):
+            with self.subTest(kind=kind):
+                f = Fixture()
+                read = f.raw["operators"][2]
+                table = {"primary_key": ["k", "x"],
+                         "columns": [{"name": n, "type": kind, "nullable": False} for n in ("k", "x")]}
+                scan = {"columns": [{"source": "k", "output": "key"}]}
+                read["fields"].update(storage_type=2, has_range_info=True, range_used_prefix_len=1,
+                                      range_key_columns_hex=[hx("k"), hx("x")], range_point_prefix_len=0,
+                                      range_expected_max_ranges=2, range_main_table_hex=hx("T"), range_point_prefixes=[])
+
+                def call(name, *args):
+                    return f.call(name, args, None)
+
+                cap = call("Uint64", f.expr("Atom", "10000"))
+                literal = f.call(kind, [f.expr("Atom", str(value))], data_type(kind))
+                point = call("RangeFor", f.expr("Atom", "!="), literal, f.descriptor(kind))
+                null = call("Nothing", f.descriptor(kind, optional=True))
+                endpoint = f.expr("List", children=[null, call("Int32", f.expr("Atom", "0"))])
+                suffix = call("AsRange", f.expr("List", children=[endpoint, endpoint]))
+                first = call("RangeUnion", call("RangeMultiply", cap, point, suffix))
+                root = call("RangeFinalize", call("RangeMultiply", cap, first))
+                next(r for r in read["expressions"] if r["role"] == "ranges")["root"] = root
+                reader = Lowerer(NativeArchive(f.raw))
+                equal = {"kind": "eq", "left": {"kind": "column", "column": "key"},
+                         "right": {"kind": "literal", "type": kind, "value": value}}
+                self.assertEqual(storage_range(reader, read, scan, table), {"kind": "not", "arg": equal})
+                table["columns"][0]["nullable"] = True
+                with self.assertRaisesRegex(AdapterError, "required type"):
+                    storage_range(reader, read, scan, table)
 
     def test_closed_composite_range_uses_only_the_point_prefix_and_first_interval(self):
         from native_adapter.lower import Lowerer

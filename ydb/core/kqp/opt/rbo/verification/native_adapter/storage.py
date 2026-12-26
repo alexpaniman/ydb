@@ -220,13 +220,21 @@ def _range_guard(reader, root):
     return guard.expression
 
 
+_COMPARISONS = {"===": "eq", "==": "eq", "!=": "eq", "<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
+
+
+def _key_comparison(op, binding, value):
+    """ExpandRangeFor represents != as the two intervals excluding the point."""
+    comparison = {"kind": _COMPARISONS[op], "left": {"kind": "column", "column": binding}, "right": value}
+    return {"kind": "not", "arg": comparison} if op == "!=" else comparison
+
+
 def _decimal_range(reader, wrapper, union, dtype, binding):
     """A single RangeFor over one non-optional, identically typed key."""
     term, = wrapper(union, "RangeUnion", 1, 1)
     op, operand, descriptor = wrapper(term, "RangeFor", 3, 3)
     op = reader.atom(op)
-    operators = {"===": "eq", "==": "eq", "!=": "eq", "<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
-    require(op in operators and reader.descriptor(descriptor, require_annotation=True) == (dtype, False),
+    require(op in _COMPARISONS and reader.descriptor(descriptor, require_annotation=True) == (dtype, False),
             "unexpected Decimal range operator or descriptor")
     require(unhex(reader.archive.expressions[operand]["content_hex"]) in {"Decimal", "Parameter"},
             "expected Decimal range literal or parameter")
@@ -236,8 +244,7 @@ def _decimal_range(reader, wrapper, union, dtype, binding):
     # ExpandRangeFor normalizes === to ordinary equality for Decimal.
     # Its ordered ranges exclude NaN on either side. For !=, the
     # expander includes the NaN point even when the operand is NaN.
-    comparison = {"kind": operators[op], "left": {"kind": "column", "column": binding}, "right": value.expression}
-    return {"kind": "not", "arg": comparison} if op == "!=" else comparison
+    return _key_comparison(op, binding, value.expression)
 
 
 def _row_literal_range(reader, root, key, catalog, used, scan_columns):
@@ -300,6 +307,8 @@ def storage_range(reader, node, scan, table):
     require(len(catalog) == len(table["columns"]), "ambiguous catalog column")
     time_keys = {"Date", "Datetime", "Timestamp"}
     types = INTEGER_TYPES | time_keys if used > 1 or storage == 2 and len(key) == 1 else INTEGER_TYPES
+    if storage == 2 and used == 1:
+        types = types | STRING_TYPES
     decimal_key = len(key) == 1 and key[0] in catalog and is_decimal_type(catalog[key[0]]["type"])
     require(all(k in catalog and (decimal_key or catalog[k]["type"] in types) and catalog[k]["nullable"] is False for k in key),
             "range key must have a supported required type")
@@ -340,25 +349,23 @@ def storage_range(reader, node, scan, table):
     require(len(bindings) == 1, "range key has no unique storage binding")
     if decimal_key:
         return _decimal_range(reader, wrapper, union, column["type"], bindings[0])
-    operators = {"===": "eq", "==": "eq", "<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}
 
     def comparison(root):
         op, operand, descriptor = wrapper(root, "RangeFor", 3, 3)
         op = reader.atom(op)
-        require(op in operators and reader.descriptor(descriptor, require_annotation=True) == (column["type"], False),
+        require(op in _COMPARISONS and reader.descriptor(descriptor, require_annotation=True) == (column["type"], False),
                 "unsupported column range comparison or key descriptor")
         literal = nodes[operand]
         source_type = unhex(literal["content_hex"])
-        if column["type"] in time_keys:
-            # The key and the bound must have identical units and domains.
-            # A temporal StrictCast between different slots may lose precision.
+        if column["type"] in time_keys | STRING_TYPES:
+            # Match storage units exactly. In particular, no implicit text
+            # conversion or timestamp rounding is justified by a range hint.
             require(literal["kind"] == "Callable" and source_type == column["type"],
-                    "column range needs a literal of the same temporal type")
+                    "column range needs a literal of the key type")
             value = reader.scalar(operand, None, {})
             require(value.signature == (source_type, False) and value.expression["kind"] == "literal",
-                    "invalid temporal range literal")
-            return {"kind": operators[op], "left": {"kind": "column", "column": bindings[0]},
-                    "right": value.expression}
+                    "invalid temporal or text range literal")
+            return _key_comparison(op, bindings[0], value.expression)
         require(literal["kind"] == "Callable" and source_type in INTEGER_TYPES,
                 "column range operand must be a typed integer literal")
         value = reader.scalar(operand, None, {}).expression
@@ -369,10 +376,9 @@ def storage_range(reader, node, scan, table):
             # ExpandRangeFor uses StrictCast, then RoundDown or RoundUp
             # for inequalities. Outside a required integer key's domain
             # the resulting range is either empty or the whole domain.
-            matches = op in {"<", "<="} if n >= end else op in {">", ">="}
+            matches = op == "!=" or (op in {"<", "<="} if n >= end else op in {">", ">="})
             return {"kind": "literal", "type": "Bool", "value": matches}
-        return {"kind": operators[op], "left": {"kind": "column", "column": bindings[0]},
-                "right": {**value, "type": column["type"]}}
+        return _key_comparison(op, bindings[0], {**value, "type": column["type"]})
 
     def args(term, name, arity):
         return wrapper(term, name, arity, arity)
