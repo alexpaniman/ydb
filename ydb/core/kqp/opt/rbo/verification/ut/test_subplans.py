@@ -1714,6 +1714,46 @@ class LateralChoiceTest(unittest.TestCase):
 
 
 class ScalarSubplanEvaluationTest(unittest.TestCase):
+    def test_shared_execution_gates_only_the_local_cardinality_error(self):
+        snapshot = parse_snapshot(_base_snapshot())
+        script = smt.Script()
+        database = Database(snapshot, 0, script)
+        scalar = ScalarEncoder(script)
+        base = Evaluator(snapshot, database, scalar)
+        outer = base.node("main_source").certain()
+        inner = base.node("sub_value").certain()
+        choice = relation.BoundedChoice(script.fresh_constant("shared", smt.INT), 2)
+
+        # Enumerate the two inputs in opposite orders. Matching by position
+        # or treating the same decision as independent changes these outcomes.
+        def alternative(index, rows, error=smt.FALSE):
+            return Outcome(smt.TRUE, rows, error, (("producer", index),), (choice,))
+
+        absent = replace(outer, rows=())
+        two = replace(inner, rows=inner.rows * 2)
+        source = RelationFamily((
+            alternative(0, absent),
+            alternative(1, absent),
+            alternative(2, outer),
+            alternative(3, outer),
+        ))
+        subplan = RelationFamily((
+            alternative(3, inner),
+            alternative(2, two),
+            alternative(1, inner, smt.TRUE),
+            alternative(0, two),
+        ))
+        result = Evaluator(snapshot, database, scalar, node_overrides={
+            "main_source": source, "sub_value": subplan,
+        }).root()
+        self.assertEqual(len(result.outcomes), 4)
+        for i, outcome in enumerate(result.outcomes):
+            with self.subTest(decision=i):
+                self.assertEqual(outcome.decisions, (("producer", i),))
+                self.assertEqual(outcome.choices, (choice,))
+                self.assertEqual(outcome.error, smt.TRUE if i in (1, 2) else smt.FALSE)
+                self.assertEqual(len(outcome.relation.rows), int(i >= 2))
+
     def test_strip_complete_sort_only_at_an_unordered_scalar_boundary(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Limit, Sort, SortOrder
 

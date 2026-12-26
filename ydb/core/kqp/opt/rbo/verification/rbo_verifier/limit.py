@@ -19,7 +19,7 @@ from .rows import (
 )
 from .scalar import Value, default_payload
 from .types import is_decimal_type
-from .value_transport import ValueTransportError, select_scalar
+from .value_transport import select_scalar
 
 
 def limit_family(
@@ -310,8 +310,10 @@ def _compact_ordered_singleton(relation: Relation) -> Relation:
         relation.rows[index]
         for index in live_row_indices(relation.rows)
     )
+    if not live_rows:
+        raise RelationError("ordered singleton selection has no candidates")
     values = {
-        column.name: _select_ordered_singleton_value(
+        column.name: select_scalar(
             tuple(
                 (row.present, row.values[column.name])
                 for row in live_rows
@@ -336,35 +338,6 @@ def _compact_ordered_singleton(relation: Relation) -> Relation:
         null_safe_unique_key=relation.null_safe_unique_key,
         task_partition_key=relation.task_partition_key,
     )
-
-
-def _select_ordered_singleton_value(
-    candidates: tuple[tuple[smt.Term, Value], ...],
-    fallback: Value,
-) -> Value:
-    """Left-biased ITE-select over a canonical absent-slot payload."""
-
-    if not candidates:
-        raise RelationError("ordered singleton selection has no candidates")
-    alternatives = tuple(value for _, value in candidates)
-    first = alternatives[0]
-    if any(value.type != first.type for value in alternatives[1:]):
-        raise RelationError(
-            "ordered singleton value alternatives have different types"
-        )
-    if fallback.type != first.type:
-        raise RelationError(
-            "ordered singleton fallback has a different type"
-        )
-    if any(value.average_metadata is not None for value in alternatives):
-        raise RelationError(
-            "ordered singleton cannot select hidden AVG metadata"
-        )
-
-    try:
-        return select_scalar(candidates, fallback)
-    except ValueTransportError as error:
-        raise RelationError(str(error)) from error
 
 
 def _ordered_singleton_fallback(column: Column) -> Value:

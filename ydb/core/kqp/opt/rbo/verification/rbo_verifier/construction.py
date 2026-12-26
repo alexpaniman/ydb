@@ -5,7 +5,9 @@ input domain. An unavailable encoding must fall back or stop the proof."""
 
 from __future__ import annotations
 
-from .errors import RowConstructionLimit
+from dataclasses import dataclass
+
+from .errors import RelationError, RowConstructionLimit
 
 
 MAX_OUTCOME_ALTERNATIVES = 256
@@ -37,6 +39,25 @@ def require_row_pairs(count: int, operation: str) -> None:
         raise RowConstructionLimit(
             f"{operation} requires {count} candidate-row pairs, exceeding "
             f"the {MAX_RELATION_ROW_PAIRS} pair construction audit bound"
+        )
+
+
+@dataclass(slots=True)
+class PairBudget:
+    """Share one cumulative bound across all invocations of an operator."""
+
+    operation: str
+    count: int = 0
+
+    def charge(self, pairs: int) -> None:
+        self.count += pairs
+        require_row_pairs(self.count, self.operation)
+
+
+def require_alternatives(count: int, operation: str) -> None:
+    if count > MAX_OUTCOME_ALTERNATIVES:
+        raise RelationError(
+            f"{operation} exceeds the {MAX_OUTCOME_ALTERNATIVES} alternative audit bound"
         )
 
 

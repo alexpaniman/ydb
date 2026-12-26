@@ -98,6 +98,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/stage_validation.py
     rbo_verifier/stages.py
     rbo_verifier/string_order.py
+    rbo_verifier/subplan_evaluation.py
     rbo_verifier/subplan_validation.py
     rbo_verifier/subquery_congruence.py
     rbo_verifier/subquery_rules.py

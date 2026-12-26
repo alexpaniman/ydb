@@ -7,9 +7,8 @@ row, family and comparison APIs remain available from this module.
 
 from __future__ import annotations
 
-from collections import ChainMap
 from dataclasses import dataclass, replace
-from typing import Callable, Iterator, Literal, Mapping
+from typing import Iterator, Literal, Mapping
 
 from . import construction, join as join_kernel, keys as key_facts, ordering, smt
 from .aggregate_evaluation import AggregateEvaluator
@@ -27,7 +26,7 @@ from .family_comparison import (
     successful_family_reachable,
 )
 from .ir import (
-    Aggregate, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit,
+    Aggregate, Column, EmptySource, Expr, Filter, Join, JoinKey, LateralApply, Limit,
     OuterBind, PlanNode, PointLookup, Project, ScalarSubplan, Scan, Snapshot, Sort, SortOrder, Subplan, UnionAll,
     expression_columns, has_bound_body, plan_node_inputs,
 )
@@ -35,15 +34,16 @@ from .limit import limit_family, ordered_slice_bag, slice_can_avoid
 from .observation import bag_equal, compressed_rank, live_row_indices, relations_equal, sequence_equal
 from .outcomes import FamilyMismatch, MismatchBranch
 from .rows import (
-    BoundedChoice, Decisions, NodeObserver, Occurrence, Outcome, PartitionFact, Relation, RelationFamily, Row,
-    combine_families, derived_occurrence, map_family, merge_choices, merge_decisions, single,
+    BoundedChoice, ExecutionProduct, NodeObserver, Occurrence, Outcome, PartitionFact, Relation, RelationFamily, Row,
+    combine_families, derived_occurrence, map_family, merge_choices, single,
 )
-from .scalar import (
-    DecimalAverageState, Encoder as ScalarEncoder, IntegralAverageCertificate, IntegralAverageState, Value,
-)
+from .scalar import Encoder as ScalarEncoder, IntegralAverageCertificate, Value
 from .sorting import merge_family, sort_family, visitation_family
+from .subplan_evaluation import (
+    BindingProduct, ConsumerInput, SubplanFamily, SubplanOutcome, bind_closed, binding_value, scalarize,
+)
 from .types import BOOL
-from .value_transport import ValueTransportError, select_scalar
+from .value_transport import select_scalar
 from .window_evaluation import WindowEvaluator
 
 __all__ = [
@@ -76,67 +76,6 @@ class _DelayedCrossPlan:
     schedule: tuple[tuple[Join, tuple[JoinKey, ...]], ...]
     local_conjuncts: Mapping[str, tuple[Expr, ...]]
     columns: tuple[Column, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class SubplanOutcome:
-    """One subplan relation plus any local cardinality error."""
-
-    outcome: Outcome
-    cardinality_error: smt.Term
-
-    def __post_init__(self) -> None:
-        if self.cardinality_error.sort != smt.BOOL:
-            raise ValueError("subplan cardinality error condition must be Boolean")
-
-
-@dataclass(frozen=True, slots=True)
-class SubplanFamily:
-    """Subplan outcomes whose local cardinality error is demand-gated later."""
-
-    outcomes: tuple[SubplanOutcome, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _SubplanPartial:
-    """One compatible source/subplan outcome product under construction."""
-
-    enabled: smt.Term
-    relations: tuple[Relation, ...]
-    inherited_errors: tuple[smt.Term, ...]
-    cardinality_errors: tuple[smt.Term, ...]
-    row_bindings: tuple[Mapping[str, Value], ...]
-    correlated_errors: tuple[smt.Term, ...]
-    decisions: Decisions
-    choices: tuple[BoundedChoice, ...]
-
-
-@dataclass(slots=True)
-class _CorrelatedPairBudget:
-    """One cumulative construction budget for every correlated invocation."""
-
-    count: int = 0
-
-    def charge(self, count: int) -> None:
-        self.count += count
-        construction.require_row_pairs(
-            self.count,
-            "correlated subplan evaluation",
-        )
-
-
-@dataclass(slots=True)
-class _BooleanSubplanPairBudget:
-    """One cumulative construction budget for every Boolean subplan outcome."""
-
-    count: int = 0
-
-    def charge(self, count: int) -> None:
-        self.count += count
-        construction.require_row_pairs(
-            self.count,
-            "Boolean subplan evaluation",
-        )
 
 
 def _live_join_input(relation: Relation) -> Relation:
@@ -185,8 +124,8 @@ class Evaluator:
         node_observer: NodeObserver | None = None,
         outer_bindings: Mapping[str, Value] | None = None,
         _context: AnalyzedPlan | None = None,
-        _correlated_pair_budget: _CorrelatedPairBudget | None = None,
-        _boolean_subplan_pair_budget: _BooleanSubplanPairBudget | None = None,
+        _correlated_pair_budget: construction.PairBudget | None = None,
+        _boolean_subplan_pair_budget: construction.PairBudget | None = None,
         project_input_observer: NodeObserver | None = None,
         result_concats: Mapping[str, frozenset[str]] | None = None,
     ) -> None:
@@ -223,12 +162,12 @@ class Evaluator:
         self._correlated_pair_budget = (
             _correlated_pair_budget
             if _correlated_pair_budget is not None
-            else _CorrelatedPairBudget()
+            else construction.PairBudget("correlated subplan evaluation")
         )
         self._boolean_subplan_pair_budget = (
             _boolean_subplan_pair_budget
             if _boolean_subplan_pair_budget is not None
-            else _BooleanSubplanPairBudget()
+            else construction.PairBudget("Boolean subplan evaluation")
         )
 
     def root(self) -> RelationFamily:
@@ -425,14 +364,11 @@ class Evaluator:
         required_concats = self.result_concats.get(node.id)
 
         def project(
-            relation: Relation,
-            bindings: Callable[[int, Row], Mapping[str, Value]],
-            supplied_relational_values: (
-                tuple[Mapping[Expr, Value], ...] | None
-            ) = None,
-            *,
-            failures: list[smt.Term] | None = None,
-        ) -> Relation:
+            source: ConsumerInput,
+            supplied_relational_values: tuple[Mapping[Expr, Value], ...] | None = None,
+        ) -> Outcome:
+            relation = source.outcome.relation
+            failures = []
             relational_values = tuple(
                 dict(values) for values in (
                     supplied_relational_values
@@ -465,11 +401,10 @@ class Evaluator:
                     values[window] = self.windows.whole_partition_value(window, relation, row)
             rows = []
             for row_index, row in enumerate(relation.rows):
-                values = dict(row.values) | bindings(row_index, row)
+                values = source.values(row_index, row)
                 projected = {}
                 for projection in node.columns:
                     if required_concats and projection.output in required_concats:
-                        assert failures is not None
                         value, failure = self.scalar.result_concat(projection.expression, values)
                         failures.append(smt.and_(row.present, failure))
                         projected[projection.output] = value
@@ -492,7 +427,7 @@ class Evaluator:
                         row.partition_facts,
                     )
                 )
-            return Relation(
+            result = Relation(
                 columns,
                 tuple(rows),
                 sequence=relation.sequence and not node.logical_window,
@@ -508,6 +443,10 @@ class Evaluator:
                     node,
                 ),
             )
+
+            if effects.has_errors:
+                failures.append(project_error(relation))
+            return replace(source.outcome, relation=result, error=smt.or_(source.outcome.error, *failures))
 
         def project_error(relation: Relation) -> smt.Term:
             return smt.or_(
@@ -536,49 +475,31 @@ class Evaluator:
                 ),
             )
 
-        if required_concats:
-            # The demand proof admits no other effects at this Project.
-            # Keep the error with its own source outcome, even on ties.
-            assert not (effects.has_errors or effects.require_totality or windows or ranks
-                        or row_windows or self.snapshot.plan.subplans)
-
-            def result_project(outcome: Outcome) -> Outcome:
-                failures = []
-                result = project(outcome.relation, lambda _index, _row: {}, failures=failures)
-                return replace(outcome, relation=result, error=smt.or_(outcome.error, *failures))
-
-            return RelationFamily(tuple(map(result_project, source.outcomes)))
+        if required_concats and (
+            effects.has_errors or effects.require_totality or windows or ranks
+            or row_windows or self.snapshot.plan.subplans
+        ):
+            raise RelationError("result-concat demand needs an isolated Project")
 
         if ranks or row_windows:
             # Windows cannot invoke subplans themselves. Subplans below
-            # this input are already represented by the same source outcome.
+            # this input are already part of the same source execution.
             if ranks and row_windows:
                 raise RelationError("cannot combine two window schedules at the same Project")
             compute = self.windows.rank_values if ranks else self.windows.rows_values
-            outcomes: list[Outcome] = []
+            outcomes = []
             for index, outcome in enumerate(source.outcomes):
                 window = compute(node, outcome.relation, ranks or row_windows, index)
-                result = project(window.relation, lambda _index, _row: {}, window.values)
-                error = project_error(window.relation) if effects.has_errors else smt.FALSE
-                outcomes.append(Outcome(
-                    smt.and_(outcome.enabled, window.enabled),
-                    result,
-                    smt.or_(outcome.error, error),
-                    outcome.decisions,
-                    merge_choices(outcome.choices, window.choices),
-                ))
+                scheduled = replace(
+                    outcome,
+                    enabled=smt.and_(outcome.enabled, window.enabled),
+                    relation=window.relation,
+                    choices=merge_choices(outcome.choices, window.choices),
+                )
+                outcomes.append(project(ConsumerInput(scheduled), window.values))
             return RelationFamily(tuple(outcomes))
 
-        return self._with_consumer_subplans(
-            node.id,
-            source,
-            project,
-            local_error=(
-                None
-                if not effects.has_errors
-                else project_error
-            ),
-        )
+        return RelationFamily(tuple(map(project, self._consumer_inputs(node.id, source))))
 
     def _sort(self, node: Sort) -> RelationFamily:
         family = sort_family(
@@ -704,17 +625,19 @@ class Evaluator:
                 raise RelationError("factored Filter requires an admitted private Cross spine")
             source = self._input(node.id, 0, node.input)
 
-        def retain(relation: Relation, bindings: Callable[[int, Row], Mapping[str, Value]]) -> Relation:
-            # Filtering keeps payload, order, provenance, and key certificates.
-            # It can introduce holes, so a compact present prefix is no longer known.
-            return replace(relation, rows=tuple(
+        def retain(source: ConsumerInput) -> Outcome:
+            # Filtering keeps physical payload, order, provenance and key facts.
+            # Holes invalidate the compact prefix. Virtual columns do not escape.
+            relation = source.outcome.relation
+            rows = tuple(
                 replace(row, present=smt.and_(row.present, self.scalar.is_true(
-                    self.scalar.evaluate(node.predicate, dict(row.values) | bindings(index, row)),
+                    self.scalar.evaluate(node.predicate, source.values(index, row)),
                 )))
                 for index, row in enumerate(relation.rows)
-            ), present_prefix=False)
+            )
+            return replace(source.outcome, relation=replace(relation, rows=rows, present_prefix=False))
 
-        return self._with_consumer_subplans(node.id, source, retain)
+        return RelationFamily(tuple(map(retain, self._consumer_inputs(node.id, source))))
 
     def _plan_delayed_cross_filter(
         self,
@@ -928,255 +851,57 @@ class Evaluator:
             output_columns=columns,
         )
 
-    def _with_consumer_subplans(
-        self,
-        node_id: str,
-        source: RelationFamily,
-        transform: Callable[
-            [Relation, Callable[[int, Row], Mapping[str, Value]]],
-            Relation,
-        ],
-        local_error: Callable[[Relation], smt.Term] | None = None,
-    ) -> RelationFamily:
+    def _consumer_inputs(self, node_id: str, source: RelationFamily) -> Iterator[ConsumerInput]:
+        """Resolve scalar, EXISTS and IN bindings for a Filter or Project."""
         subplans = self.subplans_by_consumer.get(node_id, ())
         if not subplans:
-            if local_error is not None:
-                return RelationFamily(
-                    tuple(
-                        Outcome(
-                            outcome.enabled,
-                            transform(
-                                outcome.relation,
-                                lambda _index, _row: {},
-                            ),
-                            smt.or_(
-                                outcome.error,
-                                local_error(outcome.relation),
-                            ),
-                            outcome.decisions,
-                            outcome.choices,
-                        )
-                        for outcome in source.outcomes
-                    )
-                )
-            return map_family(
-                source,
-                lambda relation: transform(
-                    relation,
-                    lambda _index, _row: {},
-                ),
-            )
+            for outcome in source.outcomes:
+                yield ConsumerInput(outcome)
+            return
 
-        bound_subplans = tuple(subplan for subplan in subplans if has_bound_body(subplan))
-        # These roots are closed and may be shared across outer rows.  An
-        # EXISTS predicate can still correlate the shared root with each row.
-        closed_subplans = tuple(
-            subplan
-            for subplan in subplans
-            if subplan not in bound_subplans
+        # A closed root can still have an EXISTS or IN predicate that
+        # refers to the current row. Only the body is evaluated once.
+        closed = tuple(plan for plan in subplans if not has_bound_body(plan))
+        bound = tuple(plan for plan in subplans if has_bound_body(plan))
+        families = tuple(self._closed_subplan(plan) for plan in closed)
+        products = [
+            self._bind_outer_rows(bound, index, outcome)
+            for index, outcome in enumerate(source.outcomes)
+        ]
+        for family in families:
+            products = bind_closed(products, family)
+        for product in products:
+            yield product.bind(closed, self.scalar, self._boolean_subplan_pair_budget)
+
+    def _closed_subplan(self, plan: Subplan) -> SubplanFamily:
+        if plan.binding not in self.subplan_families:
+            family = self.node(plan.root)
+            self.subplan_families[plan.binding] = (
+                scalarize(self.scalar, plan, family) if isinstance(plan, ScalarSubplan)
+                else SubplanFamily(tuple(SubplanOutcome(o, smt.FALSE) for o in family.outcomes))
+            )
+        return self.subplan_families[plan.binding]
+
+    def _bind_outer_rows(
+        self, bound: tuple[Subplan, ...], index: int, outcome: Outcome,
+    ) -> BindingProduct:
+        bindings: list[dict[str, Value]] = [{} for _ in outcome.relation.rows]
+        enabled = [outcome.enabled]
+        errors = []
+        choices = []
+        for plan in bound:
+            invocations = self._evaluate_bound_subplan_rows(plan, outcome.relation, index, outcome.enabled)
+            for row, (value, possible, error, local_choices) in enumerate(invocations):
+                bindings[row][plan.binding] = value
+                enabled.append(possible)
+                errors.append(error)
+                choices.extend(local_choices)
+
+        execution = ExecutionProduct(
+            smt.and_(*enabled), (outcome.relation,), (outcome.error,),
+            outcome.decisions, merge_choices(outcome.choices, tuple(choices)),
         )
-        binding_families: list[SubplanFamily] = []
-        for subplan in closed_subplans:
-            family = self.subplan_families.get(subplan.binding)
-            if family is None:
-                family = self._evaluate_subplan(subplan)
-                self.subplan_families[subplan.binding] = family
-            binding_families.append(family)
-
-        partials: list[_SubplanPartial] = []
-        for outer_outcome_index, outcome in enumerate(source.outcomes):
-            row_bindings: list[dict[str, Value]] = [
-                {} for _row in outcome.relation.rows
-            ]
-            correlated_errors: list[smt.Term] = []
-            enabled = [outcome.enabled]
-            choices = []
-            for subplan in bound_subplans:
-                invocations = self._evaluate_bound_subplan_rows(
-                    subplan,
-                    outcome.relation,
-                    outer_outcome_index,
-                    outcome.enabled,
-                )
-                for row_index, (value, possible, error, local_choices) in enumerate(invocations):
-                    row_bindings[row_index][subplan.binding] = value
-                    enabled.append(possible)
-                    correlated_errors.append(error)
-                    choices.extend(local_choices)
-            partials.append(
-                _SubplanPartial(
-                    enabled=smt.and_(*enabled),
-                    relations=(outcome.relation,),
-                    inherited_errors=(outcome.error,),
-                    cardinality_errors=(),
-                    row_bindings=tuple(row_bindings),
-                    correlated_errors=tuple(correlated_errors),
-                    decisions=outcome.decisions,
-                    choices=merge_choices(outcome.choices, tuple(choices)),
-                )
-            )
-
-        for binding_family in binding_families:
-            expanded: list[_SubplanPartial] = []
-            for partial in partials:
-                for subplan_outcome in binding_family.outcomes:
-                    outcome = subplan_outcome.outcome
-                    merged = merge_decisions(
-                        partial.decisions,
-                        outcome.decisions,
-                    )
-                    if merged is None:
-                        continue
-                    expanded.append(
-                        _SubplanPartial(
-                            enabled=smt.and_(
-                                partial.enabled,
-                                outcome.enabled,
-                            ),
-                            relations=partial.relations
-                            + (outcome.relation,),
-                            inherited_errors=partial.inherited_errors
-                            + (outcome.error,),
-                            cardinality_errors=partial.cardinality_errors
-                            + (subplan_outcome.cardinality_error,),
-                            row_bindings=partial.row_bindings,
-                            correlated_errors=partial.correlated_errors,
-                            decisions=merged,
-                            choices=merge_choices(
-                                partial.choices,
-                                outcome.choices,
-                            ),
-                        )
-                    )
-                    if len(expanded) > construction.MAX_OUTCOME_ALTERNATIVES:
-                        raise RelationError(
-                            "subplan outcome product exceeds "
-                            f"the {construction.MAX_OUTCOME_ALTERNATIVES} alternative audit bound"
-                        )
-            partials = expanded
-        if not partials:
-            raise RelationError("subplan binding family has no compatible outcomes")
-
-        outcomes: list[Outcome] = []
-        for partial in partials:
-            membership_pairs = sum(
-                len(partial.relations[0].rows)
-                * len(partial.relations[index].rows)
-                for index, subplan in enumerate(
-                    closed_subplans,
-                    start=1,
-                )
-                if isinstance(subplan, (ExistsSubplan, InSubplan))
-            )
-            self._boolean_subplan_pair_budget.charge(
-                membership_pairs,
-            )
-
-            def bindings(row_index: int, row: Row) -> Mapping[str, Value]:
-                values = {
-                    subplan.binding: self._subplan_value(
-                        subplan,
-                        row,
-                        partial.relations[index],
-                    )
-                    for index, subplan in enumerate(
-                        closed_subplans,
-                        start=1,
-                    )
-                }
-                values.update(partial.row_bindings[row_index])
-                return values
-
-            # An uncorrelated binding's local cardinality check is demanded by
-            # any consumer row, including through a dead expression branch.
-            # Its inherited errors remain eager. Correlated invocation errors
-            # above are already gated by their particular outer row.
-            demanded = smt.or_(
-                *(row.present for row in partial.relations[0].rows)
-            )
-            outcomes.append(
-                Outcome(
-                    partial.enabled,
-                    transform(partial.relations[0], bindings),
-                    smt.or_(
-                        *partial.inherited_errors,
-                        *partial.correlated_errors,
-                        *(
-                            smt.and_(demanded, error)
-                            for error in partial.cardinality_errors
-                        ),
-                        *(
-                            (local_error(partial.relations[0]),)
-                            if local_error is not None
-                            else ()
-                        ),
-                    ),
-                    partial.decisions,
-                    partial.choices,
-                )
-            )
-        return RelationFamily(
-            tuple(outcomes),
-        )
-
-    def _evaluate_subplan(
-        self,
-        subplan: Subplan,
-    ) -> SubplanFamily:
-        if isinstance(subplan, ScalarSubplan):
-            if subplan.dependencies:
-                raise RelationError(
-                    "a correlated scalar subplan must be evaluated per outer row"
-                )
-            return self._evaluate_scalar_subplan(subplan)
-        assert isinstance(subplan, (ExistsSubplan, InSubplan))
-        return SubplanFamily(
-            tuple(
-                SubplanOutcome(outcome, smt.FALSE)
-                for outcome in self.node(subplan.root).outcomes
-            )
-        )
-
-    def _subplan_value(
-        self,
-        subplan: Subplan,
-        outer_row: Row,
-        relation: Relation,
-    ) -> Value:
-        if isinstance(subplan, ScalarSubplan):
-            return relation.rows[0].values[subplan.binding]
-        assert isinstance(subplan, (ExistsSubplan, InSubplan))
-        matches = []
-        unknowns = []
-        captures = {name: outer_row.values[name] for name in subplan.dependencies}
-        for inner_row in relation.rows:
-            match = inner_row.present
-            if subplan.predicate is not None:
-                scope = ChainMap(inner_row.values, captures)
-                match = smt.and_(
-                    match,
-                    self.scalar.is_true(
-                        self.scalar.evaluate(
-                            subplan.predicate,
-                            scope,
-                        )
-                    ),
-                )
-            if isinstance(subplan, InSubplan):
-                outer_value = outer_row.values[subplan.lookup.column]
-                inner_value = (inner_row.values[subplan.output.column] if subplan.element is None
-                               else self.scalar.evaluate(subplan.element, scope))
-                if subplan.nullable:
-                    unknowns.append(smt.and_(match, smt.or_(outer_value.is_null, inner_value.is_null)))
-                match = smt.and_(
-                    match,
-                    smt.not_(outer_value.is_null),
-                    smt.not_(inner_value.is_null),
-                    smt.eq(outer_value.value, inner_value.value),
-                )
-            matches.append(match)
-        matched = smt.or_(*matches)
-        return Value("Bool", smt.and_(smt.not_(matched), smt.or_(*unknowns)), matched)
+        return BindingProduct(execution, tuple(bindings), tuple(errors))
 
     def _lateral_apply(self, node: LateralApply) -> RelationFamily:
         left = self._input(node.id, 0, node.left)
@@ -1304,7 +1029,7 @@ class Evaluator:
             )
             body = child.node(subplan.root)
             if scalar_body:
-                alternatives = self._scalarize_subplan(subplan, body).outcomes
+                alternatives = scalarize(self.scalar, subplan, body).outcomes
             else:
                 self._boolean_subplan_pair_budget.charge(sum(len(o.relation.rows) for o in body.outcomes))
                 alternatives = tuple(SubplanOutcome(o, smt.FALSE) for o in body.outcomes)
@@ -1313,8 +1038,8 @@ class Evaluator:
             errors = []
             for selected, alternative in zip(selections, alternatives):
                 outcome = alternative.outcome
-                candidate = self._subplan_value(subplan, outer_row, outcome.relation)
-                value = candidate if selected == smt.TRUE else self._select_value(selected, candidate, value)
+                candidate = binding_value(self.scalar, subplan, outer_row, outcome.relation)
+                value = candidate if selected == smt.TRUE else select_scalar(((selected, candidate),), value)
                 errors.append(smt.and_(selected, smt.or_(outcome.error, alternative.cardinality_error)))
             yield (value, smt.or_(smt.not_(outer_row.present), possible),
                    smt.and_(outer_row.present, smt.or_(*errors)), choices)
@@ -1371,77 +1096,6 @@ class Evaluator:
                 f"{description} has per-invocation relational choices"
             )
         return outcomes[0]
-
-    def _evaluate_scalar_subplan(
-        self,
-        subplan: ScalarSubplan,
-    ) -> SubplanFamily:
-        return self._scalarize_subplan(subplan, self.node(subplan.root))
-
-    def _scalarize_subplan(
-        self,
-        subplan: ScalarSubplan,
-        family: RelationFamily,
-    ) -> SubplanFamily:
-        binding = subplan.binding
-        column = Column(binding, subplan.output.type, True)
-        outcomes: list[SubplanOutcome] = []
-        for outcome in family.outcomes:
-            selected = self.scalar.null(subplan.output.type)
-            for row in outcome.relation.rows:
-                candidate = row.values[subplan.output.column]
-                if isinstance(
-                    candidate.average_metadata,
-                    (DecimalAverageState, IntegralAverageState),
-                ):
-                    raise RelationError(
-                        f"scalar subplan {binding!r} exposes an intermediate AVG state"
-                    )
-                selected = self._select_value(row.present, candidate, selected)
-            present_count = smt.add(
-                *(
-                    smt.ite(row.present, smt.ONE, smt.ZERO)
-                    for row in outcome.relation.rows
-                )
-            )
-            outcomes.append(
-                SubplanOutcome(
-                    Outcome(
-                        outcome.enabled,
-                        Relation(
-                            (column,),
-                            (
-                                Row(
-                                    smt.TRUE,
-                                    {binding: selected},
-                                    Occurrence("scalar_subplan", binding),
-                                ),
-                            ),
-                        ),
-                        outcome.error,
-                        outcome.decisions,
-                        outcome.choices,
-                    ),
-                    smt.lt(smt.ONE, present_count),
-                )
-            )
-        return SubplanFamily(tuple(outcomes))
-
-    @staticmethod
-    def _select_value(
-        condition: smt.Term,
-        selected: Value,
-        fallback: Value,
-    ) -> Value:
-        if selected.type != fallback.type:
-            raise RelationError(
-                "scalar subplan candidate types disagree: "
-                f"{selected.type!r} and {fallback.type!r}"
-            )
-        try:
-            return select_scalar(((condition, selected),), fallback)
-        except ValueTransportError as error:
-            raise RelationError(str(error)) from error
 
     def _join(
         self,
@@ -1662,18 +1316,19 @@ class Evaluator:
                 left_row.present,
                 smt.or_(*rhs_selectors[left_index]),
             )
-            selected: dict[str, Value] = {}
-            for column in right.columns:
-                value = self.scalar.null(column.type)
-                for right_index, right_row in enumerate(right.rows):
-                    if rhs_selectors[left_index][right_index] == smt.FALSE:
-                        continue
-                    value = self._select_value(
-                        rhs_selectors[left_index][right_index],
-                        right_row.values[column.name],
-                        value,
-                    )
-                selected[column.name] = value
+            # The checked RHS key gives at most one matching row.
+            selectors = rhs_selectors[left_index]
+            candidates = tuple(
+                (guard, row) for guard, row in zip(reversed(selectors), reversed(right.rows))
+                if guard != smt.FALSE
+            )
+            selected = {
+                column.name: select_scalar(
+                    tuple((guard, row.values[column.name]) for guard, row in candidates),
+                    self.scalar.null(column.type),
+                )
+                for column in right.columns
+            }
             rows.append(
                 Row(
                     matched if node.kind == "inner" else left_row.present,

@@ -6,7 +6,7 @@ decisions instead of taking an unrestricted Cartesian product."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Mapping, TypeAlias
 
 from . import construction, smt
@@ -261,23 +261,20 @@ def map_family(
     family: RelationFamily,
     transform: Callable[[Relation], Relation],
 ) -> RelationFamily:
-    return RelationFamily(
-        tuple(
-            Outcome(
-                outcome.enabled,
-                transform(outcome.relation),
-                outcome.error,
-                outcome.decisions,
-                outcome.choices,
-            )
-            for outcome in family.outcomes
-        )
-    )
+    return RelationFamily(tuple(
+        replace(outcome, relation=transform(outcome.relation))
+        for outcome in family.outcomes
+    ))
 
 
 @dataclass(frozen=True, slots=True)
-class _FamilyProduct:
-    """One compatible partial product, before the operator combines its rows."""
+class ExecutionProduct:
+    """Joint execution of several inputs, before applying an operator.
+
+    A conflicting enumeration means this combination cannot occur. A shared
+    symbolic choice must have a single bound. Keep errors separate until
+    the operator knows which inputs are demanded.
+    """
 
     enabled: smt.Term = smt.TRUE
     relations: tuple[Relation, ...] = ()
@@ -285,31 +282,30 @@ class _FamilyProduct:
     decisions: Decisions = ()
     choices: tuple[BoundedChoice, ...] = ()
 
+    def extend(self, outcome: Outcome) -> ExecutionProduct | None:
+        decisions = _merge_decisions(self.decisions, outcome.decisions)
+        if decisions is None:
+            return None
+        return ExecutionProduct(
+            smt.and_(self.enabled, outcome.enabled),
+            self.relations + (outcome.relation,),
+            self.errors + (outcome.error,),
+            decisions,
+            merge_choices(self.choices, outcome.choices),
+        )
 
-def _family_products(families: tuple[RelationFamily, ...]) -> tuple[_FamilyProduct, ...]:
+
+def _family_products(families: tuple[RelationFamily, ...]) -> tuple[ExecutionProduct, ...]:
     """Compatible joint executions, before combining their observations."""
-    partials = [_FamilyProduct()]
+    partials = [ExecutionProduct()]
     for relation_family in families:
-        expanded: list[_FamilyProduct] = []
+        expanded: list[ExecutionProduct] = []
         for partial in partials:
             for outcome in relation_family.outcomes:
-                merged = merge_decisions(partial.decisions, outcome.decisions)
-                if merged is None:
-                    continue
-                expanded.append(
-                    _FamilyProduct(
-                        smt.and_(partial.enabled, outcome.enabled),
-                        partial.relations + (outcome.relation,),
-                        partial.errors + (outcome.error,),
-                        merged,
-                        merge_choices(partial.choices, outcome.choices),
-                    )
-                )
-                if len(expanded) > construction.MAX_OUTCOME_ALTERNATIVES:
-                    raise RelationError(
-                        "outcome product exceeds "
-                        f"the {construction.MAX_OUTCOME_ALTERNATIVES} alternative audit bound"
-                    )
+                joint = partial.extend(outcome)
+                if joint is not None:
+                    expanded.append(joint)
+                    construction.require_alternatives(len(expanded), "outcome product")
         partials = expanded
     if not partials:
         raise RelationError("relation family has no compatible outcomes")
@@ -344,7 +340,7 @@ def combine_families(
     )
 
 
-def merge_decisions(left: Decisions, right: Decisions) -> Decisions | None:
+def _merge_decisions(left: Decisions, right: Decisions) -> Decisions | None:
     merged = dict(left)
     for key, value in right:
         previous = merged.get(key)

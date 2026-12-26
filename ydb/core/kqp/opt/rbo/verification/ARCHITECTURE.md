@@ -89,6 +89,13 @@ kernels](rbo_verifier/aggregate.py). A [window](rbo_verifier/window_evaluation.p
 keeps the input rows and attaches the computed values, legality predicate
 and schedule choices. Its internal sorting order stays private.
 
+[Subplans](rbo_verifier/subplan_evaluation.py) use the same execution
+product as joins and unions. A scalar subquery on a closed input gives
+NULL for no rows. Two rows cause a cardinality error if a consumer row
+exists, even if a branch skips the value. Errors inherited from the closed
+input remain eager. For a correlated body, each invocation and its errors
+depend on the presence of that particular outer row.
+
 [Order comparisons](rbo_verifier/ordering.py) underlie [sort and merge](rbo_verifier/sorting.py)
 and [slicing](rbo_verifier/limit.py). A tie may select different rows at
 a LIMIT. The [sorting network](rbo_verifier/sort_network_rows.py) moves

@@ -11,10 +11,11 @@ from __future__ import annotations
 from typing import Callable, Iterable
 
 from . import decimal, floating, smt
+from .errors import RelationError
 from .scalar import DecimalAverageState, DecimalSumState, IntegralAverageState, Value, max_selected_text_bytes
 
 
-class ValueTransportError(ValueError):
+class ValueTransportError(RelationError):
     pass
 
 
