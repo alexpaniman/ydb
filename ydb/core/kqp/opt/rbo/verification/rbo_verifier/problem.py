@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 
 from . import floating, smt
@@ -57,6 +58,37 @@ def outcome_equality_metadata(input_mode: str) -> dict[str, str]:
 
 
 @dataclass(frozen=True, slots=True)
+class _ProofScope:
+    """One script, its declared input domain and any argument for using fewer slots.
+
+    An ordinary copy of a Problem can add reporting metadata. It cannot
+    change the size or kind of the comparison that was actually built.
+    """
+
+    script: smt.Script
+    row_bound: RowBound | None
+    method: Method | None = None
+    solver_row_bound: int | None = None
+    diagnostic_only: bool = False
+
+    def __post_init__(self):
+        maximum = default_rows(self.row_bound) if self.row_bound is not None else 0
+        if self.solver_row_bound is not None:
+            if type(self.solver_row_bound) is not int or not 0 < self.solver_row_bound < maximum:
+                raise VerificationError("a reduced check needs a strictly smaller positive row bound")
+            if self.method not in (Method.SINGLE_ROW_BAG, Method.SINGLE_ROW_ORDERED, Method.GUARDED):
+                raise VerificationError("a smaller SMT problem requires a lifting argument")
+        if self.method is None:
+            return
+        if not isinstance(self.method, Method) or self.diagnostic_only:
+            raise VerificationError("only a comparison can carry a checked proof method")
+        if self.row_bound is None:
+            raise VerificationError("a proof method needs a bounded comparison")
+        if self.method.needs_singleton_check and self.solver_row_bound != 1:
+            raise VerificationError("a singleton reduction must check exactly one row slot")
+
+
+@dataclass(frozen=True, slots=True)
 class Problem:
     script: smt.Script
     witness: Mapping[str, tuple[WitnessRow, ...]]
@@ -73,7 +105,6 @@ class Problem:
     abstract_udf: bool = False
     abstract_text: bool = False
     observation_kind: str | None = None
-    method: Method | None = None
     parameters: Mapping[str, Value] = field(default_factory=dict)
     list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
     sufficient_proofs: tuple[ScheduleProof, ...] = ()
@@ -83,15 +114,11 @@ class Problem:
     # A certified buffered result can still fail on both sides. Leaving it
     # out preserves UNSAT, but a witness must account for its shared error.
     omitted_text_error: bool = False
-    # Present when a reduction uses fewer rows than the requested domain.
-    solver_row_bound: int | None = None
     # Separate replay obligation for a fixed concrete input in binary64 mode.
     disjointness_blocker: smt.Term | None = None
     binary64_primitives: floating.Primitives = ()
-    # Every public plan builder records its full theorem domain. A bare
-    # solver-protocol test or a diagnostic predicate can have no database.
-    row_bound: RowBound | None = None
-    diagnostic_only: bool = False
+    # Only low-level solver protocol tests construct an unscoped problem.
+    _scope: _ProofScope | None = field(default=None, repr=False)
 
     def __post_init__(self):
         # The solver sees the disjunction of exactly the exclusions we report.
@@ -99,23 +126,31 @@ class Problem:
         if self.soundness_exclusions:
             predicate = smt.or_(*(branch.predicate for branch in self.soundness_exclusions))
             object.__setattr__(self, "soundness_exclusion", MismatchBranch("bounded_model_domain", predicate))
-        maximum = default_rows(self.row_bound) if self.row_bound is not None else 0
-        if self.solver_row_bound is not None:
-            if type(self.solver_row_bound) is not int or not 0 < self.solver_row_bound < maximum:
-                raise VerificationError("a reduced check needs a strictly smaller positive row bound")
-            if self.method not in (Method.SINGLE_ROW_BAG, Method.SINGLE_ROW_ORDERED, Method.GUARDED):
-                raise VerificationError("a smaller SMT problem requires a lifting argument")
-        if self.method is None:
-            return
-        if not isinstance(self.method, Method) or self.diagnostic_only:
-            raise VerificationError("only a comparison can carry a checked proof method")
-        if self.row_bound is None or self.semantic_mismatch is None:
-            raise VerificationError("a proof method needs a bounded comparison")
-        if self.method.needs_singleton_check:
-            if self.solver_row_bound != 1:
-                raise VerificationError("a singleton reduction must check exactly one row slot")
-        elif self.semantic_mismatch.predicate != smt.FALSE:
-            raise VerificationError("a structural certificate must discharge the semantic mismatch")
+        if self._scope is not None and self._scope.script is not self.script:
+            raise VerificationError("the comparison scope belongs to a different SMT script")
+        if self.method is not None:
+            if self.semantic_mismatch is None:
+                raise VerificationError("a proof method needs a bounded comparison")
+            if self.semantic_proof and self.semantic_mismatch.predicate != smt.FALSE:
+                raise VerificationError("a structural certificate must discharge the semantic mismatch")
+        object.__setattr__(self, "parameters", MappingProxyType(dict(self.parameters)))
+        object.__setattr__(self, "list_parameters", MappingProxyType(dict(self.list_parameters)))
+
+    @property
+    def row_bound(self) -> RowBound | None:
+        return self._scope.row_bound if self._scope is not None else None
+
+    @property
+    def solver_row_bound(self) -> int | None:
+        return self._scope.solver_row_bound if self._scope is not None else None
+
+    @property
+    def method(self) -> Method | None:
+        return self._scope.method if self._scope is not None else None
+
+    @property
+    def diagnostic_only(self) -> bool:
+        return self._scope is not None and self._scope.diagnostic_only
 
     @property
     def proof_method(self) -> str | None:
@@ -145,8 +180,8 @@ class Problem:
 
     def probe(self, branch: MismatchBranch) -> Problem:
         """A temporary predicate on this database cannot inherit its proof."""
-        return replace(self, diagnostic_only=True, method=None, solver_row_bound=None,
-                       semantic_mismatch=branch)
+        scope = _ProofScope(self.script, self.row_bound, diagnostic_only=True)
+        return replace(self, _scope=scope, semantic_mismatch=branch)
 
     def checked_bound(self, requested: RowBound | None) -> RowBound:
         """A caller may repeat the domain, never relabel the result."""
@@ -327,8 +362,8 @@ def diagnostic_problem(database: Database, scalar: Encoder, branch: MismatchBran
         raise VerificationError("database and scalar encoder must share one script")
     scalar.script.assert_obligation(branch.predicate)
     return Problem(
-        scalar.script, database.witness, diagnostic_only=True, semantic_mismatch=branch,
-        row_bound=database.row_bound, semantic_mode=scalar.semantic_mode,
+        scalar.script, database.witness, semantic_mismatch=branch, semantic_mode=scalar.semantic_mode,
+        _scope=_ProofScope(scalar.script, database.row_bound, diagnostic_only=True),
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
         abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
         abstract_text=bool(scalar.text_functions), abstract_integral_average=scalar.uses_abstract_integral_average,
@@ -381,9 +416,7 @@ def assemble_problem(
     problem = Problem(
         script=script,
         witness=witness,
-        row_bound=row_bound,
-        method=method,
-        solver_row_bound=solver_row_bound,
+        _scope=_ProofScope(script, row_bound, method, solver_row_bound),
         mismatch_branches=mismatch.branches,
         semantic_mismatch=goal,
         soundness_exclusions=tuple(soundness_exclusions),
@@ -397,8 +430,8 @@ def assemble_problem(
         abstract_udf=abstract_udf,
         abstract_text=abstract_text,
         omitted_text_error=omitted_text_error,
-        parameters={} if parameters is None else dict(parameters),
-        list_parameters={} if list_parameters is None else dict(list_parameters),
+        parameters={} if parameters is None else parameters,
+        list_parameters={} if list_parameters is None else list_parameters,
     )
     # Preserve the canonical term identity when no additional check is needed.
     domain = problem.soundness_exclusion

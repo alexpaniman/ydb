@@ -27,7 +27,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import (
     assemble_problem, diagnostic_problem, discharged_mismatch, discharged_problem,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.ut.test_analysis import _snapshot
 from .test_join import SOLVER
 
@@ -272,6 +272,12 @@ class ProofDomainTest(unittest.TestCase):
         for bound in (0, TableRowBounds(2, {"A": 0})):
             for problem in (verify.build_problem(before, after, bound),
                             bundle.build_bundle_problem(((before, after),), bound)):
+                annotated = replace(problem, observation_kind="bag")
+                self.assertEqual(annotated.row_bound, bound)
+                with self.assertRaisesRegex(TypeError, "row_bound"):
+                    replace(problem, row_bound=2)
+                with self.assertRaisesRegex(verify.VerificationError, "different SMT script"):
+                    replace(problem, script=smt.Script())
                 with patch.object(solver, "query_solver", side_effect=AssertionError("solver reached")):
                     with self.assertRaisesRegex(verify.VerificationError, "differ from the constructed problem"):
                         verify.solve(problem, "unused", 2)
@@ -290,6 +296,17 @@ class ProofDomainTest(unittest.TestCase):
         for other in (10**18, replace(bound, integer_ranges={}), replace(bound, default=2)):
             with self.assertRaises(verify.VerificationError):
                 verify.solve(problem, "unused", other)
+
+    def test_registered_parameters_survive_caller_mutation(self):
+        script = smt.Script()
+        flag = Value("Bool", smt.FALSE, script.fresh_constant("flag", smt.BOOL))
+        arguments = {"$flag": flag}
+        problem = discharged_problem(script, {}, Method.BAG, None, 2, parameters=arguments)
+        arguments.clear()
+        self.assertEqual(problem.parameters, {"$flag": flag})
+        for mapping in (problem.parameters, problem.list_parameters):
+            with self.assertRaises(TypeError):
+                mapping["$extra"] = flag
 
     def test_reducing_a_witness_search_preserves_all_other_restrictions(self):
         names = ["k"]
@@ -454,10 +471,9 @@ class ProofEvidenceTest(unittest.TestCase):
                 verify.Result(status, 2, **fields)
 
     def test_no_diagnostic_or_replay_label_can_complete_a_certificate(self):
-        proof = discharged_problem(smt.Script(), {}, Method.BAG, None, 2)
         for label in (*ReportMethod, *WitnessMethod):
             with self.subTest(label=label), self.assertRaises(verify.VerificationError):
-                replace(proof, method=label)
+                assemble_problem(smt.Script(), {}, discharged_mismatch(Method.BAG), [], row_bound=2, method=label)
 
     def test_only_a_checked_method_can_discharge_the_result(self):
         codes = [method.code for method in (*Method, *ReportMethod, *WitnessMethod)]
@@ -471,21 +487,28 @@ class ProofEvidenceTest(unittest.TestCase):
                 self.assertTrue(problem.unconditional_certificate)
                 self.assertEqual(verify.solve(problem, "unused").status, "VERIFIED_BOUNDED")
                 with self.assertRaises(verify.VerificationError):
-                    replace(problem, method=method.code)
+                    assemble_problem(smt.Script(), {}, discharged_mismatch(method), [], row_bound=2, method=method.code)
+                with self.assertRaisesRegex(TypeError, "method"):
+                    replace(problem, method=Method.BAG)
                 with self.assertRaisesRegex(verify.VerificationError, "semantic mismatch"):
                     replace(problem, semantic_mismatch=MismatchBranch("reachable", smt.TRUE))
 
     def test_singleton_check_needs_a_lifting_argument_and_an_smt_result(self):
         branch = MismatchBranch("different", smt.TRUE)
         mismatch = FamilyMismatch(smt.TRUE, (branch,))
-        full = assemble_problem(smt.Script(), {}, mismatch, [], row_bound=10)
+
+        def build(method, slots):
+            return assemble_problem(smt.Script(), {}, mismatch, [], row_bound=10, method=method, solver_row_bound=slots)
+
         with self.assertRaisesRegex(verify.VerificationError, "lifting argument"):
-            replace(full, solver_row_bound=1)
+            build(None, 1)
         for method in (Method.SINGLE_ROW_ORDERED, Method.SINGLE_ROW_BAG):
             for wrong in (None, 0, 2, 10, True):
                 with self.subTest(bound=wrong), self.assertRaises(verify.VerificationError):
-                    replace(full, method=method, solver_row_bound=wrong)
-            lifted = replace(full, method=method, solver_row_bound=1)
+                    build(method, wrong)
+            lifted = build(method, 1)
+            with self.assertRaisesRegex(TypeError, "solver_row_bound"):
+                replace(lifted, solver_row_bound=None)
             self.assertFalse(lifted.semantic_proof)
             if SOLVER:
                 self.assertEqual(verify.solve(lifted, SOLVER, timeout_ms=5000).status, "COUNTEREXAMPLE")
@@ -507,6 +530,8 @@ class ProofEvidenceTest(unittest.TestCase):
         full = discharged_problem(smt.Script(), {}, Method.BAG, None, 2)
         for probe in (diagnostic, full.probe(check)):
             self.assertIsNone(probe.method)
+            with self.assertRaisesRegex(TypeError, "diagnostic_only"):
+                replace(probe, diagnostic_only=False)
             for solve in (verify.solve, verify.query_solver):
                 with self.assertRaisesRegex(verify.VerificationError, "no equivalence verdict"):
                     solve(replace(probe, observation_kind="bag"), "unused")

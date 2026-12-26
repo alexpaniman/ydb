@@ -3746,9 +3746,10 @@ class BundleContractTest(unittest.TestCase):
             guards = [relation_model.MismatchBranch("count", predicate, scalar_guard=ScalarGuard(side, "lookup"))
                       for side, predicate in zip(("before", "after"), conditions, strict=True)]
             mismatch = relation_model.FamilyMismatch(smt.FALSE, ())
-            problem = assemble_problem(script, {}, mismatch, guards, abstract_text=True,
+            problem = assemble_problem(script, {}, mismatch, guards, row_bound=2, method=methods.Method.GUARDED,
+                                       abstract_text=True,
                                        parameters={"key": Value("Bool", smt.FALSE, key)})
-            problem = replace(problem, method=methods.Method.GUARDED, row_bound=2, observation_kind="bag")
+            problem = replace(problem, observation_kind="bag")
             self.assertIsNone(guard_probe.at_bound(replace(problem, omitted_text_error=True), 2))
             report = guard_probe.check(guard_probe.at_bound(problem, 2), SOLVER, 2, 5000)
             if fixed:
