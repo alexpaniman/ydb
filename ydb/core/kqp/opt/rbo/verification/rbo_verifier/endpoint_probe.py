@@ -7,6 +7,7 @@ the caller's unrestricted obligation. Never build another explicit database.
 
 from dataclasses import replace
 
+from .admission import union_catalog
 from .methods import Method
 from . import average_limits, bundle, decimal_probe
 from .aggregate_inputs import moment_requirements
@@ -117,7 +118,7 @@ def _prove_restriction(pairs, limits, candidate):
     mode = next((p.semantic_mode for pair in pairs for p in pair if p.semantic_mode), None)
     proof = Result("VERIFIED_BOUNDED", candidate, input_semantic_mode=mode).to_json()
     verdict = {**proof, "proof_method": Method.PHYSICAL.code, "results": slots}
-    return with_replay_bounds(verdict, candidate, bundle._union_catalog(pairs))
+    return with_replay_bounds(verdict, candidate, union_catalog(pairs))
 
 
 def restricted_lookup_proof(pairs, bound):

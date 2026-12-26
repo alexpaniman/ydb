@@ -7,14 +7,15 @@ errors must not constrain the two compared programs.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from .analysis import ValidatedPlan
 from .bounds import RowBound, table_rows, validate_domain
 from .errors import ObservationSchemaMismatch, SchemaMismatch, VerificationError
 from .ir import (
-    BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Filter, INTEGRAL_AVG_RANK_COMPARISON, Join, Limit,
-    NativeContextBoundary, ResultObservation, Scan, Snapshot, Sort, SortOrder, Table, checked_concat_corridor, query_parameters,
+    BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column, Filter, INTEGRAL_AVG_RANK_COMPARISON, Join, Limit,
+    NativeContextBoundary, ResultObservation, Scan, Snapshot, Sort, SortOrder, Table, ValueType,
+    checked_concat_corridor, query_parameters,
 )
 
 SnapshotPair = tuple[Snapshot, Snapshot]
@@ -157,9 +158,16 @@ def _check_parameters(left, right, context: str) -> None:
             raise VerificationError(f"query parameter {name!r} has inconsistent declared types across {context}")
 
 
-def _check_interface(before: Snapshot, after: Snapshot) -> None:
+def _check_interface(before: Snapshot, after: Snapshot,
+                     parameters: dict[str, ValueType] | None = None) -> None:
     check_catalogs(before, after)
-    _check_parameters(query_parameters(before), query_parameters(after), "snapshots")
+    # A parameter pruned from the output can still influence an error.
+    # Register it across all slots, including any subsequently certified.
+    declared = {} if parameters is None else parameters
+    for snapshot in (before, after):
+        current = query_parameters(snapshot)
+        _check_parameters(declared, current, "snapshots")
+        declared.update(current)
     if len(before.plan.output) != len(after.plan.output):
         raise SchemaMismatch("root output arity differs")
     if before.plan.output != after.plan.output:
@@ -181,15 +189,14 @@ def _check_columns(before_validated: ValidatedPlan, after_validated: ValidatedPl
             )
 
 
-def validate_pair(before: Snapshot, after: Snapshot, row_bound: RowBound,
-                  *, bundle_catalog: tuple[Table, ...] | None = None) -> ValidatedPair:
-    """Check both members after normalizing the mode of the whole comparison."""
-    validate_domain(row_bound, before.tables if bundle_catalog is None else bundle_catalog)
+def _validate_pair(before: Snapshot, after: Snapshot, row_bound: RowBound,
+                   parameters: dict[str, ValueType] | None = None) -> ValidatedPair:
+    """Check one pair against the already admitted domain of the query."""
     if before.semantic_mode != after.semantic_mode:
         raise VerificationError("comparison requires a common scalar mode")
     check_concat_demand(before, row_bound)
     check_concat_demand(after, row_bound)
-    _check_interface(before, after)
+    _check_interface(before, after, parameters)
     pair = ValidatedPlan(before), ValidatedPlan(after)
     _check_columns(*pair)
     return pair
@@ -199,7 +206,8 @@ def admit_pair(before: Snapshot, after: Snapshot, row_bound: RowBound,
                observation: ResultObservation | None = None) -> ValidatedPair:
     mode = observation.semantic_mode if observation else None
     snapshots = normalize_snapshots((before, after), required_mode=mode)
-    pair = validate_pair(*snapshots, row_bound)
+    validate_domain(row_bound, before.tables)
+    pair = _validate_pair(*snapshots, row_bound)
     if observation is not None:
         _check_observation(*pair, observation)
     return pair
@@ -217,7 +225,8 @@ def validate_transformation(
     before, after, observation = normalize_snapshots((before, after, observation))
     # A parameter may disappear in the middle and reappear afterwards.
     _check_parameters(query_parameters(observation), query_parameters(after), "transformation snapshots")
-    left, right = validate_pair(before, after, row_bound)
+    validate_domain(row_bound, before.tables)
+    left, right = _validate_pair(before, after, row_bound)
     try:
         check_concat_demand(observation, row_bound)
         _check_interface(observation, before)
@@ -257,3 +266,51 @@ def check_catalogs(before: Snapshot, after: Snapshot) -> None:
         raise VerificationError(
             "before and after snapshots do not have the same ordered table schema"
         )
+
+
+def union_catalog(pairs: tuple[SnapshotPair, ...]) -> tuple[Table, ...]:
+    """Merge partial reads of one input. All non-column metadata must agree."""
+    tables: dict[str, Table] = {}
+    columns: dict[str, dict[str, Column]] = {}
+    for before, _ in pairs:
+        for table in before.tables:
+            previous = tables.get(table.name)
+            if previous is not None and replace(table, columns=previous.columns) != previous:
+                raise VerificationError(f"bundle table {table.name!r} has conflicting unique keys or storage metadata")
+            tables[table.name] = table
+            merged = columns.setdefault(table.name, {})
+            for column in table.columns:
+                if column.name in merged and merged[column.name] != column:
+                    raise VerificationError(f"bundle column {table.name!r}.{column.name!r} has conflicting metadata")
+                merged[column.name] = column
+    return tuple(
+        replace(table, columns=tuple(columns[name].values()))
+        for name, table in tables.items()
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedBundle:
+    """All slots read one catalog. Node IDs still refer to their own plan."""
+
+    tables: tuple[Table, ...]
+    roots: tuple[ValidatedPair, ...]
+
+    @property
+    def snapshots(self) -> tuple[Snapshot, ...]:
+        return tuple(plan.snapshot for pair in self.roots for plan in pair)
+
+
+def admit_bundle(pairs: tuple[SnapshotPair, ...], row_bound: RowBound) -> ValidatedBundle:
+    """Check the joint domain, parameter namespace and every result interface."""
+    if not pairs:
+        raise VerificationError("a result bundle must contain at least one result")
+    snapshots = normalize_snapshots(tuple(snapshot for pair in pairs for snapshot in pair))
+    pairs = tuple(zip(snapshots[::2], snapshots[1::2]))
+    for before, after in pairs:
+        check_boundary_roles(before, after)
+    tables = union_catalog(pairs)
+    validate_domain(row_bound, tables)
+    parameters: dict[str, ValueType] = {}
+    roots = tuple(_validate_pair(before, after, row_bound, parameters) for before, after in pairs)
+    return ValidatedBundle(tables, roots)

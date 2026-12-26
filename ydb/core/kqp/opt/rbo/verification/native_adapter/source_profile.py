@@ -7,7 +7,8 @@ from operator import itemgetter
 from pathlib import Path
 
 from rbo_verifier.bounds import TableRowBounds, base_table_resolver, bound_json, resolve_table_bounds
-from rbo_verifier.bundle import _union_catalog, verify_average_inputs, verify_endpoint_congruence, verify_group_bound
+from rbo_verifier.admission import union_catalog
+from rbo_verifier.bundle import verify_average_inputs, verify_endpoint_congruence, verify_group_bound
 from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline
 from rbo_verifier.stages import TASKS
 from rbo_verifier.types import STRING_TYPES, integer_bounds
@@ -294,7 +295,7 @@ def main(arguments, load_endpoint):
                 with _construction_deadline(options.construction_timeout_ms):
                     pairs, meta = load_capture(path, load_endpoint)
                     record.update(meta)
-                    catalog = _union_catalog(pairs)
+                    catalog = union_catalog(pairs)
                     resolve = base_table_resolver(catalog)
                 tables = {}
                 for name, source in sources.items():

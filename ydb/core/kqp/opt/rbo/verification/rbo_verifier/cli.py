@@ -20,7 +20,8 @@ from .ir import (
     Scan, Snapshot, SnapshotError, Sort, load_snapshot, parse_snapshot, query_parameters,
 )
 from .bounds import at_most_rows, bound_json, resolve_table_bounds, table_rows
-from .bundle import _union_catalog, build_bundle_problem, load_bundle
+from .admission import union_catalog
+from .bundle import build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .errors import DecimalAccumulatorLimit, RowConstructionLimit
 from .methods import Method, ReportMethod
@@ -812,7 +813,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 observation_metadata["runtime_warnings"] = warnings
             if restricted:
                 try:
-                    bound = resolve_table_bounds(bound, options.table_rows, _union_catalog(pairs),
+                    bound = resolve_table_bounds(bound, options.table_rows, union_catalog(pairs),
                                                  options.integer_range, options.determines, options.max_text_bytes,
                                                  options.max_key_rows, options.max_decimal_abs_sum)
                 except ValueError as error:

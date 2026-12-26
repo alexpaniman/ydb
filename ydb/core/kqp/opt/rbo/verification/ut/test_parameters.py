@@ -1,9 +1,9 @@
 """Query inputs are shared typed symbols, independent of plan choices."""
 
 import copy
+from dataclasses import replace
 import os
 import unittest
-from unittest import mock
 
 try:
     import yatest.common as yatest_common
@@ -12,7 +12,7 @@ except ImportError:
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, decimal, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Expr, SnapshotError, ValueType, parse_snapshot, query_parameters,
+    Expr, SnapshotError, Stage, StageGraph, StageOutput, ValueType, parse_snapshot, query_parameters,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, date_domain, integer_domain
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -48,6 +48,11 @@ def snapshot(expression, extra=None):
              "columns": columns}], "root": "project", "output": ["answer"], "subplans": []},
         "stage_graph": None,
     }
+
+
+def staged_result(expression):
+    stage = Stage("read", ("scan", "project"), (), (StageOutput(0, "project"),), "row")
+    return replace(parse_snapshot(snapshot(expression)), stage_graph=StageGraph(stage.id, (stage,), ()))
 
 
 def problem(before, after):
@@ -104,17 +109,15 @@ class ParameterAdmissionTest(unittest.TestCase):
         self.assertIn(value.is_null, result.witness_values())
 
     def test_bundle_registers_pruned_inputs_and_rejects_cross_result_conflicts(self):
-        # Only bypass the boundary-role rule; this test targets bundle-wide
-        # registration before any evaluator or per-result filter can erase use.
         before = parse_snapshot(snapshot(literal(7), parameter()))
-        after = parse_snapshot(snapshot(literal(7)))
+        after = staged_result(literal(7))
         conflict = parse_snapshot(snapshot(literal(7), parameter(scalar_type="Uint32")))
-        with mock.patch.object(bundle, "check_boundary_roles"):
-            built = bundle.build_bundle_problem(((before, after), (before, after)), 2)
-            self.assertEqual(set(built.parameters), {"$p"})
-            self.assertIn(built.parameters["$p"].value, built.witness_values())
+        built = bundle.build_bundle_problem(((before, after), (before, after)), 2)
+        self.assertEqual(set(built.parameters), {"$p"})
+        self.assertIn(built.parameters["$p"].value, built.witness_values())
+        for check in (bundle.build_bundle_problem, bundle.verify_endpoint_congruence):
             with self.assertRaisesRegex(VerificationError, "inconsistent declared types"):
-                bundle.build_bundle_problem(((before, after), (conflict, after)), 2)
+                check(((before, after), (conflict, after)), 2)
 
     def test_encoder_shares_same_input_across_rows_and_preserves_distinct_names(self):
         encoder = Encoder(smt.Script())

@@ -6,7 +6,7 @@ from dataclasses import replace
 from itertools import combinations, combinations_with_replacement, product
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import _union_catalog
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.admission import union_catalog
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     SnapshotError, UniqueKey, parse_snapshot, validate_snapshot)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.database import Database, _packed_unique_key
@@ -454,7 +454,7 @@ class UniqueConstraintTest(unittest.TestCase):
         with self.assertRaises(VerificationError):
             check_catalogs(snap, legacy)
         with self.assertRaises(VerificationError):
-            _union_catalog(((snap, snap), (legacy, legacy)))
+            union_catalog(((snap, snap), (legacy, legacy)))
 
 
 if __name__ == '__main__':

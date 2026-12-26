@@ -10,7 +10,8 @@ from rbo_verifier.methods import ReportMethod
 from rbo_verifier import smt
 from rbo_verifier.analysis import source_table_sets
 from rbo_verifier.bounds import bound_json, resolve_table_bounds, table_rows
-from rbo_verifier.bundle import _prepare_bundle, _union_catalog, build_scalar_guard_search
+from rbo_verifier.admission import admit_bundle, union_catalog
+from rbo_verifier.bundle import build_scalar_guard_search
 from rbo_verifier.cli import (
     _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions, load_native_pair,
 )
@@ -89,7 +90,7 @@ def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
         return {**report, "status": "NO_FINAL_GUARD"}
     try:
         with _construction_deadline(construction_ms):
-            _, validated, _, _ = _prepare_bundle(pairs, bound, smt.Script())
+            validated = admit_bundle(pairs, bound).roots
             method = ReportMethod.GUARD_CARDINALITY.code
             for index, guards in guarded.items():
                 before, after = validated[index]
@@ -199,7 +200,7 @@ def main(arguments, load_endpoint, load_logical, *, compare=False):
                 tables = before.tables
             else:
                 pairs, metadata = load_capture(options.capture, load_endpoint)
-                tables = _union_catalog(pairs)
+                tables = union_catalog(pairs)
             bound = resolve_table_bounds(options.rows, options.table_rows, tables, options.integer_range, options.determines,
                                          options.max_text_bytes, options.max_key_rows, options.max_decimal_abs_sum)
             metadata.update(bound_json(bound))

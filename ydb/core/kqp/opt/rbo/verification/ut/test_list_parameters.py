@@ -20,6 +20,9 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_transformation_pair_problem, solve,
 )
 
+from .test_parameters import snapshot, staged_result
+
+
 SOLVER = (yatest_common.binary_path("contrib/tools/z3/z3")
           if yatest_common is not None else os.environ.get("RBO_Z3"))
 
@@ -33,21 +36,6 @@ def membership(name="$p", optional=False, ansi=True, lookup=None, lookup_nullabl
             "parameter_type": "List<Optional<String>>" if optional else "List<String>",
             "lookup": literal("x") if lookup is None else lookup,
             "ansi": ansi, "type": "Bool", "nullable": lookup_nullable or (ansi and optional)}
-
-
-def snapshot(expression, extra=None):
-    projections = [{"output": "answer", "expression": expression}]
-    if extra is not None:
-        projections.append({"output": "unused", "expression": extra})
-    return {"format": "ydb-rbo-semantic-snapshot", "version": 1,
-            "schema": {"tables": [{"name": "T", "columns": [
-                {"name": "k", "type": "Int32", "nullable": False}], "unique_keys": []}]},
-            "plan": {"nodes": [
-                {"id": "scan", "op": "scan", "table": "T",
-                 "columns": [{"source": "k", "output": "key"}], "pushed_limit": None},
-                {"id": "project", "op": "project", "input": "scan", "ordered": False,
-                 "columns": projections}], "root": "project", "output": ["answer"], "subplans": []},
-            "stage_graph": None}
 
 
 def problem(before, after):
@@ -119,14 +107,14 @@ class ListParameterAdmissionTest(unittest.TestCase):
 
     def test_pruned_parameter_keeps_shared_identity_and_bundle_contract(self):
         before = parse_snapshot(snapshot(literal(True, "Bool"), membership()))
-        after = parse_snapshot(snapshot(literal(True, "Bool")))
-        with mock.patch.object(bundle, "check_boundary_roles"):
-            result = bundle.build_bundle_problem(((before, after), (before, after)), 2)
-            self.assertEqual(set(result.list_parameters), {"$p"})
-            self.assertFalse(result.parameters)
-            bad = parse_snapshot(snapshot(literal(True, "Bool"), membership(optional=True)))
+        after = staged_result(literal(True, "Bool"))
+        result = bundle.build_bundle_problem(((before, after), (before, after)), 2)
+        self.assertEqual(set(result.list_parameters), {"$p"})
+        self.assertFalse(result.parameters)
+        bad = parse_snapshot(snapshot(literal(True, "Bool"), membership(optional=True)))
+        for check in (bundle.build_bundle_problem, bundle.verify_endpoint_congruence):
             with self.assertRaisesRegex(VerificationError, "inconsistent declared types"):
-                bundle.build_bundle_problem(((before, after), (bad, after)), 2)
+                check(((before, after), (bad, after)), 2)
         encoder = Encoder(smt.Script())
         encoder.register_parameters({"$p": ValueType("List<String>", False)})
         first = encoder.list_parameters["$p"]

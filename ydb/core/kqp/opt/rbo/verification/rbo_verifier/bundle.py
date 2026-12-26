@@ -17,8 +17,8 @@ from .aggregate_inputs import moment_requirements
 from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_validated
 from .bounds import RowBound, as_table_bounds, cap_scalar_tables, table_rows
 from .ir import (
-    Aggregate, Column, EmptySource, ExistsSubplan, Expr, Filter, Join, Limit, Project, Projection, ResultObservation, Scan,
-    Snapshot, SnapshotError, Sort, Table, UnionAll, _plan_descendants, load_snapshot, snapshot_expressions,
+    Aggregate, EmptySource, ExistsSubplan, Expr, Filter, Join, Limit, Project, Projection, ResultObservation, Scan,
+    Snapshot, SnapshotError, Sort, UnionAll, _plan_descendants, load_snapshot, snapshot_expressions,
 )
 from .database import Database
 from .family_comparison import bundle_mismatch, check_bundle_choices, successful_family_reachable
@@ -27,9 +27,7 @@ from .stages import StageError
 from .types import UNICODE_CASE
 from .methods import Method, ReportMethod
 from .problem import Problem, certified_problem, diagnostic_problem
-from .admission import (
-    SnapshotPair, admit_pair, check_boundary_roles, normalize_snapshots, validate_pair, validate_transformation,
-)
+from .admission import SnapshotPair, admit_bundle, admit_pair, validate_transformation
 from .errors import RelationError, VerificationError
 from .evaluation import BoundaryObserver, Evaluation, shared_encoder
 
@@ -81,28 +79,6 @@ def load_bundle(path: str | Path) -> tuple[SnapshotPair, ...]:
         raise VerificationError(f"{path}: cannot load result bundle: {error}") from error
 
 
-def _union_catalog(pairs: tuple[SnapshotPair, ...]) -> tuple[Table, ...]:
-    tables: dict[str, Table] = {}
-    columns: dict[str, dict[str, Column]] = {}
-    for before, _ in pairs:
-        for table in before.tables:
-            if table.name in tables and (tables[table.name].unique_keys != table.unique_keys
-                                         or tables[table.name].derived_from != table.derived_from
-                                         or tables[table.name].primary_key != table.primary_key
-                                         or tables[table.name].uniform_column_shard_keys != table.uniform_column_shard_keys):
-                raise VerificationError(f"bundle table {table.name!r} has conflicting unique keys")
-            tables[table.name] = table
-            merged = columns.setdefault(table.name, {})
-            for column in table.columns:
-                if column.name in merged and merged[column.name] != column:
-                    raise VerificationError(f"bundle column {table.name!r}.{column.name!r} has conflicting metadata")
-                merged[column.name] = column
-    return tuple(
-        replace(table, columns=tuple(columns[name].values()))
-        for name, table in tables.items()
-    )
-
-
 def _common_error_kind(snapshot: Snapshot) -> str | None:
     """Classify any errors a certified slot can contribute to the buffered result."""
     # A native Concat can be certified by comparing equal length failures.
@@ -146,25 +122,10 @@ def build_scalar_guard_search(pairs: tuple[SnapshotPair, ...], row_bound: RowBou
     return _build_bundle(pairs, row_bound, timeout_ms, None, False, guard_search=True)
 
 
-def _prepare_bundle(pairs, row_bound, script):
-    if not pairs:
-        raise VerificationError("a result bundle must contain at least one result")
-    snapshots = normalize_snapshots(tuple(snapshot for pair in pairs for snapshot in pair))
-    pairs = tuple(zip(snapshots[::2], snapshots[1::2]))
-    for before, after in pairs:
-        check_boundary_roles(before, after)
-    # Database consumes only the catalog. Keep each root's validated plan and
-    # analysis separate: local node IDs are not global bundle identities.
-    catalog = replace(pairs[0][0], tables=_union_catalog(pairs))
-    validated = tuple(validate_pair(before, after, row_bound, bundle_catalog=catalog.tables) for before, after in pairs)
-    scalar = shared_encoder(script, snapshots)
-    return pairs, validated, catalog, scalar
-
-
 def verify_endpoint_congruence(pairs, row_bound):
     """Check all buffered results on a shared bounded database by physical congruence."""
     from .physical_congruence import proves_endpoint
-    _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    validated = admit_bundle(pairs, row_bound).roots
     return [{"result_ordinal": index, "proved": proves_endpoint(left, right, row_bound)}
             for index, (left, right) in enumerate(validated)]
 
@@ -259,8 +220,6 @@ def _validated_logical_pair(before, after, observation, row_bound):
     else:
         left, right, anchor = validate_transformation(before, after, observation, row_bound)
         ordered = analyze_validated(anchor).logical_result_ordered()
-    before, after = left.snapshot, right.snapshot
-    shared_encoder(smt.Script(), (before, after))
     return left, right, ordered
 
 
@@ -375,7 +334,7 @@ def endpoint_reduction_projection(pairs, row_bound):
     # A different result can turn the whole buffered query into an error.
     if len(pairs) != 1:
         return None
-    _, ((before, after),), _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    (before, after), = admit_bundle(pairs, row_bound).roots
     if staged_some(after.snapshot) or not has_reduction((before, after)):
         return None
     # Only use the direct stage fold. It checks placement, partial/final
@@ -538,7 +497,7 @@ def verify_group_bound(pairs, row_bound, group_limit):
     from .physical_congruence import proves_endpoint
     if type(group_limit) is not int or group_limit < 0:
         raise VerificationError("a group row limit must be a nonnegative integer")
-    _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    validated = admit_bundle(pairs, row_bound).roots
     slots = []
     for index, (left, right) in enumerate(validated):
         groups = _aggregate_groups(left.snapshot)
@@ -550,7 +509,7 @@ def verify_group_bound(pairs, row_bound, group_limit):
 def verify_scalar_lookup_bound(pairs, row_bound):
     """Prove every result slot on the intersection of its reported Initial lookup premises."""
     from .physical_congruence import prove_scalar_lookup_bound
-    _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    validated = admit_bundle(pairs, row_bound).roots
     slots = []
     for index, (left, right) in enumerate(validated):
         lookups = prove_scalar_lookup_bound(left, right, row_bound)
@@ -561,7 +520,7 @@ def verify_scalar_lookup_bound(pairs, row_bound):
 def verify_average_inputs(pairs, row_bound, *, include_deviation=False):
     """Prove endpoints on the reported Initial integral aggregate input groups."""
     from .physical_congruence import proves_endpoint
-    _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    validated = admit_bundle(pairs, row_bound).roots
     slots = []
     for index, (left, right) in enumerate(validated):
         proved = proves_endpoint(left, right, row_bound)
@@ -578,7 +537,7 @@ def verify_average_inputs(pairs, row_bound, *, include_deviation=False):
 def verify_concat_inputs(pairs, row_bound):
     """Check all buffered results on the intersection of their Initial byte-length premises."""
     from .physical_congruence import prove_concat_inputs
-    _, validated, _, _ = _prepare_bundle(pairs, row_bound, smt.Script())
+    validated = admit_bundle(pairs, row_bound).roots
     slots = []
     for index, (left, right) in enumerate(validated):
         inputs = prove_concat_inputs(left, right, row_bound)
@@ -588,9 +547,11 @@ def verify_concat_inputs(pairs, row_bound):
 
 def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_congruence, *, guard_search):
     try:
+        admitted = admit_bundle(pairs, row_bound)
+        validated = admitted.roots
         script = smt.Script(timeout_ms)
-        pairs, validated, catalog, scalar = _prepare_bundle(pairs, row_bound, script)
-        remaining = list(range(len(pairs)))
+        scalar = shared_encoder(script, admitted.snapshots)
+        remaining = list(range(len(validated)))
         certified = set()
         input_bound = row_bound
         scalar_tables = frozenset()
@@ -601,25 +562,25 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             # scalar functions and routing. Root-local choices are independent
             # in v1, so equality in every slot preserves the buffered tuple.
             certified = {i for i, (left, right) in enumerate(validated) if proves_endpoint(left, right, row_bound)}
-            if len(certified) == len(pairs):
-                return certified_problem(catalog, row_bound, scalar, Method.PHYSICAL)
+            if len(certified) == len(validated):
+                return certified_problem(admitted, row_bound, scalar, Method.PHYSICAL)
             # Outside these caps at least one certified result necessarily
             # fails on both sides. Under buffered tuple-or-error semantics
             # such a database cannot distinguish the remaining results.
-            tables = catalog.table_map()
+            tables = {table.name: table for table in admitted.tables}
             scalar_tables = frozenset(
-                table for i in certified if (table := returned_scalar_table(pairs[i][0])) is not None
+                table for i in certified if (table := returned_scalar_table(validated[i][0].snapshot)) is not None
                 and table_rows(row_bound, tables[table]) > 1)
             if scalar_tables:
                 input_bound = cap_scalar_tables(row_bound, scalar_tables)
                 certified.update(i for i, (left, right) in enumerate(validated)
                                  if i not in certified and proves_endpoint(left, right, input_bound))
-                if len(certified) == len(pairs):
-                    return certified_problem(catalog, row_bound, scalar, Method.BUFFERED_SCALAR)
-            common_errors = {i: _common_error_kind(pairs[i][1]) for i in certified}
+                if len(certified) == len(validated):
+                    return certified_problem(admitted, row_bound, scalar, Method.BUFFERED_SCALAR)
+            common_errors = {i: _common_error_kind(validated[i][1].snapshot) for i in certified}
             omitted_text_error = "text_size" in common_errors.values()
             remaining = [i for i in remaining if i not in certified or common_errors[i] == "modeled"]
-        database = Database(catalog, input_bound, script)
+        database = Database(admitted, input_bound, script)
         evaluation = Evaluation(database, scalar)
         families = []
         for index in remaining:
@@ -649,7 +610,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             predicate = smt.and_(success, smt.or_(*final_guards), smt.not_(smt.or_(*others)))
             branch = MismatchBranch("initial_success_and_final_scalar_guard", predicate)
             return diagnostic_problem(database, scalar, branch)
-        unordered = frozenset(i for i, slot in enumerate(remaining) if pairs[slot][0].unordered_result)
+        unordered = frozenset(i for i, slot in enumerate(remaining) if validated[slot][0].snapshot.unordered_result)
         mismatch = bundle_mismatch(tuple(families), scalar, unordered_slots=unordered)
         if boundary_observer is not None:
             for pair in families:

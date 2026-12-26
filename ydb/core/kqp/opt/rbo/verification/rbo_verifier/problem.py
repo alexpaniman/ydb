@@ -14,11 +14,11 @@ from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 from . import floating, smt
 from .bounds import RowBound, bound_json, default_rows
 from .errors import RelationError, VerificationError
-from .ir import BINARY64_SEMANTIC_MODE, Snapshot
+from .ir import BINARY64_SEMANTIC_MODE
 from .list_parameters import ListParameter, prepare_witnesses
 from .methods import Method, ReportMethod, WitnessMethod
 from .outcomes import FamilyMismatch, MismatchBranch, ScheduleProof
-from .database import Database, WitnessRow
+from .database import Database, InputCatalog, WitnessRow
 from .scalar import Encoder, Value
 from .stages import TASKS
 
@@ -26,8 +26,8 @@ from .stages import TASKS
 class _LazyInputs(Mapping[str, tuple[WitnessRow, ...]]):
     """Keep inputs accessible to diagnostics after a proof discharges the mismatch."""
 
-    def __init__(self, snapshot: Snapshot, row_bound: RowBound, script: smt.Script):
-        self.snapshot = snapshot
+    def __init__(self, catalog: InputCatalog, row_bound: RowBound, script: smt.Script):
+        self.catalog = catalog
         self.row_bound = row_bound
         self.script = script
 
@@ -37,7 +37,7 @@ class _LazyInputs(Mapping[str, tuple[WitnessRow, ...]]):
         # still goes through Database's ordinary allocation and resource checks.
         try:
             with self.script._realize_declared_domain():
-                return Database(self.snapshot, self.row_bound, self.script).witness
+                return Database(self.catalog, self.row_bound, self.script).witness
         except RelationError as error:
             raise VerificationError(str(error)) from error
 
@@ -45,10 +45,10 @@ class _LazyInputs(Mapping[str, tuple[WitnessRow, ...]]):
         return self.rows[table]
 
     def __iter__(self) -> Iterator[str]:
-        return (t.name for t in self.snapshot.tables if t.derived_from is None)
+        return (t.name for t in self.catalog.tables if t.derived_from is None)
 
     def __len__(self) -> int:
-        return sum(t.derived_from is None for t in self.snapshot.tables)
+        return sum(t.derived_from is None for t in self.catalog.tables)
 
 
 def outcome_equality_metadata(input_mode: str) -> dict[str, str]:
@@ -335,8 +335,8 @@ def diagnostic_problem(database: Database, scalar: Encoder, branch: MismatchBran
     )
 
 
-def certified_problem(snapshot: Snapshot, row_bound: RowBound, scalar: Encoder, method: Method) -> Problem:
-    inputs = _LazyInputs(snapshot, row_bound, scalar.script)
+def certified_problem(catalog: InputCatalog, row_bound: RowBound, scalar: Encoder, method: Method) -> Problem:
+    inputs = _LazyInputs(catalog, row_bound, scalar.script)
     return discharged_problem(scalar.script, inputs, method, scalar.semantic_mode, row_bound,
                               parameters=scalar.parameters, list_parameters=scalar.list_parameters)
 

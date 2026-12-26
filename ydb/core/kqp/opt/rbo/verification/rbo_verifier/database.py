@@ -6,14 +6,14 @@ witness decoding all originate here. An index projects its base rows."""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Mapping
+from typing import Mapping, Protocol
 
 from . import construction, decimal, smt
 from .bounds import (
     RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies,
     table_key_row_bounds, table_rows, validate_domain,
 )
-from .ir import Snapshot, UniqueKey
+from .ir import Table, UniqueKey
 from .rows import Occurrence, Relation, Row
 from .scalar import Value, input_payload
 from .types import INTEGER_TYPES, OPAQUE_INPUT_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds
@@ -66,10 +66,17 @@ def stored_text_value(value, storage):
     return replace(value, max_text_bytes=width)
 
 
+class InputCatalog(Protocol):
+    """The only information shared between slots when allocating table inputs."""
+
+    @property
+    def tables(self) -> tuple[Table, ...]: ...
+
+
 class Database:
     """One shared symbolic catalog; self-joins reuse the same table rows."""
 
-    def __init__(self, snapshot: Snapshot, row_bound: RowBound, script: smt.Script, *,
+    def __init__(self, snapshot: InputCatalog, row_bound: RowBound, script: smt.Script, *,
                  logical_key_compaction: bool = False) -> None:
         self.logical_key_compaction = logical_key_compaction
         self.has_abstract_inputs = any(c.type in OPAQUE_INPUT_TYPES for t in snapshot.tables for c in t.columns)
