@@ -2687,8 +2687,16 @@ std::pair<TSemanticSnapshotExportResult, TSemanticSnapshotExportResult> NativeSy
         if (mutation == "stream_map") {
             afterRoot.PlanProps.BindStageInput(*lookup, 0, graph.Connect(source, sink, MakeIntrusive<TMapConnection>(graph.AllocateOutput(source))));
         } else {
-            afterRoot.PlanProps.BindStageInput(*lookup, 0, graph.Connect(source, sink, MakeIntrusive<TStreamLookupConnection>(graph.AllocateOutput(source),
-                mutation == "stream_table" ? read->TableCallable : baseTable, fetched, inputType, settings)));
+            auto connection = MakeIntrusive<TStreamLookupConnection>(
+                graph.AllocateOutput(source), mutation == "stream_table" ? read->TableCallable : baseTable, settings);
+            if (mutation != "deferred_schema") {
+                connection->Columns = fetched;
+                if (mutation != "partial_schema") {
+                    connection->InputType = inputType;
+                }
+            }
+            connection->MaterializeKeys = mutation == "materialized_keys";
+            afterRoot.PlanProps.BindStageInput(*lookup, 0, graph.Connect(source, sink, std::move(connection)));
         }
     }
     return {std::move(before), ExportSemanticSnapshotV1(afterRoot, f.Rbo, catalog.Catalog)};
@@ -3224,8 +3232,8 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         f.Config->UseBlockHashJoin = false;
         UNIT_ASSERT(!capture()["join_settings"]["use_block_hash_join"].GetBooleanSafe());
         f.Config->UseBlockHashJoin = true;
-        join->Props.LeftShuffleBy = TOrderedIUs<>{};
-        join->Props.RightShuffleBy = TOrderedIUs<>{f.Key};
+        join->LeftShuffleBy = TOrderedIUs<>{};
+        join->RightShuffleBy = TOrderedIUs<>{f.Key};
         join->Props.UseBlockHashJoin = false;
         const auto raw = capture();
         UNIT_ASSERT(raw["join_settings"]["use_block_hash_join"].GetBooleanSafe());
@@ -3489,6 +3497,15 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         }
     }
 
+    Y_UNIT_TEST(NativeStreamLookupUsesTheCheckedOperatorBeforeConversion) {
+        const auto [before, after] = NativeSyncIndexLookup(true);
+        const auto [initial, deferred] = NativeSyncIndexLookup(true, "deferred_schema");
+        Parse(after);
+        Parse(deferred);
+        UNIT_ASSERT(Parse(before) == Parse(initial));
+        UNIT_ASSERT(Parse(after) == Parse(deferred));
+    }
+
     Y_UNIT_TEST(NativeSelectedUniqueIndexKeepsBusinessAndPhysicalKeysSeparate) {
         for (const bool staged : {false, true}) {
             const auto [before, after] = NativeSyncIndexLookup(staged, {}, true);
@@ -3544,7 +3561,8 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         for (const TStringBuf mutation : {"nullable_boundary", "null_boundary", "different_upper",
                 "exclusive_boundary", "range_key_order", "range_prefix_len", "missing_key", "wrong_key",
                 "allow_null_setting", "input_lookup", "join", "prefix", "fetched_type",
-                "stream_columns", "stream_strategy", "stream_type", "stream_map", "stream_table", "stream_annotation"})
+                "stream_columns", "stream_strategy", "stream_type", "stream_map", "stream_table", "stream_annotation",
+                "partial_schema", "materialized_keys"})
         {
             const auto [before, after] = NativeSyncIndexLookup(true, mutation, true);
             Parse(before);
@@ -3557,7 +3575,8 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
                 "async", "not_ready", "nullable_boundary", "null_boundary", "different_upper",
                 "exclusive_boundary", "range_key_order", "range_prefix_len", "missing_key", "wrong_key",
                 "allow_null_setting", "input_lookup", "join", "prefix", "fetched_type",
-                "stream_columns", "stream_strategy", "stream_type", "stream_map", "stream_table", "stream_annotation"})
+                "stream_columns", "stream_strategy", "stream_type", "stream_map", "stream_table", "stream_annotation",
+                "partial_schema", "materialized_keys"})
         {
             const auto [before, after] = NativeSyncIndexLookup(true, mutation);
             UNIT_ASSERT_C(!after.IsSupported(), mutation << ": " << after.Json);

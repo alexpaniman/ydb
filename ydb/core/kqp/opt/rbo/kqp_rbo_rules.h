@@ -650,7 +650,9 @@ class TInlineCBOTreeRule : public ISimplifiedRule {
 
 class TMaterializeJoinKeyCastsStage final : public IRBOStage {
 public:
-    TMaterializeJoinKeyCastsStage() : IRBOStage("Materialize join key casts") {
+    TMaterializeJoinKeyCastsStage()
+        : IRBOStage("Materialize join key casts", ERBOStageTransformationMode::AtomicStageCommit,
+                    "Materialize join key casts") {
         Props = ERuleProperties::RequireTypes;
     }
     void RunStage(TOpRoot& root, TRBOContext& ctx) override;
@@ -661,7 +663,7 @@ public:
     static bool CanFuseWithInput(const IUnaryOperator& op, const TRBOContext& ctx, const TPlanProps& props);
 
     explicit TShareTableReadsStage(bool allowChannelSpilling)
-        : IRBOStage("Share table reads")
+        : IRBOStage("Share table reads", ERBOStageTransformationMode::AtomicStageCommit, "Share table reads")
         , AllowChannelSpilling(allowChannelSpilling)
     {
         Props = ERuleProperties::RequireParents;

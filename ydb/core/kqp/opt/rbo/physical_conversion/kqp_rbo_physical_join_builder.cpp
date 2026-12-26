@@ -202,7 +202,7 @@ void TPhysicalJoinBuilder::PrepareJoinKeys(TVector<TString>& leftJoinKeys, TVect
         const bool duplicateLeftKey = !seenLeftKeys.insert(leftKey).second;
         const bool duplicateRightKey = !seenRightKeys.insert(rightKey).second;
 
-        const auto [leftKeyType, rightKeyType, commonType] = GetJoinKeyTypes(Join, joinKeyPair, Ctx, typesCtx);
+        auto [leftKeyType, rightKeyType, commonType] = GetJoinKeyTypes(Join, joinKeyPair, Ctx, typesCtx);
         if (commonType) {
             const auto* itemType = commonType;
             if (itemType->GetKind() == ETypeAnnotationKind::Optional) {

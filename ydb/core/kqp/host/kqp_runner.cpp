@@ -221,7 +221,7 @@ public:
         // pipelines are built by PrepareQueryInternal/PrepareNativeQuery after
         // query settings and the frontend choice are known; building them here
         // only creates a second, unused copy.
-        sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
+        sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config, *typesCtx));
     }
 
     TIntrusivePtr<TAsyncQueryResult> PrepareDataQuery(const TString& cluster, const TExprNode::TPtr& query,

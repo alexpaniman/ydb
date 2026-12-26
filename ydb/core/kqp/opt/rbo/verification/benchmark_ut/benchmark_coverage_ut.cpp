@@ -259,6 +259,7 @@ TIntrusivePtr<IKqpHost> MakeHost(
         nullptr,
         nullptr,
         false,
+        {},
         std::move(sink));
 }
 

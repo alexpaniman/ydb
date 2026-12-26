@@ -390,6 +390,12 @@ private:
             Charge();
             auto item = JsonMap();
             item["table_hex"] = Hex(prefix.Table);
+            // Capturing a plan must never run the lazy range extractor.
+            // Keep its input, even when no points were requested by the optimizer.
+            if (prefix.Lazy || prefix.Predicate) {
+                item["lazy"] = static_cast<bool>(prefix.Lazy);
+                item["predicate"] = ExpressionId(prefix.Predicate.Get());
+            }
             item["points"] = ExpressionId(prefix.Points.Get());
             item["points_item_type"] = Type(prefix.PointsItemType);
             item["expected_max_points"] = prefix.ExpectedMaxPoints ? NJson::TJsonValue(*prefix.ExpectedMaxPoints)
@@ -425,7 +431,7 @@ private:
         return result;
     }
 
-    NJson::TJsonValue UnstagedProperties(const TPhysicalOpProps& props) {
+    NJson::TJsonValue UnstagedProperties(const TPhysicalOpProps& props, const TOpJoin* join) {
         auto result = JsonMap();
         if (props.Algorithm) {
             result["algorithm_hex"] = Hex(*props.Algorithm);
@@ -443,11 +449,11 @@ private:
             enforcer["order"] = SortOrder(props.OrderEnforcer->SortElements);
             result["order_enforcer"] = std::move(enforcer);
         }
-        if (props.LeftShuffleBy) {
-            result["left_shuffle_by"] = Ids(props.LeftShuffleBy->Items());
+        if (join && join->LeftShuffleBy) {
+            result["left_shuffle_by"] = Ids(join->LeftShuffleBy->Items());
         }
-        if (props.RightShuffleBy) {
-            result["right_shuffle_by"] = Ids(props.RightShuffleBy->Items());
+        if (join && join->RightShuffleBy) {
+            result["right_shuffle_by"] = Ids(join->RightShuffleBy->Items());
         }
         if (!props.StageInputEdges.empty()) {
             auto edges = JsonArray();
@@ -475,12 +481,13 @@ private:
         result["children"] = std::move(children);
         auto expressions = JsonArray();
         auto fields = JsonMap();
+        const auto* joinOp = source.Kind == EOperator::Join ? &static_cast<const TOpJoin&>(source) : nullptr;
         const bool physical = source.Props.StageId || source.Props.Algorithm || source.Props.OrderEnforcer ||
             source.Props.JoinAlgo || source.Props.UseBlockHashJoin ||
-            source.Props.LeftShuffleBy || source.Props.RightShuffleBy || !source.Props.StageInputEdges.empty();
+            (joinOp && joinOp->HasShuffleRequests()) || !source.Props.StageInputEdges.empty();
         result["physical_properties_present"] = physical;
         if (physical && !source.Props.StageId) {
-            result["unstaged_properties"] = UnstagedProperties(source.Props);
+            result["unstaged_properties"] = UnstagedProperties(source.Props, joinOp);
         }
         bool complete = !physical;
         switch (source.Kind) {
@@ -513,6 +520,12 @@ private:
                 const auto& read = static_cast<const TOpRead&>(source);
                 fields["storage_type"] = static_cast<ui32>(read.StorageType);
                 fields["sort_direction"] = static_cast<ui32>(read.SortDir);
+                if (read.ForcePrimary) {
+                    fields["force_primary"] = true;
+                }
+                if (!read.ForceIndex.empty()) {
+                    fields["force_index_hex"] = Hex(read.ForceIndex);
+                }
                 if (read.RequireSortedRead) {
                     fields["require_sorted_read"] = true;
                 }
@@ -582,6 +595,9 @@ private:
                 const auto& sort = static_cast<const TOpSort&>(source);
                 fields["order"] = SortOrder(sort.GetSortElements());
                 fields["phase"] = ToStringPhase(sort.GetSortPhase());
+                if (sort.InputOrdered) {
+                    fields["input_ordered"] = true;
+                }
                 AddExpression(expressions, "limit", sort.LimitCond ? sort.LimitCond->Node.Get() : nullptr);
                 break;
             }
@@ -635,6 +651,9 @@ private:
             case EOperator::Replicate: {
                 const auto& port = static_cast<const TOpReplicate&>(source);
                 fields["index"] = port.GetIndex();
+                if (port.GetReplicate().Mode != TReplicate::EMode::Channels) {
+                    fields["mode"] = static_cast<ui32>(port.GetReplicate().Mode);
+                }
                 fields["rebindings"] = Bindings(port.GetMaterializedRebindings());
                 break;
             }
@@ -681,6 +700,12 @@ private:
                 fields["strategy"] = static_cast<ui32>(lookup.Strategy);
                 fields["allow_null_keys"] = lookup.AllowNullKeys;
                 fields["keys_from_input_lookup"] = lookup.KeysFromInputLookup;
+                if (lookup.KeepRowsOrder) {
+                    fields["keep_rows_order"] = true;
+                }
+                if (lookup.MaxRowsProcessing) {
+                    fields["max_rows_processing"] = *lookup.MaxRowsProcessing;
+                }
                 fields["columns"] = Ids(lookup.GetColumns());
                 fields["keys"] = LookupKeys(lookup.LookupKeys);
                 CountBytes(lookup.JoinKind);
@@ -693,6 +718,9 @@ private:
                     prefix["points"] = ExpressionId(lookup.Prefix->Points.Get());
                     prefix["points_item_type"] = Type(lookup.Prefix->PointsItemType);
                     prefix["columns_hex"] = Names(lookup.Prefix->Columns);
+                    if (lookup.Prefix->ExpectedMaxPoints) {
+                        prefix["expected_max_points"] = *lookup.Prefix->ExpectedMaxPoints;
+                    }
                     prefix["equalities"] = LookupKeys(lookup.Prefix->Equalities);
                     fields["prefix"] = std::move(prefix);
                 }
@@ -701,6 +729,9 @@ private:
                     auto read = JsonMap();
                     read["predicate"] = ExpressionId(lookup.SourceRead->Predicate.Node.Get());
                     read["point_prefixes"] = PointPrefixes(lookup.SourceRead->PointPrefixes);
+                    if (!lookup.SourceRead->ForceIndex.empty()) {
+                        read["force_index_hex"] = Hex(lookup.SourceRead->ForceIndex);
+                    }
                     fields["source_read"] = std::move(read);
                 }
                 break;
@@ -744,6 +775,11 @@ private:
                 const auto& join = static_cast<const TOpJoin&>(source);
                 fields["join_kind"] = join.JoinKind;
                 fields["preserve_input_order"] = join.PreserveInputOrder;
+                if (join.MarkOutput || !join.MarkKeys.Items().empty()) {
+                    fields["mark_keys"] = JoinKeys(join.MarkKeys);
+                    fields["mark_output"] = join.MarkOutput
+                        ? NJson::TJsonValue(ToString(*join.MarkOutput)) : NJson::TJsonValue(NJson::JSON_NULL);
+                }
                 if (join.Props.UseBlockHashJoin.has_value()) {
                     fields["use_block_hash_join"] = *join.Props.UseBlockHashJoin;
                 }
@@ -798,6 +834,9 @@ private:
             }
             if (const auto* lookup = dynamic_cast<const TStreamLookupConnection*>(connection)) {
                 item["table"] = ExpressionId(lookup->Table.Get());
+                if (lookup->MaterializeKeys) {
+                    item["materialize_keys"] = true;
+                }
                 item["columns"] = ExpressionId(lookup->Columns.Get());
                 item["input_type"] = ExpressionId(lookup->InputType.Get());
                 item["settings"] = ExpressionId(lookup->Settings.Get());

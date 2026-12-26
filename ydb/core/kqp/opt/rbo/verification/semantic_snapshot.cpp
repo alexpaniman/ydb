@@ -189,7 +189,8 @@ TTableReference MetadataTableReference(const TKikimrTableMetadata& table, TStrin
 void CheckPointLookupShape(const TOpTableLookup& lookup) {
     if (lookup.Strategy != ELookupStrategy::LookupRows || lookup.IsJoin() || !lookup.JoinKind.empty() ||
         lookup.Prefix || lookup.FetchedRowFilter || !lookup.ResidualJoinKeys.Items().empty() ||
-        lookup.AllowNullKeys || lookup.KeysFromInputLookup || lookup.LookupKeys.Items().empty())
+        lookup.AllowNullKeys || lookup.KeysFromInputLookup || lookup.KeepRowsOrder || lookup.MaxRowsProcessing ||
+        lookup.LookupKeys.Items().empty())
     {
         Unsupported("TableLookup supports only plain LookupRows with a complete physical key");
     }
@@ -416,7 +417,7 @@ void ValidateSnapshotTopology(TOpRoot& root) {
 void CheckSnapshotProperties(IOperator& op, bool stageGraphPresent) {
     const auto& props = op.Props;
     const bool joinPhysicalProps = props.JoinAlgo || props.UseBlockHashJoin ||
-        props.LeftShuffleBy || props.RightShuffleBy;
+        (op.GetKind() == EOperator::Join && static_cast<const TOpJoin&>(op).HasShuffleRequests());
     if ((!stageGraphPresent && props.StageId) || props.Algorithm || props.OrderEnforcer ||
         (joinPhysicalProps && (!stageGraphPresent || op.GetKind() != EOperator::Join)))
     {
@@ -14202,9 +14203,9 @@ private:
             sameStageParents.emplace(op, 0);
 
             if (op->GetKind() == EOperator::Join) {
-                const auto& props = op->Props;
-                if ((props.LeftShuffleBy && props.LeftShuffleBy->Items().empty() && !HasExplicitPartition(*op, 0)) ||
-                    (props.RightShuffleBy && props.RightShuffleBy->Items().empty() && !HasExplicitPartition(*op, 1)))
+                const auto& join = static_cast<const TOpJoin&>(*op);
+                if ((join.LeftShuffleBy && join.LeftShuffleBy->Items().empty() && !HasExplicitPartition(*op, 0)) ||
+                    (join.RightShuffleBy && join.RightShuffleBy->Items().empty() && !HasExplicitPartition(*op, 1)))
                 {
                     Unsupported(
                         "StageGraph relies on an unsupported source co-partitioning "
@@ -14413,9 +14414,8 @@ private:
             }
             auto& lookup = static_cast<TOpTableLookup&>(*boundary.ConsumerNode);
             CheckPointLookupShape(lookup);
-            if (stream->Table != lookup.Table || !stream->Columns || !stream->Columns->IsList() ||
-                !stream->Settings || !stream->Settings->IsList() || stream->Settings->ChildrenSize() != 1 ||
-                !stream->InputType)
+            if (stream->Table != lookup.Table || stream->MaterializeKeys ||
+                !stream->Settings || !stream->Settings->IsList() || stream->Settings->ChildrenSize() != 1)
             {
                 Unsupported("StreamLookup connection has mismatched table or noncanonical settings");
             }
@@ -14425,6 +14425,17 @@ private:
                 setting.Child(1)->Content() != "LookupRows")
             {
                 Unsupported("StreamLookup supports exactly the LookupRows strategy setting");
+            }
+            // Physical conversion sets both descriptors after the Final boundary.
+            // At that boundary the TableLookup is the sole source of this schema.
+            // Its probe and fetched columns are checked against the base table
+            // and its synchronous index by the operator exporter.
+            if (!stream->Columns && !stream->InputType) {
+                edge["kind"] = "stream_lookup";
+                return edge;
+            }
+            if (!stream->Columns || !stream->Columns->IsList() || !stream->InputType) {
+                Unsupported("StreamLookup has an incomplete physical schema");
             }
             THashSet<TString> expected, actual;
             for (const auto id : lookup.GetColumns()) {
