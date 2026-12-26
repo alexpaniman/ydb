@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from typing import Mapping, NamedTuple
 
 from . import construction, keys as key_facts, ordering, smt, window as window_kernel
+from .analysis import ProjectEffects
 from .errors import RelationError
 from .ir import Expr, Project, WINDOW_FRAME_KINDS, WindowFrame
 from .rows import BoundedChoice, Relation, Row, merge_choices
@@ -35,6 +36,51 @@ class WindowResult(NamedTuple):
 class WindowEvaluator:
     scalar: ScalarEncoder
     choice_scope: str
+
+    def evaluate(
+        self, node: Project, source: Relation, effects: ProjectEffects, index: int,
+    ) -> WindowResult:
+        """Attach every window result to the same legal visitation order."""
+        if effects.ranks and effects.row_windows:
+            raise RelationError("cannot combine two window schedules at the same Project")
+        if effects.ranks or effects.row_windows:
+            compute = self.rank_values if effects.ranks else self.rows_values
+            result = compute(node, source, effects.ranks or effects.row_windows, index)
+            if not effects.partition_windows:
+                return result
+            # Deterministic reductions and ANSI Rank may share a Project.
+            values = tuple(dict(row) for row in result.values)
+            source, enabled, choices = result.relation, result.enabled, result.choices
+        else:
+            values = tuple({} for _ in source.rows)
+            enabled, choices = smt.TRUE, ()
+        for window in effects.partition_windows:
+            self._add_partition_values(window, source, values)
+        return WindowResult(source, values, enabled, choices)
+
+    def _add_partition_values(
+        self, window: Expr, source: Relation, values: tuple[dict[Expr, Value], ...],
+    ) -> None:
+        if not source.rows:
+            return
+        if not window.partition_by:
+            # Even an all-NULL input gives every row the same global reduction.
+            value = self.whole_partition_value(window, source, source.rows[0])
+            for row_values in values:
+                row_values[window] = value
+            return
+        pairs = len(source.rows) ** 2
+        operation = window.kind.replace("_", " ")
+        construction.require_row_pairs(pairs, operation)
+        comparisons = pairs * len(window.partition_by)
+        budget = 5 * construction.MAX_RELATION_ROW_PAIRS
+        if comparisons > budget:
+            raise RelationError(
+                f"{operation} requires {comparisons} partition-key comparisons, "
+                f"exceeding the {budget} comparison construction bound"
+            )
+        for row_values, row in zip(values, source.rows, strict=True):
+            row_values[window] = self.whole_partition_value(window, source, row)
 
     def rank_values(
         self,

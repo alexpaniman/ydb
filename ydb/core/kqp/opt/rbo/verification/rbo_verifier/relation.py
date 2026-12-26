@@ -33,6 +33,7 @@ from .ir import (
 from .limit import limit_family, ordered_slice_bag, slice_can_avoid
 from .observation import bag_equal, compressed_rank, live_row_indices, relations_equal, sequence_equal
 from .outcomes import FamilyMismatch, MismatchBranch
+from .project_evaluation import ProjectEvaluator
 from .rows import (
     BoundedChoice, ExecutionProduct, NodeObserver, Occurrence, Outcome, PartitionFact, Relation, RelationFamily, Row,
     combine_families, derived_occurrence, map_family, merge_choices, single,
@@ -44,7 +45,6 @@ from .subplan_evaluation import (
 )
 from .types import BOOL
 from .value_transport import select_scalar
-from .window_evaluation import WindowEvaluator
 
 __all__ = [
     "BoundedChoice", "Column", "Database", "Evaluator", "FamilyComparison", "FamilyMismatch",
@@ -150,7 +150,6 @@ class Evaluator:
         self.edge_inputs = edge_inputs or {}
         self.choice_scope = choice_scope
         self.aggregates = AggregateEvaluator(_context, database, scalar, choice_scope)
-        self.windows = WindowEvaluator(scalar, choice_scope)
         self.defer_pushed_limits = defer_pushed_limits
         self.node_observer = node_observer
         self.project_input_observer = project_input_observer
@@ -359,146 +358,14 @@ class Evaluator:
             # Observe actual routed inputs before projecting a value or
             # erasing an audited guard, including inputs across stage edges.
             self.project_input_observer(self.choice_scope, node.id, source)
-        columns = self._columns(node.id)
-        windows, ranks, row_windows = effects.partition_windows, effects.ranks, effects.row_windows
-        required_concats = self.result_concats.get(node.id)
-
-        def project(
-            source: ConsumerInput,
-            supplied_relational_values: tuple[Mapping[Expr, Value], ...] | None = None,
-        ) -> Outcome:
-            relation = source.outcome.relation
-            failures = []
-            relational_values = tuple(
-                dict(values) for values in (
-                    supplied_relational_values
-                    if supplied_relational_values is not None
-                    else ({} for _row in relation.rows)
-                )
-            )
-            for window in windows:
-                if not window.partition_by:
-                    # Every row sees the same global aggregate, including
-                    # its NULL result when every input value is absent.
-                    if relation.rows:
-                        value = self.windows.whole_partition_value(window, relation, relation.rows[0])
-                        for values in relational_values:
-                            values[window] = value
-                    continue
-                pairs = len(relation.rows) ** 2
-                operation = window.kind.replace("_", " ")
-                construction.require_row_pairs(pairs, operation)
-                comparisons = pairs * len(window.partition_by)
-                # Preserve the construction budget of the original
-                # five-key AVG for arbitrarily wide partition tuples.
-                if comparisons > 5 * construction.MAX_RELATION_ROW_PAIRS:
-                    raise RelationError(f"{operation} requires {comparisons} partition-key comparisons, "
-                                        f"exceeding the {5 * construction.MAX_RELATION_ROW_PAIRS} comparison construction bound")
-                # Whole-partition reductions and ANSI Rank are deterministic
-                # over the same source outcome; neither can overwrite the
-                # other's relational values or skip its bound checks.
-                for values, row in zip(relational_values, relation.rows):
-                    values[window] = self.windows.whole_partition_value(window, relation, row)
-            rows = []
-            for row_index, row in enumerate(relation.rows):
-                values = source.values(row_index, row)
-                projected = {}
-                for projection in node.columns:
-                    if required_concats and projection.output in required_concats:
-                        value, failure = self.scalar.result_concat(projection.expression, values)
-                        failures.append(smt.and_(row.present, failure))
-                        projected[projection.output] = value
-                        continue
-                    value = self.scalar.evaluate(
-                        projection.expression,
-                        values,
-                        relational_values[row_index],
-                    )
-                    projected[projection.output] = (
-                        replace(value, is_null=smt.FALSE)
-                        if projection.error_on_null
-                        else value
-                    )
-                rows.append(
-                    Row(
-                        row.present,
-                        projected,
-                        row.occurrence,
-                        row.partition_facts,
-                    )
-                )
-            result = Relation(
-                columns,
-                tuple(rows),
-                sequence=relation.sequence and not node.logical_window,
-                order=None if node.logical_window else _projected_order(relation.order, node),
-                ordinals=None if node.logical_window else relation.ordinals,
-                present_prefix=relation.present_prefix and not node.logical_window,
-                null_safe_unique_key=key_facts.projected_key(
-                    relation.null_safe_unique_key,
-                    node,
-                ),
-                task_partition_key=key_facts.projected_key(
-                    relation.task_partition_key,
-                    node,
-                ),
-            )
-
-            if effects.has_errors:
-                failures.append(project_error(relation))
-            return replace(source.outcome, relation=result, error=smt.or_(source.outcome.error, *failures))
-
-        def project_error(relation: Relation) -> smt.Term:
-            return smt.or_(
-                *(
-                    smt.and_(row.present, smt.lt(smt.ONE, row.values[effects.demanded_count].value))
-                    for row in relation.rows if effects.demanded_count is not None
-                ),
-                *(
-                    smt.and_(
-                        row.present,
-                        row.values[source].is_null,
-                    )
-                    for row in relation.rows
-                    for source in effects.null_error_sources
-                ),
-                *(
-                    smt.and_(
-                        row.present,
-                        self.scalar.checked_concat_failure(
-                            expression,
-                            row.values,
-                        ),
-                    )
-                    for row in relation.rows
-                    for expression in effects.checked_concats
-                ),
-            )
-
-        if required_concats and (
+        concats = self.result_concats.get(node.id, frozenset())
+        if concats and (
             effects.has_errors or effects.totality is not None or effects.has_windows or self.snapshot.plan.subplans
         ):
             raise RelationError("result-concat demand needs an isolated Project")
-
-        if ranks or row_windows:
-            # Windows cannot invoke subplans themselves. Subplans below
-            # this input are already part of the same source execution.
-            if ranks and row_windows:
-                raise RelationError("cannot combine two window schedules at the same Project")
-            compute = self.windows.rank_values if ranks else self.windows.rows_values
-            outcomes = []
-            for index, outcome in enumerate(source.outcomes):
-                window = compute(node, outcome.relation, ranks or row_windows, index)
-                scheduled = replace(
-                    outcome,
-                    enabled=smt.and_(outcome.enabled, window.enabled),
-                    relation=window.relation,
-                    choices=merge_choices(outcome.choices, window.choices),
-                )
-                outcomes.append(project(ConsumerInput(scheduled), window.values))
-            return RelationFamily(tuple(outcomes))
-
-        return RelationFamily(tuple(map(project, self._consumer_inputs(node.id, source))))
+        project = ProjectEvaluator(node, self._columns(node.id), effects, self.scalar, self.choice_scope, concats)
+        inputs = self._consumer_inputs(node.id, source)
+        return RelationFamily(tuple(project.evaluate(item, i) for i, item in enumerate(inputs)))
 
     def _sort(self, node: Sort) -> RelationFamily:
         family = sort_family(
@@ -1357,35 +1224,6 @@ def _retained_order(
         return None
     available = set(output)
     return order if all(item.column in available for item in order) else None
-
-
-def _projected_order(
-    order: tuple[SortOrder, ...] | None,
-    project: Project,
-) -> tuple[SortOrder, ...] | None:
-    if order is None:
-        return None
-    aliases: dict[str, list[str]] = {}
-    for projection in project.columns:
-        expression = projection.expression
-        if expression.kind == "column" and expression.column is not None:
-            aliases.setdefault(expression.column, []).append(projection.output)
-
-    result: list[SortOrder] = []
-    for item in order:
-        outputs = aliases.get(item.column, ())
-        if not outputs:
-            return None
-        column = item.column if item.column in outputs else outputs[0]
-        result.append(
-            SortOrder(
-                column,
-                item.ascending,
-                item.nulls_first,
-                item.comparison,
-            )
-        )
-    return tuple(result)
 
 
 def _strip_integral_average_certificates(

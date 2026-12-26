@@ -83,7 +83,14 @@ error and the choices made along one execution. A family collects the
 alternatives. A reused producer must make the same choice at each consumer.
 
 [Operator dispatch](rbo_verifier/relation.py) uses the evaluated inputs
-of each node. A [grouped reduction](rbo_verifier/aggregate_evaluation.py)
+of each node. For a [projection](rbo_verifier/project_evaluation.py),
+[analysis](rbo_verifier/analysis.py) records which guarded columns need
+an independent proof on the actual input. For example, a count above
+one triggers a scalar error if the value is certainly demanded. If demand
+is uncertain, the [observer](rbo_verifier/evaluation.py) checks whether
+the guard can fail. The verifier cannot assume the count is small.
+
+A [grouped reduction](rbo_verifier/aggregate_evaluation.py)
 chooses membership and visitation before applying the [aggregate
 kernels](rbo_verifier/aggregate.py). A [window](rbo_verifier/window_evaluation.py)
 keeps the input rows and attaches the computed values, legality predicate
