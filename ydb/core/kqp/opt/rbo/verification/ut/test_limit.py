@@ -11,7 +11,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
-    relation as relation_model,
+    construction,
     smt,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -1677,7 +1677,7 @@ class LimitOutcomeTest(unittest.TestCase):
             )
         )
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 1):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 1):
             compacted = limit_family(
                 source,
                 Expr(
@@ -1758,7 +1758,7 @@ class LimitOutcomeTest(unittest.TestCase):
                 sequence=True,
             )
         )
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 1):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 1):
             compacted_padding = limit_family(
                 padded,
                 Expr(

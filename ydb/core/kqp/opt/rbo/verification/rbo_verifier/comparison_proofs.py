@@ -15,7 +15,7 @@ from .observation import live_row_indices, outcome_equal_matrix, same_observatio
 from .outcomes import FamilyMismatch, MismatchBranch, language_mismatch
 
 if TYPE_CHECKING:
-    from .relation import Outcome, Relation, RelationFamily
+    from .rows import Outcome, Relation, RelationFamily
     from .scalar import Encoder as ScalarEncoder
 
 

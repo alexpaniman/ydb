@@ -15,7 +15,7 @@ from .outcomes import MismatchBranch, ScheduleProof
 from .value_transport import select_scalar
 
 if TYPE_CHECKING:
-    from .relation import BoundedChoice, Outcome, Relation, Row
+    from .rows import BoundedChoice, Outcome, Relation, Row
     from .scalar import Encoder, Value
 
 

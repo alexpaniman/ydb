@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation as rel, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import family_comparison, relation as rel, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 
@@ -68,13 +68,13 @@ def assign_probe(encoder, values, types=None):
 
 class EndpointBagProbeTests(unittest.TestCase):
     def setUp(self):
-        threshold = patch.object(rel, "_MIN_ENDPOINT_BAG_COMPARISON_PAIRS", 0)
+        threshold = patch.object(family_comparison, "_MIN_ENDPOINT_BAG_COMPARISON_PAIRS", 0)
         threshold.start()
         self.addCleanup(threshold.stop)
 
     def assert_projection(self, left, right, types, probes, left_present=None, right_present=None):
         enc = scalar()
-        result = rel._endpoint_bag_mismatch(
+        result = family_comparison.endpoint_bag_mismatch(
             family(left, types, left_present), family(right, types, right_present), enc)
         self.assertIsNotNone(result)
         observed = []
@@ -127,7 +127,7 @@ class EndpointBagProbeTests(unittest.TestCase):
         enc = scalar()
         enc.script.seal_string_order()
         old_universe = enc.script.string_literals
-        rel._endpoint_bag_mismatch(family(((0,),), ("String",)), family(((1,),), ("String",)), enc)
+        family_comparison.endpoint_bag_mismatch(family(((0,),), ("String",)), family(((1,),), ("String",)), enc)
         self.assertEqual(enc.script.string_literals, old_universe)
         self.assertEqual([d.result for d in enc.script.declarations], ["Bool", "Int"])
 
@@ -153,16 +153,16 @@ class EndpointBagProbeTests(unittest.TestCase):
             for left, right in ((rel.RelationFamily((changed,)), base),
                                 (base, rel.RelationFamily((changed,)))):
                 enc = scalar()
-                self.assertIsNone(rel._endpoint_bag_mismatch(left, right, enc))
+                self.assertIsNone(family_comparison.endpoint_bag_mismatch(left, right, enc))
                 self.assertFalse(enc.script.declarations)
-        self.assertIsNone(rel._endpoint_bag_mismatch(rel.RelationFamily((outcome, outcome)), base, scalar()))
+        self.assertIsNone(family_comparison.endpoint_bag_mismatch(rel.RelationFamily((outcome, outcome)), base, scalar()))
 
     def test_rejects_types_hidden_state_and_abstract_modes(self):
         base = family(((0,),))
         for typ, value in (("Double", 0), ("Void", False)):
             side = family(((value,),), (typ,))
-            self.assertIsNone(rel._endpoint_bag_mismatch(side, side, scalar()))
-        self.assertIsNone(rel._endpoint_bag_mismatch(base, family(((0,),), ("Int64",)), scalar()))
+            self.assertIsNone(family_comparison.endpoint_bag_mismatch(side, side, scalar()))
+        self.assertIsNone(family_comparison.endpoint_bag_mismatch(base, family(((0,),), ("Int64",)), scalar()))
         for field in ("average_metadata", "decimal_sum_state", "binary64_state"):
             row = base.outcomes[0].relation.rows[0]
             # Exercise the defensive check on a malformed hand-built relation.
@@ -170,11 +170,11 @@ class EndpointBagProbeTests(unittest.TestCase):
             setattr(value, field, object())
             relation = replace(base.outcomes[0].relation, rows=(replace(row, values={"c0": value}),))
             changed = rel.RelationFamily((replace(base.outcomes[0], relation=relation),))
-            self.assertIsNone(rel._endpoint_bag_mismatch(changed, base, scalar()))
+            self.assertIsNone(family_comparison.endpoint_bag_mismatch(changed, base, scalar()))
         for field in ("binary64", "uses_abstract_integral_average"):
             enc = SimpleNamespace(binary64=None, uses_abstract_integral_average=False)
             setattr(enc, field, True)
-            self.assertIsNone(rel._endpoint_bag_mismatch(base, base, enc))
+            self.assertIsNone(family_comparison.endpoint_bag_mismatch(base, base, enc))
 
     def test_schema_tags_nullability_and_value_types_are_checked(self):
         base = family(((0,),))
@@ -183,16 +183,16 @@ class EndpointBagProbeTests(unittest.TestCase):
         for changed in (replace(column, nullable=False), replace(column, integral_avg_rank=True)):
             relation = replace(outcome.relation, columns=(changed,))
             mutated = rel.RelationFamily((replace(outcome, relation=relation),))
-            self.assertIsNone(rel._endpoint_bag_mismatch(mutated, base, scalar()))
+            self.assertIsNone(family_comparison.endpoint_bag_mismatch(mutated, base, scalar()))
         row = outcome.relation.rows[0]
         wrong_value = replace(row.values["c0"], type="Int64")
         relation = replace(outcome.relation, rows=(replace(row, values={"c0": wrong_value}),))
         mutated = rel.RelationFamily((replace(outcome, relation=relation),))
-        self.assertIsNone(rel._endpoint_bag_mismatch(mutated, base, scalar()))
+        self.assertIsNone(family_comparison.endpoint_bag_mismatch(mutated, base, scalar()))
 
     def test_probe_predicate_is_not_a_pointwise_equality_replacement(self):
         enc = scalar()
-        result = rel._endpoint_bag_mismatch(family(((0,),)), family(((1,),)), enc)
+        result = family_comparison.endpoint_bag_mismatch(family(((0,),)), family(((1,),)), enc)
         self.assertTrue(evaluate(result.counterexample, assign_probe(enc, (0,))))
         self.assertFalse(evaluate(result.counterexample, assign_probe(enc, (12345,))))
         # The existential closure, not each arbitrary probe valuation, is the
@@ -204,7 +204,7 @@ class EndpointBagProbeTests(unittest.TestCase):
         answers = []
         for variant in variants:
             enc = scalar()
-            predicate = rel._endpoint_bag_mismatch(empty, variant, enc).counterexample
+            predicate = family_comparison.endpoint_bag_mismatch(empty, variant, enc).counterexample
             answers.append([evaluate(predicate, assign_probe(enc, (v,))) for v in (None, 0, 1, 9999)])
         self.assertTrue(all(map(any, answers)))
         self.assertFalse(any(map(all, zip(*answers))))
@@ -213,13 +213,13 @@ class EndpointBagProbeTests(unittest.TestCase):
         # choice-bearing outcomes and enumerated multiple-outcome families.
 
     def test_threshold_ignores_statically_absent_rows(self):
-        with patch.object(rel, "_MIN_ENDPOINT_BAG_COMPARISON_PAIRS", 4096):
+        with patch.object(family_comparison, "_MIN_ENDPOINT_BAG_COMPARISON_PAIRS", 4096):
             small = family(((0,),) * 32)
-            self.assertIsNone(rel._endpoint_bag_mismatch(small, small, scalar()))
+            self.assertIsNone(family_comparison.endpoint_bag_mismatch(small, small, scalar()))
             large = family(((0,),) * 46)
-            self.assertIsNotNone(rel._endpoint_bag_mismatch(large, large, scalar()))
+            self.assertIsNotNone(family_comparison.endpoint_bag_mismatch(large, large, scalar()))
             absent = family(((0,),) * 46, present=(False,) * 46)
-            self.assertIsNone(rel._endpoint_bag_mismatch(absent, large, scalar()))
+            self.assertIsNone(family_comparison.endpoint_bag_mismatch(absent, large, scalar()))
 
     def test_dependency_audit_precedes_probe_declarations(self):
         enc = scalar()
@@ -231,12 +231,12 @@ class EndpointBagProbeTests(unittest.TestCase):
         bad = rel.RelationFamily((replace(base.outcomes[0], relation=relation),))
         declarations = enc.script.declarations
         with self.assertRaisesRegex(rel.RelationError, "without carrying"):
-            rel._endpoint_bag_mismatch(base, bad, enc)
+            family_comparison.endpoint_bag_mismatch(base, bad, enc)
         self.assertEqual(enc.script.declarations, declarations)
 
     def test_renamed_output_positions_and_single_complete_branch(self):
         enc = scalar()
-        result = rel._endpoint_bag_mismatch(
+        result = family_comparison.endpoint_bag_mismatch(
             family(((0,),), names=("left",)), family(((1,),), names=("right",)), enc)
         self.assertEqual(result.branches, result.preferred_branches)
         self.assertEqual(len(result.branches), 1)
@@ -255,7 +255,7 @@ class EndpointProbeHookTests(unittest.TestCase):
             with (patch.object(verify.LogicalComparison, "prove_algebra", return_value=None),
                   patch.object(verify.LogicalComparison, "prove_layout", return_value=None),
                   patch.object(verify.LogicalComparison, "in_domain_method", return_value=None),
-                  patch.object(verify, "_endpoint_bag_mismatch", return_value=None) as probe,
+                  patch.object(verify, "endpoint_bag_mismatch", return_value=None) as probe,
                   patch.object(verify, "family_mismatch", wraps=rel.family_mismatch) as generic):
                 problem = build()
                 probe.assert_called_once()
@@ -268,7 +268,7 @@ class EndpointProbeHookTests(unittest.TestCase):
         before, after = _snapshot(), _snapshot(staged=True)
         names = ("before_node_observer", "after_node_observer", "after_edge_observer",
                  "boundary_observer", "comparison_observer")
-        with patch.object(verify, "_endpoint_bag_mismatch", side_effect=AssertionError("unexpected bag probe")):
+        with patch.object(verify, "endpoint_bag_mismatch", side_effect=AssertionError("unexpected bag probe")):
             for name in names:
                 observer = Mock()
                 verify.build_problem(before, after, 1, **{name: observer})
@@ -293,7 +293,7 @@ class EndpointProbeHookTests(unittest.TestCase):
         branch = MismatchBranch("probe", smt.FALSE)
         mismatch = FamilyMismatch(smt.FALSE, (branch,))
         with (patch.object(evaluation.Evaluation, "boundary", observe),
-              patch.object(verify, "_endpoint_bag_mismatch", return_value=mismatch),
+              patch.object(verify, "endpoint_bag_mismatch", return_value=mismatch),
               patch.object(evaluation, "assemble_problem", wraps=assemble_problem) as finish):
             built = verify.build_problem(_snapshot(), _snapshot(staged=True), 1)
         self.assertIs(finish.call_args.args[2], mismatch)

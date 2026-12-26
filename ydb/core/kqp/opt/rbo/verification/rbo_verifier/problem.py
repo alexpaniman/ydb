@@ -13,12 +13,12 @@ from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 
 from . import floating, smt
 from .bounds import RowBound, bound_json, default_rows
-from .errors import VerificationError
+from .errors import RelationError, VerificationError
 from .ir import BINARY64_SEMANTIC_MODE, Snapshot
 from .list_parameters import ListParameter, prepare_witnesses
 from .methods import Method, ReportMethod, WitnessMethod
 from .outcomes import FamilyMismatch, MismatchBranch, ScheduleProof
-from .relation import Database, RelationError, WitnessRow
+from .database import Database, WitnessRow
 from .scalar import Encoder, Value
 from .stages import TASKS
 

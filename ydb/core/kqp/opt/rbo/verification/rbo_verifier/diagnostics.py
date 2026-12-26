@@ -12,10 +12,10 @@ from pathlib import Path
 
 from . import smt
 from .bounds import RowBound, bound_json
-from .relation import (
-    MismatchBranch, Relation, RelationError, RelationFamily, Row,
-    combine_families, successful_family_reachable,
-)
+from .errors import RelationError
+from .family_comparison import successful_family_reachable
+from .outcomes import MismatchBranch
+from .rows import Relation, RelationFamily, Row, combine_families
 from .stages import TASKS
 from .verify import Problem, SolverError, VerificationError, query_diagnostic_obligations
 

@@ -12,14 +12,15 @@ from typing import Callable, TypeAlias
 from . import logical_scalar, smt
 from .analysis import ValidatedPlan, analyze_validated
 from .bounds import RowBound, at_most_rows, cap_scalar_tables
-from .errors import VerificationError
+from .errors import RelationError, VerificationError
 from .ir import Aggregate, Project, Snapshot, query_parameters
 from .methods import Method
 from .problem import Problem, assemble_problem
 from .outcomes import FamilyMismatch, MismatchBranch, ScalarGuard, Side
-from .relation import (
-    Database, Evaluator, NodeObserver, Relation, RelationError, RelationFamily, successful_family_reachable,
-)
+from .database import Database
+from .family_comparison import successful_family_reachable
+from .relation import Evaluator
+from .rows import NodeObserver, Relation, RelationFamily
 from .scalar import Encoder as ScalarEncoder, IntegralAverageCertificate
 from .stages import EdgeObserver, Evaluator as StageEvaluator, Router
 

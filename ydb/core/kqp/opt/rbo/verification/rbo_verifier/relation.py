@@ -1,168 +1,68 @@
-"""Bounded bag semantics for the version-one relational operators."""
+"""Evaluate logical operators over shared symbolic rows.
+
+Evaluator owns plan traversal, subplan invocations and operator composition.
+The module also exports the established row and family API. Data structures,
+input construction, order, slicing and comparison live in separate modules."""
 
 from __future__ import annotations
 
 from collections import ChainMap
 from dataclasses import dataclass, field, replace
-from itertools import combinations, permutations
-from math import factorial
-from typing import Callable, Iterator, Literal, Mapping, TypeAlias
+from typing import Callable, Iterator, Literal, Mapping
 
-from . import aggregate as aggregate_kernel
-from . import decimal, floating, join as join_kernel, ordinal_proof, smt, sort_network, sort_strategy
-from . import window as window_kernel
-from .bounds import (
-    RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, default_rows, table_dependencies,
-    table_key_row_bounds, table_rows,
+from . import (
+    aggregate as aggregate_kernel, construction, decimal, floating, join as join_kernel, keys as key_facts,
+    ordering, smt, window as window_kernel,
 )
-from .comparison_proofs import FamilyComparison, compare_normalized
-from .errors import RelationError, RowConstructionLimit
-from .integral_average import integral_average_input
-from .observation import (
-    bag_equal as bag_equal,
-    compressed_rank,
-    live_row_indices,
-    outcome_equal_matrix,
-    relations_equal,
-    sequence_equal as sequence_equal,
-)
-from .outcomes import (
-    MAX_OUTCOME_COMPARISONS, ExecutionStatus, FamilyMismatch, MismatchBranch, language_mismatch,
-)
-from . import keys as key_facts
-from .cross_schedule import delayed_product, direct_unique_rhs_scan
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
-from .ir import plan_node_inputs  # noqa: F401 - public traversal helper used by verifier callers
+from .comparison_proofs import FamilyComparison
+from .construction import (
+    MAX_ENUMERATED_SEQUENCE_ROWS, MAX_OUTCOME_ALTERNATIVES, MAX_RELATION_ROWS, MAX_RELATION_ROW_PAIRS,
+    MAX_SORT_NETWORK_COMPARATORS, MAX_SORT_NETWORK_KEY_COLUMNS, MAX_SORT_NETWORK_PAYLOAD_CELLS,
+)
+from .cross_schedule import delayed_product, direct_unique_rhs_scan
+from .database import Database, WitnessCell, WitnessRow, stored_text_value
+from .errors import RelationError, RowConstructionLimit
+from .family_comparison import (
+    bundle_mismatch, check_bundle_choices, compare_families, family_equal, family_mismatch,
+    successful_family_reachable,
+)
+from .integral_average import integral_average_input
 from .ir import (
-    Aggregate,
-    AggregateTrait,
-    BINARY64_ORDER_COMPARISON,
-    Column,
-    EmptySource,
-    Expr,
-    ExistsSubplan,
-    Filter,
-    InSubplan,
-    INTEGRAL_AVG_RANK_COMPARISON,
-    Join,
-    JoinKey,
-    Limit,
-    OuterBind,
-    LateralApply,
-    PlanNode,
-    PointLookup,
-    Project,
-    Scan,
-    ScalarSubplan,
-    Snapshot,
-    Sort,
-    SortOrder,
-    Subplan,
-    UnionAll,
-    UniqueKey,
-    WINDOW_FRAME_KINDS,
-    WindowFrame,
-    expression_columns,
-    has_bound_body,
+    Aggregate, AggregateTrait, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey,
+    LateralApply, Limit, OuterBind, PlanNode, PointLookup, Project, ScalarSubplan, Scan, Snapshot, Sort,
+    SortOrder, Subplan, UnionAll, WINDOW_FRAME_KINDS, WindowFrame, expression_columns, has_bound_body,
+    plan_node_inputs,
+)
+from .limit import limit_family, ordered_slice_bag, slice_can_avoid
+from .observation import bag_equal, compressed_rank, live_row_indices, relations_equal, sequence_equal
+from .outcomes import FamilyMismatch, MismatchBranch
+from .rows import (
+    BoundedChoice, NodeObserver, Occurrence, Outcome, PartitionFact, Relation, RelationFamily, Row,
+    combine_families, common_partition_facts, derived_occurrence, map_family, merge_choices, merge_decisions,
+    single,
 )
 from .scalar import (
-    DecimalAverageState,
-    DecimalSumState,
-    Encoder as ScalarEncoder,
-    IntegralAverageCertificate,
-    IntegralAverageState,
-    average_metadata_terms,
-    decimal_sum_state_terms,
+    DecimalAverageState, DecimalSumState, Encoder as ScalarEncoder, IntegralAverageCertificate,
+    IntegralAverageState, Value,
 )
-from .scalar import Value, default_payload, input_payload
-from .types import (
-    BOOL, DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STORED_TEXT_BYTES, STRING_TYPES, smt_sort,
-    integer_bounds, is_decimal_type, is_ordered_type, is_scalar_type,
-)
+from .sorting import merge_family, sort_family, visitation_family
+from .types import BOOL, DOUBLE
 from .value_transport import (
-    ValueTransportError,
-    select_scalar,
-    validated_decimal_sum_state as _validated_decimal_sum_state,
+    ValueTransportError, select_scalar, validated_decimal_sum_state as _validated_decimal_sum_state,
 )
 
-
-@dataclass(frozen=True, slots=True)
-class Occurrence:
-    """One logical bag occurrence, independent of task routing copies."""
-
-    operation: str
-    node: str
-    ordinal: int | None = None
-    inputs: tuple["Occurrence", ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class PartitionFact:
-    """A routing choice whose value is implied whenever a row is present."""
-
-    term: smt.Term
-    value: bool
-
-    def __post_init__(self) -> None:
-        if self.term.sort != smt.BOOL:
-            raise ValueError("partition fact must use an SMT Boolean")
-
-
-@dataclass(frozen=True, slots=True)
-class Row:
-    present: smt.Term
-    values: Mapping[str, Value]
-    occurrence: Occurrence | None = None
-    partition_facts: frozenset[PartitionFact] = frozenset()
-
-
-@dataclass(frozen=True, slots=True)
-class Relation:
-    columns: tuple[Column, ...]
-    rows: tuple[Row, ...]
-    sequence: bool = False
-    order: tuple[SortOrder, ...] | None = None
-    ordinals: tuple[smt.Term, ...] | None = None
-    present_prefix: bool = False
-    # Private semantic certificates.  They are derived from the modeled plan
-    # and deliberately never enter the snapshot wire format.
-    null_safe_unique_key: frozenset[str] | None = None
-    task_partition_key: frozenset[str] | None = None
-
-    def __post_init__(self) -> None:
-        _require_relation_rows(len(self.rows), "relation")
-        column_names = frozenset(column.name for column in self.columns)
-        for name, key in (
-            ("null-safe unique key", self.null_safe_unique_key),
-            ("task partition key", self.task_partition_key),
-        ):
-            if key is None:
-                continue
-            if (
-                type(key) is not frozenset
-                or not key
-                or any(type(column) is not str or not column for column in key)
-            ):
-                raise ValueError(
-                    f"relation {name} must be a non-empty frozenset of column names"
-                )
-            missing = key - column_names
-            if missing:
-                raise ValueError(
-                    f"relation {name} columns are absent: "
-                    f"{', '.join(sorted(missing))}"
-                )
-        if self.ordinals is not None:
-            if len(self.ordinals) != len(self.rows):
-                raise ValueError("relation ordinals must align with rows")
-            if any(ordinal.sort != smt.INT for ordinal in self.ordinals):
-                raise ValueError("relation ordinals must be SMT integers")
-        if self.present_prefix and (
-            not self.sequence or self.ordinals is not None
-        ):
-            raise ValueError(
-                "present-prefix relations require a fixed sequence without ordinals"
-            )
+__all__ = [
+    "BoundedChoice", "Column", "Database", "Evaluator", "FamilyComparison", "FamilyMismatch",
+    "MAX_ENUMERATED_SEQUENCE_ROWS", "MAX_OUTCOME_ALTERNATIVES", "MAX_RELATION_ROWS", "MAX_RELATION_ROW_PAIRS",
+    "MAX_SORT_NETWORK_COMPARATORS", "MAX_SORT_NETWORK_KEY_COLUMNS", "MAX_SORT_NETWORK_PAYLOAD_CELLS",
+    "MismatchBranch", "NodeObserver", "Occurrence", "Outcome", "PartitionFact", "Relation", "RelationError",
+    "RelationFamily", "Row", "RowConstructionLimit", "SubplanFamily", "SubplanOutcome", "Value", "WitnessCell",
+    "WitnessRow", "bag_equal", "bundle_mismatch", "check_bundle_choices", "combine_families", "compare_families",
+    "family_equal", "family_mismatch", "limit_family", "map_family", "merge_family", "ordered_slice_bag",
+    "plan_node_inputs", "relations_equal", "sequence_equal", "single", "slice_can_avoid", "sort_family",
+    "successful_family_reachable", "visitation_family",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,82 +102,6 @@ class _DistinctVisit:
 
 
 @dataclass(frozen=True, slots=True)
-class BoundedChoice:
-    """One globally inspectable, locally quantified relational choice."""
-
-    term: smt.Term
-    bound: int
-    # Optional candidate for the nonemptiness check. Never a constraint.
-    candidate: smt.Term | None = field(default=None, compare=False, repr=False)
-
-    def __post_init__(self) -> None:
-        if self.term.operation != "symbol" or self.term.sort != smt.INT:
-            raise ValueError("bounded choice must be a named SMT integer")
-        if type(self.bound) is not int or self.bound <= 0:
-            raise ValueError("bounded choice bound must be positive")
-        if self.candidate is not None and self.candidate.sort != smt.INT:
-            raise ValueError("bounded choice candidate must be an SMT integer")
-
-    def range_constraints(self) -> tuple[smt.Term, smt.Term]:
-        return smt.not_(smt.lt(self.term, smt.ZERO)), smt.lt(self.term, smt.int_value(self.bound))
-
-
-@dataclass(frozen=True, slots=True)
-class Outcome:
-    """One enabled query observation and its correlated relational choices."""
-
-    enabled: smt.Term
-    relation: Relation
-    error: smt.Term
-    decisions: tuple[tuple[str, int], ...] = ()
-    choices: tuple[BoundedChoice, ...] = ()
-
-    def __post_init__(self) -> None:
-        if self.enabled.sort != smt.BOOL:
-            raise ValueError("outcome enabled condition must be Boolean")
-        if self.error.sort != smt.BOOL:
-            raise ValueError("outcome error condition must be Boolean")
-
-
-@dataclass(frozen=True, slots=True)
-class RelationFamily:
-    """All bags a plan may produce for one symbolic database."""
-
-    outcomes: tuple[Outcome, ...]
-
-    @property
-    def columns(self) -> tuple[Column, ...]:
-        if not self.outcomes:
-            raise RelationError("relation family has no outcomes")
-        columns = self.outcomes[0].relation.columns
-        if any(outcome.relation.columns != columns for outcome in self.outcomes[1:]):
-            raise RelationError("relation-family outcome schemas differ")
-        return columns
-
-    @property
-    def sequence(self) -> bool:
-        if not self.outcomes:
-            raise RelationError("relation family has no outcomes")
-        sequence = self.outcomes[0].relation.sequence
-        if any(outcome.relation.sequence != sequence for outcome in self.outcomes[1:]):
-            raise RelationError("relation-family outcomes disagree on sequence semantics")
-        return sequence
-
-    def certain(self) -> Relation:
-        """Return the sole unconditional relation, primarily for diagnostics/tests."""
-
-        if (
-            len(self.outcomes) != 1
-            or self.outcomes[0].enabled != smt.TRUE
-            or self.outcomes[0].error != smt.FALSE
-            or self.outcomes[0].decisions
-            or self.outcomes[0].choices
-        ):
-            raise RelationError("relation has multiple, conditional, or error outcomes")
-        return self.outcomes[0].relation
-
-
-@dataclass(frozen=True, slots=True)
 class SubplanOutcome:
     """One subplan relation plus any local cardinality error."""
 
@@ -310,9 +134,6 @@ class _SubplanPartial:
     choices: tuple[BoundedChoice, ...]
 
 
-NodeObserver: TypeAlias = Callable[[str, str, RelationFamily], None]
-
-
 @dataclass(slots=True)
 class _CorrelatedPairBudget:
     """One cumulative construction budget for every correlated invocation."""
@@ -321,7 +142,7 @@ class _CorrelatedPairBudget:
 
     def charge(self, count: int) -> None:
         self.count += count
-        _require_relation_row_pairs(
+        construction.require_row_pairs(
             self.count,
             "correlated subplan evaluation",
         )
@@ -335,62 +156,10 @@ class _BooleanSubplanPairBudget:
 
     def charge(self, count: int) -> None:
         self.count += count
-        _require_relation_row_pairs(
+        construction.require_row_pairs(
             self.count,
             "Boolean subplan evaluation",
         )
-
-
-@dataclass(frozen=True, slots=True)
-class WitnessCell:
-    type: str
-    is_null: smt.Term
-    value: smt.Term
-
-
-@dataclass(frozen=True, slots=True)
-class WitnessRow:
-    present: smt.Term
-    cells: Mapping[str, WitnessCell]
-
-
-MAX_OUTCOME_ALTERNATIVES = 256
-MAX_ENUMERATED_SEQUENCE_ROWS = 3
-MAX_RELATION_ROWS = 4096
-MAX_RELATION_ROW_PAIRS = 16384
-_MIN_ENDPOINT_BAG_COMPARISON_PAIRS = 4096
-MAX_SORT_NETWORK_COMPARATORS = 32768
-# Stable logical-width budget for the packed representation: live input rows
-# times scalar payload lanes. It is not a Python-memory or final-formula byte
-# estimate; constructors, output selectors, and later relational comparison
-# still materialize terms. Compare-exchange cells themselves move one whole
-# row term independently of its width.
-MAX_SORT_NETWORK_PAYLOAD_CELLS = 131072
-# The exact lexicographic comparator is emitted once as a define-fun. Keeping
-# its key width bounded makes that shared definition easy to audit.
-MAX_SORT_NETWORK_KEY_COLUMNS = 64
-def _require_relation_rows(count: int, operation: str) -> None:
-    if count > MAX_RELATION_ROWS:
-        raise RowConstructionLimit(
-            f"{operation} requires {count} candidate rows, exceeding "
-            f"the {MAX_RELATION_ROWS} row construction audit bound"
-        )
-
-
-def _require_relation_row_pairs(count: int, operation: str) -> None:
-    if count > MAX_RELATION_ROW_PAIRS:
-        raise RowConstructionLimit(
-            f"{operation} requires {count} candidate-row pairs, exceeding "
-            f"the {MAX_RELATION_ROW_PAIRS} pair construction audit bound"
-        )
-
-
-def _unordered_row_pairs(count: int) -> int:
-    return count * (count - 1) // 2
-
-
-def _live_row_count(relation: Relation) -> int:
-    return len(live_row_indices(relation.rows))
 
 
 def _live_join_input(relation: Relation) -> Relation:
@@ -424,176 +193,6 @@ def _syntactically_implies(term: smt.Term, required: smt.Term) -> bool:
             for argument in term.arguments
         )
     return False
-
-
-def _packed_unique_key(script, key, rows, capacity=1):
-    """Give each present key up to capacity distinct tickets; exempt rows have private tags."""
-    records = []
-    for slot, row in enumerate(rows, 1):
-        values = [row.values[name] for name in key.columns]
-        participating = row.present
-        fields = []
-        for value in values:
-            if key.nulls_distinct:
-                participating = smt.and_(participating, smt.not_(value.is_null))
-                fields.append(value.value)
-            elif value.is_null == smt.FALSE:
-                fields.append(value.value)
-            else:
-                # A NULL has one key representation whatever its hidden payload.
-                default = smt.FALSE if value.value.sort == smt.BOOL else smt.ZERO
-                fields.extend((value.is_null, smt.ite(value.is_null, default, value.value)))
-        if capacity > 1:
-            ticket = script.fresh_constant("key occurrence", smt.INT)
-            script.assert_global(smt.and_(smt.not_(smt.lt(ticket, smt.ZERO)), smt.lt(ticket, smt.int_value(capacity))))
-            fields.append(ticket)
-        tag = smt.ite(participating, smt.ZERO, smt.int_value(slot))
-        records.append((tag, *fields))
-    product = script.fresh_product_sort("unique table key", tuple(t.sort for t in records[0]))
-    return smt.distinct(*(product.pack(*fields) for fields in records))
-
-
-def _stored_text_value(value, storage):
-    width = STORED_TEXT_BYTES[storage]
-    if value.max_text_bytes is not None:
-        width = min(width, value.max_text_bytes)
-    return replace(value, max_text_bytes=width)
-
-
-class Database:
-    """One shared symbolic catalog; self-joins reuse the same table rows."""
-
-    def __init__(self, snapshot: Snapshot, row_bound: RowBound, script: smt.Script, *,
-                 logical_key_compaction: bool = False) -> None:
-        self.logical_key_compaction = logical_key_compaction
-        self.has_abstract_inputs = any(c.type in OPAQUE_INPUT_TYPES for t in snapshot.tables for c in t.columns)
-        default_rows(row_bound)
-        self.row_bound = row_bound
-        self.script = script
-        for table in snapshot.tables:
-            _require_relation_rows(table_rows(row_bound, table), "database table")
-        self.relations: dict[str, Relation] = {}
-        self.witness: dict[str, tuple[WitnessRow, ...]] = {}
-        for table in snapshot.tables:
-            if table.derived_from is not None:
-                continue
-            rows: list[Row] = []
-            witness_rows: list[WitnessRow] = []
-            for slot in range(table_rows(row_bound, table)):
-                present = script.fresh_constant(f"{table.name}_{slot}_present", smt.BOOL)
-                values: dict[str, Value] = {}
-                cells: dict[str, WitnessCell] = {}
-                for column in table.columns:
-                    is_null = (
-                        script.fresh_constant(f"{table.name}_{slot}_{column.name}_null", smt.BOOL)
-                        if column.nullable
-                        else smt.FALSE
-                    )
-                    value = input_payload(script, f"{table.name}_{slot}_{column.name}_value", column.type)
-                    width = None
-                    if column.type in STRING_TYPES:
-                        width = column_text_limit(row_bound, table, column.name)
-                        if width is not None:
-                            script.restrict_input_text(present, is_null, value, width)
-                    elif column.type in INTEGER_TYPES:
-                        interval = column_integer_range(row_bound, table, column.name)
-                        if interval is not None:
-                            low, high = map(smt.int_value, interval)
-                            script.assert_global(smt.or_(
-                                smt.not_(present), is_null,
-                                smt.and_(smt.not_(smt.lt(value, low)), smt.not_(smt.lt(high, value))),
-                            ))
-                    values[column.name] = Value(column.type, is_null, value, max_text_bytes=width)
-                    cells[column.name] = WitnessCell(column.type, is_null, value)
-                rows.append(
-                    Row(
-                        present,
-                        values,
-                        Occurrence("table", table.name, slot),
-                    )
-                )
-                witness_rows.append(WitnessRow(present, cells))
-            self.relations[table.name] = Relation(table.columns, tuple(rows))
-            self.witness[table.name] = tuple(witness_rows)
-            for column in table.columns:
-                cap = column_decimal_abs_sum(row_bound, table, column.name)
-                if cap is None:
-                    continue
-                amounts = []
-                for row in rows:
-                    cell = row.values[column.name]
-                    active = smt.and_(row.present, smt.not_(cell.is_null))
-                    magnitude = smt.ite(smt.lt(cell.value, smt.ZERO), smt.sub(smt.ZERO, cell.value), cell.value)
-                    script.assert_global(smt.or_(smt.not_(active), smt.lt(magnitude, smt.int_value(decimal.INF))))
-                    amounts.append(smt.ite(active, magnitude, smt.ZERO))
-                script.assert_global(smt.not_(smt.lt(smt.int_value(cap), smt.add(*amounts))))
-            for dependency in table_dependencies(row_bound, table):
-                # A function enforces agreement between every pair of eligible
-                # rows with one constraint per slot. The exclusive upper bound
-                # is a spare Int code for the dependent column's SQL NULL.
-                function = script.fresh_function("functional_dependency", [smt.INT] * len(dependency.columns), smt.INT)
-                missing = smt.int_value(integer_bounds(table.column_map()[dependency.dependent].type)[1])
-                for row in rows:
-                    keys = tuple(row.values[k] for k in dependency.columns)
-                    result = row.values[dependency.dependent]
-                    script.assert_global(smt.or_(
-                        smt.not_(row.present), *(k.is_null for k in keys),
-                        smt.eq(function(*(k.value for k in keys)), smt.ite(result.is_null, missing, result.value)),
-                    ))
-            for limit in table_key_row_bounds(row_bound, table):
-                if limit.maximum == 0:
-                    script.assert_global(smt.not_(smt.or_(*(r.present for r in rows))))
-                elif limit.maximum < len(rows):
-                    key = UniqueKey(limit.columns, False)
-                    script.assert_global(_packed_unique_key(script, key, rows, limit.maximum))
-            for key in table.unique_keys:
-                # For small tables direct comparisons cost less than a datatype.
-                if len(rows) >= 16:
-                    script.assert_global(_packed_unique_key(script, key, rows))
-                    continue
-                for left_index, left_row in enumerate(rows):
-                    for right_row in rows[left_index + 1 :]:
-                        equal_columns: list[smt.Term] = []
-                        for column_name in key.columns:
-                            left = left_row.values[column_name]
-                            right = right_row.values[column_name]
-                            if key.nulls_distinct:
-                                equal_columns.append(
-                                    smt.and_(
-                                        smt.not_(left.is_null),
-                                        smt.not_(right.is_null),
-                                        smt.eq(left.value, right.value),
-                                    )
-                                )
-                            else:
-                                equal_columns.append(
-                                    smt.or_(
-                                        smt.and_(left.is_null, right.is_null),
-                                        smt.and_(
-                                            smt.not_(left.is_null),
-                                            smt.not_(right.is_null),
-                                            smt.eq(left.value, right.value),
-                                        ),
-                                    )
-                                )
-                        script.assert_global(
-                            smt.not_(
-                                smt.and_(left_row.present, right_row.present, *equal_columns)
-                            )
-                        )
-
-        # Indexes share exact base-row presence and value terms. Only independent
-        # base tables are witness inputs; indexes never introduce symbols or
-        # assumptions that could accidentally exclude a base-table database.
-        for table in snapshot.tables:
-            if table.derived_from is None:
-                continue
-            source = self.relations[table.derived_from]
-            self.relations[table.name] = Relation(table.columns, tuple(
-                Row(row.present, {column.name: row.values[column.name] for column in table.columns},
-                    Occurrence("table", table.name, slot))
-                for slot, row in enumerate(source.rows)
-            ))
 
 
 class Evaluator:
@@ -722,7 +321,7 @@ class Evaluator:
                 for mapping in mappings:
                     value = row.values[mapping.source]
                     if node.storage is not None and value.type in {"String", "Utf8"}:
-                        value = _stored_text_value(value, node.storage)
+                        value = stored_text_value(value, node.storage)
                     values[mapping.output] = value
                 return values
 
@@ -761,7 +360,7 @@ class Evaluator:
             columns = tuple(self.schemas[node.id].values())
 
             def lookup(probes: Relation) -> Relation:
-                _require_relation_rows(len(probes.rows) * len(target.rows), "point lookup candidates")
+                construction.require_rows(len(probes.rows) * len(target.rows), "point lookup candidates")
                 rows = []
                 for probe in probes.rows:
                     for row in target.rows:
@@ -858,13 +457,13 @@ class Evaluator:
                         continue
                     pairs = len(relation.rows) ** 2
                     operation = window.kind.replace("_", " ")
-                    _require_relation_row_pairs(pairs, operation)
+                    construction.require_row_pairs(pairs, operation)
                     comparisons = pairs * len(window.partition_by)
                     # Preserve the construction budget of the original
                     # five-key AVG for arbitrarily wide partition tuples.
-                    if comparisons > 5 * MAX_RELATION_ROW_PAIRS:
+                    if comparisons > 5 * construction.MAX_RELATION_ROW_PAIRS:
                         raise RelationError(f"{operation} requires {comparisons} partition-key comparisons, "
-                                            f"exceeding the {5 * MAX_RELATION_ROW_PAIRS} comparison construction bound")
+                                            f"exceeding the {5 * construction.MAX_RELATION_ROW_PAIRS} comparison construction bound")
                     # Whole-partition reductions and ANSI Rank are deterministic
                     # over the same source outcome; neither can overwrite the
                     # other's relational values or skip its bound checks.
@@ -1002,7 +601,7 @@ class Evaluator:
                                 ),
                             ),
                             source_outcome.decisions,
-                            _merge_choices(
+                            merge_choices(
                                 source_outcome.choices,
                                 window_choices,
                             ),
@@ -1070,7 +669,7 @@ class Evaluator:
                             "split SOME with nullable arguments exceeds the two-row shared order audit bound")
                 # All lanes see the same visit order. Enumerate tiny bags and
                 # use bounded symbolic ordinals for larger ones, as for LIMIT.
-                source = _as_sequence_family(source, self.scalar.script, f"{self.choice_scope}:some:{node.id}")
+                source = ordering.as_sequence_family(source, self.scalar.script, f"{self.choice_scope}:some:{node.id}")
             if self._has_double_keys(node):
                 # Choosing the returned key payload needs no permutation of
                 # the whole group. Keep any SOME visitation above intact.
@@ -1101,7 +700,7 @@ class Evaluator:
                 sources = tuple(
                     source
                     if source.sequence
-                    else _as_sequence_family(
+                    else ordering.as_sequence_family(
                         source,
                         self.scalar.script,
                         f"{self.choice_scope}:union:{node.id}:input:{index}",
@@ -1110,7 +709,7 @@ class Evaluator:
                 )
 
             def union(relations: tuple[Relation, ...]) -> Relation:
-                _require_relation_rows(
+                construction.require_rows(
                     sum(len(source.rows) for source in relations),
                     "union-all",
                 )
@@ -1128,7 +727,7 @@ class Evaluator:
                                         node.output, item.columns
                                     )
                                 },
-                                _derived_occurrence(
+                                derived_occurrence(
                                     "union_all",
                                     node.id,
                                     row.occurrence,
@@ -1188,7 +787,7 @@ class Evaluator:
                 return key_cost + 1 + len(expr.partition_by or ())
             return key_cost
 
-        _require_relation_row_pairs(len(source.rows) ** 2 * sum(map(work, ranks)), "window rank")
+        construction.require_row_pairs(len(source.rows) ** 2 * sum(map(work, ranks)), "window rank")
         present = tuple(row.present for row in source.rows)
         relational_values: list[dict[Expr, Value]] = [{} for _ in source.rows]
         enabled, choices = smt.TRUE, ()
@@ -1204,7 +803,7 @@ class Evaluator:
                 active = (window_kernel.first_peers(present, keys, partitions, self.scalar.not_distinct)
                           if dense else present)
                 peer_ranks[spec] = window_kernel.rank_values(
-                    active, keys, partitions, lambda a, b: _key_less(a, b, order), self.scalar.not_distinct)
+                    active, keys, partitions, lambda a, b: ordering.key_less(a, b, order), self.scalar.not_distinct)
             return peer_ranks[spec]
 
         def number_rows(call, partitions):
@@ -1219,11 +818,11 @@ class Evaluator:
                              tuple(smt.int_value(i) for i in range(len(source.rows))))
                 allowed, variables = smt.TRUE, ()
             else:
-                positions, variables = _fresh_ordinals(
+                positions, variables = ordering.fresh_ordinals(
                     self.scalar.script, f"{self.choice_scope}:row_number:{node.id}:{outcome_index}", source.rows)
                 # Each per-partition tie permutation extends to a global order
                 # on the same keys. Ranking those positions removes gaps.
-                allowed = _ordinal_constraints(source.rows, positions, order or None)
+                allowed = ordering.ordinal_constraints(source.rows, positions, order or None)
             consecutive = window_kernel.rank_values(
                 present, positions, partitions, smt.lt, self.scalar.not_distinct)
             return consecutive, allowed, variables
@@ -1231,7 +830,7 @@ class Evaluator:
         for call in ranks:
             order = call.order_by
             assert order is not None and call.partition_by is not None
-            _require_order_columns(source.columns, order, "window rank")
+            ordering.require_order_columns(source.columns, order, "window rank")
             partitions = tuple(tuple(row.values[k] for k in call.partition_by) for row in source.rows)
             frame = call.window_frame if call.kind in WINDOW_FRAME_KINDS else None
 
@@ -1306,7 +905,7 @@ class Evaluator:
         construction_cost = len(ordered_windows) * (
             row_count * row_count + row_count * (row_count - 1) // 2
         )
-        _require_relation_row_pairs(construction_cost, "q51 ROWS window")
+        construction.require_row_pairs(construction_cost, "q51 ROWS window")
         enabled: list[smt.Term] = []
         choices: tuple[BoundedChoice, ...] = ()
         relational_values: list[dict[Expr, Value]] = [
@@ -1319,7 +918,7 @@ class Evaluator:
             assert window.execution_order is not None
             assert window.order_by is not None and len(window.order_by) == 1
             assert window.result_type is not None
-            _require_order_columns(source.columns, window.order_by, "q51 ROWS window")
+            ordering.require_order_columns(source.columns, window.order_by, "q51 ROWS window")
             partition = window.partition_by[0]
             if partition not in {column.name for column in source.columns}:
                 raise RelationError(
@@ -1328,16 +927,16 @@ class Evaluator:
             # One native Window applies every accumulator to the same sorted
             # partition. Transported physical definitions can own independent sorts.
             if ordinals is None or not node.logical_window:
-                ordinals, window_choices = _fresh_ordinals(
+                ordinals, window_choices = ordering.fresh_ordinals(
                     self.scalar.script,
                     f"{self.choice_scope}:window_rows:{node.id}:"
                     f"{outcome_index}:{window.execution_order}:ordinal",
                     source.rows,
                 )
-                enabled.append(_window_rows_ordinal_constraints(
+                enabled.append(ordering.window_rows_ordinal_constraints(
                     self.scalar, source.rows, ordinals, partition, window.order_by,
                 ))
-                choices = _merge_choices(choices, window_choices)
+                choices = merge_choices(choices, window_choices)
             values = window_kernel.rows_prefix_values(
                 window.kind,
                 window.result_type,
@@ -1394,7 +993,7 @@ class Evaluator:
         size = len(outcome.relation.rows)
         totals = [t for t in node.aggregates if t.binary64_reduction and t.function in {"sum", "avg"}]
         groups = 1 if node.at_most_one_row_per_task else size
-        _require_relation_row_pairs(groups * len(totals) * _unordered_row_pairs(size), "Double reduction tree")
+        construction.require_row_pairs(groups * len(totals) * construction.unordered_pairs(size), "Double reduction tree")
         script = self.scalar.script
         choices = []
 
@@ -1424,7 +1023,7 @@ class Evaluator:
             assert original is not None
             visit = self._distinct_visit(node, trait, original)
             outcome = replace(outcome, enabled=smt.and_(outcome.enabled, visit.enabled),
-                              choices=_merge_choices(outcome.choices, visit.choices))
+                              choices=merge_choices(outcome.choices, visit.choices))
             members = self._distinct_group_members(replace(node, aggregates=(trait,)), visit.relation)
             lane = tree(len(visit.relation.rows), (trait,) if trait in totals else ())
             independent[trait.output] = _DistinctVisit(visit.relation, members[trait.input], lane)
@@ -1437,7 +1036,7 @@ class Evaluator:
         script.register_quantified_choices((c.term, c.bound) for c in choices)
         # The outcome audit adds each registered range exactly once, as
         # for the preceding visitation ranks.
-        return replace(outcome, choices=_merge_choices(outcome.choices, tuple(choices)))
+        return replace(outcome, choices=merge_choices(outcome.choices, tuple(choices)))
 
     def _distinct_visit(self, node: Aggregate, trait: AggregateTrait, source: Relation) -> Outcome:
         # Permute the original rows, never another arm's symbolic permutation.
@@ -1526,7 +1125,7 @@ class Evaluator:
             row, values={name: value for name, value in row.values.items() if name != epoch_name},
         ) for row in rows))
         return replace(outcome, enabled=smt.and_(outcome.enabled, domain), relation=relation,
-                       choices=_merge_choices(outcome.choices, choices))
+                       choices=merge_choices(outcome.choices, choices))
 
     def _aggregate(self, node: Aggregate, source: Relation, schedule: _FloatingSchedule | None = None) -> Relation:
         # Admission checks all functions and requires keys for DistinctAll.
@@ -1541,7 +1140,7 @@ class Evaluator:
                     self._aggregate_values(node, source, matches, None, schedule=schedule),
                     Occurrence("aggregate", node.id),
                     (
-                        _common_partition_facts(source.rows)
+                        common_partition_facts(source.rows)
                         if node.phase == "intermediate"
                         else frozenset()
                     ),
@@ -1565,7 +1164,7 @@ class Evaluator:
         if not inputs:
             return {}
         rows = source.rows
-        _require_relation_row_pairs(len(inputs) * _unordered_row_pairs(len(rows)), "grouped distinct aggregate")
+        construction.require_row_pairs(len(inputs) * construction.unordered_pairs(len(rows)), "grouped distinct aggregate")
         members = {}
         for name in inputs:
             present = tuple(smt.and_(row.present, smt.not_(row.values[name].is_null)) for row in rows)
@@ -1592,8 +1191,8 @@ class Evaluator:
         class_comparisons = class_count * (class_count + 1) // 2
         class_pair_count = class_memberships + class_comparisons
         classes_fit = (
-            class_memberships <= MAX_RELATION_ROW_PAIRS
-            and class_comparisons <= MAX_RELATION_ROW_PAIRS
+            class_memberships <= construction.MAX_RELATION_ROW_PAIRS
+            and class_comparisons <= construction.MAX_RELATION_ROW_PAIRS
         )
         classes_cheaper = class_pair_count < directional_pair_count
         # Above the directional cap, classes are an exact way to stay within
@@ -1603,23 +1202,23 @@ class Evaluator:
             class_count < row_count
             and classes_fit
             and (
-                directional_pair_count > MAX_RELATION_ROW_PAIRS
+                directional_pair_count > construction.MAX_RELATION_ROW_PAIRS
                 or classes_cheaper
             )
         )
         if use_classes:
-            _require_relation_row_pairs(
+            construction.require_row_pairs(
                 class_memberships,
                 "grouped aggregate class membership",
             )
-            _require_relation_row_pairs(
+            construction.require_row_pairs(
                 class_comparisons,
                 "grouped aggregate class comparison",
             )
             return self._shared_grouped_aggregate_rows(node, source, classes, schedule)
 
-        if directional_pair_count <= MAX_RELATION_ROW_PAIRS:
-            _require_relation_row_pairs(
+        if directional_pair_count <= construction.MAX_RELATION_ROW_PAIRS:
+            construction.require_row_pairs(
                 directional_pair_count,
                 "grouped aggregate",
             )
@@ -1638,7 +1237,7 @@ class Evaluator:
                             smt.not_(smt.or_(*earlier)),
                         ),
                         self._aggregate_values(node, source, matches, candidate, distinct_members, schedule),
-                        _derived_occurrence(
+                        derived_occurrence(
                             "aggregate",
                             node.id,
                             candidate.occurrence,
@@ -1648,7 +1247,7 @@ class Evaluator:
                 )
             return tuple(rows)
 
-        _require_relation_row_pairs(
+        construction.require_row_pairs(
             row_count * (row_count + 1) // 2,
             "grouped aggregate",
         )
@@ -1734,7 +1333,7 @@ class Evaluator:
                     ),
                     self._aggregate_values(node, source, matches, candidate, distinct_members, schedule),
                     (
-                        _derived_occurrence(
+                        derived_occurrence(
                             "aggregate",
                             node.id,
                             candidate.occurrence,
@@ -1742,7 +1341,7 @@ class Evaluator:
                         if len(members) == 1
                         else None
                     ),
-                    _common_partition_facts(member_rows),
+                    common_partition_facts(member_rows),
                 )
             )
         return tuple(rows)
@@ -1839,7 +1438,7 @@ class Evaluator:
         values = tuple(row.values[trait.input] for row in source.rows)
         if non_null is None:
             if trait.distinct:
-                _require_relation_row_pairs(_unordered_row_pairs(len(source.rows)), "distinct aggregate")
+                construction.require_row_pairs(construction.unordered_pairs(len(source.rows)), "distinct aggregate")
             non_null = aggregate_kernel.non_null_membership(
                 values, matches, distinct=trait.distinct, equal=self.scalar.aggregate_equal,
             )
@@ -1993,7 +1592,7 @@ class Evaluator:
             for outcome in family.outcomes
         )
         pruned = False
-        if pruning_work <= MAX_RELATION_ROW_PAIRS:
+        if pruning_work <= construction.MAX_RELATION_ROW_PAIRS:
             for factor in factors:
                 filtered, factor_pruned = (
                     self._prune_statically_rejected_factor_rows(
@@ -2240,7 +1839,7 @@ class Evaluator:
                     row_bindings=tuple(row_bindings),
                     correlated_errors=tuple(correlated_errors),
                     decisions=outcome.decisions,
-                    choices=_merge_choices(outcome.choices, tuple(choices)),
+                    choices=merge_choices(outcome.choices, tuple(choices)),
                 )
             )
 
@@ -2249,7 +1848,7 @@ class Evaluator:
             for partial in partials:
                 for subplan_outcome in binding_family.outcomes:
                     outcome = subplan_outcome.outcome
-                    merged = _merge_decisions(
+                    merged = merge_decisions(
                         partial.decisions,
                         outcome.decisions,
                     )
@@ -2270,16 +1869,16 @@ class Evaluator:
                             row_bindings=partial.row_bindings,
                             correlated_errors=partial.correlated_errors,
                             decisions=merged,
-                            choices=_merge_choices(
+                            choices=merge_choices(
                                 partial.choices,
                                 outcome.choices,
                             ),
                         )
                     )
-                    if len(expanded) > MAX_OUTCOME_ALTERNATIVES:
+                    if len(expanded) > construction.MAX_OUTCOME_ALTERNATIVES:
                         raise RelationError(
                             "subplan outcome product exceeds "
-                            f"the {MAX_OUTCOME_ALTERNATIVES} alternative audit bound"
+                            f"the {construction.MAX_OUTCOME_ALTERNATIVES} alternative audit bound"
                         )
             partials = expanded
         if not partials:
@@ -2449,7 +2048,7 @@ class Evaluator:
                     bodies.append(inner.relation)
                     demand = smt.and_(outer.present, selected)
                     errors.append(smt.and_(demand, inner.error))
-                    _require_relation_rows(len(rows) + len(inner.relation.rows), "dependent join output")
+                    construction.require_rows(len(rows) + len(inner.relation.rows), "dependent join output")
                     rows.extend(Row(smt.and_(demand, row.present), row.values | outer.values)
                                 for row in inner.relation.rows)
                 enabled.append(smt.or_(smt.not_(outer.present), possible))
@@ -2458,7 +2057,7 @@ class Evaluator:
                 outcome,
                 enabled=smt.and_(*enabled),
                 relation=Relation(columns, tuple(rows), null_safe_unique_key=key),
-                choices=_merge_choices(outcome.choices, tuple(local_choices)),
+                choices=merge_choices(outcome.choices, tuple(local_choices)),
                 error=smt.or_(*errors),
             ))
         return RelationFamily(tuple(output))
@@ -2693,7 +2292,7 @@ class Evaluator:
         left = _live_join_input(left)
         right = _live_join_input(right)
         matching_rows = len(left.rows) * len(right.rows)
-        _require_relation_row_pairs(matching_rows, "join matching")
+        construction.require_row_pairs(matching_rows, "join matching")
         admission = (
             None
             if encoding == "baseline"
@@ -2721,7 +2320,7 @@ class Evaluator:
             raise RelationError("compact join requires a provenance-checked unique RHS")
         columns = self._columns(node.id) if output_columns is None else output_columns
         if admission is not None:
-            _require_relation_rows(len(left.rows), "join output")
+            construction.require_rows(len(left.rows), "join output")
             return self._compact_direct_unique_rhs_join(
                 admission,
                 left,
@@ -2729,7 +2328,7 @@ class Evaluator:
                 columns,
             )
         layout = join_kernel.shape(node.kind)
-        _require_relation_rows(
+        construction.require_rows(
             layout.candidate_count(len(left.rows), len(right.rows)), "join output",
         )
         emissions = join_kernel.reference_rows(
@@ -2780,7 +2379,7 @@ class Evaluator:
         return Row(
             emission.present,
             values,
-            _derived_occurrence(role, node.id, *(row.occurrence for row in inputs)),
+            derived_occurrence(role, node.id, *(row.occurrence for row in inputs)),
             frozenset().union(*(row.partition_facts for row in inputs)),
         )
 
@@ -2861,7 +2460,7 @@ class Evaluator:
             for mapping in right_node.columns:
                 expected = source_row.values[mapping.source]
                 if right_node.storage is not None and expected.type in {"String", "Utf8"}:
-                    expected = _stored_text_value(expected, right_node.storage)
+                    expected = stored_text_value(expected, right_node.storage)
                 if row.values.get(mapping.output) != expected:
                     return None
         return _DirectUniqueRhs(node, right)
@@ -2906,7 +2505,7 @@ class Evaluator:
                 Row(
                     matched if node.kind == "inner" else left_row.present,
                     dict(left_row.values) | selected,
-                    _derived_occurrence(
+                    derived_occurrence(
                         f"join_{node.kind}_unique_rhs",
                         node.id,
                         left_row.occurrence,
@@ -2921,35 +2520,6 @@ class Evaluator:
 
     def _columns(self, node_id: str) -> tuple[Column, ...]:
         return tuple(self.schemas[node_id].values())
-
-
-def _derived_occurrence(
-    operation: str,
-    node: str,
-    *inputs: Occurrence | None,
-    ordinal: int | None = None,
-) -> Occurrence | None:
-    """Retain provenance only when every input occurrence is known exactly."""
-
-    if any(item is None for item in inputs):
-        return None
-    return Occurrence(
-        operation,
-        node,
-        ordinal,
-        tuple(item for item in inputs if item is not None),
-    )
-
-
-def _common_partition_facts(rows: tuple[Row, ...]) -> frozenset[PartitionFact]:
-    """Facts implied by the disjunction of all candidate-row guards."""
-
-    if not rows:
-        return frozenset()
-    common = set(rows[0].partition_facts)
-    for row in rows[1:]:
-        common.intersection_update(row.partition_facts)
-    return frozenset(common)
 
 
 def _aggregate_key_classes(
@@ -3025,65 +2595,6 @@ def _projected_order(
     return tuple(result)
 
 
-def _require_order_columns(
-    columns: tuple[Column, ...],
-    order: tuple[SortOrder, ...],
-    operation: str,
-) -> None:
-    """Check the narrow provenance contract at the semantic-use boundary."""
-
-    by_name = {column.name: column for column in columns}
-    for item in order:
-        column = by_name.get(item.column)
-        if column is None:
-            raise RelationError(
-                f"{operation} column {item.column!r} is absent"
-            )
-        if column.type == DOUBLE:
-            if item.comparison == BINARY64_ORDER_COMPARISON:
-                continue
-            if (
-                item.comparison != INTEGRAL_AVG_RANK_COMPARISON
-                or not column.integral_avg_rank
-            ):
-                raise RelationError(
-                    f"{operation} Double ordering requires comparison "
-                    f"{INTEGRAL_AVG_RANK_COMPARISON!r} on a completed "
-                    "integral AVG output"
-                )
-            continue
-        if item.comparison is not None:
-            raise RelationError(
-                f"{operation} comparison tags may only be used with Double"
-            )
-        if not is_ordered_type(column.type):
-            raise RelationError(
-                f"{operation} comparison type {column.type!r} is unsupported"
-            )
-
-
-def single(relation: Relation) -> RelationFamily:
-    return RelationFamily((Outcome(smt.TRUE, relation, smt.FALSE),))
-
-
-def map_family(
-    family: RelationFamily,
-    transform: Callable[[Relation], Relation],
-) -> RelationFamily:
-    return RelationFamily(
-        tuple(
-            Outcome(
-                outcome.enabled,
-                transform(outcome.relation),
-                outcome.error,
-                outcome.decisions,
-                outcome.choices,
-            )
-            for outcome in family.outcomes
-        )
-    )
-
-
 def _strip_integral_average_certificates(
     family: RelationFamily,
 ) -> RelationFamily:
@@ -3119,2747 +2630,3 @@ def _strip_integral_average_certificates(
             task_partition_key=relation.task_partition_key,
         ),
     )
-
-
-@dataclass(frozen=True, slots=True)
-class _FamilyProduct:
-    """One compatible partial product, before the operator combines its rows."""
-
-    enabled: smt.Term = smt.TRUE
-    relations: tuple[Relation, ...] = ()
-    errors: tuple[smt.Term, ...] = ()
-    decisions: tuple[tuple[str, int], ...] = ()
-    choices: tuple[BoundedChoice, ...] = ()
-
-
-def _family_products(families: tuple[RelationFamily, ...]) -> tuple[_FamilyProduct, ...]:
-    """Compatible joint executions, before combining their observations."""
-    partials = [_FamilyProduct()]
-    for relation_family in families:
-        expanded: list[_FamilyProduct] = []
-        for partial in partials:
-            for outcome in relation_family.outcomes:
-                merged = _merge_decisions(partial.decisions, outcome.decisions)
-                if merged is None:
-                    continue
-                expanded.append(
-                    _FamilyProduct(
-                        smt.and_(partial.enabled, outcome.enabled),
-                        partial.relations + (outcome.relation,),
-                        partial.errors + (outcome.error,),
-                        merged,
-                        _merge_choices(partial.choices, outcome.choices),
-                    )
-                )
-                if len(expanded) > MAX_OUTCOME_ALTERNATIVES:
-                    raise RelationError(
-                        "outcome product exceeds "
-                        f"the {MAX_OUTCOME_ALTERNATIVES} alternative audit bound"
-                    )
-        partials = expanded
-    if not partials:
-        raise RelationError("relation family has no compatible outcomes")
-    return tuple(partials)
-
-
-def combine_families(
-    families: tuple[RelationFamily, ...],
-    combine: Callable[[tuple[Relation, ...]], Relation],
-    combine_errors: Callable[
-        [tuple[Relation, ...], tuple[smt.Term, ...]],
-        smt.Term,
-    ] | None = None,
-) -> RelationFamily:
-    """Take a compatible product, preserving choices and observable errors."""
-
-    return RelationFamily(
-        tuple(
-            Outcome(
-                partial.enabled,
-                combine(partial.relations),
-                (
-                    smt.or_(*partial.errors)
-                    if combine_errors is None
-                    else combine_errors(partial.relations, partial.errors)
-                ),
-                partial.decisions,
-                partial.choices,
-            )
-            for partial in _family_products(families)
-        )
-    )
-
-
-def _choose_sort_encoding(
-    source: RelationFamily,
-    order: tuple[SortOrder, ...],
-    *,
-    compact_prefix: bool,
-    requested: sort_strategy.Encoding,
-) -> sort_strategy.Plan:
-    """Measure the input without allocating symbols; delegate policy decisions."""
-
-    if not order:
-        raise RelationError("sort order must not be empty")
-    _require_order_columns(source.columns, order, "sort")
-    unique_order = all(
-        key_facts.order_covers_unique_key(outcome.relation, order)
-        for outcome in source.outcomes
-    )
-    live_counts = tuple(_live_row_count(outcome.relation) for outcome in source.outcomes)
-    trivial = all(count <= 1 for count in live_counts)
-    costs = sort_strategy.Costs(
-        row_pairs=sum(_unordered_row_pairs(count) for count in live_counts),
-        comparators=sum(_sorting_network_cost(count) for count in live_counts),
-        payload_cells=sum(
-            _sorting_network_payload_cells(outcome.relation)
-            for outcome in source.outcomes
-        ),
-        key_columns=len(order),
-        unique_order=unique_order,
-        enumerated=len(source.outcomes) == 1 and _use_enumerated_sequences(source),
-        trivial=trivial,
-        # The modeled StageGraph has two producer tasks. This is a cost hint,
-        # not a Sort semantic assumption: a compact prefix reduces Merge work.
-        merge_pairs=(
-            max((_unordered_row_pairs(2 * count) for count in live_counts), default=0)
-            if compact_prefix else 0
-        ),
-    )
-    limits = sort_strategy.Limits(
-        MAX_RELATION_ROW_PAIRS, MAX_SORT_NETWORK_COMPARATORS,
-        MAX_SORT_NETWORK_PAYLOAD_CELLS, MAX_SORT_NETWORK_KEY_COLUMNS,
-    )
-    try:
-        return sort_strategy.choose(costs, limits, requested)
-    except ValueError as error:
-        raise RelationError(str(error)) from error
-
-
-def sort_family(
-    source: RelationFamily,
-    order: tuple[SortOrder, ...],
-    script: smt.Script,
-    decision: str,
-    *,
-    compact_prefix: bool = False,
-    encoding: sort_strategy.Encoding = "auto",
-) -> RelationFamily:
-    """All tie-respecting sequences, with an independently selected exact encoding.
-
-    Enumerated permutations are the tiny-domain reference. Ordinal choices and
-    compare-exchange networks represent the same sequence language; a complete
-    unique-key certificate permits deterministic predecessor ranks instead.
-    """
-
-    plan = _choose_sort_encoding(source, order, compact_prefix=compact_prefix, requested=encoding)
-    if plan.encoding == "trivial":
-        return map_family(source, lambda relation: Relation(
-            relation.columns, relation.rows, sequence=True, order=order,
-            null_safe_unique_key=relation.null_safe_unique_key,
-            task_partition_key=relation.task_partition_key,
-        ))
-    if plan.encoding == "unique":
-        return _unique_order_family(source, order)
-    if plan.encoding == "enumerated":
-        return _enumerated_sort_family(source, order, decision)
-    if plan.encoding == "network":
-        return _sorting_network_family(source, order, script, decision, deterministic_ties=plan.unique_order)
-    return _ordinal_sort_family(source, order, script, decision)
-
-
-def _ordinal_sort_family(
-    source: RelationFamily,
-    order: tuple[SortOrder, ...],
-    script: smt.Script,
-    decision: str,
-) -> RelationFamily:
-    """Constrain each live row to one tie-respecting ordinal permutation."""
-
-    outcomes: list[Outcome] = []
-    for source_outcome in source.outcomes:
-        relation = source_outcome.relation
-        columns = {column.name for column in relation.columns}
-        missing = [item.column for item in order if item.column not in columns]
-        if missing:
-            raise RelationError(f"sort columns are absent: {', '.join(missing)}")
-        ordinals, choices = _fresh_ordinals(
-            script,
-            f"{decision}:ordinal",
-            relation.rows,
-        )
-        choices = ordinal_proof.sort_candidates(
-            relation.rows, choices, lambda a, b: _row_less(a, b, order),
-        )
-        outcomes.append(
-            Outcome(
-                smt.and_(
-                    source_outcome.enabled,
-                    _ordinal_constraints(relation.rows, ordinals, order),
-                ),
-                Relation(
-                    relation.columns,
-                    relation.rows,
-                    sequence=True,
-                    order=order,
-                    ordinals=ordinals,
-                    null_safe_unique_key=relation.null_safe_unique_key,
-                    task_partition_key=relation.task_partition_key,
-                ),
-                source_outcome.error,
-                source_outcome.decisions,
-                _merge_choices(source_outcome.choices, choices),
-            )
-        )
-    if not outcomes:
-        raise RelationError("sort produced no outcomes")
-    return RelationFamily(tuple(outcomes))
-
-
-def _unique_order_family(
-    source: RelationFamily,
-    order: tuple[SortOrder, ...],
-) -> RelationFamily:
-    """Use exact predecessor counts for a certificate-backed total order."""
-
-    outcomes: list[Outcome] = []
-    for source_outcome in source.outcomes:
-        relation = source_outcome.relation
-        if not key_facts.order_covers_unique_key(relation, order):
-            raise RelationError("unique order does not cover its certified key")
-        live_indices = live_row_indices(relation.rows)
-        ordinals = [smt.ZERO] * len(relation.rows)
-        for index in live_indices:
-            row = relation.rows[index]
-            predecessor_count = smt.add(
-                *(
-                    smt.ite(
-                        smt.and_(
-                            relation.rows[other].present,
-                            _row_less(relation.rows[other], row, order),
-                        ),
-                        smt.ONE,
-                        smt.ZERO,
-                    )
-                    for other in live_indices
-                    if other != index
-                )
-            )
-            ordinals[index] = smt.ite(
-                row.present,
-                predecessor_count,
-                smt.ZERO,
-            )
-        outcomes.append(
-            Outcome(
-                source_outcome.enabled,
-                Relation(
-                    relation.columns,
-                    relation.rows,
-                    sequence=True,
-                    order=order,
-                    ordinals=tuple(ordinals),
-                    null_safe_unique_key=relation.null_safe_unique_key,
-                    task_partition_key=relation.task_partition_key,
-                ),
-                source_outcome.error,
-                source_outcome.decisions,
-                source_outcome.choices,
-            )
-        )
-    if not outcomes:
-        raise RelationError("unique sort produced no outcomes")
-    return RelationFamily(tuple(outcomes))
-
-
-def _use_enumerated_sequences(family: RelationFamily) -> bool:
-    """Keep only tiny sequence languages quantifier-free."""
-
-    if any(
-        len(outcome.relation.rows) > MAX_ENUMERATED_SEQUENCE_ROWS
-        for outcome in family.outcomes
-    ):
-        return False
-    return sum(
-        factorial(len(outcome.relation.rows))
-        for outcome in family.outcomes
-    ) <= MAX_OUTCOME_ALTERNATIVES
-
-
-def _enumerated_sort_family(
-    source: RelationFamily,
-    order: tuple[SortOrder, ...],
-    decision: str,
-) -> RelationFamily:
-    outcomes: list[Outcome] = []
-    for source_outcome in source.outcomes:
-        relation = source_outcome.relation
-        columns = {column.name for column in relation.columns}
-        missing = [item.column for item in order if item.column not in columns]
-        if missing:
-            raise RelationError(f"sort columns are absent: {', '.join(missing)}")
-        if decision in dict(source_outcome.decisions):
-            raise RelationError(f"duplicate sort decision {decision!r}")
-        for choice, permutation in enumerate(permutations(range(len(relation.rows)))):
-            rows = tuple(relation.rows[index] for index in permutation)
-            outcomes.append(
-                Outcome(
-                    smt.and_(source_outcome.enabled, _rows_sorted(rows, order)),
-                    Relation(
-                        relation.columns,
-                        rows,
-                        sequence=True,
-                        order=order,
-                        null_safe_unique_key=relation.null_safe_unique_key,
-                        task_partition_key=relation.task_partition_key,
-                    ),
-                    source_outcome.error,
-                    tuple(sorted(
-                        source_outcome.decisions + ((decision, choice),)
-                    )),
-                    source_outcome.choices,
-                )
-            )
-    if not outcomes:
-        raise RelationError("sort produced no outcomes")
-    return RelationFamily(tuple(outcomes))
-
-
-@dataclass(frozen=True, slots=True)
-class _DecimalAverageStateLayout:
-    sum_type: str
-    sum_lane: int
-    count_lane: int
-    finite_abs_bound: int
-    count_bound: int
-
-
-@dataclass(frozen=True, slots=True)
-class _IntegralAverageStateLayout:
-    count_lane: int
-    minimum_lane: int
-    maximum_lane: int
-    total_lane: int
-    positive_total_lane: int
-    count_bound: int
-
-
-_SortingAverageStateLayout: TypeAlias = (
-    _DecimalAverageStateLayout | _IntegralAverageStateLayout
-)
-
-
-@dataclass(frozen=True, slots=True)
-class _SortingNetworkColumnLayout:
-    column: Column
-    null_lane: int
-    value_lane: int
-    decimal_finite_abs_bound: int | None
-    average_metadata: _SortingAverageStateLayout | None = None
-    binary64_state: tuple[type[floating.State], tuple[int, ...]] | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _SortingNetworkLayout:
-    lane_sorts: tuple[str, ...]
-    columns: tuple[_SortingNetworkColumnLayout, ...]
-    occurrence: Occurrence | None
-    partition_facts: frozenset[PartitionFact]
-
-    def fields(self, row: Row) -> tuple[smt.Term, ...]:
-        lanes: list[smt.Term] = [row.present]
-        for column in self.columns:
-            value = row.values[column.column.name]
-            lanes.extend((value.is_null, value.value))
-            state_layout = column.average_metadata
-            if isinstance(state_layout, _DecimalAverageStateLayout):
-                state = value.average_metadata
-                if not isinstance(state, DecimalAverageState):
-                    raise RelationError(
-                        "sorting network row lost its Decimal avg state"
-                    )
-                lanes.extend((state.sum, state.count))
-            elif isinstance(state_layout, _IntegralAverageStateLayout):
-                state = value.average_metadata
-                if not isinstance(state, IntegralAverageState):
-                    raise RelationError(
-                        "sorting network row lost its integral avg state"
-                    )
-                lanes.extend((state.count, state.minimum, state.maximum, state.total, state.positive_total))
-            if column.binary64_state is not None:
-                state = value.binary64_state
-                if type(state) is not column.binary64_state[0]:
-                    raise RelationError("sorting network row lost its binary64 physical state")
-                lanes.extend(floating.state_terms(state))
-        return tuple(lanes)
-
-    @staticmethod
-    def value(
-        read: Callable[[int], smt.Term],
-        column: _SortingNetworkColumnLayout,
-    ) -> Value:
-        average_state = None
-        state_layout = column.average_metadata
-        if isinstance(state_layout, _DecimalAverageStateLayout):
-            average_state = DecimalAverageState(
-                sum_type=state_layout.sum_type,
-                sum=read(state_layout.sum_lane),
-                count=read(state_layout.count_lane),
-                finite_abs_bound=state_layout.finite_abs_bound,
-                count_bound=state_layout.count_bound,
-            )
-        elif isinstance(state_layout, _IntegralAverageStateLayout):
-            average_state = IntegralAverageState(
-                count=read(state_layout.count_lane),
-                minimum=read(state_layout.minimum_lane),
-                maximum=read(state_layout.maximum_lane),
-                total=read(state_layout.total_lane),
-                positive_total=read(state_layout.positive_total_lane),
-                count_bound=state_layout.count_bound,
-            )
-        binary64_state = None
-        if column.binary64_state is not None:
-            kind, lanes = column.binary64_state
-            binary64_state = floating.unpack_state(kind, tuple(read(lane) for lane in lanes))
-        return Value(
-            column.column.type,
-            read(column.null_lane),
-            read(column.value_lane),
-            column.decimal_finite_abs_bound,
-            average_state,
-            binary64_state=binary64_state,
-        )
-
-    def row(self, read: Callable[[int], smt.Term]) -> Row:
-        return Row(
-            read(0),
-            {c.column.name: self.value(read, c) for c in self.columns},
-            self.occurrence,
-            self.partition_facts,
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class _SortingNetworkRowCodec:
-    """Pack one complete semantic row into one exact SMT datatype value."""
-
-    layout: _SortingNetworkLayout
-    product: smt.ProductSort
-
-    @classmethod
-    def create(
-        cls,
-        relation: Relation,
-        script: smt.Script,
-        hint: str,
-    ) -> "_SortingNetworkRowCodec":
-        layout = _sorting_network_layout(relation)
-        return cls(
-            layout,
-            script.fresh_product_sort(hint, layout.lane_sorts),
-        )
-
-    def pack(self, row: Row) -> smt.Term:
-        return self.product.pack(*self.layout.fields(row))
-
-    def key_row(
-        self,
-        payload: smt.Term,
-        order: tuple[SortOrder, ...],
-    ) -> Row:
-        by_name = {
-            column.column.name: column
-            for column in self.layout.columns
-        }
-        return Row(
-            self.product.select(payload, 0),
-            {
-                item.column: self.layout.value(lambda lane: self.product.select(payload, lane), by_name[item.column])
-                for item in order
-            },
-        )
-
-    def unpack(self, payload: smt.Term) -> Row:
-        return self.layout.row(lambda lane: self.product.select(payload, lane))
-
-
-@dataclass(frozen=True, slots=True)
-class _SortingNetworkItem:
-    payload: smt.Term
-    tie_rank: smt.Term
-
-
-def _sorting_network_cost(row_count: int) -> int:
-    return (
-        0
-        if row_count <= 1
-        else sort_network.comparator_count(row_count)
-    )
-
-
-def _sorting_network_payload_cells(relation: Relation) -> int:
-    row_count = _live_row_count(relation)
-    if row_count <= 1:
-        return 0
-    try:
-        lane_count = len(_sorting_network_layout(relation).lane_sorts)
-    except RelationError:
-        # The ordinal encoding may still represent this relation exactly.
-        return MAX_SORT_NETWORK_PAYLOAD_CELLS + 1
-    return row_count * lane_count
-
-
-def _sorting_network_layout(relation: Relation) -> _SortingNetworkLayout:
-    rows = tuple(
-        relation.rows[index]
-        for index in live_row_indices(relation.rows)
-    )
-    if not rows:
-        raise RelationError("sorting network row layout requires a live row")
-
-    lane_sorts: list[str] = [smt.BOOL]
-    columns: list[_SortingNetworkColumnLayout] = []
-    for column in relation.columns:
-        try:
-            values = tuple(row.values[column.name] for row in rows)
-        except KeyError as error:
-            raise RelationError(
-                f"sorting network row is missing column {column.name!r}"
-            ) from error
-        if any(value.type != column.type for value in values):
-            raise RelationError(
-                f"sorting network mixed scalar types for column {column.name!r}"
-            )
-        value_sort = smt_sort(column.type)
-        if any(
-            value.is_null.sort != smt.BOOL
-            or value.value.sort != value_sort
-            for value in values
-        ):
-            raise RelationError(
-                f"sorting network mixed SMT lane sorts for column {column.name!r}"
-            )
-
-        null_lane = len(lane_sorts)
-        value_lane = null_lane + 1
-        lane_sorts.extend((smt.BOOL, value_sort))
-        finite_bounds = tuple(
-            value.decimal_finite_abs_bound
-            for value in values
-        )
-        finite_abs_bound = (
-            None
-            if any(bound is None for bound in finite_bounds)
-            else max(
-                bound
-                for bound in finite_bounds
-                if bound is not None
-            )
-        )
-
-        states = tuple(value.average_metadata for value in values)
-        present_states = tuple(state for state in states if state is not None)
-        if present_states and len(present_states) != len(states):
-            raise RelationError(
-                "sorting network mixed AVG state and scalar values"
-            )
-        average_state_layout = None
-        if present_states:
-            first_state = present_states[0]
-            if any(
-                type(state) is not type(first_state)
-                for state in present_states[1:]
-            ):
-                raise RelationError("sorting network mixed AVG state layouts")
-            if isinstance(first_state, DecimalAverageState):
-                decimal_states = tuple(
-                    state
-                    for state in present_states
-                    if isinstance(state, DecimalAverageState)
-                )
-                if any(
-                    state.sum_type != first_state.sum_type
-                    or state.sum.sort != first_state.sum.sort
-                    or state.count.sort != first_state.count.sort
-                    for state in decimal_states[1:]
-                ):
-                    raise RelationError(
-                        "sorting network mixed Decimal avg state layouts"
-                    )
-                if (
-                    not is_decimal_type(first_state.sum_type)
-                    or first_state.sum.sort != smt_sort(first_state.sum_type)
-                    or first_state.count.sort != smt.INT
-                    or any(
-                        type(state.finite_abs_bound) is not int
-                        or state.finite_abs_bound < 0
-                        or type(state.count_bound) is not int
-                        or state.count_bound < 0
-                        for state in decimal_states
-                    )
-                ):
-                    raise RelationError(
-                        "sorting network Decimal avg state has an invalid layout"
-                    )
-                sum_lane = len(lane_sorts)
-                count_lane = sum_lane + 1
-                lane_sorts.extend((first_state.sum.sort, first_state.count.sort))
-                average_state_layout = _DecimalAverageStateLayout(
-                    first_state.sum_type,
-                    sum_lane,
-                    count_lane,
-                    max(state.finite_abs_bound for state in decimal_states),
-                    max(state.count_bound for state in decimal_states),
-                )
-            elif isinstance(first_state, IntegralAverageState):
-                integral_states = tuple(
-                    state
-                    for state in present_states
-                    if isinstance(state, IntegralAverageState)
-                )
-                if (
-                    any(
-                        state.count.sort != smt.INT
-                        or state.minimum.sort != smt.INT
-                        or state.maximum.sort != smt.INT
-                        or state.total.sort != smt.INT
-                        or state.positive_total.sort != smt.INT
-                        or type(state.count_bound) is not int
-                        or state.count_bound < 0
-                        for state in integral_states
-                    )
-                ):
-                    raise RelationError(
-                        "sorting network integral avg state has an invalid layout"
-                    )
-                count_lane = len(lane_sorts)
-                minimum_lane = count_lane + 1
-                maximum_lane = count_lane + 2
-                total_lane = maximum_lane + 1
-                positive_total_lane = total_lane + 1
-                lane_sorts.extend((smt.INT,) * 5)
-                average_state_layout = _IntegralAverageStateLayout(
-                    count_lane,
-                    minimum_lane,
-                    maximum_lane,
-                    total_lane,
-                    positive_total_lane,
-                    max(state.count_bound for state in integral_states),
-                )
-            else:
-                raise RelationError(
-                    "sorting network received unsupported AVG metadata"
-                )
-
-        binary64_layout = None
-        binary64_states = tuple(value.binary64_state for value in values)
-        if any(state is not None for state in binary64_states):
-            first = binary64_states[0]
-            if (not isinstance(first, (floating.VarianceState, floating.AverageState))
-                    or any(type(state) is not type(first) for state in binary64_states)):
-                raise RelationError("sorting network mixed binary64 physical state layouts")
-            if any(value.average_metadata is not None or value.decimal_sum_state is not None for value in values):
-                raise RelationError("binary64 physical state cannot carry legacy aggregate metadata")
-            fields = floating.state_terms(first)
-            binary64_layout = type(first), tuple(range(len(lane_sorts), len(lane_sorts) + len(fields)))
-            lane_sorts.extend(smt.INT for _ in fields)
-        columns.append(
-            _SortingNetworkColumnLayout(
-                column,
-                null_lane,
-                value_lane,
-                finite_abs_bound,
-                average_state_layout,
-                binary64_layout,
-            )
-        )
-
-    occurrence = (
-        rows[0].occurrence
-        if all(row.occurrence == rows[0].occurrence for row in rows[1:])
-        else None
-    )
-    return _SortingNetworkLayout(
-        tuple(lane_sorts),
-        tuple(columns),
-        occurrence,
-        _common_partition_facts(rows),
-    )
-
-
-# Sorting networks on two through four rows. A two-row input split
-# into two partial arms already has four slots at the final merge.
-_VISIT_COMPARATORS = {
-    2: ((0, 1),),
-    3: ((0, 1), (1, 2), (0, 1)),
-    4: ((0, 1), (2, 3), (0, 2), (1, 3), (1, 2)),
-}
-
-
-def _small_visit(source: Outcome, script: smt.Script, decision: str) -> Outcome:
-    """Visit an unordered bag in any order, with absent rows at the end.
-
-    Sort by presence. When both rows are present the comparator may
-    exchange them freely. To realize any desired order, assign its ranks
-    to the input rows and make each switch imitate sorting by that rank
-    within the present class. Conversely each switch only swaps whole
-    rows, so no setting can add, drop or splice an occurrence.
-    """
-    relation = source.relation
-    layout = _sorting_network_layout(relation)
-    rows = [layout.fields(relation.rows[i]) for i in live_row_indices(relation.rows)]
-    choices = []
-    for step, (i, j) in enumerate(_VISIT_COMPARATORS[len(rows)]):
-        bit = script.fresh_constant(f"{decision}:swap:{step}", smt.INT)
-        choices.append(BoundedChoice(bit, 2, smt.ZERO))
-        a, b = rows[i], rows[j]
-        swap = smt.and_(b[0], smt.or_(smt.not_(a[0]), smt.eq(bit, smt.ONE)))
-        rows[i] = (smt.or_(a[0], b[0]), *(smt.ite(swap, y, x) for x, y in zip(a[1:], b[1:], strict=True)))
-        rows[j] = (smt.and_(a[0], b[0]), *(smt.ite(swap, x, y) for x, y in zip(a[1:], b[1:], strict=True)))
-    script.register_quantified_choices((c.term, c.bound) for c in choices)
-    result = replace(relation, rows=tuple(layout.row(row.__getitem__) for row in rows),
-                     sequence=True, order=(), ordinals=None, present_prefix=True)
-    return replace(source, relation=result, choices=_merge_choices(source.choices, tuple(choices)))
-
-
-def visitation_family(
-    source: RelationFamily,
-    script: smt.Script,
-    decision: str,
-) -> RelationFamily:
-    """Materialize one shared aggregate input order, including physical state.
-
-    Represented sequences keep their order. Small unordered inputs use
-    scalar switches. Larger ones use one permutation rank per candidate
-    and a bitonic payload network costing O(N log² N).
-    """
-    if source.sequence and all(outcome.relation.ordinals is None for outcome in source.outcomes):
-        return source
-    comparisons = sum(_sorting_network_cost(_live_row_count(outcome.relation)) for outcome in source.outcomes)
-    payload_cells = sum(_sorting_network_payload_cells(outcome.relation) for outcome in source.outcomes)
-    if comparisons > MAX_SORT_NETWORK_COMPARATORS or payload_cells > MAX_SORT_NETWORK_PAYLOAD_CELLS:
-        raise RelationError("aggregate visitation exceeds sorting-network construction audit bounds")
-    if not source.sequence and all(_live_row_count(o.relation) in _VISIT_COMPARATORS for o in source.outcomes):
-        return RelationFamily(tuple(_small_visit(o, script, f"{decision}:{i}") for i, o in enumerate(source.outcomes)))
-    return _sorting_network_family(source, (), script, decision, preserve_input_order=source.sequence)
-
-
-def _sorting_network_family(
-    source: RelationFamily,
-    order: tuple[SortOrder, ...],
-    script: smt.Script,
-    decision: str,
-    producer_groups: tuple[tuple[int, ...], ...] | None = None,
-    *,
-    deterministic_ties: bool = False,
-    preserve_input_order: bool = False,
-) -> RelationFamily:
-    """Sort exactly with a compact, fixed-topology compare-exchange network.
-
-    One finite permutation rank travels with each candidate row. SQL keys
-    dominate that rank; the rank only chooses among exact ties. A certified
-    complete unique key permits fixed concrete ranks because present rows
-    cannot tie. Otherwise all and only tie-respecting sequences are represented.
-    Present rows dominate absent rows, so the fixed output slots form a present
-    prefix that ordered Limit can slice without constructing every row pair.
-
-    Merge additionally orders the ranks along each producer's semantic
-    sequence. Fixed producer orders use a chain; symbolic producer orders use
-    one exact constraint per unordered pair. Both leave precisely the legal
-    cross-producer interleavings.
-    """
-
-    _require_order_columns(source.columns, order, "sort")
-    if preserve_input_order and (not source.sequence or order or producer_groups is not None or deterministic_ties):
-        raise RelationError("input-order materialization requires only one represented sequence")
-    if deterministic_ties and any(
-        not key_facts.order_covers_unique_key(outcome.relation, order)
-        for outcome in source.outcomes
-    ):
-        raise RelationError(
-            "deterministic sorting-network ties require a unique key"
-        )
-    outcomes: list[Outcome] = []
-    for outcome_index, source_outcome in enumerate(source.outcomes):
-        relation = source_outcome.relation
-        columns = {column.name for column in relation.columns}
-        missing = [item.column for item in order if item.column not in columns]
-        if missing:
-            raise RelationError(f"sort columns are absent: {', '.join(missing)}")
-
-        live_indices = live_row_indices(relation.rows)
-        rows = tuple(relation.rows[index] for index in live_indices)
-        if not rows:
-            outcomes.append(
-                Outcome(
-                    source_outcome.enabled,
-                    Relation(
-                        relation.columns,
-                        (),
-                        sequence=True,
-                        order=order,
-                        present_prefix=True,
-                        null_safe_unique_key=relation.null_safe_unique_key,
-                        task_partition_key=relation.task_partition_key,
-                    ),
-                    source_outcome.error,
-                    source_outcome.decisions,
-                    source_outcome.choices,
-                )
-            )
-            continue
-        if len(rows) == 1:
-            outcomes.append(
-                Outcome(
-                    source_outcome.enabled,
-                    Relation(
-                        relation.columns,
-                        rows,
-                        sequence=True,
-                        order=order,
-                        present_prefix=True,
-                        null_safe_unique_key=relation.null_safe_unique_key,
-                        task_partition_key=relation.task_partition_key,
-                    ),
-                    source_outcome.error,
-                    source_outcome.decisions,
-                    source_outcome.choices,
-                )
-            )
-            continue
-
-        compact_index = {
-            source_index: index
-            for index, source_index in enumerate(live_indices)
-        }
-        tie_ranks: list[smt.Term] = []
-        tie_choices: list[BoundedChoice] = []
-        if preserve_input_order:
-            tie_ranks.extend(
-                smt.int_value(index) if relation.ordinals is None else relation.ordinals[index]
-                for index in live_indices
-            )
-        elif deterministic_ties:
-            tie_ranks.extend(
-                smt.int_value(row_index) for row_index in range(len(rows))
-            )
-        else:
-            for row_index in range(len(rows)):
-                rank = script.fresh_constant(
-                    f"{decision}:network:{outcome_index}:tie:{row_index}",
-                    smt.INT,
-                )
-                tie_ranks.append(rank)
-                tie_choices.append(BoundedChoice(rank, len(rows)))
-            script.register_quantified_choices(
-                (rank, len(rows))
-                for rank in tie_ranks
-            )
-
-        constraints = [] if deterministic_ties or preserve_input_order else [smt.distinct(*tie_ranks)]
-        if producer_groups is not None and not deterministic_ties:
-            input_ordinals = relation.ordinals
-            for group in producer_groups:
-                members = tuple(
-                    index
-                    for index in group
-                    if index in compact_index
-                )
-                concrete = (
-                    input_ordinals is None
-                    or all(
-                        input_ordinals[index].operation == "int"
-                        for index in members
-                    )
-                )
-                if concrete:
-                    ordered = (
-                        members
-                        if input_ordinals is None
-                        else tuple(sorted(
-                            members,
-                            key=lambda index: input_ordinals[index].atom,
-                        ))
-                    )
-                    if input_ordinals is not None:
-                        ordinal_values = tuple(
-                            input_ordinals[index].atom
-                            for index in ordered
-                        )
-                        if len(set(ordinal_values)) != len(ordinal_values):
-                            raise RelationError(
-                                "merge producer input ordinals must be distinct"
-                            )
-                    constraints.extend(
-                        smt.lt(
-                            tie_ranks[compact_index[left]],
-                            tie_ranks[compact_index[right]],
-                        )
-                        for left, right in zip(ordered, ordered[1:])
-                    )
-                    continue
-
-                assert input_ordinals is not None
-                for position, left in enumerate(members):
-                    for right in members[position + 1 :]:
-                        input_left = input_ordinals[left]
-                        input_right = input_ordinals[right]
-                        # Match the producer's symbolic order whenever both
-                        # rows exist. Equal input ordinals carry no order,
-                        # exactly as in the ordinal Merge representation.
-                        constraints.append(
-                            smt.or_(
-                                smt.not_(smt.and_(
-                                    relation.rows[left].present,
-                                    relation.rows[right].present,
-                                )),
-                                smt.eq(input_left, input_right),
-                                smt.eq(
-                                    smt.lt(input_left, input_right),
-                                    smt.lt(
-                                        tie_ranks[compact_index[left]],
-                                        tie_ranks[compact_index[right]],
-                                    ),
-                                ),
-                            )
-                        )
-
-        codec = _SortingNetworkRowCodec.create(
-            relation,
-            script,
-            f"{decision}:network:{outcome_index}:row",
-        )
-        before = script.fresh_defined_function(
-            f"{decision}:network:{outcome_index}:before",
-            (
-                codec.product,
-                smt.INT,
-                codec.product,
-                smt.INT,
-            ),
-            smt.BOOL,
-            lambda parameters: _sorting_network_before(
-                codec.key_row(parameters[0], order),
-                parameters[1],
-                codec.key_row(parameters[2], order),
-                parameters[3],
-                order,
-            ),
-        )
-        items = [
-            _SortingNetworkItem(codec.pack(row), rank)
-            for row, rank in zip(rows, tie_ranks)
-        ]
-        padded_size = sort_network.padded_size(len(items))
-        padding = _SortingNetworkItem(
-            codec.pack(Row(smt.FALSE, rows[0].values)),
-            smt.ZERO,
-        )
-        items.extend(padding for _ in range(padded_size - len(items)))
-        for left_index, right_index, ascending in sort_network.comparators(
-            len(rows)
-        ):
-            left = items[left_index]
-            right = items[right_index]
-            swap = (
-                before(
-                    right.payload,
-                    right.tie_rank,
-                    left.payload,
-                    left.tie_rank,
-                )
-                if ascending
-                else before(
-                    left.payload,
-                    left.tie_rank,
-                    right.payload,
-                    right.tie_rank,
-                )
-            )
-            items[left_index] = _select_sorting_network_item(
-                swap,
-                right,
-                left,
-            )
-            items[right_index] = _select_sorting_network_item(
-                swap,
-                left,
-                right,
-            )
-
-        outcomes.append(
-            Outcome(
-                smt.and_(source_outcome.enabled, *constraints),
-                Relation(
-                    relation.columns,
-                    tuple(
-                        codec.unpack(item.payload)
-                        for item in items[: len(rows)]
-                    ),
-                    sequence=True,
-                    order=order,
-                    present_prefix=True,
-                    null_safe_unique_key=relation.null_safe_unique_key,
-                    task_partition_key=relation.task_partition_key,
-                ),
-                source_outcome.error,
-                source_outcome.decisions,
-                _merge_choices(
-                    source_outcome.choices,
-                    tuple(tie_choices),
-                ),
-            )
-        )
-    if not outcomes:
-        raise RelationError("sorting network produced no outcomes")
-    return RelationFamily(tuple(outcomes))
-
-
-def _sorting_network_before(
-    left: Row,
-    left_tie_rank: smt.Term,
-    right: Row,
-    right_tie_rank: smt.Term,
-    order: tuple[SortOrder, ...],
-) -> smt.Term:
-    """Whether one candidate precedes another in the network's total order."""
-
-    both_present = smt.and_(left.present, right.present)
-    return smt.or_(
-        smt.and_(left.present, smt.not_(right.present)),
-        smt.and_(
-            both_present,
-            smt.or_(
-                _row_less(left, right, order),
-                smt.and_(
-                    _sort_keys_equal(left, right, order),
-                    smt.lt(left_tie_rank, right_tie_rank),
-                ),
-            ),
-        ),
-    )
-
-
-def _sort_keys_equal(
-    left: Row,
-    right: Row,
-    order: tuple[SortOrder, ...],
-) -> smt.Term:
-    return smt.and_(
-        *(
-            _ordered_value_equal(
-                left.values[item.column],
-                right.values[item.column],
-                item,
-            )
-            for item in order
-        )
-    )
-
-
-def _select_sorting_network_item(
-    condition: smt.Term,
-    when_true: _SortingNetworkItem,
-    when_false: _SortingNetworkItem,
-) -> _SortingNetworkItem:
-    if condition == smt.TRUE:
-        return when_true
-    if condition == smt.FALSE:
-        return when_false
-    return _SortingNetworkItem(
-        smt.ite(
-            condition,
-            when_true.payload,
-            when_false.payload,
-        ),
-        smt.ite(condition, when_true.tie_rank, when_false.tie_rank),
-    )
-
-
-def _merge_network_producer_pairs(
-    source: RelationFamily,
-    groups: tuple[tuple[int, ...], ...],
-) -> int:
-    """Count symbolic producer-order pairs needed by a Merge network."""
-
-    count = 0
-    for outcome in source.outcomes:
-        relation = outcome.relation
-        if relation.ordinals is None:
-            continue
-        for group in groups:
-            live = tuple(
-                index
-                for index in group
-                if relation.rows[index].present != smt.FALSE
-            )
-            if any(
-                relation.ordinals[index].operation != "int"
-                for index in live
-            ):
-                count += _unordered_row_pairs(len(live))
-    return count
-
-
-def merge_family(
-    source: RelationFamily,
-    order: tuple[SortOrder, ...],
-    groups: tuple[tuple[int, ...], ...],
-    script: smt.Script,
-    decision: str,
-) -> RelationFamily:
-    """Represent every sorted, producer-order-preserving interleaving."""
-
-    _require_order_columns(source.columns, order, "merge")
-    indices = tuple(index for group in groups for index in group)
-    row_count = len(source.outcomes[0].relation.rows) if source.outcomes else 0
-    if sorted(indices) != list(range(row_count)):
-        raise RelationError("merge producer groups do not partition the input rows")
-    if any(
-        len(outcome.relation.rows) != row_count
-        for outcome in source.outcomes
-    ):
-        raise RelationError("merge outcomes have different row shapes")
-    unique_order = all(
-        key_facts.order_covers_unique_key(outcome.relation, order)
-        for outcome in source.outcomes
-    )
-    pair_count = max(
-        (
-            _unordered_row_pairs(_live_row_count(outcome.relation))
-            for outcome in source.outcomes
-        ),
-        default=0,
-    )
-    unique_pair_count = sum(
-        _unordered_row_pairs(_live_row_count(outcome.relation))
-        for outcome in source.outcomes
-    )
-    network_count = sum(
-        _sorting_network_cost(_live_row_count(outcome.relation))
-        for outcome in source.outcomes
-    )
-    payload_cells = sum(
-        _sorting_network_payload_cells(outcome.relation)
-        for outcome in source.outcomes
-    )
-    producer_pair_count = _merge_network_producer_pairs(source, groups)
-    network_fits = (
-        network_count <= MAX_SORT_NETWORK_COMPARATORS
-        and payload_cells <= MAX_SORT_NETWORK_PAYLOAD_CELLS
-        and len(order) <= MAX_SORT_NETWORK_KEY_COLUMNS
-        and (
-            unique_order
-            or producer_pair_count <= MAX_RELATION_ROW_PAIRS
-        )
-    )
-
-    def use_network() -> RelationFamily:
-        return _sorting_network_family(
-            source,
-            order,
-            script,
-            decision,
-            groups,
-            deterministic_ties=unique_order,
-        )
-
-    if unique_order:
-        if unique_pair_count <= MAX_RELATION_ROW_PAIRS:
-            return _unique_order_family(source, order)
-        if network_fits:
-            return use_network()
-        _require_relation_row_pairs(
-            unique_pair_count,
-            "merge unique-order construction",
-        )
-
-    if pair_count > MAX_RELATION_ROW_PAIRS:
-        if network_fits:
-            return use_network()
-        _require_relation_row_pairs(pair_count, "merge construction")
-
-    interleavings = factorial(row_count)
-    for group in groups:
-        interleavings //= factorial(len(group))
-    fixed_producer_orders = all(
-        outcome.relation.ordinals is None
-        or all(
-            ordinal.operation == "int"
-            for ordinal in outcome.relation.ordinals
-        )
-        for outcome in source.outcomes
-    )
-    if (
-        fixed_producer_orders
-        and interleavings * len(source.outcomes) <= MAX_OUTCOME_ALTERNATIVES
-    ):
-        return _enumerated_merge_family(source, order, groups, decision)
-
-    ordinal_pair_count = sum(
-        _unordered_row_pairs(_live_row_count(outcome.relation))
-        + sum(
-            (live := sum(
-                outcome.relation.rows[index].present != smt.FALSE
-                for index in group
-            ))
-            * (live - 1)
-            for group in groups
-        )
-        for outcome in source.outcomes
-    )
-    if (
-        ordinal_pair_count > MAX_RELATION_ROW_PAIRS
-        and network_fits
-    ):
-        return use_network()
-    _require_relation_row_pairs(
-        ordinal_pair_count,
-        "merge ordinal construction",
-    )
-
-    outcomes: list[Outcome] = []
-    for source_outcome in source.outcomes:
-        relation = source_outcome.relation
-        if len(relation.rows) != row_count:
-            raise RelationError("merge outcomes have different row shapes")
-        columns = {column.name for column in relation.columns}
-        missing = [item.column for item in order if item.column not in columns]
-        if missing:
-            raise RelationError(f"merge columns are absent: {', '.join(missing)}")
-
-        ordinals, choices = _fresh_ordinals(
-            script,
-            f"{decision}:ordinal",
-            relation.rows,
-        )
-        constraints = [
-            _ordinal_constraints(relation.rows, ordinals, order)
-        ]
-        input_ordinals = relation.ordinals
-        for group in groups:
-            live_group = tuple(
-                (position, index)
-                for position, index in enumerate(group)
-                if relation.rows[index].present != smt.FALSE
-            )
-            for left_position, left_index in live_group:
-                for right_position, right_index in live_group:
-                    if left_index == right_index:
-                        continue
-                    left_input = (
-                        input_ordinals[left_index]
-                        if input_ordinals is not None
-                        else smt.int_value(left_position)
-                    )
-                    right_input = (
-                        input_ordinals[right_index]
-                        if input_ordinals is not None
-                        else smt.int_value(right_position)
-                    )
-                    constraints.append(
-                        smt.or_(
-                            smt.not_(
-                                smt.and_(
-                                    relation.rows[left_index].present,
-                                    relation.rows[right_index].present,
-                                    smt.lt(left_input, right_input),
-                                )
-                            ),
-                            smt.lt(ordinals[left_index], ordinals[right_index]),
-                        )
-                    )
-        outcomes.append(
-            Outcome(
-                smt.and_(source_outcome.enabled, *constraints),
-                Relation(
-                    relation.columns,
-                    relation.rows,
-                    sequence=True,
-                    order=order,
-                    ordinals=ordinals,
-                    null_safe_unique_key=relation.null_safe_unique_key,
-                    task_partition_key=relation.task_partition_key,
-                ),
-                source_outcome.error,
-                source_outcome.decisions,
-                _merge_choices(source_outcome.choices, choices),
-            )
-        )
-    if not outcomes:
-        raise RelationError("merge produced no outcomes")
-    return RelationFamily(tuple(outcomes))
-
-
-def _enumerated_merge_family(
-    source: RelationFamily,
-    order: tuple[SortOrder, ...],
-    groups: tuple[tuple[int, ...], ...],
-    decision: str,
-) -> RelationFamily:
-    outcomes: list[Outcome] = []
-    for source_outcome in source.outcomes:
-        relation = source_outcome.relation
-        if decision in dict(source_outcome.decisions):
-            raise RelationError(f"duplicate merge decision {decision!r}")
-        producer_groups = groups
-        if relation.ordinals is not None:
-            if any(ordinal.operation != "int" for ordinal in relation.ordinals):
-                raise RelationError("enumerated merge requires concrete input ordinals")
-            producer_groups = tuple(
-                tuple(
-                    sorted(
-                        group,
-                        key=lambda index: relation.ordinals[index].atom,
-                    )
-                )
-                for group in groups
-            )
-        for choice, permutation in enumerate(_interleavings(producer_groups)):
-            rows = tuple(relation.rows[index] for index in permutation)
-            outcomes.append(
-                Outcome(
-                    smt.and_(source_outcome.enabled, _rows_sorted(rows, order)),
-                    Relation(
-                        relation.columns,
-                        rows,
-                        sequence=True,
-                        order=order,
-                        null_safe_unique_key=relation.null_safe_unique_key,
-                        task_partition_key=relation.task_partition_key,
-                    ),
-                    source_outcome.error,
-                    tuple(sorted(
-                        source_outcome.decisions + ((decision, choice),)
-                    )),
-                    source_outcome.choices,
-                )
-            )
-    if not outcomes:
-        raise RelationError("merge produced no outcomes")
-    return RelationFamily(tuple(outcomes))
-
-
-def _interleavings(
-    groups: tuple[tuple[int, ...], ...],
-) -> Iterator[tuple[int, ...]]:
-    def visit(
-        prefix: tuple[int, ...],
-        cursors: tuple[int, ...],
-    ) -> Iterator[tuple[int, ...]]:
-        if all(cursor == len(group) for cursor, group in zip(cursors, groups)):
-            yield prefix
-            return
-        for index, group in enumerate(groups):
-            cursor = cursors[index]
-            if cursor == len(group):
-                continue
-            next_cursors = list(cursors)
-            next_cursors[index] += 1
-            yield from visit(prefix + (group[cursor],), tuple(next_cursors))
-
-    yield from visit((), tuple(0 for _ in groups))
-
-
-def _fresh_ordinals(
-    script: smt.Script,
-    hint: str,
-    rows: tuple[Row, ...],
-) -> tuple[tuple[smt.Term, ...], tuple[BoundedChoice, ...]]:
-    live_indices = live_row_indices(rows)
-    live_count = len(live_indices)
-    ordinals = [smt.ZERO] * len(rows)
-    choices: list[BoundedChoice] = []
-    for index in live_indices:
-        ordinal = script.fresh_constant(f"{hint}:{index}", smt.INT)
-        script.register_quantified_choice(ordinal, live_count)
-        ordinals[index] = ordinal
-        choices.append(BoundedChoice(ordinal, live_count))
-    return tuple(ordinals), tuple(choices)
-
-
-def _ordinal_constraints(
-    rows: tuple[Row, ...],
-    ordinals: tuple[smt.Term, ...],
-    order: tuple[SortOrder, ...] | None,
-) -> smt.Term:
-    """Constrain a bounded permutation without enumerating its sequences."""
-
-    if len(rows) != len(ordinals):
-        raise RelationError("sequence ordinals do not align with rows")
-    live_indices = live_row_indices(rows)
-    bound = smt.int_value(len(live_indices))
-    constraints: list[smt.Term] = []
-    for row, ordinal in zip(rows, ordinals):
-        in_range = smt.and_(
-            smt.not_(smt.lt(ordinal, smt.ZERO)),
-            smt.lt(ordinal, bound),
-        )
-        constraints.append(
-            smt.ite(row.present, in_range, smt.eq(ordinal, smt.ZERO))
-        )
-    for position, left_index in enumerate(live_indices):
-        left = rows[left_index]
-        for right_index in live_indices[position + 1 :]:
-            right = rows[right_index]
-            both = smt.and_(left.present, right.present)
-            constraints.append(
-                smt.or_(
-                    smt.not_(both),
-                    smt.not_(smt.eq(ordinals[left_index], ordinals[right_index])),
-                )
-            )
-            if order is None:
-                continue
-            constraints.extend((
-                smt.or_(
-                    smt.not_(smt.and_(both, _row_less(left, right, order))),
-                    smt.lt(ordinals[left_index], ordinals[right_index]),
-                ),
-                smt.or_(
-                    smt.not_(smt.and_(both, _row_less(right, left, order))),
-                    smt.lt(ordinals[right_index], ordinals[left_index]),
-                ),
-            ))
-    return smt.and_(*constraints)
-
-
-def _window_rows_ordinal_constraints(
-    scalar: ScalarEncoder,
-    rows: tuple[Row, ...],
-    ordinals: tuple[smt.Term, ...],
-    partition: str,
-    order: tuple[SortOrder, ...],
-) -> smt.Term:
-    """Constrain one unstable sort independently inside each q51 partition."""
-
-    if len(rows) != len(ordinals):
-        raise RelationError("q51 ROWS window ordinals do not align with rows")
-    live_indices = live_row_indices(rows)
-    bound = smt.int_value(len(live_indices))
-    constraints: list[smt.Term] = []
-    for row, ordinal in zip(rows, ordinals):
-        in_range = smt.and_(
-            smt.not_(smt.lt(ordinal, smt.ZERO)),
-            smt.lt(ordinal, bound),
-        )
-        constraints.append(
-            smt.ite(row.present, in_range, smt.eq(ordinal, smt.ZERO))
-        )
-    for position, left_index in enumerate(live_indices):
-        left = rows[left_index]
-        for right_index in live_indices[position + 1 :]:
-            right = rows[right_index]
-            same_partition = scalar.not_distinct(
-                left.values[partition],
-                right.values[partition],
-            )
-            comparable = smt.and_(
-                left.present,
-                right.present,
-                same_partition,
-            )
-            constraints.extend((
-                smt.or_(
-                    smt.not_(comparable),
-                    smt.not_(smt.eq(ordinals[left_index], ordinals[right_index])),
-                ),
-                smt.or_(
-                    smt.not_(smt.and_(comparable, _row_less(left, right, order))),
-                    smt.lt(ordinals[left_index], ordinals[right_index]),
-                ),
-                smt.or_(
-                    smt.not_(smt.and_(comparable, _row_less(right, left, order))),
-                    smt.lt(ordinals[right_index], ordinals[left_index]),
-                ),
-            ))
-    return smt.and_(*constraints)
-
-
-def _rows_sorted(rows: tuple[Row, ...], order: tuple[SortOrder, ...]) -> smt.Term:
-    live_rows = tuple(row for row in rows if row.present != smt.FALSE)
-    return smt.and_(
-        *(
-            smt.or_(
-                smt.not_(smt.and_(left.present, right.present)),
-                smt.not_(_row_less(right, left, order)),
-            )
-            for index, left in enumerate(live_rows)
-            for right in live_rows[index + 1 :]
-        )
-    )
-
-
-def _row_less(left: Row, right: Row, order: tuple[SortOrder, ...]) -> smt.Term:
-    return _key_less(
-        tuple(left.values[item.column] for item in order),
-        tuple(right.values[item.column] for item in order),
-        order,
-    )
-
-
-def _key_less(
-    left: tuple[Value, ...], right: tuple[Value, ...], order: tuple[SortOrder, ...]
-) -> smt.Term:
-    prefix_equal = smt.TRUE
-    less = smt.FALSE
-    for left_value, right_value, item in zip(left, right, order):
-        less = smt.or_(
-            less,
-            smt.and_(
-                prefix_equal,
-                _ordered_value_less(left_value, right_value, item),
-            ),
-        )
-        prefix_equal = smt.and_(
-            prefix_equal,
-            _ordered_value_equal(left_value, right_value, item),
-        )
-    return less
-
-
-def _ordered_value_equal(left: Value, right: Value, order: SortOrder) -> smt.Term:
-    if order.comparison != BINARY64_ORDER_COMPARISON:
-        return ScalarEncoder.not_distinct(left, right)
-    a, b = floating.Binary64(left.value), floating.Binary64(right.value)
-    return smt.or_(
-        smt.and_(left.is_null, right.is_null),
-        smt.and_(smt.not_(left.is_null), smt.not_(right.is_null),
-                 smt.not_(floating.aggregate_less(a, b)), smt.not_(floating.aggregate_less(b, a))),
-    )
-
-
-def _ordered_value_less(left: Value, right: Value, order: SortOrder) -> smt.Term:
-    if left.type != right.type:
-        raise RelationError("sort comparison type mismatch")
-    if left.type == DOUBLE:
-        if order.comparison not in {INTEGRAL_AVG_RANK_COMPARISON, BINARY64_ORDER_COMPARISON}:
-            raise RelationError(
-                "Double sort comparison requires the integral AVG rank tag"
-            )
-    elif order.comparison is not None:
-        raise RelationError("sort comparison tags may only be used with Double")
-    elif not is_ordered_type(left.type):
-        raise RelationError(
-            "sort comparison requires integer, String/Utf8, Date, Decimal, "
-            "or certified completed integral AVG Double values"
-        )
-    null_before = (
-        smt.and_(left.is_null, smt.not_(right.is_null))
-        if order.nulls_first
-        else smt.and_(smt.not_(left.is_null), right.is_null)
-    )
-    if order.comparison == BINARY64_ORDER_COMPARISON:
-        ascending = floating.aggregate_less(floating.Binary64(left.value), floating.Binary64(right.value))
-        descending = floating.aggregate_less(floating.Binary64(right.value), floating.Binary64(left.value))
-    elif left.value.sort == smt.BOOL:
-        ascending = smt.and_(smt.not_(left.value), right.value)
-        descending = smt.and_(left.value, smt.not_(right.value))
-    elif is_decimal_type(left.type):
-        ascending = decimal.sort_less(left.value, right.value)
-        descending = decimal.sort_less(right.value, left.value)
-    else:
-        ascending = smt.lt(left.value, right.value)
-        descending = smt.lt(right.value, left.value)
-    value_before = ascending if order.ascending else descending
-    return smt.or_(
-        null_before,
-        smt.and_(
-            smt.not_(left.is_null),
-            smt.not_(right.is_null),
-            value_before,
-        ),
-    )
-
-
-def limit_family(
-    source: RelationFamily,
-    count_expression: Expr,
-    offset_expression: Expr | None,
-    script: smt.Script,
-    decision: str,
-    *,
-    ensure_at_most_one: bool = False,
-) -> RelationFamily:
-    count = _uint64_literal(count_expression, "limit count")
-    offset = (
-        0
-        if offset_expression is None
-        else _uint64_literal(offset_expression, "limit offset")
-    )
-    if ensure_at_most_one and count > 1 and offset == 0:
-        # A successful checked prefix contains at most one input row, so Take
-        # cannot change it.  Every other prefix is the same observable error.
-        # Retaining the source family also retains all upstream correlations.
-        return _ensure_at_most_one(source)
-    at_most_one = all(
-        _live_row_count(outcome.relation) <= 1
-        for outcome in source.outcomes
-    )
-    within_limit = all(
-        _live_row_count(outcome.relation) <= count
-        for outcome in source.outcomes
-    )
-    compact_ordered_singleton = (
-        source.sequence
-        and count == 1
-        and offset == 0
-        and any(
-            _can_compact_ordered_singleton(
-                outcome.relation,
-                count,
-                offset,
-            )
-            for outcome in source.outcomes
-        )
-    )
-    if compact_ordered_singleton:
-        result = _ordered_limit_family(
-            source,
-            count_expression,
-            offset_expression,
-        )
-    elif offset == 0 and within_limit:
-        result = source
-    elif count == 0 or (
-        offset > 0
-        and at_most_one
-    ):
-        result = map_family(
-            source,
-            lambda relation: Relation(
-                relation.columns,
-                (),
-                sequence=relation.sequence,
-                # Even an empty local TopSort feeds a Merge with this order.
-                order=relation.order,
-                null_safe_unique_key=relation.null_safe_unique_key,
-                task_partition_key=relation.task_partition_key,
-            ),
-        )
-    elif (
-        offset == 0
-        and at_most_one
-    ):
-        result = source
-    elif source.sequence:
-        result = _ordered_limit_family(source, count_expression, offset_expression)
-    else:
-        result = _unordered_limit_family(
-            source,
-            count_expression,
-            offset_expression,
-            script,
-            decision,
-            ensure_at_most_one=ensure_at_most_one,
-        )
-    return _ensure_at_most_one(result) if ensure_at_most_one else result
-
-
-def _ensure_at_most_one(source: RelationFamily) -> RelationFamily:
-    """Observe the exact post-Skip/post-Take scalar-cardinality failure."""
-
-    return RelationFamily(
-        tuple(
-            Outcome(
-                outcome.enabled,
-                outcome.relation,
-                smt.or_(
-                    outcome.error,
-                    smt.lt(
-                        smt.ONE,
-                        smt.add(
-                            *(
-                                smt.ite(row.present, smt.ONE, smt.ZERO)
-                                for row in outcome.relation.rows
-                            )
-                        ),
-                    ),
-                ),
-                outcome.decisions,
-                outcome.choices,
-            )
-            for outcome in source.outcomes
-        )
-    )
-
-
-def slice_can_avoid(relation: Relation, order: tuple[SortOrder, ...], start: int, count: int,
-                    marked: Callable[[Row], smt.Term]) -> smt.Term:
-    """Could a page omit every marked row, allowing all permutations within ties?
-
-    An equal-key group occupies [lo, hi). All its marked rows have to fit
-    before the page or after it. Groups can be permuted independently.
-    Ignoring an unknown or expensive order merges all rows into one group
-    and only enlarges the set of possible escapes.
-    """
-    rows = [r for r in relation.rows if r.present != smt.FALSE]
-    if start >= len(rows) or not count:
-        return smt.TRUE
-
-    def size(flags):
-        return smt.add(*(smt.ite(flag, smt.ONE, smt.ZERO) for flag in flags))
-
-    failures = [smt.and_(r.present, marked(r)) for r in rows]
-    skip, stop = smt.int_value(start), smt.int_value(start + count)
-    if not order or len(rows) ** 2 > MAX_RELATION_ROW_PAIRS:
-        # Either all marked rows can be skipped, or the page can be
-        # filled with other rows while keeping marked rows outside it.
-        safe = size(smt.and_(r.present, smt.not_(f)) for r, f in zip(rows, failures))
-        return smt.or_(smt.not_(smt.lt(skip, size(failures))), smt.not_(smt.lt(safe, smt.int_value(count))))
-
-    def excess(a, b):
-        return smt.ite(smt.lt(b, a), smt.sub(a, b), smt.ZERO)
-
-    forced = []
-    for row, fails in zip(rows, failures):
-        if fails == smt.FALSE:
-            continue
-        earlier = [_row_less(other, row, order) for other in rows]
-        later = [_row_less(row, other, order) for other in rows]
-        lo = size(smt.and_(r.present, p) for r, p in zip(rows, earlier))
-        hi = size(smt.and_(r.present, smt.not_(p)) for r, p in zip(rows, later))
-        bad = size(smt.and_(f, smt.not_(a), smt.not_(b)) for f, a, b in zip(failures, earlier, later))
-        outside = smt.add(excess(skip, lo), excess(hi, stop))
-        forced.append(smt.and_(fails, smt.lt(outside, bad)))
-    return smt.not_(smt.or_(*forced))
-
-
-def ordered_slice_bag(source: RelationFamily, order: tuple[SortOrder, ...],
-                      start: int, stop: int | None) -> RelationFamily:
-    """Select by predecessor count when tied rows are observationally identical.
-
-    For each pair, the later slot precedes the earlier slot only on strict
-    inequality. A tie goes to the earlier slot. Missing slots contribute zero.
-    This avoids allocating any sort choices or quantifying over permutations.
-    """
-    if {key.column for key in order} != {c.name for c in source.columns}:
-        raise RelationError("ordered slice needs every output column in the sort key")
-    _require_order_columns(source.columns, order, "ordered slice")
-    _require_relation_row_pairs(sum(_unordered_row_pairs(_live_row_count(o.relation))
-                                    for o in source.outcomes), "ordered slice")
-
-    def select(relation):
-        rows = [r for r in relation.rows if r.present != smt.FALSE]
-        if start >= len(rows) or start == stop:
-            return Relation(relation.columns, ())
-        if start == 0 and (stop is None or stop >= len(rows)):
-            return Relation(relation.columns, tuple(rows))
-        earlier = [[] for _ in rows]
-        for i, j in combinations(range(len(rows)), 2):
-            reverse = _row_less(rows[j], rows[i], order)
-            earlier[i].append(smt.and_(rows[j].present, reverse))
-            earlier[j].append(smt.and_(rows[i].present, smt.not_(reverse)))
-        result = []
-        for row, predecessors in zip(rows, earlier, strict=True):
-            rank = smt.add(*(smt.ite(p, smt.ONE, smt.ZERO) for p in predecessors))
-            low = smt.not_(smt.lt(rank, smt.int_value(start))) if start else smt.TRUE
-            high = smt.lt(rank, smt.int_value(stop)) if stop is not None and stop < len(rows) else smt.TRUE
-            result.append(replace(row, present=smt.and_(row.present, low, high)))
-        return Relation(relation.columns, tuple(result))
-
-    return map_family(source, select)
-
-
-def _ordered_limit_family(
-    source: RelationFamily,
-    count_expression: Expr,
-    offset_expression: Expr | None,
-) -> RelationFamily:
-    """Take an exact prefix slice while ignoring false-guarded row slots."""
-
-    count = _uint64_literal(count_expression, "limit count")
-    offset = (
-        0
-        if offset_expression is None
-        else _uint64_literal(offset_expression, "limit offset")
-    )
-
-    def take(relation: Relation) -> Relation:
-        if relation.present_prefix:
-            return Relation(
-                relation.columns,
-                relation.rows[offset : offset + count],
-                sequence=True,
-                order=relation.order,
-                present_prefix=True,
-                null_safe_unique_key=relation.null_safe_unique_key,
-                task_partition_key=relation.task_partition_key,
-            )
-
-        if _can_compact_ordered_singleton(relation, count, offset):
-            return _compact_ordered_singleton(relation)
-
-        rows: list[Row] = []
-        for index, row in enumerate(relation.rows):
-            if count == 0 or offset >= len(relation.rows):
-                selected = smt.FALSE
-            else:
-                prefix = compressed_rank(relation, index)
-                lower = smt.TRUE if offset == 0 else smt.not_(
-                    smt.lt(prefix, smt.int_value(offset))
-                )
-                upper_bound = offset + count
-                upper = (
-                    smt.TRUE
-                    if upper_bound >= len(relation.rows)
-                    else smt.lt(prefix, smt.int_value(upper_bound))
-                )
-                selected = smt.and_(row.present, lower, upper)
-            rows.append(
-                Row(
-                    selected,
-                    row.values,
-                    row.occurrence,
-                    row.partition_facts,
-                )
-            )
-        return Relation(
-            relation.columns,
-            tuple(rows),
-            sequence=True,
-            order=relation.order,
-            ordinals=relation.ordinals,
-            null_safe_unique_key=relation.null_safe_unique_key,
-            task_partition_key=relation.task_partition_key,
-        )
-
-    return map_family(source, take)
-
-
-def _can_compact_ordered_singleton(
-    relation: Relation,
-    count: int,
-    offset: int,
-) -> bool:
-    """Recognize the small exact ordered Take(1) representation."""
-
-    if count != 1 or offset != 0 or not relation.sequence:
-        return False
-    if relation.ordinals is not None:
-        return False
-    live_rows = tuple(
-        relation.rows[index]
-        for index in live_row_indices(relation.rows)
-    )
-    return (
-        len(relation.rows) > 1
-        and 0 < len(live_rows) <= MAX_ENUMERATED_SEQUENCE_ROWS
-        and all(
-            value.average_metadata is None and value.binary64_state is None
-            for row in live_rows
-            for value in row.values.values()
-        )
-    )
-
-
-def _compact_ordered_singleton(relation: Relation) -> Relation:
-    """Select the first present fixed-sequence row into one conditional slot."""
-
-    live_rows = tuple(
-        relation.rows[index]
-        for index in live_row_indices(relation.rows)
-    )
-    values = {
-        column.name: _select_ordered_singleton_value(
-            tuple(
-                (row.present, row.values[column.name])
-                for row in live_rows
-            ),
-            _ordered_singleton_fallback(column),
-        )
-        for column in relation.columns
-    }
-    return Relation(
-        relation.columns,
-        (
-            Row(
-                smt.or_(*(row.present for row in live_rows)),
-                values,
-                None,
-                _common_partition_facts(live_rows),
-            ),
-        ),
-        sequence=True,
-        order=relation.order,
-        present_prefix=True,
-        null_safe_unique_key=relation.null_safe_unique_key,
-        task_partition_key=relation.task_partition_key,
-    )
-
-
-def _select_ordered_singleton_value(
-    candidates: tuple[tuple[smt.Term, Value], ...],
-    fallback: Value,
-) -> Value:
-    """Left-biased ITE-select over a canonical absent-slot payload."""
-
-    if not candidates:
-        raise RelationError("ordered singleton selection has no candidates")
-    alternatives = tuple(value for _, value in candidates)
-    first = alternatives[0]
-    if any(value.type != first.type for value in alternatives[1:]):
-        raise RelationError(
-            "ordered singleton value alternatives have different types"
-        )
-    if fallback.type != first.type:
-        raise RelationError(
-            "ordered singleton fallback has a different type"
-        )
-    if any(value.average_metadata is not None for value in alternatives):
-        raise RelationError(
-            "ordered singleton cannot select hidden AVG metadata"
-        )
-
-    try:
-        return select_scalar(candidates, fallback)
-    except ValueTransportError as error:
-        raise RelationError(str(error)) from error
-
-
-def _ordered_singleton_fallback(column: Column) -> Value:
-    """Build a task-stable typed payload for an absent compact slot."""
-
-    return Value(
-        column.type,
-        smt.TRUE if column.nullable else smt.FALSE,
-        default_payload(column.type),
-        0 if is_decimal_type(column.type) else None,
-    )
-
-
-def _unordered_limit_family(
-    source: RelationFamily,
-    count_expression: Expr,
-    offset_expression: Expr | None,
-    script: smt.Script,
-    decision: str,
-    *,
-    ensure_at_most_one: bool = False,
-) -> RelationFamily:
-    """Enumerate every legal unordered Take(Skip(input)) output bag.
-
-    Take(1) uses one bounded selector and one conditional output row.  Larger
-    outputs use a mask enabled exactly when all selected live slots are present
-    and its size equals ``min(count, max(input_size - offset, 0))``.  Keeping
-    false-guarded unselected slots preserves a stable relation shape for
-    downstream nodes.
-    When cardinality is checked, all outputs larger than one are the same
-    observable error.  They therefore share one canonical error decision while
-    zero- and one-row successes retain their exact masks.
-    """
-
-    count = _uint64_literal(count_expression, "limit count")
-    offset = (
-        0
-        if offset_expression is None
-        else _uint64_literal(offset_expression, "limit offset")
-    )
-    if count == 1:
-        return _symbolic_singleton_limit_family(
-            source,
-            offset,
-            script,
-            decision,
-        )
-
-    alternatives = 0
-    outcomes: list[Outcome] = []
-    for source_outcome in source.outcomes:
-        rows = source_outcome.relation.rows
-        live_indices = live_row_indices(rows)
-        live_count = len(live_indices)
-        if decision in dict(source_outcome.decisions):
-            raise RelationError(f"duplicate unordered-limit decision {decision!r}")
-
-        totals_by_size: dict[int, list[int]] = {}
-        for total in range(live_count + 1):
-            size = min(count, max(total - offset, 0))
-            totals_by_size.setdefault(size, []).append(total)
-        present_count = smt.add(
-            *(
-                smt.ite(rows[index].present, smt.ONE, smt.ZERO)
-                for index in live_indices
-            )
-        )
-
-        error_totals = tuple(
-            total
-            for size, totals in totals_by_size.items()
-            if ensure_at_most_one and size > 1
-            for total in totals
-        )
-        if error_totals:
-            alternatives += 1
-            if alternatives > MAX_OUTCOME_ALTERNATIVES:
-                raise RelationError(
-                    "unordered limit exceeds "
-                    f"the {MAX_OUTCOME_ALTERNATIVES} alternative audit bound "
-                    f"(decision={decision!r}, count={count}, offset={offset}, "
-                    f"checked={ensure_at_most_one}, "
-                    f"source_outcomes={len(source.outcomes)}, "
-                    f"live_rows={live_count}, shaped_rows={len(rows)})"
-                )
-            outcomes.append(
-                Outcome(
-                    smt.and_(
-                        source_outcome.enabled,
-                        smt.or_(
-                            *(
-                                smt.eq(present_count, smt.int_value(total))
-                                for total in error_totals
-                            )
-                        ),
-                    ),
-                    Relation(
-                        source_outcome.relation.columns,
-                        tuple(
-                            Row(
-                                smt.FALSE,
-                                row.values,
-                                row.occurrence,
-                                row.partition_facts,
-                            )
-                            for row in rows
-                        ),
-                        null_safe_unique_key=(
-                            source_outcome.relation.null_safe_unique_key
-                        ),
-                        task_partition_key=(
-                            source_outcome.relation.task_partition_key
-                        ),
-                    ),
-                    smt.TRUE,
-                    tuple(
-                        sorted(source_outcome.decisions + ((decision, 0),))
-                    ),
-                    source_outcome.choices,
-                )
-            )
-
-        for size, valid_totals in totals_by_size.items():
-            if ensure_at_most_one and size > 1:
-                continue
-            for indices in combinations(live_indices, size):
-                alternatives += 1
-                if alternatives > MAX_OUTCOME_ALTERNATIVES:
-                    raise RelationError(
-                        "unordered limit exceeds "
-                        f"the {MAX_OUTCOME_ALTERNATIVES} alternative audit bound "
-                        f"(decision={decision!r}, count={count}, offset={offset}, "
-                        f"checked={ensure_at_most_one}, "
-                        f"source_outcomes={len(source.outcomes)}, "
-                        f"live_rows={live_count}, shaped_rows={len(rows)})"
-                    )
-                mask = sum(1 << index for index in indices)
-                selected = tuple(rows[index].present for index in indices)
-                enabled = smt.and_(
-                    source_outcome.enabled,
-                    *selected,
-                    smt.or_(
-                        *(
-                            smt.eq(present_count, smt.int_value(total))
-                            for total in valid_totals
-                        )
-                    ),
-                )
-                output_rows = tuple(
-                    Row(
-                        row.present if mask & (1 << index) else smt.FALSE,
-                        row.values,
-                        row.occurrence,
-                        row.partition_facts,
-                    )
-                    for index, row in enumerate(rows)
-                )
-                decisions = tuple(
-                    sorted(source_outcome.decisions + ((decision, mask),))
-                )
-                outcomes.append(
-                    Outcome(
-                        enabled,
-                        Relation(
-                            source_outcome.relation.columns,
-                            output_rows,
-                            null_safe_unique_key=(
-                                source_outcome.relation.null_safe_unique_key
-                            ),
-                            task_partition_key=(
-                                source_outcome.relation.task_partition_key
-                            ),
-                        ),
-                        source_outcome.error,
-                        decisions,
-                        source_outcome.choices,
-                    )
-                )
-    if not outcomes:
-        raise RelationError("unordered limit produced no outcomes")
-    return RelationFamily(tuple(outcomes))
-
-
-def _symbolic_singleton_limit_family(
-    source: RelationFamily,
-    offset: int,
-    script: smt.Script,
-    decision: str,
-) -> RelationFamily:
-    """Represent every unordered singleton with one bounded row selector.
-
-    When more rows are present than ``offset``, any present row can be retained:
-    an unordered Skip may discard other rows first.  Otherwise the output is
-    empty.  One conditional row therefore denotes the exact Take(1) bag family
-    without enumerating one outcome per candidate slot.
-    """
-
-    outcomes: list[Outcome] = []
-    for outcome_index, source_outcome in enumerate(source.outcomes):
-        relation = source_outcome.relation
-        rows = relation.rows
-        live_rows = tuple(rows[index] for index in live_row_indices(rows))
-        if decision in dict(source_outcome.decisions):
-            raise RelationError(f"duplicate unordered-limit decision {decision!r}")
-
-        if not live_rows or offset >= len(live_rows):
-            outcomes.append(
-                Outcome(
-                    source_outcome.enabled,
-                    Relation(
-                        relation.columns,
-                        (_absent_limit_row(relation),),
-                        null_safe_unique_key=relation.null_safe_unique_key,
-                        task_partition_key=relation.task_partition_key,
-                    ),
-                    source_outcome.error,
-                    source_outcome.decisions,
-                    source_outcome.choices,
-                )
-            )
-            continue
-
-        if len(live_rows) == 1:
-            row = live_rows[0]
-            outcomes.append(
-                Outcome(
-                    source_outcome.enabled,
-                    Relation(
-                        relation.columns,
-                        (
-                            Row(
-                                row.present,
-                                row.values,
-                                row.occurrence,
-                                row.partition_facts,
-                            ),
-                        ),
-                        null_safe_unique_key=relation.null_safe_unique_key,
-                        task_partition_key=relation.task_partition_key,
-                    ),
-                    source_outcome.error,
-                    source_outcome.decisions,
-                    source_outcome.choices,
-                )
-            )
-            continue
-
-        choice = script.fresh_constant(
-            f"{decision}:selection:{outcome_index}",
-            smt.INT,
-        )
-        script.register_quantified_choice(choice, len(live_rows))
-        retained = (
-            smt.or_(*(row.present for row in live_rows))
-            if offset == 0
-            else smt.lt(
-                smt.int_value(offset),
-                smt.add(
-                    *(
-                        smt.ite(row.present, smt.ONE, smt.ZERO)
-                        for row in live_rows
-                    )
-                ),
-            )
-        )
-        selected_present = smt.or_(
-            *(
-                smt.and_(
-                    smt.eq(choice, smt.int_value(index)),
-                    row.present,
-                )
-                for index, row in enumerate(live_rows)
-            )
-        )
-        enabled = smt.and_(
-            source_outcome.enabled,
-            smt.not_(smt.lt(choice, smt.ZERO)),
-            smt.lt(choice, smt.int_value(len(live_rows))),
-            smt.or_(smt.not_(retained), selected_present),
-        )
-        values = {
-            column.name: _select_limit_value(
-                choice,
-                tuple(row.values[column.name] for row in live_rows),
-            )
-            for column in relation.columns
-        }
-        outcomes.append(
-            Outcome(
-                enabled,
-                Relation(
-                    relation.columns,
-                    (
-                        Row(
-                            retained,
-                            values,
-                            None,
-                            _common_partition_facts(live_rows),
-                        ),
-                    ),
-                    null_safe_unique_key=relation.null_safe_unique_key,
-                    task_partition_key=relation.task_partition_key,
-                ),
-                source_outcome.error,
-                source_outcome.decisions,
-                _merge_choices(
-                    source_outcome.choices,
-                    (BoundedChoice(choice, len(live_rows)),),
-                ),
-            )
-        )
-    if not outcomes:
-        raise RelationError("unordered singleton limit produced no outcomes")
-    return RelationFamily(tuple(outcomes))
-
-
-def _absent_limit_row(relation: Relation) -> Row:
-    """Return one typed padding row for an always-empty singleton outcome."""
-
-    if relation.rows:
-        return Row(smt.FALSE, relation.rows[0].values)
-    return Row(
-        smt.FALSE,
-        {
-            column.name: Value(
-                column.type,
-                smt.TRUE if column.nullable else smt.FALSE,
-                default_payload(column.type),
-                0 if is_decimal_type(column.type) else None,
-            )
-            for column in relation.columns
-        },
-    )
-
-
-def _select_limit_value(
-    choice: smt.Term,
-    alternatives: tuple[Value, ...],
-) -> Value:
-    """Conditionally select one typed scalar value."""
-
-    if not alternatives:
-        raise RelationError("singleton limit has no value alternatives")
-    first = alternatives[0]
-    if any(value.type != first.type for value in alternatives[1:]):
-        raise RelationError("singleton limit value alternatives have different types")
-
-    if any(value.average_metadata is not None for value in alternatives):
-        raise RelationError("singleton limit cannot select hidden AVG metadata")
-    # Match the existing right-biased selector order exactly; slot zero is the
-    # fallback, while larger matching indices take precedence.
-    candidates = tuple(
-        (smt.eq(choice, smt.int_value(index)), value)
-        for index, value in enumerate(alternatives[1:], start=1)
-    )
-    return select_scalar(tuple(reversed(candidates)), first)
-
-
-def _uint64_literal(expression: Expr, description: str) -> int:
-    if (
-        expression.kind != "literal"
-        or expression.result_type != "Uint64"
-        or type(expression.value) is not int
-        or not 0 <= expression.value < 1 << 64
-    ):
-        raise RelationError(f"{description} is not a non-null Uint64 literal")
-    return expression.value
-
-
-def _merge_decisions(
-    left: tuple[tuple[str, int], ...],
-    right: tuple[tuple[str, int], ...],
-) -> tuple[tuple[str, int], ...] | None:
-    merged = dict(left)
-    for key, value in right:
-        previous = merged.get(key)
-        if previous is not None and previous != value:
-            return None
-        merged[key] = value
-    return tuple(sorted(merged.items()))
-
-
-def _merge_choices(
-    left: tuple[BoundedChoice, ...],
-    right: tuple[BoundedChoice, ...],
-) -> tuple[BoundedChoice, ...]:
-    merged = {choice.term: choice for choice in left}
-    for choice in right:
-        previous = merged.get(choice.term)
-        if previous is not None and previous.bound != choice.bound:
-            raise RelationError("shared bounded choice has inconsistent bounds")
-        merged[choice.term] = choice
-    return tuple(merged.values())
-
-
-def _as_sequence_family(
-    family: RelationFamily,
-    script: smt.Script,
-    scope: str,
-) -> RelationFamily:
-    """Give an unordered bag every possible compressed sequence order."""
-
-    _require_relation_row_pairs(
-        sum(
-            _unordered_row_pairs(_live_row_count(outcome.relation))
-            for outcome in family.outcomes
-        ),
-        "latent sequence construction",
-    )
-    if _use_enumerated_sequences(family):
-        return _enumerated_as_sequence_family(
-            family,
-            f"{scope}:latent_sequence",
-        )
-    outcomes: list[Outcome] = []
-    for index, source_outcome in enumerate(family.outcomes):
-        relation = source_outcome.relation
-        ordinals, choices = _fresh_ordinals(
-            script,
-            f"{scope}:latent_sequence:{index}:ordinal",
-            relation.rows,
-        )
-        outcomes.append(
-            Outcome(
-                smt.and_(
-                    source_outcome.enabled,
-                    _ordinal_constraints(relation.rows, ordinals, None),
-                ),
-                Relation(
-                    relation.columns,
-                    relation.rows,
-                    sequence=True,
-                    ordinals=ordinals,
-                ),
-                source_outcome.error,
-                source_outcome.decisions,
-                _merge_choices(source_outcome.choices, choices),
-            )
-        )
-    if not outcomes:
-        raise RelationError("latent unordered sequence family has no outcomes")
-    return RelationFamily(tuple(outcomes))
-
-
-def _enumerated_as_sequence_family(
-    family: RelationFamily,
-    decision: str,
-) -> RelationFamily:
-    outcomes: list[Outcome] = []
-    alternative = 0
-    for source_outcome in family.outcomes:
-        relation = source_outcome.relation
-        if decision in dict(source_outcome.decisions):
-            raise RelationError(f"duplicate latent-sequence decision {decision!r}")
-        for permutation in permutations(range(len(relation.rows))):
-            outcomes.append(
-                Outcome(
-                    source_outcome.enabled,
-                    Relation(
-                        relation.columns,
-                        tuple(relation.rows[index] for index in permutation),
-                        sequence=True,
-                    ),
-                    source_outcome.error,
-                    tuple(sorted(
-                        source_outcome.decisions + ((decision, alternative),)
-                    )),
-                    source_outcome.choices,
-                )
-            )
-            alternative += 1
-    if not outcomes:
-        raise RelationError("latent unordered sequence family has no outcomes")
-    return RelationFamily(tuple(outcomes))
-
-
-def _comparison_inputs(
-    left: RelationFamily,
-    right: RelationFamily,
-    script: smt.Script,
-    scope: str,
-    observed_order: bool | None = None,
-) -> tuple[RelationFamily, RelationFamily, bool]:
-    ordered = left.sequence if observed_order is None else observed_order
-    if ordered and not left.sequence:
-        left = _as_sequence_family(left, script, f"{scope}:left")
-    if ordered and not right.sequence:
-        right = _as_sequence_family(right, script, f"{scope}:right")
-    left_choices = {
-        choice.term
-        for outcome in left.outcomes
-        for choice in outcome.choices
-    }
-    right_choices = {
-        choice.term
-        for outcome in right.outcomes
-        for choice in outcome.choices
-    }
-    shared_choices = left_choices.intersection(right_choices)
-    if shared_choices:
-        names = ", ".join(
-            repr(term.atom)
-            for term in sorted(
-                shared_choices,
-                key=lambda term: str(term.atom),
-            )
-        )
-        raise RelationError(
-            "comparison sides share bounded choice symbol(s) "
-            f"{names}; quantified choice scopes must be disjoint"
-        )
-    _register_family_choices(left, script)
-    _register_family_choices(right, script)
-    left = _bounded_choice_family(left, script, f"{scope}:left")
-    right = _bounded_choice_family(right, script, f"{scope}:right")
-    comparisons = len(left.outcomes) * len(right.outcomes)
-    if comparisons > MAX_OUTCOME_COMPARISONS:
-        raise RelationError(
-            f"outcome comparison requires {comparisons} pairs, exceeding "
-            f"the {MAX_OUTCOME_COMPARISONS} pair audit bound"
-        )
-    return left, right, ordered
-
-
-def _register_family_choices(
-    family: RelationFamily,
-    script: smt.Script,
-) -> None:
-    """Make hand-built and evaluator-produced family choices equally safe."""
-
-    for outcome in family.outcomes:
-        for choice in outcome.choices:
-            script.register_quantified_choice(choice.term, choice.bound)
-
-
-def _bounded_choice_family(
-    family: RelationFamily,
-    script: smt.Script,
-    scope: str,
-) -> RelationFamily:
-    """Audit choice flow and make every outcome's legal range explicit."""
-
-    bounded: list[Outcome] = []
-    for index, outcome in enumerate(family.outcomes):
-        carried: dict[smt.Term, BoundedChoice] = {}
-        ranges: list[smt.Term] = []
-        for choice in outcome.choices:
-            if choice.term in carried:
-                raise RelationError(
-                    f"{scope} outcome {index} carries a duplicate bounded choice"
-                )
-            registered_bound = script.quantified_choice_bound(choice.term)
-            if registered_bound != choice.bound:
-                raise RelationError(
-                    f"{scope} outcome {index} carries bounded choice "
-                    f"{choice.term.atom!r} with bound {choice.bound}, "
-                    f"but the SMT script registered {registered_bound}"
-                )
-            carried[choice.term] = choice
-            ranges.extend(choice.range_constraints())
-
-        observable_terms = [outcome.enabled, outcome.error]
-        relation = outcome.relation
-        if relation.ordinals is not None:
-            observable_terms.extend(relation.ordinals)
-        for row in relation.rows:
-            observable_terms.append(row.present)
-            observable_terms.extend(
-                fact.term
-                for fact in row.partition_facts
-            )
-            for value in row.values.values():
-                observable_terms.extend((value.is_null, value.value))
-                state = value.average_metadata
-                if state is not None:
-                    observable_terms.extend(average_metadata_terms(state))
-                sum_state = value.decimal_sum_state
-                if sum_state is not None:
-                    observable_terms.extend(decimal_sum_state_terms(sum_state))
-                if value.binary64_state is not None:
-                    observable_terms.extend(floating.state_terms(value.binary64_state))
-        dependencies = set(
-            script.quantified_choice_dependencies(observable_terms)
-        )
-        missing = dependencies.difference(carried)
-        if missing:
-            names = ", ".join(
-                repr(term.atom)
-                for term in sorted(missing, key=lambda term: str(term.atom))
-            )
-            raise RelationError(
-                f"{scope} outcome {index} uses registered bounded "
-                f"choice(s) {names} without carrying them"
-            )
-
-        bounded.append(
-            Outcome(
-                smt.and_(outcome.enabled, *ranges),
-                relation,
-                outcome.error,
-                outcome.decisions,
-                outcome.choices,
-            )
-        )
-    return RelationFamily(tuple(bounded))
-
-
-def successful_family_reachable(
-    family: RelationFamily,
-    script: smt.Script,
-    scope: str,
-    predicate: Callable[[Relation], smt.Term],
-) -> smt.Term:
-    """Existentially test one successful outcome under its exact choice bounds."""
-
-    _register_family_choices(family, script)
-    bounded = _bounded_choice_family(family, script, scope)
-    return smt.or_(
-        *(
-            smt.exists(
-                tuple(choice.term for choice in outcome.choices),
-                smt.and_(
-                    outcome.enabled,
-                    smt.not_(outcome.error),
-                    predicate(outcome.relation),
-                ),
-            )
-            for outcome in bounded.outcomes
-        )
-    )
-
-
-def compare_families(
-    left: RelationFamily,
-    right: RelationFamily,
-    scalar: ScalarEncoder,
-    *,
-    observed_order: bool | None = None,
-) -> FamilyComparison:
-    """Expose the exact normalized outcome pairs used by family equivalence."""
-
-    left, right, ordered = _comparison_inputs(
-        left,
-        right,
-        scalar.script,
-        "compare_families",
-        observed_order,
-    )
-    return compare_normalized(left, right, scalar, ordered)
-
-
-def _endpoint_bag_mismatch(
-    left: RelationFamily,
-    right: RelationFamily,
-    scalar: ScalarEncoder,
-) -> FamilyMismatch | None:
-    """Use an existential distinguishing tuple for a standalone bag comparison.
-
-    For each fixed database/routing valuation, some tuple has unequal bag
-    multiplicities iff the two bags differ. Free probe constants are therefore
-    sound in the final SAT counterexample query, but this predicate is NOT a
-    pointwise replacement for bag_equal or a language-membership predicate.
-    In particular, never insert it under execution-choice quantifiers.
-    """
-    if (scalar.binary64 is not None or scalar.uses_abstract_integral_average
-            or len(left.outcomes) != 1 or len(right.outcomes) != 1):
-        return None
-    for outcome in left.outcomes + right.outcomes:
-        relation = outcome.relation
-        if (outcome.enabled != smt.TRUE or outcome.error != smt.FALSE
-                or outcome.choices or outcome.decisions or relation.sequence
-                or relation.order is not None or relation.ordinals is not None):
-            return None
-    lrel, rrel = left.outcomes[0].relation, right.outcomes[0].relation
-
-    def signature(relation):
-        return tuple(
-            (column.type, column.nullable, column.integral_avg_rank)
-            for column in relation.columns
-        )
-
-    if signature(lrel) != signature(rrel):
-        return None
-    if any(column.integral_avg_rank or column.type == DOUBLE
-           or not is_scalar_type(column.type) for column in lrel.columns):
-        return None
-    for relation in (lrel, rrel):
-        if len({column.name for column in relation.columns}) != len(relation.columns):
-            return None
-        for row in relation.rows:
-            for column in relation.columns:
-                value = row.values[column.name]
-                if (value.type != column.type or value.average_metadata is not None
-                        or value.decimal_sum_state is not None or value.binary64_state is not None):
-                    return None
-    lrows = tuple(row for row in lrel.rows if row.present != smt.FALSE)
-    rrows = tuple(row for row in rrel.rows if row.present != smt.FALSE)
-    if min(len(lrows), len(rrows)) * (len(lrows) + len(rrows)) < _MIN_ENDPOINT_BAG_COMPARISON_PAIRS:
-        return None
-
-    # Keep the existing audit of registered choices and hidden dependencies.
-    # No declarations are added until it succeeds, including for hand-built IR.
-    _comparison_inputs(left, right, scalar.script, "endpoint_bag_probe", False)
-    probe = tuple(Value(
-        column.type,
-        scalar.script.fresh_constant(f"endpoint_bag_probe:{position}:null", smt.BOOL),
-        scalar.script.fresh_constant(f"endpoint_bag_probe:{position}:value", smt_sort(column.type)),
-    ) for position, column in enumerate(lrel.columns))
-
-    def multiplicity(relation: Relation, rows: tuple[Row, ...]) -> smt.Term:
-        return smt.add(*(smt.ite(smt.and_(
-            row.present,
-            *(scalar.not_distinct(row.values[column.name], value)
-              for column, value in zip(relation.columns, probe)),
-        ), smt.ONE, smt.ZERO) for row in rows))
-
-    # Do not register the probe as a query parameter or String-domain value.
-    # Any tuple outside the actual output domain counts zero on both sides;
-    # a differing count necessarily identifies an existing present row value.
-    predicate = smt.not_(smt.eq(multiplicity(lrel, lrows), multiplicity(rrel, rrows)))
-    branch = MismatchBranch("endpoint_bag_multiplicity", predicate)
-    return FamilyMismatch(predicate, (branch,), (branch,))
-
-
-def family_mismatch(
-    left: RelationFamily,
-    right: RelationFamily,
-    scalar: ScalarEncoder,
-    *,
-    observed_order: bool | None = None,
-) -> FamilyMismatch:
-    """Return the canonical mismatch and exact independently solvable branches."""
-
-    left, right, ordered = _comparison_inputs(
-        left,
-        right,
-        scalar.script,
-        "family_mismatch",
-        observed_order,
-    )
-    return compare_normalized(left, right, scalar, ordered).mismatch
-
-
-def check_bundle_choices(pairs, script):
-    """Validate independent result choices on both sides for one shared database."""
-    if not pairs:
-        raise RelationError("a result bundle must contain at least one result")
-    side_choices: tuple[set[smt.Term], ...] = (set(), set())
-    for side in (0, 1):
-        seen_choices = side_choices[side]
-        seen_decisions: set[str] = set()
-        for pair in pairs:
-            choices = {choice.term for outcome in pair[side].outcomes for choice in outcome.choices}
-            decisions = {name for outcome in pair[side].outcomes for name, _ in outcome.decisions}
-            if choices & seen_choices or decisions & seen_decisions:
-                raise RelationError("result roots share local choices; independent root scopes are required")
-            seen_choices.update(choices)
-            seen_decisions.update(decisions)
-    if side_choices[0] & side_choices[1]:
-        raise RelationError("comparison sides share bounded choice symbols")
-    # Audit every root against the whole registry, including choices declared
-    # by later hand-built roots. Evaluator-produced choices are already known.
-    script.register_quantified_choices(
-        (choice.term, choice.bound)
-        for pair in pairs for family in pair for outcome in family.outcomes for choice in outcome.choices
-    )
-
-
-def bundle_mismatch(
-    pairs: tuple[tuple[RelationFamily, RelationFamily], ...],
-    scalar: ScalarEncoder,
-    *, unordered_slots: frozenset[int] = frozenset(),
-) -> FamilyMismatch:
-    """Compare joint buffered tuples, or one query error, with independent choices per result."""
-    check_bundle_choices(pairs, scalar.script)
-    normalized = tuple(
-        _comparison_inputs(left, right, scalar.script, f"bundle:result:{index}",
-                           False if index in unordered_slots else None)
-        for index, (left, right) in enumerate(pairs)
-    )
-    for left, right, _ in normalized:
-        if tuple((column.name, column.value_type) for column in left.columns) != tuple(
-            (column.name, column.value_type) for column in right.columns
-        ):
-            raise RelationError("bundle result schemas differ")
-    for side in (0, 1):
-        _require_relation_rows(sum(max(len(o.relation.rows) for o in pair[side].outcomes) for pair in normalized),
-                               "result bundle")
-    if sum(len(left.outcomes) * len(right.outcomes) for left, right, _ in normalized) > MAX_OUTCOME_COMPARISONS:
-        raise RelationError("result bundle outcome comparison exceeds the pair audit bound")
-
-    if len(normalized) == 1:
-        left, right, ordered = normalized[0]
-        forward = outcome_equal_matrix(left, right, scalar, ordered)
-        return language_mismatch(left.outcomes, right.outcomes, forward,
-                                  universal=scalar.binary64 is not None)
-
-    def status(side):
-        return ExecutionStatus.buffered(tuple(ExecutionStatus.of(pair[side].outcomes) for pair in normalized))
-
-    # For one shared database, successes form a Cartesian product, and any
-    # failed slot collapses the entire tuple to one error. Two nonempty
-    # Cartesian products agree exactly when their component languages agree.
-    left_enabled, lhs = status(0)
-    right_enabled, rhs = status(1)
-    universal = scalar.binary64 is not None
-    if universal:
-        # All enabled schedule pairs must agree, including error vs success.
-        different_status = smt.or_(smt.and_(lhs.failure, rhs.success), smt.and_(rhs.failure, lhs.success))
-    else:
-        different_status = smt.or_(smt.not_(smt.eq(lhs.failure, rhs.failure)), smt.not_(smt.eq(lhs.success, rhs.success)))
-    branches = [MismatchBranch("left_language_empty", smt.not_(left_enabled)),
-                MismatchBranch("right_language_empty", smt.not_(right_enabled)),
-                MismatchBranch("bundle_status", different_status)]
-
-    def successful(family):
-        return tuple(replace(o, enabled=smt.and_(o.enabled, smt.not_(o.error)), error=smt.FALSE) for o in family.outcomes)
-
-    both_succeed = smt.and_(lhs.success, rhs.success)
-    shared_slots = []
-    if both_succeed != smt.FALSE:
-        for i, (left, right, ordered) in enumerate(normalized):
-            a, b = successful(left), successful(right)
-            equal = tuple(tuple(relations_equal(lhs.relation, rhs.relation, scalar, ordered) for rhs in b) for lhs in a)
-            slot = language_mismatch(a, b, equal, universal=universal)
-            branches.append(MismatchBranch(f"successful_result_{i}", smt.and_(both_succeed, slot.counterexample)))
-            if universal:
-                # With both successes possible, neither slot's successful
-                # language is empty. A missing replay check must allow overlap.
-                shared_slots.append(slot.disjointness_blocker if slot.disjointness_blocker is not None else smt.TRUE)
-    mismatch = FamilyMismatch(smt.or_(*(b.predicate for b in branches)), tuple(branches))
-    if not universal:
-        return mismatch.with_status(lhs, rhs)
-    # Independent slots can agree simultaneously on a successful tuple.
-    # A possible error on each side masks every difference between slots.
-    blocker = smt.or_(smt.not_(left_enabled), smt.not_(right_enabled),
-                      smt.and_(lhs.failure, rhs.failure), smt.and_(both_succeed, *shared_slots))
-    return replace(mismatch, disjointness_blocker=blocker)
-
-
-def family_equal(
-    left: RelationFamily,
-    right: RelationFamily,
-    scalar: ScalarEncoder,
-) -> smt.Term:
-    """Mutual inclusion of enabled bags or initial-query result sequences."""
-
-    return smt.not_(family_mismatch(left, right, scalar).counterexample)

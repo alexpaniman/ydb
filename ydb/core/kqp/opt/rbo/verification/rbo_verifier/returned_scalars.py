@@ -20,7 +20,7 @@ from .keys import scan_unique_key
 from .logical_scalar import GuardReduction, _plain_projection, matched_failure
 from .outcomes import GuardKind, ScalarGuard
 from .physical_congruence import _counted_scalar
-from .relation import successful_family_reachable
+from .family_comparison import successful_family_reachable
 from .subquery_rules import copy_column, copy_origins, is_key_only_group
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
 

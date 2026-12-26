@@ -14,7 +14,9 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/bundle.py
     rbo_verifier/cli.py
     rbo_verifier/comparison_proofs.py
+    rbo_verifier/construction.py
     rbo_verifier/cross_schedule.py
+    rbo_verifier/database.py
     rbo_verifier/dataflow.py
     rbo_verifier/decimal.py
     rbo_verifier/decimal_probe.py
@@ -26,15 +28,16 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/errors.py
     rbo_verifier/evaluation.py
     rbo_verifier/expression_types.py
+    rbo_verifier/family_comparison.py
     rbo_verifier/floating.py
     rbo_verifier/full_join.py
     rbo_verifier/global_scalar.py
-    rbo_verifier/integral_average.py
-    rbo_verifier/integral_variance.py
     rbo_verifier/group_cardinality.py
     rbo_verifier/grouped_join.py
     rbo_verifier/guard_probe.py
     rbo_verifier/integer.py
+    rbo_verifier/integral_average.py
+    rbo_verifier/integral_variance.py
     rbo_verifier/ir.py
     rbo_verifier/join.py
     rbo_verifier/join_traversal.py
@@ -42,6 +45,8 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/keyed_scalar.py
     rbo_verifier/keys.py
     rbo_verifier/lateral_expansion.py
+    rbo_verifier/limit.py
+    rbo_verifier/list_parameters.py
     rbo_verifier/logical_congruence.py
     rbo_verifier/logical_proofs.py
     rbo_verifier/logical_scalar.py
@@ -51,6 +56,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/observation.py
     rbo_verifier/operations.py
     rbo_verifier/ordered_joins.py
+    rbo_verifier/ordering.py
     rbo_verifier/ordinal_proof.py
     rbo_verifier/outcomes.py
     rbo_verifier/output_contract.py
@@ -61,16 +67,16 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/problem.py
     rbo_verifier/product_reduction.py
     rbo_verifier/projection_congruence.py
-    rbo_verifier/list_parameters.py
     rbo_verifier/reduction_projection.py
     rbo_verifier/reference.py
     rbo_verifier/regexp.py
     rbo_verifier/relation.py
     rbo_verifier/replay.py
-    rbo_verifier/returned_scalars.py
     rbo_verifier/restricted_proof.py
+    rbo_verifier/returned_scalars.py
     rbo_verifier/row_cardinality.py
     rbo_verifier/row_lifting.py
+    rbo_verifier/rows.py
     rbo_verifier/scalar.py
     rbo_verifier/scalar_decision.py
     rbo_verifier/scalar_lookup.py
@@ -82,20 +88,22 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/snapshot_reader.py
     rbo_verifier/solver.py
     rbo_verifier/some_reduction.py
-    rbo_verifier/stable_pickle.py
     rbo_verifier/sort_network.py
+    rbo_verifier/sort_network_rows.py
     rbo_verifier/sort_strategy.py
+    rbo_verifier/sorting.py
     rbo_verifier/split_aggregate.py
+    rbo_verifier/stable_pickle.py
     rbo_verifier/stage_validation.py
     rbo_verifier/stages.py
     rbo_verifier/string_order.py
     rbo_verifier/subplan_validation.py
     rbo_verifier/subquery_congruence.py
     rbo_verifier/subquery_rules.py
+    rbo_verifier/temporal.py
     rbo_verifier/terminal_order.py
     rbo_verifier/text_bounds.py
     rbo_verifier/text_facts.py
-    rbo_verifier/temporal.py
     rbo_verifier/types.py
     rbo_verifier/value_transport.py
     rbo_verifier/verify.py

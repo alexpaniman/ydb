@@ -20,21 +20,13 @@ from .ir import (
     stage_input_slots,
     stage_task_counts,
 )
-from .relation import (
-    Database,
-    Evaluator as RelationEvaluator,
-    NodeObserver,
-    Occurrence,
-    PartitionFact,
-    Relation,
-    RelationFamily,
-    Row,
-    combine_families,
-    limit_family,
-    map_family,
-    merge_family,
-    single,
+from .database import Database
+from .limit import limit_family
+from .relation import Evaluator as RelationEvaluator
+from .rows import (
+    NodeObserver, Occurrence, PartitionFact, Relation, RelationFamily, Row, combine_families, map_family, single,
 )
+from .sorting import merge_family
 from .scalar import Encoder as ScalarEncoder, Value
 from .types import DOUBLE, shuffle_key_type
 from .value_transport import ValueTransportError, merge_exclusive_values

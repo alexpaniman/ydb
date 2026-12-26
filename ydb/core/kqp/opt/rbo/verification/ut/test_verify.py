@@ -44,7 +44,9 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, bundle, cli, decimal, floating, ir
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis as plan_analysis
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import observation
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation as relation_model
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
+    construction, family_comparison, relation as relation_model, sort_network_rows,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import stages as stage_model
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import verify as verifier
@@ -4611,7 +4613,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
         for kind in ("inner", "left"):
             with (
                 self.subTest(kind=kind),
-                mock.patch.object(relation_model, "MAX_RELATION_ROWS", 1),
+                mock.patch.object(construction, "MAX_RELATION_ROWS", 1),
             ):
                 relation = evaluator._join(
                     replace(node, kind=kind),
@@ -4704,11 +4706,11 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
             with (
                 self.subTest(kind=kind),
                 mock.patch.object(
-                    relation_model,
+                    construction,
                     "MAX_RELATION_ROW_PAIRS",
                     1,
                 ),
-                mock.patch.object(relation_model, "MAX_RELATION_ROWS", 3),
+                mock.patch.object(construction, "MAX_RELATION_ROWS", 3),
             ):
                 relation = join(kind, left, right)
                 self.assertEqual(len(relation.rows), count)
@@ -4857,7 +4859,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
         compact = direct_unique_rhs_join_snapshot("left")
         generic = direct_unique_rhs_join_snapshot("left", unique_key=())
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 2):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 2):
             self.assertEqual(len(self._evaluate(compact).rows), 2)
             with self.assertRaisesRegex(
                 RelationError,
@@ -4865,7 +4867,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
             ):
                 self._evaluate(generic)
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 3):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 3):
             with self.assertRaisesRegex(
                 RelationError,
                 "join matching requires 4 candidate-row pairs.*3 pair construction",
@@ -4879,7 +4881,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
             stage_task_counts(staged),
             {"left": 2, "right": 2, "join_stage": 2},
         )
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 1):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 1):
             self.assertFalse(
                 _restricted_domain_has_model(
                     build_problem(logical, staged, 1).script
@@ -4978,7 +4980,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
                     ("a.k", "a.x", "b.k", "b.x", "c.k", "c.x"),
                 )
                 with mock.patch.object(
-                    relation_model,
+                    construction,
                     "MAX_RELATION_ROWS",
                     2,
                 ):
@@ -5016,7 +5018,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
             self.assertEqual(len(row.occurrence.inputs), 1)
             self.assertEqual(row.occurrence.inputs[0].node, "B")
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 2):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 2):
             self.assertEqual(len(self._evaluate(snapshot).rows), 2)
             with self.assertRaisesRegex(
                 RelationError,
@@ -5028,7 +5030,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
 
     def test_delayed_unique_seed_rebase_continues_factor_schedule(self):
         snapshot = rebased_unique_seed_filter_chain_snapshot()
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 2):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 2):
             relation = self._evaluate(snapshot)
         self.assertEqual(len(relation.rows), 2)
         self.assertEqual(
@@ -5064,7 +5066,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
         for name, snapshot in near_misses.items():
             with (
                 self.subTest(name=name),
-                mock.patch.object(relation_model, "MAX_RELATION_ROWS", 2),
+                mock.patch.object(construction, "MAX_RELATION_ROWS", 2),
                 self.assertRaisesRegex(
                     RelationError,
                     "join output requires 4 candidate rows.*"
@@ -5084,7 +5086,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
         )
         self.assertTrue(any(row.present != smt.TRUE for row in relation.rows))
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 12):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 12):
             self.assertEqual(len(self._evaluate(delayed).rows), 4)
             with (
                 mock.patch.object(
@@ -5156,7 +5158,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
                 ),
             ),
         )
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 12):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 12):
             with self.assertRaisesRegex(
                 RelationError,
                 "join matching requires 36 candidate-row pairs.*"
@@ -5164,7 +5166,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
             ):
                 self._evaluate(no_drop)
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 5):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 5):
             with self.assertRaisesRegex(
                 RelationError,
                 "join matching requires 36 candidate-row pairs.*"
@@ -5441,7 +5443,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
             )
         )
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 2):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 2):
             self.assertEqual(len(self._evaluate(filtered).rows), 2)
             with self.assertRaisesRegex(
                 RelationError,
@@ -5451,7 +5453,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
                     delayed_unique_rhs_filter_snapshot(unique_key=())
                 )
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 3):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 3):
             with self.assertRaisesRegex(
                 RelationError,
                 "join matching requires 4 candidate-row pairs.*3 pair construction",
@@ -5532,7 +5534,7 @@ class DirectUniqueRhsJoinTest(unittest.TestCase):
 class ConstructionAuditBoundTest(unittest.TestCase):
     def test_database_row_bound_is_reported_as_unsupported(self):
         snapshot = right_join(KEY_EQUALITY)
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 1):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 1):
             with self.assertRaisesRegex(
                 VerificationError,
                 "database table requires 2 candidate rows.*1 row construction",
@@ -5544,7 +5546,7 @@ class ConstructionAuditBoundTest(unittest.TestCase):
         script = smt.Script()
         database = Database(snapshot, 2, script)
         source = database.relations["A"]
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 1):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 1):
             with self.assertRaisesRegex(
                 RelationError,
                 "relation requires 2 candidate rows.*1 row construction",
@@ -5553,14 +5555,14 @@ class ConstructionAuditBoundTest(unittest.TestCase):
 
     def test_join_matching_and_output_are_checked_before_construction(self):
         snapshot = right_join(KEY_EQUALITY)
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 3):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 3):
             with self.assertRaisesRegex(
                 VerificationError,
                 "join matching requires 4 candidate-row pairs.*3 pair construction",
             ):
                 build_logical_kernel_problem_for_tests(snapshot, snapshot, 2)
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 5):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 5):
             with self.assertRaisesRegex(
                 VerificationError,
                 "join output requires 6 candidate rows.*5 row construction",
@@ -5569,7 +5571,7 @@ class ConstructionAuditBoundTest(unittest.TestCase):
 
     def test_union_and_grouped_aggregate_fail_before_quadratic_expansion(self):
         union = union_snapshot(True)
-        with mock.patch.object(relation_model, "MAX_RELATION_ROWS", 3):
+        with mock.patch.object(construction, "MAX_RELATION_ROWS", 3):
             with self.assertRaisesRegex(
                 VerificationError,
                 "union-all requires 4 candidate rows.*3 row construction",
@@ -5577,18 +5579,18 @@ class ConstructionAuditBoundTest(unittest.TestCase):
                 build_logical_kernel_problem_for_tests(union, union, 2)
 
         aggregate = aggregate_stage_snapshot("count", True, False)
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 2):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 2):
             with self.assertRaisesRegex(
                 VerificationError,
                 "grouped aggregate requires 3 candidate-row pairs.*2 pair construction",
             ):
                 build_logical_kernel_problem_for_tests(aggregate, aggregate, 2)
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 3):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 3):
             build_logical_kernel_problem_for_tests(aggregate, aggregate, 2)
 
         compactable = duplicated_grouped_aggregate_snapshot("count")
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 7):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 7):
             with self.assertRaisesRegex(
                 VerificationError,
                 "grouped aggregate requires 10 candidate-row pairs.*"
@@ -5610,7 +5612,7 @@ class ConstructionAuditBoundTest(unittest.TestCase):
             ScalarEncoder(script),
         )
         with (
-            mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 2),
+            mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 2),
             mock.patch.object(
                 evaluator.scalar,
                 "equal",
@@ -5625,7 +5627,7 @@ class ConstructionAuditBoundTest(unittest.TestCase):
                 evaluator.root()
             self.assertEqual(equal.call_count, 0)
 
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 3):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 3):
             RelationEvaluator(
                 snapshot,
                 database,
@@ -5640,7 +5642,7 @@ class ConstructionAuditBoundTest(unittest.TestCase):
             script = smt.Script()
             evaluator = RelationEvaluator(snapshot, Database(snapshot, row_count, script), ScalarEncoder(script))
             with (
-                mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", cap),
+                mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", cap),
                 mock.patch.object(evaluator.scalar, "aggregate_equal", wraps=evaluator.scalar.aggregate_equal) as equal,
             ):
                 evaluator.root()
@@ -6153,7 +6155,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(RelationError, "without carrying"):
-            relation_model._bounded_choice_family(
+            family_comparison._bounded_choice_family(
                 family,
                 script,
                 "decimal_sum_state",
@@ -6168,7 +6170,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                 ),
             ),
         )
-        bounded = relation_model._bounded_choice_family(
+        bounded = family_comparison._bounded_choice_family(
             tracked,
             script,
             "decimal_sum_state",
@@ -6736,7 +6738,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                     )
                     with (
                         mock.patch.object(
-                            relation_model,
+                            construction,
                             "MAX_RELATION_ROW_PAIRS",
                             pair_bound,
                         ),
@@ -6746,9 +6748,9 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                             wraps=evaluator._same_group,
                         ) as same_group,
                         mock.patch.object(
-                            relation_model,
-                            "_require_relation_row_pairs",
-                            wraps=relation_model._require_relation_row_pairs,
+                            construction,
+                            "require_row_pairs",
+                            wraps=construction.require_row_pairs,
                         ) as require_pairs,
                     ):
                         result = evaluator.root().certain()
@@ -6945,7 +6947,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
         source_rows = evaluator.node("a").certain().rows
 
         with (
-            mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 6),
+            mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 6),
             mock.patch.object(
                 evaluator,
                 "_same_group",
@@ -6977,7 +6979,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
         )
         script = smt.Script()
         database = Database(snapshot, 2, script)
-        with mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 3):
+        with mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 3):
             relation = RelationEvaluator(
                 snapshot,
                 database,
@@ -7155,10 +7157,10 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                     script = smt.Script()
                     database = Database(snapshot, 2, script)
                     pair_bound = (
-                        3 if grouped else relation_model.MAX_RELATION_ROW_PAIRS
+                        3 if grouped else construction.MAX_RELATION_ROW_PAIRS
                     )
                     with mock.patch.object(
-                        relation_model,
+                        construction,
                         "MAX_RELATION_ROW_PAIRS",
                         pair_bound,
                     ):
@@ -7202,10 +7204,10 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                 database = Database(snapshot, 2, script)
                 router = Router(script)
                 pair_bound = (
-                    10 if grouped else relation_model.MAX_RELATION_ROW_PAIRS
+                    10 if grouped else construction.MAX_RELATION_ROW_PAIRS
                 )
                 with mock.patch.object(
-                    relation_model,
+                    construction,
                     "MAX_RELATION_ROW_PAIRS",
                     pair_bound,
                 ):
@@ -7300,9 +7302,9 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
             )
             script = smt.Script()
             database = Database(snapshot, 2, script)
-            pair_bound = 3 if grouped else relation_model.MAX_RELATION_ROW_PAIRS
+            pair_bound = 3 if grouped else construction.MAX_RELATION_ROW_PAIRS
             with mock.patch.object(
-                relation_model,
+                construction,
                 "MAX_RELATION_ROW_PAIRS",
                 pair_bound,
             ):
@@ -7366,9 +7368,9 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
             )
             script = smt.Script()
             database = Database(snapshot, 2, script)
-            pair_bound = 3 if grouped else relation_model.MAX_RELATION_ROW_PAIRS
+            pair_bound = 3 if grouped else construction.MAX_RELATION_ROW_PAIRS
             with mock.patch.object(
-                relation_model,
+                construction,
                 "MAX_RELATION_ROW_PAIRS",
                 pair_bound,
             ):
@@ -8414,7 +8416,7 @@ class IntegralAverageCertificateLifecycleTest(unittest.TestCase):
             outcome.relation.ordinals is not None
             for outcome in ordinal.outcomes
         ))
-        network = relation_model._sorting_network_family(
+        network = sort_network_rows.network_family(
             candidates(4), order, script, "network"
         )
         self.assert_metadata(network, None)

@@ -420,7 +420,8 @@ def complete_order_mismatch(terminals, families, scalar):
     from .ir import SortOrder
     from .observation import bag_equal
     from .outcomes import FamilyMismatch, MismatchBranch
-    from .relation import MAX_RELATION_ROW_PAIRS, _row_less
+    from .construction import MAX_RELATION_ROW_PAIRS
+    from .ordering import row_less
 
     bags = []
     for terminal, family in zip(terminals, families, strict=True):
@@ -437,7 +438,7 @@ def complete_order_mismatch(terminals, families, scalar):
     orders = [tuple(SortOrder(source.columns[i].name, asc, nulls) for i, asc, nulls in t.order)
               for t in terminals]
     def changes_order(a, b):
-        x, y = (_row_less(a, b, order) for order in orders)
+        x, y = (row_less(a, b, order) for order in orders)
         return smt.and_(a.present, b.present, smt.not_(smt.eq(x, y)))
 
     changed = smt.or_(*(changes_order(a, b) for a in rows for b in rows if a is not b))
@@ -455,7 +456,7 @@ def observed_slices(terminals, families):
     selected bag determines the entire observed sequence, even with duplicates.
     """
     from .ir import SortOrder
-    from .relation import ordered_slice_bag
+    from .limit import ordered_slice_bag
 
     left, right = terminals
     if left.order != right.order:

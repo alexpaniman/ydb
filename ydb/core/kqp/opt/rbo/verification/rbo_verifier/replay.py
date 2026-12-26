@@ -15,7 +15,7 @@ from . import floating, smt, smt_process
 from .methods import WitnessMethod
 from .outcomes import MismatchBranch
 from .problem import Problem
-from .relation import BoundedChoice
+from .rows import BoundedChoice
 from .smt_process import SolverBudget
 from .types import DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, integer_bounds, supports_parameter
 from .witness import term_value, text_witness_error

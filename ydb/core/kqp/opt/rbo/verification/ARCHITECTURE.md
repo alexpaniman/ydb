@@ -65,9 +65,30 @@ Python builders ----------------------+         |
 | Validate | [validate_snapshot](rbo_verifier/ir.py), [plan schemas](rbo_verifier/plan_schema.py) | Check table constraints, names, types, nullability and inputs before comparing even identical trees. [Subplans](rbo_verifier/subplan_validation.py), [state flow](rbo_verifier/dataflow.py), [windows](rbo_verifier/window_admission.py) and [stages](rbo_verifier/stage_validation.py) have additional checks. |
 | Fix the claim | [Admission](rbo_verifier/admission.py), [bounds](rbo_verifier/bounds.py), [analysis](rbo_verifier/analysis.py) | The two inputs must share compatible catalogs, parameter declarations and result interfaces. Initial decides whether order matters. Facts about Initial's intermediate rows cannot constrain either side. |
 | Choose a proof | [Pair construction](rbo_verifier/verify.py), [logical rules](rbo_verifier/logical_proofs.py), [physical rules](rbo_verifier/physical_congruence.py) | A rule must establish every premise. An unmatched rule can fall through to explicit rows. A failed terminal reduction retries the original roots on a fresh script. |
-| Evaluate | [Shared evaluation](rbo_verifier/evaluation.py), [rows](rbo_verifier/relation.py), [stages](rbo_verifier/stages.py), [bundles](rbo_verifier/bundle.py) | Both plans read the same inputs. Preserve correlated choices within a plan, independent executions across plans and the effect of an error on all buffered results. |
-| Compare | [Observation](rbo_verifier/observation.py), [outcomes](rbo_verifier/outcomes.py), [problem](rbo_verifier/problem.py) | Check missing executions, success versus error, multiplicity and any required ordering. Keep failures of model assumptions separate from query errors. |
+| Evaluate | [Shared evaluation](rbo_verifier/evaluation.py), [logical operators](rbo_verifier/relation.py), [stages](rbo_verifier/stages.py), [bundles](rbo_verifier/bundle.py) | Both plans read the same inputs. Preserve correlated choices within a plan, independent executions across plans and the effect of an error on all buffered results. |
+| Compare | [Families](rbo_verifier/family_comparison.py), [observation](rbo_verifier/observation.py), [outcomes](rbo_verifier/outcomes.py), [problem](rbo_verifier/problem.py) | Check missing executions, success versus error, multiplicity and any required ordering. Keep failures of model assumptions separate from query errors. |
 | Decide | [Solver](rbo_verifier/solver.py), [Z3 protocol](rbo_verifier/smt_process.py), [replay](rbo_verifier/replay.py), [witness decoding](rbo_verifier/witness.py) | Exclude unsupported executions first. Cover the whole difference for a proof. A witness needs only one real difference within the domain. |
+
+## What symbolic rows mean
+
+[Database](rbo_verifier/database.py) allocates candidate input slots once.
+For two rows per table, the two presence predicates permit zero, one or
+two live rows. Equal payloads on two live rows count twice. A NULL flag
+hides its payload. Indexes project the same base slots.
+
+[Row, Relation, Outcome and RelationFamily](rbo_verifier/rows.py) describe
+successively larger parts of the computation. A relation has a schema and
+a bag or sequence of slots. An outcome adds an enabling condition, a query
+error and the choices made along one execution. A family collects the
+alternatives. A reused producer must make the same choice at each consumer.
+
+[Order comparisons](rbo_verifier/ordering.py) underlie [sort and merge](rbo_verifier/sorting.py)
+and [slicing](rbo_verifier/limit.py). A tie may select different rows at
+a LIMIT. The [sorting network](rbo_verifier/sort_network_rows.py) moves
+a complete row together, including NULL flags and aggregate state.
+[Construction limits](rbo_verifier/construction.py) bound this work.
+Exhausting one can change the strategy or leave a check inconclusive.
+It cannot reduce the claimed input size.
 
 ## What can justify a decision
 

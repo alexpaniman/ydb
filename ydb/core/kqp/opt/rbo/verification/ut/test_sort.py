@@ -14,13 +14,17 @@ except ImportError:
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
     comparison_proofs,
+    construction,
     decimal,
     floating,
     keys,
     observation,
+    ordering,
     relation,
     smt,
     sort_network,
+    sort_network_rows,
+    sorting,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     BINARY64_ORDER_COMPARISON,
@@ -1521,7 +1525,7 @@ class NullSafeUniqueOrderTest(unittest.TestCase):
 
         # Three aggregate slots fit the cap exactly, while compacting the two
         # task-local copies does not.  This exercises the TopSort network path.
-        with patch.object(relation, "MAX_RELATION_ROW_PAIRS", 9):
+        with patch.object(construction, "MAX_RELATION_ROW_PAIRS", 9):
             for node_id in ("aggregate", "top", "limit"):
                 with self.subTest(node=node_id):
                     family = evaluator.node(node_id)
@@ -2463,7 +2467,7 @@ class SortConcreteDifferentialTest(unittest.TestCase):
         )
 
     def test_symbolic_sort_and_top_sort_match_tiny_reference(self):
-        with patch.object(relation, "MAX_OUTCOME_ALTERNATIVES", 1):
+        with patch.object(construction, "MAX_OUTCOME_ALTERNATIVES", 1):
             for ascending, nulls_first, top_limit in product(
                 (False, True),
                 (False, True),
@@ -2591,7 +2595,7 @@ class IntegralAverageRankSortTest(unittest.TestCase):
             smt.eq(left_rank, right_rank),
         )
         self.assertEqual(
-            relation._ordered_value_less(left, right, order),
+            ordering._ordered_value_less(left, right, order),
             smt.lt(left_rank, right_rank),
         )
 
@@ -2654,12 +2658,12 @@ class SortingNetworkEncodingTest(unittest.TestCase):
         }) for index, value in enumerate(bits))
         order = (SortOrder("d", True, False, BINARY64_ORDER_COMPARISON), SortOrder("i", True, False))
         for first, second in ((rows[0], rows[1]), (rows[2], rows[3])):
-            self.assertTrue(_ground(relation._sort_keys_equal(first, second, order[:1]), {}))
-            self.assertTrue(_ground(relation._row_less(second, first, order), {}))
-            self.assertFalse(_ground(relation._row_less(first, second, order), {}))
+            self.assertTrue(_ground(sort_network_rows._sort_keys_equal(first, second, order[:1]), {}))
+            self.assertTrue(_ground(ordering.row_less(second, first, order), {}))
+            self.assertFalse(_ground(ordering.row_less(first, second, order), {}))
         for keys in (order[:1], order):
             script = smt.Script()
-            outcome = relation._sorting_network_family(single(Relation(columns, rows)), keys, script, "bits").outcomes[0]
+            outcome = sort_network_rows.network_family(single(Relation(columns, rows)), keys, script, "bits").outcomes[0]
             for priorities in permutations(range(4)):
                 constants = {choice.term.atom: priority for choice, priority in zip(outcome.choices, priorities)}
                 actual = tuple(_ground(row.values["id"].value, constants, script) for row in outcome.relation.rows)
@@ -2680,7 +2684,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             }) for index, present in enumerate(presence))
             source = single(Relation(columns, rows))
             if represented_order:
-                ordinals, choices = relation._fresh_ordinals(script, "input", rows)
+                ordinals, choices = ordering.fresh_ordinals(script, "input", rows)
                 source = RelationFamily((replace(
                     source.outcomes[0],
                     relation=replace(source.outcomes[0].relation, sequence=True, ordinals=ordinals), choices=choices,
@@ -2718,7 +2722,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             fixed = single(replace(source.outcomes[0].relation, sequence=True, ordinals=None))
             self.assertIs(relation.visitation_family(fixed, script, "fixed"), fixed)
             for cap in ("MAX_SORT_NETWORK_COMPARATORS", "MAX_SORT_NETWORK_PAYLOAD_CELLS"):
-                with patch.object(relation, cap, 0), self.assertRaisesRegex(RelationError, "construction audit bounds"):
+                with patch.object(construction, cap, 0), self.assertRaisesRegex(RelationError, "construction audit bounds"):
                     relation.visitation_family(single(Relation(columns, rows)), script, "too_wide")
 
     def test_zero_or_one_live_row_needs_no_packed_declaration(self):
@@ -2727,7 +2731,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
         for rows in ((), (Row(smt.TRUE, value),)):
             with self.subTest(row_count=len(rows)):
                 script = smt.Script()
-                family = relation._sorting_network_family(
+                family = sort_network_rows.network_family(
                     single(Relation(columns, rows)),
                     (SortOrder("k", True, False),),
                     script,
@@ -2766,7 +2770,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             for index in range(4)
         )
         script = smt.Script()
-        family = relation._sorting_network_family(
+        family = sort_network_rows.network_family(
             single(Relation(columns, rows)),
             (SortOrder("k", True, False),),
             script,
@@ -2810,7 +2814,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                     for _ in range(row_count)
                 ),
             )
-            return relation._sorting_network_payload_cells(
+            return sort_network_rows.network_payload_cells(
                 relation_value
             )
 
@@ -2830,7 +2834,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                 )
                 self.assertLessEqual(
                     expected,
-                    relation.MAX_SORT_NETWORK_PAYLOAD_CELLS,
+                    construction.MAX_SORT_NETWORK_PAYLOAD_CELLS,
                 )
 
     def test_network_matches_every_three_slot_tie_respecting_sequence(self):
@@ -2843,7 +2847,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             ScalarEncoder(script),
         ).root()
         order = (SortOrder("a.k1", True, False),)
-        family = relation._sorting_network_family(
+        family = sort_network_rows.network_family(
             source,
             order,
             script,
@@ -2924,7 +2928,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                     )
                     for item in raw_order
                 )
-                family = relation._sorting_network_family(
+                family = sort_network_rows.network_family(
                     source,
                     order,
                     script,
@@ -2946,7 +2950,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
         parsed = logical_sort(order, top_limit=2, phase="intermediate")
         script = smt.Script()
         database = Database(parsed, 4, script)
-        with patch.object(relation, "MAX_RELATION_ROW_PAIRS", 10):
+        with patch.object(construction, "MAX_RELATION_ROW_PAIRS", 10):
             family = RelationEvaluator(
                 parsed,
                 database,
@@ -2988,9 +2992,9 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             ScalarEncoder(script),
         ).root()
         with (
-            patch.object(relation, "MAX_RELATION_ROW_PAIRS", 10),
+            patch.object(construction, "MAX_RELATION_ROW_PAIRS", 10),
             patch.object(
-                relation,
+                construction,
                 "MAX_SORT_NETWORK_PAYLOAD_CELLS",
                 27,
             ),
@@ -3018,8 +3022,8 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             ScalarEncoder(script),
         ).root()
         with (
-            patch.object(relation, "MAX_RELATION_ROW_PAIRS", 10),
-            patch.object(relation, "MAX_SORT_NETWORK_KEY_COLUMNS", 0),
+            patch.object(construction, "MAX_RELATION_ROW_PAIRS", 10),
+            patch.object(construction, "MAX_SORT_NETWORK_KEY_COLUMNS", 0),
         ):
             family = relation.sort_family(
                 source,
@@ -3038,7 +3042,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
         parsed = logical_ordered_limit(order, count=2, offset=1)
         script = smt.Script()
         database = Database(parsed, 4, script)
-        with patch.object(relation, "MAX_RELATION_ROW_PAIRS", 5):
+        with patch.object(construction, "MAX_RELATION_ROW_PAIRS", 5):
             family = RelationEvaluator(
                 parsed,
                 database,
@@ -3103,7 +3107,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
         parsed = parse_snapshot(value)
         script = smt.Script()
         database = Database(parsed, 4, script)
-        with patch.object(relation, "MAX_RELATION_ROW_PAIRS", 10):
+        with patch.object(construction, "MAX_RELATION_ROW_PAIRS", 10):
             evaluator = RelationEvaluator(
                 parsed,
                 database,
@@ -3149,7 +3153,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             ordinals=(smt.ZERO, smt.ONE, smt.ZERO, smt.ONE),
         ))
         script = smt.Script()
-        family = relation._sorting_network_family(
+        family = sort_network_rows.network_family(
             source,
             (SortOrder("k", True, False),),
             script,
@@ -3162,7 +3166,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             _sequences(family, {}, script),
             {
                 tuple((0, payload) for payload in interleaving)
-                for interleaving in relation._interleavings(
+                for interleaving in sorting._interleavings(
                     ((10, 20), (30, 40))
                 )
             },
@@ -3222,7 +3226,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             order=order,
             ordinals=(smt.ONE, smt.ZERO, smt.ONE, smt.ZERO),
         ))
-        with patch.object(relation, "MAX_RELATION_ROW_PAIRS", 5):
+        with patch.object(construction, "MAX_RELATION_ROW_PAIRS", 5):
             family = merge_family(
                 source,
                 order,
@@ -3303,8 +3307,8 @@ class SortingNetworkEncodingTest(unittest.TestCase):
         ))
         groups = ((0, 1, 2), (3,))
         with (
-            patch.object(relation, "MAX_RELATION_ROW_PAIRS", 6),
-            patch.object(relation, "MAX_OUTCOME_ALTERNATIVES", 0),
+            patch.object(construction, "MAX_RELATION_ROW_PAIRS", 6),
+            patch.object(construction, "MAX_OUTCOME_ALTERNATIVES", 0),
         ):
             family = merge_family(
                 source,
@@ -3338,7 +3342,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             }
             expected = {
                 tuple((0, payload) for payload in interleaving)
-                for interleaving in relation._interleavings(
+                for interleaving in sorting._interleavings(
                     producer_payloads
                 )
             }
@@ -3374,8 +3378,8 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             ordinals=tuple(smt.int_value(index) for index in range(6)),
         ))
         with (
-            patch.object(relation, "MAX_RELATION_ROW_PAIRS", 20),
-            patch.object(relation, "MAX_OUTCOME_ALTERNATIVES", 0),
+            patch.object(construction, "MAX_RELATION_ROW_PAIRS", 20),
+            patch.object(construction, "MAX_OUTCOME_ALTERNATIVES", 0),
         ):
             family = merge_family(
                 source,
@@ -3416,7 +3420,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             for value, total, count in ((10, 100, 1), (20, 200, 2))
         )
         script = smt.Script()
-        family = relation._sorting_network_family(
+        family = sort_network_rows.network_family(
             single(Relation(columns, rows)),
             (SortOrder("k", True, False),),
             script,
@@ -3487,7 +3491,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             for carrier, count, minimum, maximum, total, positive_total in payloads
         )
         script = smt.Script()
-        family = relation._sorting_network_family(
+        family = sort_network_rows.network_family(
             single(Relation(columns, rows)),
             (SortOrder("k", True, False),),
             script,
@@ -3560,7 +3564,7 @@ class SortingNetworkEncodingTest(unittest.TestCase):
             RelationError,
             "avg state has an invalid layout",
         ):
-            relation._sorting_network_family(
+            sort_network_rows.network_family(
                 single(Relation(columns, rows)),
                 (SortOrder("k", True, False),),
                 smt.Script(),
@@ -4239,7 +4243,7 @@ class OrderedLimitTest(unittest.TestCase):
             _sequences(compact_sort, {}),
         )
 
-        with patch.object(relation, "MAX_OUTCOME_ALTERNATIVES", 1):
+        with patch.object(construction, "MAX_OUTCOME_ALTERNATIVES", 1):
             padded_merge = merge_family(
                 single(Relation(columns, padded_rows, sequence=True, order=order)),
                 order,
@@ -4349,7 +4353,7 @@ class SortMutationTest(unittest.TestCase):
         ascending = [order_item("a.k1", True, False)]
         descending = [order_item("a.k1", False, False)]
         rows = ((0, 0, 0), (1, 0, 1))
-        with patch.object(relation, "MAX_OUTCOME_ALTERNATIVES", 1):
+        with patch.object(construction, "MAX_OUTCOME_ALTERNATIVES", 1):
             same = build_logical_kernel_problem_for_tests(
                 logical_sort(ascending),
                 logical_sort(ascending),
@@ -4456,16 +4460,16 @@ class SortMutationTest(unittest.TestCase):
     def test_sort_and_latent_sequence_pair_bounds_precede_large_allocations(self):
         parsed = logical_sort([order_item("a.k1")])
         with (
-            patch.object(relation, "MAX_RELATION_ROW_PAIRS", 5),
-            patch.object(relation, "MAX_SORT_NETWORK_COMPARATORS", 5),
+            patch.object(construction, "MAX_RELATION_ROW_PAIRS", 5),
+            patch.object(construction, "MAX_SORT_NETWORK_COMPARATORS", 5),
             patch.object(
-                relation,
+                sorting,
                 "factorial",
                 side_effect=AssertionError("factorial must not run"),
             ),
             patch.object(
-                relation,
-                "_fresh_ordinals",
+                ordering,
+                "fresh_ordinals",
                 side_effect=AssertionError("ordinals must not be allocated"),
             ),
         ):
@@ -4493,15 +4497,15 @@ class SortMutationTest(unittest.TestCase):
             )
         )
         with (
-            patch.object(relation, "MAX_RELATION_ROW_PAIRS", 5),
+            patch.object(construction, "MAX_RELATION_ROW_PAIRS", 5),
             patch.object(
-                relation,
+                sorting,
                 "factorial",
                 side_effect=AssertionError("factorial must not run"),
             ),
             patch.object(
-                relation,
-                "_fresh_ordinals",
+                ordering,
+                "fresh_ordinals",
                 side_effect=AssertionError("ordinals must not be allocated"),
             ),
         ):
@@ -4568,8 +4572,8 @@ class MergeEncodingTest(unittest.TestCase):
             )
         )
         with (
-            patch.object(relation, "MAX_OUTCOME_ALTERNATIVES", 0),
-            patch.object(relation, "MAX_RELATION_ROW_PAIRS", 6),
+            patch.object(construction, "MAX_OUTCOME_ALTERNATIVES", 0),
+            patch.object(construction, "MAX_RELATION_ROW_PAIRS", 6),
         ):
             merged = merge_family(
                 source,
@@ -4588,7 +4592,7 @@ class MergeEncodingTest(unittest.TestCase):
             ),
             {
                 tuple((0, payload) for payload in interleaving)
-                for interleaving in relation._interleavings(
+                for interleaving in sorting._interleavings(
                     ((30, 10), (40,))
                 )
             },
@@ -4604,16 +4608,16 @@ class MergeEncodingTest(unittest.TestCase):
             )
         )
         with (
-            patch.object(relation, "MAX_RELATION_ROW_PAIRS", 5),
-            patch.object(relation, "MAX_SORT_NETWORK_COMPARATORS", 0),
+            patch.object(construction, "MAX_RELATION_ROW_PAIRS", 5),
+            patch.object(construction, "MAX_SORT_NETWORK_COMPARATORS", 0),
             patch.object(
-                relation,
+                sorting,
                 "factorial",
                 side_effect=AssertionError("factorial must not run"),
             ),
             patch.object(
-                relation,
-                "_fresh_ordinals",
+                ordering,
+                "fresh_ordinals",
                 side_effect=AssertionError("ordinals must not be allocated"),
             ),
         ):
@@ -4638,12 +4642,12 @@ class MergeEncodingTest(unittest.TestCase):
             )
         )
         with (
-            patch.object(relation, "MAX_OUTCOME_ALTERNATIVES", 0),
-            patch.object(relation, "MAX_RELATION_ROW_PAIRS", 5),
-            patch.object(relation, "MAX_SORT_NETWORK_COMPARATORS", 0),
+            patch.object(construction, "MAX_OUTCOME_ALTERNATIVES", 0),
+            patch.object(construction, "MAX_RELATION_ROW_PAIRS", 5),
+            patch.object(construction, "MAX_SORT_NETWORK_COMPARATORS", 0),
             patch.object(
-                relation,
-                "_fresh_ordinals",
+                ordering,
+                "fresh_ordinals",
                 side_effect=AssertionError("ordinals must not be allocated"),
             ),
         ):
@@ -4681,16 +4685,16 @@ class MergeEncodingTest(unittest.TestCase):
             for branch in range(2)
         ))
         with (
-            patch.object(relation, "MAX_OUTCOME_ALTERNATIVES", 0),
-            patch.object(relation, "MAX_RELATION_ROW_PAIRS", 5),
+            patch.object(construction, "MAX_OUTCOME_ALTERNATIVES", 0),
+            patch.object(construction, "MAX_RELATION_ROW_PAIRS", 5),
             patch.object(
-                relation,
-                "_sorting_network_family",
+                sort_network_rows,
+                "network_family",
                 side_effect=AssertionError("network must not be allocated"),
             ),
             patch.object(
-                relation,
-                "_fresh_ordinals",
+                ordering,
+                "fresh_ordinals",
                 side_effect=AssertionError("ordinals must not be allocated"),
             ),
         ):

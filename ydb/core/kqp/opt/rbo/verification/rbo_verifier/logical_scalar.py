@@ -20,9 +20,10 @@ from .ir import (
     plan_node_inputs,
 )
 from .outcomes import GuardKind, MismatchBranch, ScalarGuard, Side
-from .relation import (
-    Evaluator, Relation, RelationFamily, combine_families, slice_can_avoid, successful_family_reachable,
-)
+from .family_comparison import successful_family_reachable
+from .limit import slice_can_avoid
+from .relation import Evaluator
+from .rows import Relation, RelationFamily, combine_families
 from .scalar_decision import ReadConditions, ScalarDecision, supports_decision
 from .types import INTEGER_TYPES
 

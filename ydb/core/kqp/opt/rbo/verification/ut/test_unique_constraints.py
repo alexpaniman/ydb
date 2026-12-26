@@ -9,7 +9,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import _union_catalog
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     SnapshotError, UniqueKey, parse_snapshot, validate_snapshot)
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database, _packed_unique_key
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.database import Database, _packed_unique_key
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.admission import check_catalogs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import VerificationError

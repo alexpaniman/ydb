@@ -16,7 +16,7 @@ from . import smt
 from .errors import RelationError
 
 if TYPE_CHECKING:
-    from .relation import Outcome
+    from .rows import Outcome
 
 
 MAX_OUTCOME_COMPARISONS = 4096

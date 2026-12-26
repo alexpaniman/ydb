@@ -16,7 +16,7 @@ from .types import DOUBLE, is_decimal_type
 
 if TYPE_CHECKING:
     from .analysis import AnalyzedPlan
-    from .relation import Relation
+    from .rows import Relation
 
 
 Key = frozenset[str]

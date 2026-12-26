@@ -203,7 +203,7 @@ still checks every original pair of schedules independently.
 Default mode can start with an exact cover. When both result families are
 ordered singletons with no decisions or choices, have position-compatible
 schemas, carry the same nonempty positional null-safe unique key, and publish
-the same positional order covering that key, `relation.py` may attach a
+the same positional order covering that key, [comparison_proofs.py](../rbo_verifier/comparison_proofs.py) may attach a
 preferred keyed cover. It contains the possible language-absence and
 asymmetric-error cases, bidirectional per-live-row key absence, and non-key
 payload mismatch from the side with fewer live slots. Under the trusted
@@ -239,8 +239,8 @@ preferred admission premises =>
     canonical mismatch = OR(preferred keyed solver branches)
 ```
 
-These equalities concern the selected mode's obligation. `relation.py`
-assembles the canonical and general forms by local Boolean
+These equalities concern the selected mode's obligation.
+[language_mismatch](../rbo_verifier/outcomes.py) assembles the canonical and general forms by local Boolean
 distribution. The preferred equivalence additionally relies on the admitted
 null-safe uniqueness and key-covering total order. Solver-backed representative
 regressions prove both equalities, including sparse nullable composite keys,

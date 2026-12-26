@@ -10,7 +10,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, floating, smt, window
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation as relation_model
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import construction, ordering, relation as relation_model
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr,
     Project,
@@ -668,7 +668,7 @@ class ExplicitWindowKernelTest(unittest.TestCase):
         first = window.first_peers((smt.FALSE,) + (smt.TRUE,) * 7, keys, groups, self.encoder.not_distinct)
         self.assertEqual(list(map(_ground, first)), [False, True, False, True, False, True, True, True])
         ranks = window.rank_values(first, keys, groups,
-                                   lambda a, b: relation_model._key_less(a, b, (SortOrder("k", True, True),)),
+                                   lambda a, b: ordering.key_less(a, b, (SortOrder("k", True, True),)),
                                    self.encoder.not_distinct)
         self.assertEqual([_ground(v.value) for v in ranks], [2, 2, 2, 1, 1, 3, 1, 2])
 
@@ -1077,7 +1077,7 @@ class WindowRowsTest(unittest.TestCase):
     def test_pair_construction_cap_fails_closed(self):
         window = _window_expr("window_rows_max")
         with (
-            mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 4),
+            mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 4),
             self.assertRaisesRegex(RelationError, "q51 ROWS window requires 5"),
         ):
             _concrete_values(

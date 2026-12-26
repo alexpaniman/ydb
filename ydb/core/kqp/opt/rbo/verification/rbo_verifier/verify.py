@@ -10,7 +10,7 @@ from . import admission, evaluation, logical_scalar, smt, terminal_order
 from .admission import ValidatedPair, native_context_requirement
 from .analysis import AnalysisError, analyze_validated
 from .bounds import RowBound, at_most_rows, default_rows
-from .errors import ObservationSchemaMismatch, SchemaMismatch, SolverError, VerificationError
+from .errors import ObservationSchemaMismatch, RelationError, SchemaMismatch, SolverError, VerificationError
 from .evaluation import BoundaryObserver, INTEGRAL_AVG_EXCLUSION
 from .ir import (
     NativeContextBoundary, NativeWindowProgram, ResultObservation, Snapshot, plan_node_inputs,
@@ -21,10 +21,10 @@ from .outcomes import FamilyMismatch, Side
 from .problem import (
     Problem, Result, certified_problem, discharged_mismatch, discharged_problem, outcome_equality_metadata,
 )
-from .relation import (
-    Database, FamilyComparison, NodeObserver, RelationError, RelationFamily, _endpoint_bag_mismatch, compare_families,
-    family_mismatch,
-)
+from .comparison_proofs import FamilyComparison
+from .database import Database
+from .family_comparison import compare_families, endpoint_bag_mismatch, family_mismatch
+from .rows import NodeObserver, RelationFamily
 from .row_lifting import bag_shape, single_row_shape
 from .scalar import Encoder as ScalarEncoder
 from .stages import EdgeObserver, StageError
@@ -422,7 +422,7 @@ def _compare_rows(
         families = sliced
     if (request.can_reduce and not inputs.endpoint_terminal and
             (ordered is None or (request.transformation and ordered is False))):
-        mismatch = _endpoint_bag_mismatch(*families, scalar)
+        mismatch = endpoint_bag_mismatch(*families, scalar)
         if mismatch is not None:
             return mismatch, method
     return family_mismatch(*families, scalar, observed_order=ordered), method

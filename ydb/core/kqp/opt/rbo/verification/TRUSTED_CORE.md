@@ -22,7 +22,7 @@ its premise cannot be established.
 | Interpret the capture | [native adapter](native_adapter/lower.py), [IR validator](rbo_verifier/ir.py) | Bind each column to its source. Preserve its type, optionality, evaluation scope and error behavior. Unknown callables need a reviewed interpretation. |
 | Choose the observation | [pair builder](rbo_verifier/verify.py), [terminal ordering](rbo_verifier/terminal_order.py) | Initial determines whether order matters. Intermediate plans must preserve the same result schema. |
 | Try a structural proof | [proof selection](rbo_verifier/logical_proofs.py), [logical congruence](rbo_verifier/logical_congruence.py), [projection congruence](rbo_verifier/projection_congruence.py) | Check the side conditions for the whole matched expression or operator. A successful certificate can avoid allocating rows even at a very large bound. A failed match alone establishes nothing. |
-| Construct the bounded comparison | [rows](rbo_verifier/relation.py), [scalars](rbo_verifier/scalar.py) | Both plans read the same symbolic database. Track row presence, duplicate counts, NULL flags, values, possible errors and execution choices. |
+| Construct the bounded comparison | [database](rbo_verifier/database.py), [rows](rbo_verifier/rows.py), [operators](rbo_verifier/relation.py), [scalars](rbo_verifier/scalar.py) | Both plans read the same symbolic database. Track row presence, duplicate counts, NULL flags, values, possible errors and execution choices. |
 | Compare two executions | [observation](rbo_verifier/observation.py) | Errors agree with errors. Successful observations require identical multiplicities or identical ordered rows, as chosen above. |
 | Compare all possible executions | [outcomes](rbo_verifier/outcomes.py), [comparison proofs](rbo_verifier/comparison_proofs.py), [solver protocol](rbo_verifier/solver.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
 
@@ -702,7 +702,7 @@ distinguish two filters that compare these results with zero.
   confirmation. Neither query can prove equivalence. The original proof
   formula contains none of the table facts.
 
-For [buffered results](rbo_verifier/relation.py), both sides must be
+For [buffered results](rbo_verifier/family_comparison.py), both sides must be
 able to execute all slots. A possible failure on each side gives a
 shared error even when different slots fail. For joint success, the
 independent slots can agree exactly when each slot has an agreeing
@@ -4773,7 +4773,7 @@ Second, a complete logical Sort above an assigned join can preserve the
 entire set of peer orders. [AssignStage](../rules/assign_stages.cpp)
 gives Sort a separate stage with a serial UnionAll input. The
 [gather](rbo_verifier/stages.py) sends every occurrence to one task.
-The [sort evaluator](rbo_verifier/relation.py) permits every permutation
+The [sort evaluator](rbo_verifier/sorting.py) permits every permutation
 within each peer group independently of the order in which the join
 visited those rows. Thus any allowed sequence can be reproduced after
 a change of join visitation. A literal TopSort observes the corresponding

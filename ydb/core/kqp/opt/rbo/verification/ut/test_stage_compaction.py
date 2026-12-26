@@ -3,8 +3,8 @@ from itertools import permutations, product
 from unittest.mock import patch
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
+    construction,
     decimal,
-    relation as relation_model,
     smt,
     stages,
 )
@@ -1436,7 +1436,7 @@ class DerivedUniqueStageGraphTest(unittest.TestCase):
             ))
 
         def merge(partitions):
-            with patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 5):
+            with patch.object(construction, "MAX_RELATION_ROW_PAIRS", 5):
                 return evaluator._connect(
                     edge,
                     stages.Partitions(partitions),

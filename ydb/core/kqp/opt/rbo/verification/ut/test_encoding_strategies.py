@@ -10,7 +10,7 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, decimal, observation, relation, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, decimal, observation, relation, smt, sorting
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     AggregateTrait, AverageStateType, Column, Expr, Filter, Join, Plan, Scan, ScanColumn, Snapshot, SortOrder,
     Table, UniqueKey,
@@ -405,7 +405,7 @@ class EncodingStrategiesTest(unittest.TestCase):
         source = _sort_source(script)
         order = (SortOrder("k", True, True),)
         before = script.render()
-        selected = relation._choose_sort_encoding(source, order, compact_prefix=False, requested="auto")
+        selected = sorting._choose_sort_encoding(source, order, compact_prefix=False, requested="auto")
         self.assertEqual(selected.encoding, "enumerated")
         self.assertEqual(script.render(), before)
         with self.assertRaisesRegex(relation.RelationError, "certified complete order key"):

@@ -20,7 +20,9 @@ from .ir import (
     Aggregate, Column, EmptySource, ExistsSubplan, Expr, Filter, Join, Limit, Project, Projection, ResultObservation, Scan,
     Snapshot, SnapshotError, Sort, Table, UnionAll, _plan_descendants, load_snapshot, snapshot_expressions,
 )
-from .relation import Database, MismatchBranch, RelationError, bundle_mismatch, check_bundle_choices, successful_family_reachable
+from .database import Database
+from .family_comparison import bundle_mismatch, check_bundle_choices, successful_family_reachable
+from .outcomes import MismatchBranch
 from .stages import StageError
 from .types import UNICODE_CASE
 from .methods import Method, ReportMethod
@@ -28,7 +30,7 @@ from .problem import Problem, certified_problem, diagnostic_problem
 from .admission import (
     SnapshotPair, admit_pair, check_boundary_roles, normalize_snapshots, validate_pair, validate_transformation,
 )
-from .errors import VerificationError
+from .errors import RelationError, VerificationError
 from .evaluation import BoundaryObserver, Evaluation, shared_encoder
 
 

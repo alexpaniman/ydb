@@ -10,7 +10,7 @@ from .snapshot_reader import binary64_literal_bits
 from .ir import BINARY64_SEMANTIC_MODE, SnapshotError
 from .list_parameters import decode_lists
 from .problem import Problem
-from .relation import WitnessCell, WitnessRow
+from .database import WitnessCell, WitnessRow
 from .scalar import Value
 from .string_order import MAX_STRING_BYTES
 from .types import BOOL, DOUBLE, STRING_TYPES, valid_numeric_payload

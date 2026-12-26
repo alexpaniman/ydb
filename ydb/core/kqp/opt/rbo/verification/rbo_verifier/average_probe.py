@@ -28,7 +28,9 @@ from .logical_congruence import moment_summary
 from .moment_examples import (
     DEVIATION_ORDERS, DISTINCT_VALUES, average_block_size, compact_scan_example, deviation_reductions,
 )
-from .relation import Database, Evaluator, MismatchBranch
+from .database import Database
+from .outcomes import MismatchBranch
+from .relation import Evaluator
 from .restricted_proof import with_replay_bounds
 from .scalar import Encoder
 from .types import INTEGER_TYPES, STRING_TYPES
@@ -68,7 +70,7 @@ def applicable(before, after, bound):
 
 def endpoint_candidate(before, after, bound):
     """Avoid expanding joined inputs into both routed and logical row models."""
-    from .relation import MAX_RELATION_ROWS
+    from .construction import MAX_RELATION_ROWS
 
     return (isinstance(after, Snapshot) and after.stage_graph is not None and _candidate(before, bound)
             and any(isinstance(n, Join) for n in before.plan.nodes)

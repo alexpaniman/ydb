@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from . import smt
 
 if TYPE_CHECKING:
-    from .relation import Outcome, Relation, RelationFamily, Row
+    from .rows import Outcome, Relation, RelationFamily, Row
     from .scalar import Encoder as ScalarEncoder
 
 

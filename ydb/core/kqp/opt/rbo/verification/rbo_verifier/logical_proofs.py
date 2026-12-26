@@ -24,7 +24,8 @@ from .terminal_order import LogicalTerminal, logical_terminal
 
 if TYPE_CHECKING:
     from .logical_scalar import GuardReduction
-    from .relation import MismatchBranch, RelationFamily
+    from .outcomes import MismatchBranch
+    from .rows import RelationFamily
 
 
 @dataclass(frozen=True, slots=True)

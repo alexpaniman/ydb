@@ -10,7 +10,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt, window
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation as relation_model
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import ordering, relation as relation_model
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr,
     SortOrder,
@@ -736,7 +736,7 @@ class WindowRankTest(unittest.TestCase):
                 actual = window.rank_values(
                     tuple(smt.bool_value(value) for value in present),
                     tuple((value,) for value in values), partition_values,
-                    lambda left, right: relation_model._key_less(left, right, (order,)),
+                    lambda left, right: ordering.key_less(left, right, (order,)),
                     Encoder.not_distinct,
                 )
 
@@ -775,7 +775,7 @@ class WindowRankTest(unittest.TestCase):
                 order = (SortOrder("first", ascending, nulls_first), SortOrder("second", not ascending, True))
                 actual = window.rank_values(
                     (smt.TRUE,) * 3, values, partition_values,
-                    lambda left, right: relation_model._key_less(left, right, order), Encoder.not_distinct,
+                    lambda left, right: ordering.key_less(left, right, order), Encoder.not_distinct,
                 )
 
                 def key(value):

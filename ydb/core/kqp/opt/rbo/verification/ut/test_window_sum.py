@@ -10,7 +10,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation as relation_model
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import construction, relation as relation_model
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     SnapshotError,
     parse_snapshot,
@@ -439,11 +439,11 @@ class WindowSumTest(unittest.TestCase):
 
         kernel = relation_model.window_kernel
         with (mock.patch.object(kernel, "whole_partition", wraps=kernel.whole_partition) as reduction,
-              mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 1)):
+              mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 1)):
             evaluate()
             self.assertEqual(reduction.call_count, 1)
         expr["partition_by"] = keys
-        with (mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 4),
+        with (mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 4),
               self.assertRaisesRegex(RelationError, "24 partition-key comparisons")):
             evaluate()
 
@@ -598,7 +598,7 @@ class WindowSumTest(unittest.TestCase):
         script = smt.Script()
         evaluator = Evaluator(snapshot, Database(snapshot, 2, script), Encoder(script))
         with (
-            mock.patch.object(relation_model, "MAX_RELATION_ROW_PAIRS", 3),
+            mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 3),
             self.assertRaisesRegex(RelationError, "window sum requires 4"),
         ):
             evaluator.root()
