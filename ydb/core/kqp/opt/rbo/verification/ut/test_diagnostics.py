@@ -14,7 +14,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, diagnostics, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, diagnostics, driver, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, StageOutput
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
     BoundedChoice, MismatchBranch, Outcome, Relation, RelationFamily, Row,
@@ -134,10 +134,10 @@ class NonemptyDiagnosticTests(unittest.TestCase):
         for status, exit_code in (("VERIFIED_BOUNDED", 0), ("COUNTEREXAMPLE", 1), ("UNKNOWN", 2)):
             verdict = verify.Result(status, 2, witness={} if status == "COUNTEREXAMPLE" else None)
             with (
-                mock.patch.object(cli, "load_snapshot"),
-                mock.patch.object(cli, "build_problem", return_value=_problem()),
-                mock.patch.object(cli, "solve", return_value=verdict),
-                mock.patch.object(cli, "diagnose_nonempty_outputs", side_effect=RuntimeError("diagnostic failed")) as diagnostic,
+                mock.patch.object(driver, "load_snapshot"),
+                mock.patch.object(driver, "build_problem", return_value=_problem()),
+                mock.patch.object(driver, "solve", return_value=verdict),
+                mock.patch.object(driver, "diagnose_nonempty_outputs", side_effect=RuntimeError("diagnostic failed")) as diagnostic,
             ):
                 for enabled in (False, True):
                     output = io.StringIO()

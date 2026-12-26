@@ -3,7 +3,7 @@
 import unittest
 from dataclasses import replace
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_limits, cli
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_limits, explanations
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds, resolve_table_bounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -105,7 +105,7 @@ class AverageLimitsTest(unittest.TestCase):
                                       key_row_bounds=["dates:month=31"])
         with self.assertRaises(VerificationError) as failure:
             build_transformation_pair_problem(a, b, limits, 5000, observation_snapshot=a)
-        report = cli._pair_limit_diagnostic(failure.exception, (a, b), a, limits, 5000, "unused", ())
+        report = explanations.pair_limit_diagnostic(failure.exception, (a, b), a, limits, 5000, "unused", ())
         self.assertEqual((report["status"], report["row_bound"]), ("UNKNOWN", BOUND))
         proofs = report["restricted_proofs"]
         self.assertEqual(proofs["uniform_rows"]["row_bound"], 2)

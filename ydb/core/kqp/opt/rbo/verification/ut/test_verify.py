@@ -41,7 +41,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     parse_snapshot,
     stage_task_counts,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, aggregate_evaluation, bundle, cli, decimal, floating, ir
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, aggregate_evaluation, bundle, cli, decimal, driver, floating, ir
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis as plan_analysis
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
@@ -3449,8 +3449,8 @@ class ResultSchemaTest(unittest.TestCase):
     def test_schema_mismatch_is_a_correctness_verdict(self):
         output = io.StringIO()
         with (
-            mock.patch.object(cli, "load_snapshot", return_value=mock.sentinel.snapshot),
-            mock.patch.object(cli, "build_problem", side_effect=SchemaMismatch("changed root")),
+            mock.patch.object(driver, "load_snapshot", return_value=mock.sentinel.snapshot),
+            mock.patch.object(driver, "build_problem", side_effect=SchemaMismatch("changed root")),
             redirect_stdout(output),
         ):
             exit_code = cli.main(["before.json", "after.json", "--emit-smt", "formula.smt2"])
@@ -3965,7 +3965,7 @@ class BundleContractTest(unittest.TestCase):
             with self.assertRaisesRegex(VerificationError, "repeats field"):
                 bundle.load_bundle(manifest)
             output = io.StringIO()
-            with mock.patch.object(cli, "load_bundle", return_value=(pair, pair)), redirect_stdout(output):
+            with mock.patch.object(driver, "load_bundle", return_value=(pair, pair)), redirect_stdout(output):
                 self.assertEqual(cli.main(["--bundle", str(manifest), "--emit-smt", str(Path(directory) / "proof.smt2")]), 0)
             self.assertEqual(json.loads(output.getvalue())["comparison_scope"], "BUFFERED_RESULT_BUNDLE")
             with redirect_stderr(io.StringIO()):
@@ -4009,7 +4009,7 @@ class BoundaryContractTest(unittest.TestCase):
         logical = passthrough_stage_snapshot()
         errors = io.StringIO()
         with (
-            mock.patch.object(cli, "load_snapshot", side_effect=[logical, logical]),
+            mock.patch.object(driver, "load_snapshot", side_effect=[logical, logical]),
             redirect_stderr(errors),
         ):
             exit_code = cli.main(
@@ -4123,11 +4123,11 @@ class BoundaryContractTest(unittest.TestCase):
         output = io.StringIO()
         problem = one_query(smt.Script())
         with (
-            mock.patch.object(cli, "load_snapshot", side_effect=[logical, logical]),
+            mock.patch.object(driver, "load_snapshot", side_effect=[logical, logical]),
             mock.patch.object(
-                cli, "build_transformation_prefix_problem", return_value=problem
+                driver, "build_transformation_prefix_problem", return_value=problem
             ) as builder,
-            mock.patch.object(cli.Path, "write_text"),
+            mock.patch.object(Path, "write_text"),
             redirect_stdout(output),
         ):
             exit_code = cli.main([
@@ -4149,12 +4149,12 @@ class BoundaryContractTest(unittest.TestCase):
         logical = passthrough_stage_snapshot()
         source = b'{"original":"bytes"}\n'
         output = io.StringIO()
-        with (mock.patch.object(cli, "load_snapshot", return_value=staged),
-              mock.patch.object(cli.Path, "read_bytes", return_value=source),
-              mock.patch.object(cli, "parse_snapshot", return_value=logical) as parse,
-              mock.patch.object(cli, "build_transformation_pair_problem",
+        with (mock.patch.object(driver, "load_snapshot", return_value=staged),
+              mock.patch.object(Path, "read_bytes", return_value=source),
+              mock.patch.object(driver, "parse_snapshot", return_value=logical) as parse,
+              mock.patch.object(driver, "build_transformation_pair_problem",
                                 return_value=replace(one_query(smt.Script()), observation_kind="bag")) as builder,
-              mock.patch.object(cli.Path, "write_text"), redirect_stdout(output)):
+              mock.patch.object(Path, "write_text"), redirect_stdout(output)):
             self.assertEqual(cli.main(["a.json", "b.json", "--diagnostic-transformation-pair", "--diagnostic-observation-snapshot", "initial.json", "--emit-smt", "unused.smt2"]), 0)
         builder.assert_called_once_with(staged, staged, 2, 10_000, observation_snapshot=logical)
         parse.assert_called_once_with({"original": "bytes"})

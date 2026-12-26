@@ -683,7 +683,7 @@ class PartitionExpansionTest(unittest.TestCase):
             self.assertEqual(check(2)["status"], "COUNTEREXAMPLE")
 
     def test_second_decoding_cannot_use_different_bytes(self):
-        from rbo_verifier.cli import _pinned_window
+        from rbo_verifier.native_pair import _pinned_window
         from rbo_verifier.ir import SnapshotError
 
         def changed(path, *, window_program):

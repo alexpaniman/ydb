@@ -12,7 +12,7 @@ from rbo_verifier.analysis import source_table_sets
 from rbo_verifier.bounds import bound_json, table_rows
 from rbo_verifier.admission import admit_bundle, union_catalog
 from rbo_verifier.bundle import build_scalar_guard_search
-from rbo_verifier.cli import load_native_pair
+from rbo_verifier.native_pair import load_native_pair
 from rbo_verifier.deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from rbo_verifier.input_options import add_input_restrictions, resolve_input_bounds
 from rbo_verifier.ir import Expr, Filter, NativeContextBoundary, ScalarSubplan, Snapshot, _conjuncts, expression_columns

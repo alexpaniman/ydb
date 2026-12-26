@@ -9,10 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, driver
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.deadline import (
     ConstructionTimeout, DeadlineUnavailable, construction_deadline,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness_policy import ModelSemantics
 from .test_join import SOLVER
@@ -24,7 +25,7 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
         identity = {"native_capture_sha256": "report", "native_structure_sha256": [{"before": "a", "after": "b"}]}
         for extra in ({"row_bound": 10**18}, {"status": "VERIFIED_BOUNDED"}, {"proof_method": "smt"},
                       {"witness": {}}, {"native_structure_sha256": []}, {"native_structure_sha256": [{"after": "b"}]}):
-            with self.subTest(extra=extra), mock.patch.object(cli, "build_problem") as build:
+            with self.subTest(extra=extra), mock.patch.object(driver, "build_problem") as build:
                 loader = mock.Mock(return_value=(((object(), object()),), identity | extra))
                 code, verdict = cli.run(args, native_capture_loader=loader)
                 self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
@@ -88,8 +89,8 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
                 args = ["before", "after", "--diagnostic-transformation-pair", "--solver", str(SOLVER),
                         "--diagnostic-observation-snapshot", str(observation), "--rows", str(rows), *extra]
                 stream = io.StringIO()
-                with (mock.patch.object(cli, "load_snapshot", side_effect=[before, after]),
-                      mock.patch.object(cli, "parse_snapshot", return_value=before),
+                with (mock.patch.object(driver, "load_snapshot", side_effect=[before, after]),
+                      mock.patch.object(driver, "parse_snapshot", return_value=before),
                       redirect_stdout(stream), redirect_stderr(stream)):
                     code = cli.main(args)
                 return code, json.loads(stream.getvalue())
@@ -128,7 +129,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
         from .test_subplans import _scan_scalar_snapshot
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import Result
 
-        snapshots = {name: cli.parse_snapshot(_scan_scalar_snapshot()) for name in "abc"}
+        snapshots = {name: parse_snapshot(_scan_scalar_snapshot()) for name in "abc"}
         names = {id(snapshot): name for name, snapshot in snapshots.items()}
         args = ["a", "c", "--via", "b", "--observation", "a", "--diagnostic-transformation-pair",
                 "--rows", "2", "--solver", "z3", "--timeout-ms", "1234", "--construction-timeout-ms", "1000"]
@@ -157,8 +158,8 @@ class ConstructionDeadlineTest(unittest.TestCase):
                 return Result(status, bound, reason="timeout" if status == "UNKNOWN" else None)
 
             with self.subTest(link=last_link, endpoint=endpoint), \
-                    mock.patch.object(cli, "build_transformation_pair_problem", side_effect=build), \
-                    mock.patch.object(cli, "solve", side_effect=solve), redirect_stdout(io.StringIO()) as out:
+                    mock.patch.object(driver, "build_transformation_pair_problem", side_effect=build), \
+                    mock.patch.object(driver, "solve", side_effect=solve), redirect_stdout(io.StringIO()) as out:
                 cli.main(args, native_loader=loaded)
                 verdict = json.loads(out.getvalue())
                 self.assertEqual(calls, ["ab", "bc"] if endpoint is None else ["ab", "bc", "ac"])
@@ -176,7 +177,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
     def test_native_chain_composes_only_the_same_domain_observation_and_plan_bytes(self):
         from .test_subplans import _scan_scalar_snapshot
 
-        snapshot = cli.parse_snapshot(_scan_scalar_snapshot())
+        snapshot = parse_snapshot(_scan_scalar_snapshot())
         args = ["a", "c", "--via", "b", "--observation", "anchor", "--diagnostic-transformation-pair",
                 "--rows", "17", "--solver", "z3", "--table-rows", "Scalar=3"]
         common = {"row_bound": 17, "task_bound": 2, "table_row_bounds": {"Scalar": 3},
@@ -209,7 +210,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
                 return 0, link
 
             stream = io.StringIO()
-            with self.subTest(mutation=mutation), mock.patch.object(cli, "_check", side_effect=direct), redirect_stdout(stream), redirect_stderr(stream):
+            with self.subTest(mutation=mutation), mock.patch.object(driver, "check", side_effect=direct), redirect_stdout(stream), redirect_stderr(stream):
                 code = cli.main(args, native_loader=lambda path: (snapshot, str(path)))
                 verdict = json.loads(stream.getvalue())
                 self.assertEqual(verdict["native_structure_sha256"], expected)
@@ -232,7 +233,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
 
         def loaded(path):
             extra = None if str(path) == "b" else parameter(scalar_type="Int64" if str(path) == "a" else "Bool")
-            return cli.parse_snapshot(snapshot(literal(1), extra)), str(path)
+            return parse_snapshot(snapshot(literal(1), extra)), str(path)
 
         def direct(settings, *unused):
             a, b = str(settings.before), str(settings.after)
@@ -243,7 +244,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
             return (2 if mismatch else 0), verdict
 
         stream = io.StringIO()
-        with mock.patch.object(cli, "_check", side_effect=direct), redirect_stdout(stream), redirect_stderr(stream):
+        with mock.patch.object(driver, "check", side_effect=direct), redirect_stdout(stream), redirect_stderr(stream):
             self.assertEqual(cli.main(args, native_loader=loaded), 2)
         verdict = json.loads(stream.getvalue())
         self.assertIn("inconsistent declaration", verdict["chain_stopped"]["reason"])
@@ -255,7 +256,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
         raw["schema"]["tables"] += [
             {**raw["schema"]["tables"][0], "name": name} for name in ("B", "C")
         ]
-        snapshot = cli.parse_snapshot(raw)
+        snapshot = parse_snapshot(raw)
         digest = {"before": "left", "after": "right", "observation": "anchor"}
         common = {"native_structure_sha256": digest, "task_bound": 2}
         requested = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
@@ -276,7 +277,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
                     result["witness"] = {"A": [{"x": 1}, {"x": 2}], "B": [], "C": [{}]}
                 return 0, result
 
-            with self.subTest(outcome=outcome), mock.patch.object(cli, "_check", side_effect=check), redirect_stdout(io.StringIO()) as out:
+            with self.subTest(outcome=outcome), mock.patch.object(driver, "check", side_effect=check), redirect_stdout(io.StringIO()) as out:
                 code = cli.main([*requested, "--row-bounds", "0", "2", "1000"], native_loader=loaded)
                 zero, two, large = json.loads(out.getvalue())["results"]
                 self.assertEqual(calls[-1], (2, ["A=2", "B=0", "C=1"]))
@@ -306,10 +307,10 @@ class ConstructionDeadlineTest(unittest.TestCase):
                 output = io.StringIO()
                 previous = signal.getsignal(signal.SIGALRM)
                 with (
-                    mock.patch.object(cli, "load_snapshot", side_effect=slow if phase == "load" else None),
-                    mock.patch.object(cli, "build_problem", return_value=problem,
+                    mock.patch.object(driver, "load_snapshot", side_effect=slow if phase == "load" else None),
+                    mock.patch.object(driver, "build_problem", return_value=problem,
                                       side_effect=slow if phase == "build" else None),
-                    mock.patch.object(cli, "solve") as solve,
+                    mock.patch.object(driver, "solve") as solve,
                     redirect_stdout(output),
                 ):
                     code = cli.main(["before", "after", "--solver", "solver", "--emit-smt", str(artifact),
@@ -334,10 +335,10 @@ class ConstructionDeadlineTest(unittest.TestCase):
             return SimpleNamespace(status="VERIFIED_BOUNDED", to_json=lambda: {"status": "VERIFIED_BOUNDED"})
 
         with (
-            mock.patch.object(cli, "load_snapshot"),
-            mock.patch.object(cli, "build_problem", return_value=SimpleNamespace(
+            mock.patch.object(driver, "load_snapshot"),
+            mock.patch.object(driver, "build_problem", return_value=SimpleNamespace(
                 observation_kind=None, method=None, proof_method=None, solver_row_bound=None)),
-            mock.patch.object(cli, "solve", side_effect=solve),
+            mock.patch.object(driver, "solve", side_effect=solve),
             redirect_stdout(io.StringIO()) as output,
         ):
             self.assertEqual(cli.main(["before", "after", "--solver", "solver",
@@ -378,9 +379,9 @@ class ConstructionDeadlineTest(unittest.TestCase):
 
     def test_bundle_timeout_preserves_comparison_scope(self):
         with (
-            mock.patch.object(cli, "load_bundle"),
-            mock.patch.object(cli, "build_bundle_problem", side_effect=ConstructionTimeout("expired")),
-            mock.patch.object(cli, "solve") as solve,
+            mock.patch.object(driver, "load_bundle"),
+            mock.patch.object(driver, "build_bundle_problem", side_effect=ConstructionTimeout("expired")),
+            mock.patch.object(driver, "solve") as solve,
             redirect_stdout(io.StringIO()) as output,
         ):
             self.assertEqual(cli.main(["--bundle", "bundle", "--solver", "solver",

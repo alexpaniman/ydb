@@ -1588,7 +1588,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())["status"], "INVALID_ARGUMENT")
 
     def test_capture_bound_sweep_reuses_only_universal_proofs(self):
-        from rbo_verifier import cli
+        from rbo_verifier import cli, driver
         hashes = {"native_capture_sha256": "capture", "native_structure_sha256": [{"before": "a", "after": "b"}]}
         loader = mock.Mock(return_value=(((object(), object()),), hashes))
         problem = mock.Mock(observation_kind=None, method=None, proof_method=None, solver_row_bound=None, soundness_exclusions=())
@@ -1601,8 +1601,8 @@ class AdapterTest(unittest.TestCase):
             result = mock.Mock(status=status)
             result.to_json.return_value = {"status": status, "row_bound": bound, "task_bound": 2}
             return result
-        with (mock.patch.object(cli, "build_problem", side_effect=build) as builder,
-              mock.patch.object(cli, "solve", side_effect=check),
+        with (mock.patch.object(driver, "build_problem", side_effect=build) as builder,
+              mock.patch.object(driver, "solve", side_effect=check),
               redirect_stdout(io.StringIO()) as output):
             rc = cli.main(["--capture", "attempt.json", "--solver", "z3", "--row-bounds", "0", "4", "3", "2", "5", "2"],
                           native_loader=object(), native_capture_loader=loader)
@@ -1617,7 +1617,7 @@ class AdapterTest(unittest.TestCase):
         self.assertTrue(all("implied_by_row_bound" not in v for v in rows[1:]))
 
     def test_pair_memory_exhaustion_preserves_bound_and_digests_without_claiming_a_proof(self):
-        from rbo_verifier import cli
+        from rbo_verifier import cli, driver
         args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
                 "--solver", "z3", "--rows", "10", "--construction-timeout-ms", "60000"]
         loader = mock.Mock(side_effect=lambda path: (object(), str(path)))
@@ -1626,9 +1626,9 @@ class AdapterTest(unittest.TestCase):
                             proof_method="single_row_bag_smt", solver_row_bound=1)
         for stage in ("build", "solve"):
             with (self.subTest(stage=stage),
-                  mock.patch.object(cli, "build_transformation_pair_problem", return_value=problem,
+                  mock.patch.object(driver, "build_transformation_pair_problem", return_value=problem,
                                     side_effect=MemoryError if stage == "build" else None),
-                  mock.patch.object(cli, "solve", side_effect=MemoryError),
+                  mock.patch.object(driver, "solve", side_effect=MemoryError),
                   redirect_stdout(io.StringIO()) as output):
                 rc = cli.main(args, native_loader=loader)
                 self.assertEqual(rc, 2)
@@ -1643,7 +1643,7 @@ class AdapterTest(unittest.TestCase):
                     self.assertNotIn(key, verdict)
 
     def test_pair_bound_sweep_pins_plans_observation_and_domain(self):
-        from rbo_verifier import cli
+        from rbo_verifier import cli, driver
         from rbo_verifier.deadline import ConstructionTimeout
         args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
                 "--solver", "z3", "--row-bounds", "0", "100", "4", "1", "4"]
@@ -1663,8 +1663,8 @@ class AdapterTest(unittest.TestCase):
             if bound == 4:
                 result.to_json.return_value["witness"] = {"T": [{"k": 3}]}
             return result
-        with (mock.patch.object(cli, "build_transformation_pair_problem", side_effect=build) as builder,
-              mock.patch.object(cli, "solve", side_effect=solve_bound), redirect_stdout(io.StringIO()) as output):
+        with (mock.patch.object(driver, "build_transformation_pair_problem", side_effect=build) as builder,
+              mock.patch.object(driver, "solve", side_effect=solve_bound), redirect_stdout(io.StringIO()) as output):
             rc = cli.main(args, native_loader=loader, native_observation_loader=anchor, native_context_prover=prover)
         self.assertEqual(rc, 1)
         self.assertEqual(loader.call_count, 2)
@@ -1680,8 +1680,8 @@ class AdapterTest(unittest.TestCase):
         # A deadline before the anchor was loaded leaves no admitted pair for
         # that attempt. Never apply a later witness to it.
         anchor.side_effect = [ConstructionTimeout("loading expired"), (object(), "original")]
-        with (mock.patch.object(cli, "build_transformation_pair_problem", side_effect=build),
-              mock.patch.object(cli, "solve", side_effect=solve_bound), redirect_stdout(io.StringIO()) as output):
+        with (mock.patch.object(driver, "build_transformation_pair_problem", side_effect=build),
+              mock.patch.object(driver, "solve", side_effect=solve_bound), redirect_stdout(io.StringIO()) as output):
             rc = cli.main(args, native_loader=loader, native_observation_loader=anchor, native_context_prover=prover)
         self.assertEqual(rc, 2)
         large = json.loads(output.getvalue())["results"][1]
@@ -2317,7 +2317,7 @@ class SolverTest(unittest.TestCase):
             self.assertEqual((code, result["status"]), (1, "COUNTEREXAMPLE"))
             self.assertEqual((result["row_bound"], result["witness_row_bound"]), (10**18, 2))
             self.assertIn(10, [row["x"] for row in result["witness"]["T"]])
-            with mock.patch("rbo_verifier.cli.solve", wraps=solve) as checked:
+            with mock.patch("rbo_verifier.driver.solve", wraps=solve) as checked:
                 code, sweep = check("--row-bounds", "2", str(10**18))
             self.assertEqual(code, 1)
             self.assertEqual(checked.call_count, 1)
@@ -2537,7 +2537,7 @@ class SolverTest(unittest.TestCase):
                     self.assertEqual(result["witness"]["T"][0]["x"], None if nullable else 10)
 
     def test_capped_witness_and_implied_sweep_report_their_domain(self):
-        from rbo_verifier import cli
+        from rbo_verifier import cli, driver
         from rbo_verifier.bounds import resolve_table_bounds
         from rbo_verifier.verify import build_transformation_pair_problem
 
@@ -2554,7 +2554,7 @@ class SolverTest(unittest.TestCase):
         loader = mock.Mock(return_value=(((before, before),), hashes))
         def build(left, right, bound, timeout, **kwargs):
             return build_transformation_pair_problem(left, right, bound, timeout, observation_snapshot=left)
-        with mock.patch.object(cli, "build_problem", side_effect=build), redirect_stdout(io.StringIO()) as output:
+        with mock.patch.object(driver, "build_problem", side_effect=build), redirect_stdout(io.StringIO()) as output:
             rc = cli.main(["--capture", "report", "--solver", SOLVER, "--row-bounds", "0", "9", "2",
                            "--table-rows", "T=4"], native_capture_loader=loader)
         self.assertEqual(rc, 0)
@@ -2603,7 +2603,7 @@ class SolverTest(unittest.TestCase):
         self.assertEqual(large["witness"], small["witness"])
 
     def test_small_witness_refutes_a_larger_table_cap(self):
-        from rbo_verifier import cli
+        from rbo_verifier import cli, driver
         f = Fixture()
         before, after = [parse_snapshot(lower(raw)) for raw in (f.raw, f.drop_filter())]
         hashes = {"native_capture_sha256": "capture", "native_structure_sha256": [{"before": "a", "after": "b"}]}
@@ -2614,7 +2614,7 @@ class SolverTest(unittest.TestCase):
                 raise VerificationError("model too large")
             return build_transformation_pair_problem(left, right, bound, timeout, observation_snapshot=left)
 
-        with mock.patch.object(cli, "build_problem", side_effect=build), redirect_stdout(io.StringIO()) as output:
+        with mock.patch.object(driver, "build_problem", side_effect=build), redirect_stdout(io.StringIO()) as output:
             rc = cli.main(["--capture", "report", "--solver", SOLVER, "--row-bounds", "0", "1000", "1",
                            "--table-rows", "T=4", "--integer-range", "T.x=-2..3",
                            "--determines", "T:k=x"], native_capture_loader=loader)

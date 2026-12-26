@@ -6,7 +6,7 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, decimal_probe, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.cli import _explain_reductions
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.explanations import explain_reductions
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, Limit, NativeContextBoundary,
     Plan, Project, Projection, Scan,
@@ -325,7 +325,7 @@ class SharedSubtreeTests(unittest.TestCase):
             for left, right, source, target in ((original, separate, "before", "after"),
                                                 (separate, original, "after", "before")):
                 report = {"status": "UNKNOWN"}
-                _explain_reductions(report, (left, right), original, 12)
+                explain_reductions(report, (left, right), original, 12)
                 self.assertEqual(report["status"], "UNKNOWN")
                 inclusion = report["outcome_inclusion"]
                 self.assertEqual((inclusion["from"], inclusion["to"]), (source, target))
@@ -363,7 +363,7 @@ class SharedSubtreeTests(unittest.TestCase):
         self.assertProof(original, separate, False, bound)
         for a, b, direction in ((original, separate, "before"), (separate, original, "after")):
             report = {"status": "UNKNOWN"}
-            _explain_reductions(report, (a, b), original, bound)
+            explain_reductions(report, (a, b), original, bound)
             self.assertEqual(report["status"], "UNKNOWN")
             self.assertEqual(report["outcome_inclusion"]["from"], direction)
             self.assertEqual(report["outcome_inclusion"]["shared_inputs"], [{"node": "pairs1", "copies": 2}])

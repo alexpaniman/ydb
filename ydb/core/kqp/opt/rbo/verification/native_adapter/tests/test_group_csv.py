@@ -221,7 +221,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         for staged in (after, other):
             self.plans["after"] = staged
             with patch("rbo_verifier.average_probe.check", return_value=None) as search, \
-                    patch("rbo_verifier.cli.solve", return_value=verify.Result("UNKNOWN", 2, reason="row check")) as solve:
+                    patch("rbo_verifier.driver.solve", return_value=verify.Result("UNKNOWN", 2, reason="row check")) as solve:
                 report = self.check("verify-endpoint", "before", "after", "--rows", "2",
                                     "--solver", os.environ["RBO_Z3"], status="UNKNOWN")
                 self.assertEqual(search.called, staged is after)
@@ -260,12 +260,12 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertNotIn("conditional_proof", explicit)
 
     def test_optional_schedule_timeout_keeps_the_projection_and_reason(self):
-        from rbo_verifier.cli import _explain_reductions
+        from rbo_verifier.explanations import explain_reductions
         from rbo_verifier.deadline import ConstructionTimeout
 
         report = {"status": "UNKNOWN", "reason": "unresolved"}
         with patch("rbo_verifier.bundle._matched_reductions", side_effect=ConstructionTimeout) as check:
-            _explain_reductions(report, (self.before, self.after), self.before, 2)
+            explain_reductions(report, (self.before, self.after), self.before, 2)
         check.assert_called_once()
         self.assertEqual(report.pop("schedule_independent_projection")["columns"], ["k"])
         self.assertEqual(report, {"status": "UNKNOWN", "reason": "unresolved"})
@@ -524,7 +524,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
 
         for timeout in (6000, 45000):
             with self.subTest(timeout=timeout), patch("rbo_verifier.average_probe.check", return_value=None) as search, \
-                    patch("rbo_verifier.cli.solve", return_value=Result("UNKNOWN", 2, reason="general solver")) as solve:
+                    patch("rbo_verifier.driver.solve", return_value=Result("UNKNOWN", 2, reason="general solver")) as solve:
                 report = self.check("verify", *self.args, "--rows", "2", "--timeout-ms", str(timeout),
                                     "--solver", "unused", status="UNKNOWN")
                 search.assert_called_once()
@@ -539,7 +539,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         with patch("rbo_verifier.average_probe.prepare", side_effect=AssertionError("unnecessary probe")):
             self.check("verify", *self.args, "--rows", "2", "--table-rows", "sales=1",
                        "--solver", os.environ["RBO_Z3"], status="VERIFIED_BOUNDED")
-        with patch("rbo_verifier.cli.solve", return_value=Result("UNKNOWN", 2, reason="general solver")) as solve:
+        with patch("rbo_verifier.driver.solve", return_value=Result("UNKNOWN", 2, reason="general solver")) as solve:
             report = self.check("verify", *self.args, "--rows", "2", "--integer-range", "sales.v=1..4",
                                 "--solver", os.environ["RBO_Z3"], status="UNKNOWN")
         solve.assert_called_once()
@@ -939,7 +939,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                 self.assertNotIn("schedule_independent_projection", report)
 
     def test_schedule_match_on_a_union_ordered_by_a_rounded_mean(self):
-        from rbo_verifier.cli import _explain_reductions
+        from rbo_verifier.explanations import explain_reductions
         from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
 
         def form(side):
@@ -955,7 +955,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.plans.update(before=a, after=b, anchor=a)
         standalone = self.check("verify-reduction-schedules", *self.args, "--rows", "7")
         report = {"status": "UNKNOWN"}
-        _explain_reductions(report, (a, b), a, 7)
+        explain_reductions(report, (a, b), a, 7)
         self.assertNotIn("schedule_independent_projection", report)
         self.assertEqual(report["status"], "UNKNOWN")
         self.assertEqual(report["conditional_proof"]["matched_reductions"], standalone["matched_reductions"])

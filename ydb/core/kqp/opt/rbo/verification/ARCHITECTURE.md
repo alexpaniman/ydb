@@ -61,6 +61,13 @@ Python builders ----------------------+         |
                                           Result -> JSON
 ```
 
+For one command, start at [cli.run](rbo_verifier/cli.py). It selects the
+requested bounds and optional links through intermediate plans.
+[driver.check](rbo_verifier/driver.py) is the entry point for one direct
+comparison. [Native retries](rbo_verifier/native_pair.py) check archive
+identity before trying another decoding. [Explanations](rbo_verifier/explanations.py)
+can describe a weaker or conditional result inside an inconclusive verdict.
+
 | Step | Where to read | What a reviewer should check |
 | --- | --- | --- |
 | Decode | [Native adapter](native_adapter/lower.py), [JSON reader](rbo_verifier/snapshot_reader.py) | The exporter preserves a typed program. Lowering must justify the interpretation of each callable, binding, state and operator. |

@@ -148,7 +148,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
             raise ValueError("row bounds must be nonnegative and timeouts positive")
         with construction_deadline(options.construction_timeout_ms):
             if logical:
-                from rbo_verifier.cli import load_native_pair
+                from rbo_verifier.native_pair import load_native_pair
                 before, after, observation, digests = load_native_pair(
                     options.before, options.after, options.observation, load_logical, partial(load_logical, observation=True))
                 pairs = ((before, after),)

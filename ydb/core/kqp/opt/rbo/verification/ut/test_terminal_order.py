@@ -387,7 +387,7 @@ class TerminalOrderAdmissionTest(unittest.TestCase):
 
 class TerminalOrderBuilderScopeTest(unittest.TestCase):
     def test_certified_endpoint_keeps_normal_verdict_json_fields(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, terminal_order, verify
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, driver, terminal_order, verify
         before, after = (plan.snapshot for plan in _plans())
         with mock.patch.object(terminal_order, "certify", wraps=terminal_order.certify) as inspected:
             built = verify.build_problem(before, after, 2)
@@ -397,9 +397,9 @@ class TerminalOrderBuilderScopeTest(unittest.TestCase):
             output = io.StringIO()
             witness = {"L": [], "R": []} if status == "COUNTEREXAMPLE" else None
             result = verify.Result(status, 2, witness=witness)
-            with mock.patch.object(cli, "load_snapshot", side_effect=(before, after)), \
-                    mock.patch.object(cli, "build_problem", return_value=built), \
-                    mock.patch.object(cli, "solve", return_value=result), contextlib.redirect_stdout(output):
+            with mock.patch.object(driver, "load_snapshot", side_effect=(before, after)), \
+                    mock.patch.object(driver, "build_problem", return_value=built), \
+                    mock.patch.object(driver, "solve", return_value=result), contextlib.redirect_stdout(output):
                 code = cli.main(["before.json", "after.json", "--rows", "2", "--solver", "never-started"])
             self.assertEqual(code, 0 if status == "VERIFIED_BOUNDED" else 1)
             self.assertEqual(json.loads(output.getvalue()), result.to_json())

@@ -523,7 +523,7 @@ class BroadcastScalarTest(unittest.TestCase):
         self.assertEqual(restricted["status"], "VERIFIED_BOUNDED")
         self.assertEqual(restricted["table_row_bounds"], {"T": 1})
         self.assertNotIn("witness_row_bound", restricted)
-        with mock.patch("rbo_verifier.cli._lookup_witness", return_value=None):
+        with mock.patch("rbo_verifier.driver._lookup_witness", return_value=None):
             full = compare()
         self.assertEqual(full["status"], "COUNTEREXAMPLE")
         self.assertNotIn("witness_row_bound", full)
@@ -618,7 +618,7 @@ class BroadcastScalarTest(unittest.TestCase):
         hit = compare(*global_scalar_lookup())
         self.assertEqual((hit["status"], hit.get("witness_row_bound")), ("COUNTEREXAMPLE", 2))
         self.assertEqual(hit["witness"]["P"], [])
-        with mock.patch("rbo_verifier.cli.solve", return_value=verify.Result("VERIFIED_BOUNDED", 2)):
+        with mock.patch("rbo_verifier.driver.solve", return_value=verify.Result("VERIFIED_BOUNDED", 2)):
             diagnostic = compare(*global_scalar_lookup())
         self.assertEqual(diagnostic["status"], "UNKNOWN")
         self.assertEqual(diagnostic["conditional_proof"]["max_initial_scalar_rows"], 1)

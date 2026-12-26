@@ -2911,7 +2911,7 @@ the entire checked build. This argument says nothing about the unused
 probe rows. A zero limit can finish without requesting any input.
 
 If a full endpoint exceeds the explicit row budget and has this build
-shape, the [CLI](rbo_verifier/cli.py) can retry the **complete** comparison
+shape, the [driver](rbo_verifier/driver.py) can retry the **complete** comparison
 with at most two rows per table. All narrower table caps and input
 constraints remain in force. Only a decoded counterexample can establish
 the larger verdict. A proof with an extra premise such as a single-row
@@ -3861,7 +3861,7 @@ typed states and values have deterministic updates, merges and finalization.
 For example, admitting all permutations and all partial trees of each
 input bag satisfies the premise. Physical routing can invalidate it.
 
-The [ordinary logical check](rbo_verifier/cli.py) can attach this argument
+The [ordinary logical check](rbo_verifier/explanations.py) can attach this argument
 as a nested `conditional_proof` to an `UNKNOWN` result. It checks the
 original pair at the requested bound, separately from any tighter input
 limits. The projection is checked first without the premise. Neither
@@ -4071,7 +4071,7 @@ Both paths run the same [catalog validator](rbo_verifier/ir.py) before
 relying on a unique key, storage identity or derived index.
 
 After expansion, both sides can be ordinary cross products with scalar
-aggregates. The [offline command](rbo_verifier/cli.py) tries row evaluation
+aggregates. The [offline command](rbo_verifier/driver.py) tries row evaluation
 first. If allocation exceeds the row budget, it can read both programs
 again for replay. It checks each digest against the first reading and
 requires the original ordered observation. Explicit row checks, outstanding
@@ -4149,7 +4149,7 @@ remains open.
 ### Moving windows with explicit rows
 
 If both logical programs pass the window reader but replay fails,
-the [CLI](rbo_verifier/cli.py) can decode the original archives again
+the [pair reader](rbo_verifier/native_pair.py) can decode the original archives again
 for explicit SMT. It checks both SHA-256 digests and keeps the original
 observation. Replay tokens have no scalar semantics. A changed input,
 an unresolved native obligation or an assigned join cannot enter this
@@ -4899,7 +4899,7 @@ proves that the COUNT is at most one. Otherwise, the adapter records
 the bound it still needs on that group's input. For a [single selected
 ROW_NUMBER](rbo_verifier/group_cardinality.py) it instead needs a bound
 of 2⁶⁴−1 on the size of the original window partition. A counter that
-wraps could assign the selected position twice. The [pair checker](rbo_verifier/cli.py)
+wraps could assign the selected position twice. The [pair checker](rbo_verifier/driver.py)
 checks every outstanding bound on both sides using the current table
 restrictions, even when a sweep reuses the loaded snapshots. A standalone
 export cannot discard these obligations. The row check stays unavailable

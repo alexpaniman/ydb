@@ -27,9 +27,11 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/diagnostics.py
     rbo_verifier/distinct_unwrap.py
     rbo_verifier/double_reductions.py
+    rbo_verifier/driver.py
     rbo_verifier/endpoint_probe.py
     rbo_verifier/errors.py
     rbo_verifier/evaluation.py
+    rbo_verifier/explanations.py
     rbo_verifier/expression_types.py
     rbo_verifier/family_comparison.py
     rbo_verifier/floating.py
@@ -61,6 +63,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/lookup_reduction.py
     rbo_verifier/methods.py
     rbo_verifier/moment_examples.py
+    rbo_verifier/native_pair.py
     rbo_verifier/observation.py
     rbo_verifier/operations.py
     rbo_verifier/ordered_joins.py
