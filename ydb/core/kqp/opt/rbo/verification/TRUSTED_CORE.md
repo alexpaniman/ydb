@@ -171,12 +171,15 @@ An empty result bag counts as success.
 [Model flags](rbo_verifier/smt.py) appear after `check-sat` only in
 the [witness request](rbo_verifier/smt_process.py). Z3 returns them alongside
 the input values in one `get-value` response. They add no assertions.
-The verifier skips both flags if their shared graph exceeds 16,384
-nodes or retains a quantifier.
+The verifier omits the flags if their shared graph exceeds 16,384
+nodes. When the graph retains a quantifier, Z3 cannot reliably evaluate
+it in a model. In that case the verifier can check the direction
+separately if it can pin the scalar inputs.
 
-An abstract model can suggest a real mismatch and still get the
-direction wrong. After confirming the mismatch, [witness replay](rbo_verifier/replay.py)
-tries to refute each direction on the same input. It retains only the
+An abstract model can also suggest a real mismatch and still get the
+direction wrong. In both cases, after confirming the mismatch,
+[witness replay](rbo_verifier/replay.py) tries to refute each direction
+on the same input. It retains only the
 decoded rows, scalar parameters and any independently established
 arithmetic facts. The direction is reported only if its negation is
 unsatisfiable. Each extra check has at most 250 ms within the original

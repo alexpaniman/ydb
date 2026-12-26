@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Iterator, Mapping
 
 from . import floating, smt, smt_process, witness_search
-from .errors import VerificationError
+from .errors import SolverError, VerificationError
 from .methods import WitnessMethod
 from .outcomes import MismatchBranch, Side
 from .problem import Problem
@@ -109,21 +109,43 @@ def forced_on_input(
 def _replayed_error_side(
     problem: Problem, solver: str | Path, budget: SolverBudget, fixed_input: smt.Term,
 ) -> Side | None:
-    """Classify an established mismatch only if its direction is forced.
+    """Refute each error-only versus success-only claim on the same input.
 
-    The candidate model can pick a favorable function interpretation.
-    Try to refute each error-only versus success-only claim afresh,
-    retaining just the same input and independently established facts.
+    The original witness already establishes that this input is possible.
+    A direction must hold independently of schedules and function values.
     """
     flags = problem.witness_errors
-    if not flags or not smt.model_flags(flags):
+    if not flags or smt.status_observation(flags) == "omit":
         return None
-    for side, status in zip(("before", "after"), flags, strict=True):
-        if status == smt.FALSE:
-            continue
-        if forced_on_input(problem, solver, budget, fixed_input, status, limit_ms=250):
-            return side
+    try:
+        for side, status in zip(("before", "after"), flags, strict=True):
+            if status == smt.FALSE:
+                continue
+            remaining = budget.share(1, 250)
+            if remaining is None:
+                break
+            if forced_on_input(problem, solver, remaining, fixed_input, status):
+                return side
+    except SolverError:
+        pass  # An optional diagnostic cannot invalidate an established mismatch.
     return None
+
+
+def explain_quantified_error(
+    problem: Problem, solver: str | Path, budget: SolverBudget, answer: SolverQuery,
+) -> SolverQuery:
+    """Attach the failure direction when get-value could not inspect the flags."""
+    flags = problem.witness_errors
+    if (answer.witness_error_side or not flags or not problem.can_confirm_scalar_input
+            or smt.status_observation(flags) != "replay"):
+        return answer
+    try:
+        # Diagnostic callers can request a subset of the input symbols.
+        fixed_input = input_constraints(problem, answer.values)
+    except SolverError:
+        return answer
+    side = _replayed_error_side(problem, solver, budget, fixed_input)
+    return replace(answer, witness_error_side=side) if side else answer
 
 
 def _decodable_mismatch(problem: Problem) -> smt.Term | None:

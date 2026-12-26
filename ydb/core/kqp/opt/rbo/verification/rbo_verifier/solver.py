@@ -102,6 +102,8 @@ class _ComparisonSolver:
             return SolverQuery("unknown", {}, reason, QueryPhase.UNCONFIRMED)
         if problem.script.bounded_text_inputs and (reason := text_witness_error(problem, answer.values)):
             return SolverQuery("unknown", {}, reason, QueryPhase.UNCONFIRMED)
+        if self.requested:
+            return replay.explain_quantified_error(problem, self.solver, self.budget, answer)
         return answer
 
     def check_domain(self) -> SolverQuery | None:

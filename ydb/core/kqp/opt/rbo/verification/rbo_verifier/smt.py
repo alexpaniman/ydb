@@ -12,7 +12,7 @@ import sys
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence, TypeAlias
+from typing import Callable, Iterable, Iterator, Literal, Mapping, NamedTuple, Sequence, TypeAlias
 
 from . import smt_render
 from .string_order import MAX_REPRESENTATIVES, StringOrderUniverse
@@ -776,18 +776,27 @@ def has_parallel_divisions(predicate: Term) -> bool:
     return False
 
 
-def model_flags(predicates: Sequence[Term]) -> tuple[ModelFlag, ...]:
-    """Decline all optional observations if any might need quantified evaluation."""
+def status_observation(predicates: Sequence[Term]) -> Literal["model", "replay", "omit"]:
+    """Quantified status needs an independent check on the witness input."""
+    quantified = False
     pending = list(predicates)
     seen = set()
     while pending:
         term = pending.pop()
         if id(term) in seen:
             continue
-        if len(seen) >= _MAX_WITNESS_WALK_NODES or term.operation in {"exists", "forall"}:
-            return ()
+        if len(seen) >= _MAX_WITNESS_WALK_NODES:
+            return "omit"
+        quantified |= term.operation in {"exists", "forall"}
         seen.add(id(term))
         pending.extend(term.arguments)
+    return "replay" if quantified else "model"
+
+
+def model_flags(predicates: Sequence[Term]) -> tuple[ModelFlag, ...]:
+    """Only ask for values that the solver can evaluate in its model."""
+    if status_observation(predicates) != "model":
+        return ()
     return tuple(ModelFlag(i, term) for i, term in enumerate(predicates))
 
 

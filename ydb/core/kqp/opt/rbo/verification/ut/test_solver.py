@@ -640,6 +640,34 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertEqual(solve(both, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
 
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_quantified_status_requires_failure_on_every_enabled_schedule(self):
+        def problem(reverse=False, mixed=False):
+            script = smt.Script()
+            choice = script.fresh_constant("choice", smt.INT)
+            status = smt.eq(choice, smt.ZERO)
+            schedule = relation_model.BoundedChoice(choice, 3)
+            enabled = smt.and_(*schedule.range_constraints(), smt.TRUE if mixed else status)
+            row = relation_model.Row(smt.TRUE, {"x": Value("Int64", smt.FALSE, smt.ONE)})
+            result = relation_model.Relation((Column("x", "Int64", False),), (row,))
+            success = relation_model.Outcome(smt.TRUE, result, smt.FALSE)
+            checked = relation_model.Outcome(enabled, result, status, choices=(schedule,))
+            pair = (success, checked) if reverse else (checked, success)
+            sides = (relation_model.RelationFamily((o,)) for o in pair)
+            mismatch = relation_model.family_mismatch(*sides, ScalarEncoder(script))
+            self.assertEqual(smt.status_observation(mismatch.witness_errors), "replay")
+            self.assertFalse(smt.model_flags(mismatch.witness_errors))
+            return assemble_problem(script, {}, mismatch, [], row_bound=2)
+
+        for reverse, mixed in product((False, True), repeat=2):
+            verdict = solve(problem(reverse, mixed), SOLVER, 2, 5000)
+            self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+            self.assertEqual(verdict.witness_error_side, None if mixed else ("after" if reverse else "before"))
+        with mock.patch.object(replay, "forced_on_input", side_effect=SolverError("diagnostic failed")):
+            verdict = solve(problem(), SOLVER, 2, 5000)
+            self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+            self.assertIsNone(verdict.witness_error_side)
+
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_symbolic_error_split_matches_the_original_obligation(self):
         for changed in (False, True):
             script = smt.Script()
