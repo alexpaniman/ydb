@@ -479,6 +479,14 @@ def _from_bool(source, target):
 
 def numeric_cast(callable_name, source, target):
     name, nullable = target
+    if callable_name == "StrictCast":
+        # Materialized join keys may widen an integer. Partial conversions
+        # can fail even on present inputs and need their own error semantics.
+        require(source.type in INTEGER_TYPES and name in INTEGER_TYPES and (nullable or not source.nullable),
+                "StrictCast requires an integral input and a null-preserving target")
+        low, high = integer_bounds(source.type)
+        dest_low, dest_high = integer_bounds(name)
+        require(dest_low <= low and high <= dest_high, "StrictCast must cover the entire input range")
     if source.signature == target:
         return source
     if name == source.type and nullable:

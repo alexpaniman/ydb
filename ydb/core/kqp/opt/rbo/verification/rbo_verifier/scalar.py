@@ -393,7 +393,7 @@ class Encoder:
                 self._evaluate(argument, row, bindings)
                 for argument in expression.args
             )
-            return self._and(arguments) if expression.kind == "and" else self._or(arguments)
+            return self.conjunction(arguments) if expression.kind == "and" else self.disjunction(arguments)
         raise smt.SmtError(f"unknown expression kind {expression.kind!r}")
 
     def _encode_comparison(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
@@ -426,7 +426,7 @@ class Encoder:
                 self._evaluate(item, row, bindings)
                 for item in expression.args[1:]
             )
-            return self._or(tuple(self.equal(lookup, item) for item in items))
+            return self.disjunction(tuple(self.equal(lookup, item) for item in items))
         raise smt.SmtError(f"unknown expression kind {expression.kind!r}")
 
     def _encode_conditional(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
@@ -1189,7 +1189,7 @@ class Encoder:
         return floating.Binary64(value.value)
 
     @staticmethod
-    def _and(arguments: tuple[Value, ...]) -> Value:
+    def conjunction(arguments: tuple[Value, ...]) -> Value:
         false = smt.or_(
             *(smt.and_(smt.not_(argument.is_null), smt.not_(argument.value)) for argument in arguments)
         )
@@ -1199,7 +1199,7 @@ class Encoder:
         return Value(BOOL, smt.not_(smt.or_(false, true)), true)
 
     @staticmethod
-    def _or(arguments: tuple[Value, ...]) -> Value:
+    def disjunction(arguments: tuple[Value, ...]) -> Value:
         true = smt.or_(
             *(smt.and_(smt.not_(argument.is_null), argument.value) for argument in arguments)
         )

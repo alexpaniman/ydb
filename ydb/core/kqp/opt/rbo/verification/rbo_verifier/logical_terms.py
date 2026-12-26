@@ -511,6 +511,21 @@ class LogicalTerms:
     def projected_predicates(self, predicates, aliases):
         return frozenset(test.project(aliases, self.conditions.literals, self.call) for test in predicates)
 
+    def membership(self, inner, matches, pairs, nullable):
+        """Mark of a correlated input. Zero comparison columns means EXISTS.
+
+        Group equalities are filters. Tuple equalities are evidence for
+        TRUE or UNKNOWN. Only two-valued membership can fold them into
+        the filter without losing a NULL result on a nonempty group.
+        """
+        if not nullable:
+            keys = frozenset(self.call(Expr("eq"), pair) for pair in pairs)
+            value = self.exists(inner, matches | keys)
+            self.counts.required_values.add(value)
+            return value
+        rows = self.normalize_equalities(replace(inner, predicates=inner.predicates | matches))
+        return self.intern(("nullable SQL membership", rows.bag(), pairs))
+
     def exists(self, inner, matches):
         rows = self.normalize_equalities(replace(inner, predicates=inner.predicates | matches))
         factors, predicates = rows.bag()

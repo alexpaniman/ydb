@@ -11,13 +11,13 @@ from typing import Any, Mapping, Sequence
 
 from . import decimal
 from .list_parameters import LIST_TYPES
-from .types import BOOL, DATE, DOUBLE, VOID, integer_bounds, is_scalar_type, supports_parameter, supports_stable_pickle
+from .types import BOOL, DOUBLE, VOID, integer_bounds, is_scalar_type, supports_parameter, supports_stable_pickle
 from .operations import COMPARISONS, OPAQUE_CALLS, SOURCE_TYPED, TYPED_BINARY, TYPED_UNARY, check_shape, check_text_call
 from .ir import (
     AGGREGATE_STATES,
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column,
     EmptySource, ExistsSubplan, Expr, FORMAT, Filter, INTEGRAL_AVG_RANK_COMPARISON,
-    INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, LateralApply, Limit, LookupKey, MAX_BOUND_DEPTH,
+    INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, LateralApply, Limit, LookupKey, MarkJoin, MAX_BOUND_DEPTH,
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS, OPAQUE_DOUBLE_FINGERPRINT_PREFIX, OuterBind, Plan,
     PlanNode, PointLookup, Project, Projection, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, STAGE_CONNECTION_FIELDS,
     ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput,
@@ -575,6 +575,26 @@ def _parse_table(value: Any, path: str) -> Table:
     )
 
 
+def _join_keys(items: Any, path: str, budget: _ExprBudget) -> tuple[JoinKey, ...]:
+    keys: list[JoinKey] = []
+    for index, raw_key in enumerate(_array(items, path)):
+        key_path = f"{path}[{index}]"
+        key = _object(raw_key, key_path)
+        _keys(key, {"left", "right"}, key_path, {"equal_nulls"})
+        # Preserve the old complete-predicate audit bound: one equality
+        # and its two column leaves became this side-explicit descriptor.
+        for _ in range(3):
+            budget.charge(key_path, 1)
+        keys.append(
+            JoinKey(
+                _string(key["left"], f"{key_path}.left"),
+                _string(key["right"], f"{key_path}.right"),
+                _bool(key.get("equal_nulls", False), f"{key_path}.equal_nulls"),
+            )
+        )
+    return tuple(keys)
+
+
 def _parse_node(value: Any, path: str) -> PlanNode:
     obj = _object(value, path)
     node_id = _string(obj.get("id"), f"{path}.id")
@@ -818,6 +838,18 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             distinct_all=_bool(obj["distinct_all"], f"{path}.distinct_all"),
         )
 
+    if operation == "mark_join":
+        _keys(obj, {"id", "op", "left", "right", "keys", "mark_keys", "output"}, path)
+        budget = _ExprBudget()
+        return MarkJoin(
+            node_id,
+            _string(obj["left"], f"{path}.left"),
+            _string(obj["right"], f"{path}.right"),
+            _join_keys(obj["keys"], f"{path}.keys", budget),
+            _join_keys(obj["mark_keys"], f"{path}.mark_keys", budget),
+            _string(obj["output"], f"{path}.output"),
+        )
+
     if operation == "join":
         _keys(
             obj,
@@ -826,25 +858,8 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             {"keys"},
         )
         kind = _string(obj["kind"], f"{path}.kind")
-        keys: list[JoinKey] = []
         budget = _ExprBudget()
-        for index, raw_key in enumerate(
-            _array(obj.get("keys", []), f"{path}.keys")
-        ):
-            key_path = f"{path}.keys[{index}]"
-            key = _object(raw_key, key_path)
-            _keys(key, {"left", "right"}, key_path, {"equal_nulls"})
-            # Preserve the old complete-predicate audit bound: one equality
-            # and its two column leaves became this side-explicit descriptor.
-            for _ in range(3):
-                budget.charge(key_path, 1)
-            keys.append(
-                JoinKey(
-                    _string(key["left"], f"{key_path}.left"),
-                    _string(key["right"], f"{key_path}.right"),
-                    _bool(key.get("equal_nulls", False), f"{key_path}.equal_nulls"),
-                )
-            )
+        keys = _join_keys(obj.get("keys", []), f"{path}.keys", budget)
         predicate_depth = 1
         if keys:
             # Matching is the conjunction of every side-explicit key and the
@@ -857,7 +872,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             _string(obj["left"], f"{path}.left"),
             _string(obj["right"], f"{path}.right"),
             kind,
-            tuple(keys),
+            keys,
             parse_expression(
                 obj["predicate"],
                 f"{path}.predicate",
@@ -900,7 +915,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
 
 def _parse_stage(value: Any, path: str) -> Stage:
     obj = _object(value, path)
-    _keys(obj, {"id", "nodes", "inputs", "outputs", "source_storage"}, path)
+    _keys(obj, {"id", "nodes", "inputs", "outputs", "source_storage"}, path, {"fused_read"})
     outputs = []
     for index, raw_output in enumerate(_array(obj["outputs"], f"{path}.outputs")):
         where = f"{path}.outputs[{index}]"
@@ -931,23 +946,29 @@ def _parse_stage_edge(value: Any, path: str) -> StageEdge:
     return StageEdge(**fields)
 
 
-def _parse_stage_graph(value: Any, path: str) -> StageGraph:
+def _parse_stage_graph(value: Any, path: str, plan: Plan) -> StageGraph:
+    from .stage_validation import split_fused_inputs
+
     obj = _object(value, path)
     _keys(obj, {"root_stage", "stages", "edges", "assumptions"}, path)
     assumptions = _array(obj["assumptions"], f"{path}.assumptions")
     if assumptions:
         _fail(f"{path}.assumptions", "version one does not model distribution assumptions")
-    return StageGraph(
+    stages = _array(obj["stages"], f"{path}.stages")
+    graph = StageGraph(
         root_stage=_string(obj["root_stage"], f"{path}.root_stage"),
         stages=tuple(
             _parse_stage(stage, f"{path}.stages[{index}]")
-            for index, stage in enumerate(_array(obj["stages"], f"{path}.stages"))
+            for index, stage in enumerate(stages)
         ),
         edges=tuple(
             _parse_stage_edge(edge, f"{path}.edges[{index}]")
             for index, edge in enumerate(_array(obj["edges"], f"{path}.edges"))
         ),
     )
+    fused = {i: _string(item["fused_read"], f"{path}.stages[{i}].fused_read")
+             for i, item in enumerate(stages) if "fused_read" in item}
+    return split_fused_inputs(plan, graph, fused) if fused else graph
 
 
 def _parse_subplan_output(value: Any, path: str) -> SubplanOutput:
@@ -1040,20 +1061,6 @@ def _parse_subplan(value: Any, path: str) -> Subplan:
         output = _parse_subplan_output(obj["output"], f"{path}.output")
         if nullable and not (lookup.nullable or output.nullable):
             _fail(f"{path}.nullable", "this IN binding must be non-nullable for required operands")
-        if lookup.type != output.type:
-            _fail(
-                path,
-                "IN lookup and output types must match exactly",
-            )
-        if (
-            integer_bounds(lookup.type) is None
-            and lookup.type not in {DATE, "String", "Utf8"}
-        ):
-            _fail(
-                path,
-                "this IN slice supports only fixed-width integral, "
-                "Date, or String/Utf8 columns",
-            )
         return InSubplan(
             binding=binding,
             root=root,
@@ -1132,20 +1139,21 @@ def _decode_snapshot(value: Any) -> Snapshot:
             _array(raw_plan.get("subplans", []), "snapshot.plan.subplans")
         )
     )
+    plan = Plan(
+        nodes=nodes,
+        root=_string(raw_plan["root"], "snapshot.plan.root"),
+        output=output,
+        subplans=subplans,
+    )
     snapshot = Snapshot(
         unordered_result=_bool(obj.get("unordered_result", False), "snapshot.unordered_result"),
         semantic_mode=semantic_mode,
         tables=tables,
-        plan=Plan(
-            nodes=nodes,
-            root=_string(raw_plan["root"], "snapshot.plan.root"),
-            output=output,
-            subplans=subplans,
-        ),
+        plan=plan,
         stage_graph=(
             None
             if obj["stage_graph"] is None
-            else _parse_stage_graph(obj["stage_graph"], "snapshot.stage_graph")
+            else _parse_stage_graph(obj["stage_graph"], "snapshot.stage_graph", plan)
         ),
     )
     return snapshot

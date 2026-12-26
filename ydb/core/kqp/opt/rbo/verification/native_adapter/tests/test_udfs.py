@@ -36,7 +36,7 @@ class Calls:
     def list(self, *children):
         return self.f.expr("List", children=children)
 
-    def apply(self, name, args, result, values, *, user=(), blocks=False, automap=True, optional_last=False):
+    def apply(self, name, args, result, values, *, user=(), blocks=False, automap=True, optional_last=False, strict=True):
         f = self.f
         def described(call, text, children):
             return f.call(call, children, {"kind": 9, "text": f"Type<{text}>", "flags": 0})
@@ -56,7 +56,9 @@ class Calls:
         signature = f"Callable<({argtypes})->{result}>"
         header = self.list(self.atom("1")) if optional_last else self.list()
         cached = described("CallableType", signature, [header, self.list(self.desc(result)), *params])
-        flags = [self.list(self.atom(v)) for v in (("blocks", "strict") if blocks else ("strict",))]
+        flags = [self.list(self.atom("blocks"))] if blocks else []
+        if strict:
+            flags.append(self.list(self.atom("strict")))
         fn = f.call("Udf", [self.atom(name), f.call("Void", [], fixtures.data_type("Void")), usertype, self.atom(""),
                             cached, self.desc("Void"), self.atom(""), self.list(*flags)],
                     {"kind": 12, "text": signature, "flags": 0})
@@ -249,6 +251,23 @@ class UdfTest(unittest.TestCase):
                     return literal(decoded) if decoded is not None else f.call(
                         "Nothing", [u.desc("String?")], u.annotation("String?"))
                 self.assert_filter(f, decode, expected)
+
+    def test_url_slices_require_the_non_strict_optional_string_overloads(self):
+        for name in ("Url.CutWWW", "Url.GetHost"):
+            f = fixtures.Fixture()
+            calls = Calls(f)
+            value = f.call("Nothing", [calls.desc("String?")], calls.annotation("String?"))
+
+            def apply(**kwargs):
+                expr = calls.apply(name, ("String?",), "String?", [value], automap=False, **kwargs)
+                return Lowerer(f.raw).scalar(expr, None, {})
+            result = apply(blocks=True, strict=False)
+            self.assertEqual(result.signature, ("String", True))
+            self.assertTrue(result.expression["fingerprint"].endswith(name))
+            with self.assertRaisesRegex(AdapterError, "Udf expected List"):
+                apply(blocks=True)
+            with self.assertRaisesRegex(AdapterError, "Udf settings differ"):
+                apply()
 
     def test_calendar_end_of_month_and_binding(self):
         f = fixtures.Fixture()

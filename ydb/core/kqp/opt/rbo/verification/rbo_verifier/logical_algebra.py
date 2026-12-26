@@ -21,7 +21,7 @@ from .bounds import (
 from .group_cardinality import singleton_numbered_group
 from .ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan,
-    Join, Limit, OuterBind, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, SnapshotError, Sort,
+    Join, Limit, MarkJoin, OuterBind, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, SnapshotError, Sort,
     UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS,
     _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, checked_concat_corridor,
     expression_columns, has_bound_body, plan_node_inputs, snapshot_expressions,
@@ -505,7 +505,7 @@ class _Algebra:
             return self.filter_rows(node)
         if isinstance(node, UnionAll) and not node.ordered:
             return self.union_rows(node)
-        if isinstance(node, Join):
+        if isinstance(node, (Join, MarkJoin)):
             return self.join_rows(node)
         if isinstance(node, Aggregate) and node.phase in {"undefined", "final"}:
             return self.group_rows(node)
@@ -838,17 +838,17 @@ class _Algebra:
                      for k, v in right.columns.items()}
         return replace(left, columns=left.columns | projected)
 
-    def join_rows(self, node: Join) -> LogicalRows:
+    def join_rows(self, node: Join | MarkJoin) -> LogicalRows:
         left, right = self.visit(node.left), self.visit(node.right)
         lvars, lp = left.bag()
         rvars, rp = right.bag()
         if lvars & rvars:
             # A collision would bind two row occurrences to one variable.
             raise OutsideAlgebra
-        marked = self.marked_left_join(node, left, right)
-        if marked is not None:
-            return marked
-        columns = left.columns | right.columns
+        if isinstance(node, Join):
+            marked = self.marked_left_join(node, left, right)
+            if marked is not None:
+                return marked
 
         present = set()
         if self.before_evaluation and self.schemas is not None and any(k.equal_nulls for k in node.keys):
@@ -876,6 +876,17 @@ class _Algebra:
                 return key
             return self.terms.call(Expr("eq"), pair)
         keys = frozenset(join_key(k) for k in node.keys)
+        if isinstance(node, MarkJoin):
+            if self.schemas is None:
+                raise OutsideAlgebra
+            pairs = tuple((left.columns[k.left], right.columns[k.right]) for k in node.mark_keys)
+            operands = [self.schemas[side][name] for k in node.mark_keys
+                        for side, name in ((node.left, k.left), (node.right, k.right))]
+            if any(decimal.is_type(c.type) or c.type == DOUBLE for c in operands):
+                raise OutsideAlgebra
+            value = self.terms.membership(right, keys, pairs, any(c.nullable for c in operands))
+            return replace(left, columns=left.columns | {node.output: value})
+        columns = left.columns | right.columns
         matches = keys | self.terms.conjuncts(node.predicate, columns)
         layout = shape(node.kind)
         if node.kind in {"cross", "inner"}:
@@ -1035,7 +1046,7 @@ class _Algebra:
             elif isinstance(sub, ExistsSubplan):
                 dependencies = {k: columns[k] for k in sub.dependencies}
                 matches = self.terms.conjuncts(sub.predicate, dependencies | inner.columns) if sub.predicate else frozenset()
-                columns[sub.binding] = self.terms.exists(inner, matches)
+                columns[sub.binding] = self.terms.membership(inner, matches, (), False)
             else:
                 assert isinstance(sub, InSubplan)
                 # Only a positive Filter conjunct can identify SQL UNKNOWN with FALSE.
@@ -1047,16 +1058,13 @@ class _Algebra:
                 matches = self.terms.conjuncts(sub.predicate, scope) if sub.predicate else frozenset()
                 element = (self.terms.scalar(sub.element, scope) if sub.element is not None
                            else inner.columns[sub.output.column])
-                if sub.nullable and (sub.lookup.nullable or sub.output.nullable):
-                    direct = Expr("column", column=sub.binding)
-                    if not isinstance(node, Filter) or any(
-                            c != direct and sub.binding in expression_columns(c) for c in _conjuncts(node.predicate)):
-                        columns[sub.binding] = self.intern((
-                            "nullable SQL membership", inner.bag(), matches, columns[sub.lookup.column], element,
-                        ))
-                        continue
-                key = self.terms.call(Expr("eq"), (columns[sub.lookup.column], element))
-                columns[sub.binding] = self.terms.exists(inner, matches | {key})
+                nullable = sub.nullable and (sub.lookup.nullable or sub.output.nullable)
+                direct = Expr("column", column=sub.binding)
+                if nullable and isinstance(node, Filter) and all(
+                        c == direct or sub.binding not in expression_columns(c) for c in _conjuncts(node.predicate)):
+                    nullable = False
+                pairs = ((columns[sub.lookup.column], element),)
+                columns[sub.binding] = self.terms.membership(inner, matches, pairs, nullable)
         return source, columns
 
     def _prepare_group(self, node: Aggregate) -> _GroupInput | LogicalRows:

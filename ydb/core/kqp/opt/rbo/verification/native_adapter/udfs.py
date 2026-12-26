@@ -98,9 +98,10 @@ class UdfCalls:
         _annotation(self.nodes[node_id], 9, f"Type<{printed}>")
         return self.children(node_id, "Callable", len(items), "TupleType")
 
-    def check(self, node_id, name, args, result, *, user=(), blocks=False, automap=True, optional_last=False):
+    def check(self, node_id, name, args, result, *, user=(), blocks=False, automap=True,
+              optional_last=False, strict=True):
         # Check both copies of the signature, including per-argument flags.
-        key = (node_id, name, args, result, user, blocks, automap, optional_last)
+        key = (node_id, name, args, result, user, blocks, automap, optional_last, strict)
         if key in self.validated:
             return
         udf_name, config, user_type, options, cached, config_type, tail, settings = self.children(
@@ -140,7 +141,7 @@ class UdfCalls:
             require([self.lowerer.atom(flag) for flag in flags] == (["", "1"] if automap and i == 0 else []),
                     "Udf argument flags differ")
             self.descriptor(desc, expected)
-        names = ("blocks", "strict") if blocks else ("strict",)
+        names = (("blocks",) if blocks else ()) + (("strict",) if strict else ())
         for setting, expected in zip(self.children(settings, "List", len(names)), names):
             flag, = self.children(setting, "List", 1)
             require(self.lowerer.atom(flag) == expected, "Udf settings differ")
@@ -446,7 +447,7 @@ class UdfCalls:
         contract = REVIEWED.get(name) or self.lowerer.assumed_udfs.get(name)
         if contract is not None:
             operands = self.application(node_id, name, contract.args, contract.result,
-                                        automap=contract.automap, blocks=contract.blocks)
+                                        automap=contract.automap, blocks=contract.blocks, strict=contract.strict)
             values = [operand(child) for child in operands]
             require(tuple(v.type + ("?" if v.nullable else "") for v in values) == contract.args,
                     "Udf operand types differ from the contract")

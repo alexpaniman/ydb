@@ -17,6 +17,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     SnapshotError, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table, UnionAll,
     UnionInput, UniqueKey, WINDOW_RANK_FRAME, parse_snapshot,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.stage_validation import split_fused_inputs
 from .test_join import SOLVER, _snapshot
 from .test_logical_congruence import split_distinct_pair
 from .test_verify import aggregate_stage_snapshot, passive_double_snapshot, passthrough_stage_snapshot
@@ -134,7 +135,7 @@ def sum_after_filter(snapshot, field="amount"):
     trait = AggregateTrait(field, "sum", "paid", "Decimal(35,2)", True, False, False)
     group = Aggregate("sum_amount", snapshot.plan.root, (), (trait,), "undefined", False)
     return replace(snapshot, tables=tables, plan=replace(snapshot.plan, nodes=(*nodes, group), root=group.id,
-                                                        output=("paid",)))
+                                                         output=("paid",)))
 
 
 def joined(kind, routes, hash_functions=("HashV1", "HashV1")):
@@ -481,6 +482,7 @@ class EndpointCongruenceTest(unittest.TestCase):
             self.assertIsNone(proof(a, change(b, unguarded)))
             wrong = replace(right["equal"], predicate=replace(right["equal"].predicate, kind="lt"))
             self.assertIsNone(proof(a, change(b, wrong)))
+
             # Passing the same checked value on to the result is an
             # additional use even through the copy above the count check.
             def expose(s):
@@ -540,7 +542,7 @@ class EndpointCongruenceTest(unittest.TestCase):
             minimum = AggregateTrait(value_input, "min", "m", "Int32", True, False, False)
             partial = Aggregate("part", scan.id, keys, (count, minimum), "intermediate", False)
             total = Aggregate("total", partial.id, keys, (replace(count, input="c", function="sum", output="n"),
-                                                        replace(minimum, input="m", output="v")), "final", False)
+                                                          replace(minimum, input="m", output="v")), "final", False)
             checked = Project("checked", total.id, (Projection("out", Expr("column", column="v"), require_at_most_one="n"),), False)
             graph = StageGraph("root", (stage("read_task", [scan.id, partial.id], storage="column"),
                                         stage("root", [total.id, checked.id], [partial.id])),
@@ -1070,6 +1072,58 @@ class EndpointCongruenceTest(unittest.TestCase):
                         self.assertEqual(verify.query_solver(problem, SOLVER, timeout_ms=4000).status,
                                          "sat" if split else "unsat")
 
+    def test_fused_column_input_restores_only_the_missing_map(self):
+        for side in (0, 1):
+            logical = _snapshot("inner", unique=False)
+            left, right, join = logical.plan.nodes
+            scans = tuple(replace(node, storage="column") for node in (left, right))
+            logical = replace(logical, plan=replace(logical.plan, nodes=(*scans, join)))
+            read, remote = scans[side].id, scans[1 - side].id
+            broadcast = StageEdge("e", "b", "j", 0, 0, 0, "broadcast")
+            fused = stage("j", [read, "join"], [remote], "column")
+            graph = StageGraph("j", (stage("b", [remote], storage="column"), fused), (broadcast,))
+            restored = split_fused_inputs(logical.plan, graph, {1: read})
+            self.assertEqual(restored.stages[1].inputs, ("L", "R"))
+            self.assertEqual([(edge.kind, edge.consumer_input) for edge in restored.edges],
+                             [("broadcast", 1 - side), ("map", side)])
+            self.compare((logical, replace(logical, stage_graph=restored)), "VERIFIED_BOUNDED", proved=True)
+            with self.assertRaises(SnapshotError):
+                ValidatedPlan(replace(logical, stage_graph=graph))
+            for bad in (replace(fused, source_storage="row"), replace(fused, inputs=(read,)),
+                        replace(fused, nodes=(read, read, "join"))):
+                with self.assertRaises(SnapshotError):
+                    split_fused_inputs(logical.plan, replace(graph, stages=(graph.stages[0], bad)), {1: read})
+            for bad in (replace(broadcast, kind="map"), replace(broadcast, consumer_input=False)):
+                with self.assertRaises(SnapshotError):
+                    split_fused_inputs(logical.plan, replace(graph, edges=(bad,)), {1: read})
+            with self.assertRaises(SnapshotError):
+                split_fused_inputs(logical.plan, graph, {1: remote})
+
+    def test_shard_placement_survives_selection_and_a_right_broadcast(self):
+        original, _ = joined("inner", ("map", "broadcast"))
+        ltable, rtable = original.tables
+        ltable = replace(ltable, unique_keys=(UniqueKey(("k",), False),), primary_key=("k",),
+                         uniform_column_shard_keys=("k",), columns=(Column("k", "Int64", False),))
+        left, right, join = original.plan.nodes
+        other = replace(right, id="B", columns=(ScanColumn("k", "B.k"),))
+        present = Expr("exists", args=(Expr("column", column="L.k"),))
+        selected = Filter("selected", "L", present)
+        cross = replace(join, id="cross", left=selected.id, right=other.id, kind="cross", keys=())
+        join = replace(join, left=cross.id)
+        plan = replace(original.plan, nodes=(left, selected, right, other, cross, join))
+        before = replace(original, tables=(ltable, rtable), plan=plan)
+        stages = (stage("l", ["L", selected.id], storage="column"), stage("b", ["B"], storage="column"),
+                  stage("r", ["R"], storage="column"), stage("x", ["cross"], [selected.id, "B"]),
+                  stage("root", ["join"], ["cross", "R"]))
+        edges = (StageEdge("lx", "l", "x", 0, 0, 0, "map"), StageEdge("bx", "b", "x", 0, 0, 1, "broadcast"),
+                 StageEdge("xj", "x", "root", 0, 0, 0, "map"),
+                 StageEdge("rj", "r", "root", 0, 0, 1, "hash_shuffle", ("R.k",), "ColumnShardHashV1", False))
+        after = replace(before, stage_graph=StageGraph("root", stages, edges))
+        self.compare((before, after), "VERIFIED_BOUNDED", proved=True)
+        wrong = (replace(edges[0], kind="broadcast"), replace(edges[1], kind="map"), *edges[2:])
+        with self.assertRaisesRegex(SnapshotError, "task-preserving Map"):
+            ValidatedPlan(replace(after, stage_graph=replace(after.stage_graph, edges=wrong)))
+
     def test_column_store_shuffle_uses_the_mapped_scans_ordered_catalog_keys(self):
         logical, staged = joined("inner", ("hash_shuffle", "map"), ("ColumnShardHashV1", None))
         pk = ("k", "v")
@@ -1192,7 +1246,7 @@ class EndpointCongruenceTest(unittest.TestCase):
         two = Expr("literal", result_type="Uint64", nullable=False, value=2)
         limit = Limit("take", scan.id, two, None, "undefined")
         values = Project("values", limit.id, (Projection("k", Expr("column", column="L.k")),
-                                               Projection("unit", replace(two, value=1))), True)
+                                              Projection("unit", replace(two, value=1))), True)
         count = AggregateTrait("unit", "count", "n", "Uint64", False, False, False)
         total = Aggregate("total", values.id, (), (count,), "undefined", False)
         before = replace(base, plan=Plan((scan, limit, values, total), total.id, ("n",), ()))

@@ -247,6 +247,7 @@ Logical windows are projects with window expressions. Column order and output na
 | `Sort` | [rbo_verifier/sorting.py](../rbo_verifier/sorting.py) | id, input, order, limit, phase | Order by the declared keys and NULL policy. Ties can have multiple legal orders. |
 | `Aggregate` | [rbo_verifier/aggregate_evaluation.py](../rbo_verifier/aggregate_evaluation.py) | id, input, keys, aggregates, phase, distinct_all | Group matching keys, including NULL peers. Apply reductions or combine states. |
 | `Join` | [rbo_verifier/join.py](../rbo_verifier/join.py) | id, left, right, kind, keys, predicate | Use the join kind to emit matching pairs and individual occurrences from each input. |
+| `MarkJoin` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, left, right, keys, mark_keys, output | Keep each left row and attach its three-valued IN or EXISTS result within the matching group. |
 | `UnionAll` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, inputs, output, ordered | Append all occurrences with the declared column mapping. Preserve duplicates. |
 
 ## Logical subplans

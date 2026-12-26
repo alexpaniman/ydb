@@ -130,6 +130,7 @@ class Lowerer:
         self.repeated_keys = set()
         self.repeated_outputs = {}
         self.pending_map_outputs = {}
+        self.omitted_copies = {}
         # The helper calls back into this lowerer. A strong back reference
         # would retain the entire native archive between batch requests.
         self.udfs = UdfCalls(weakref.proxy(self))
@@ -404,7 +405,7 @@ class Lowerer:
             require(parameter not in self.parameter_tables, "AS_TABLE parameter also declared as a scalar")
             result = Scalar({"kind": "parameter", "name": parameter, "type": annotated[0],
                              "nullable": annotated[1]}, *annotated)
-        elif name in {"SafeCast", "Convert"}:
+        elif name in {"SafeCast", "StrictCast", "Convert"}:
             require(len(children) == 2, f"{name} requires a value and a type")
             target = self.archive.expressions[children[1]]
             source = operand(children[0])
@@ -588,8 +589,48 @@ class Lowerer:
             self._last_argument = items, struct_type(raw)
         return self._last_argument[1].copy()
 
+    def _unused_member(self, consumer, node, argument, body):
+        """Recognize a bare read from an old row parameter, or a copy of it.
+
+        During initial lowering a pre-aggregation Map can retain a Member
+        of the original named row. It has no binding in the IU schema.
+        Never resolve it by spelling. Drop it only provisionally: every
+        path must discard it at an explicit group, checked in operator().
+        """
+        if self.execution or body["kind"] != "Callable" or body["content_hex"] != b"Member".hex():
+            return None
+        inputs = body["children"]
+        if len(inputs) != 2:
+            return None
+        source, field = inputs
+        inherited = self.omitted_copies.get(self.archive.operators[consumer]["children"][0], {})
+        if source == argument["id"] and not inherited:
+            return None
+        name = self.atom(field)
+        if source == argument["id"] and name not in inherited:
+            return None
+        row = self.archive.expressions[source]
+        self.safe(row)
+        self.safe(body)
+        require(row["kind"] == "Argument" and row["argument_index"] == 0 and row["type"] is not None,
+                "discarded Map member must select a typed row argument")
+        signature = struct_type(row["type"]).get(name)
+        if source != argument["id"]:
+            require(name not in self.archive.registry, "Member does not reference this lambda's row argument")
+        else:
+            require(inherited[name] == signature, "discarded Map alias changes its input type")
+        require(signature is not None and body["type"] and node["type"]
+                and scalar_type(body["type"]) == scalar_type(node["type"]) == signature,
+                "discarded Map member has inconsistent types")
+        return signature
+
     def expression(self, root, scope, consumer=None, projection=None):
         node, argument, body = self.lambda_body(root)
+        if projection is not None:
+            signature = self._unused_member(consumer, node, argument, self.archive.expressions[body])
+            if signature is not None:
+                self.omitted_copies.setdefault(consumer, {})[projection["output"]] = signature
+                return None
         annotated = self._argument_columns(argument["type"]) if argument["type"] is not None else dict(scope)
         if argument["type"] is None and self.subplans.types:
             # Newly constructed lambdas sometimes precede ComputeTypes.
@@ -702,13 +743,16 @@ class Lowerer:
 
     def join(self, node, left, right):
         fields = node["fields"]
-        keys(fields, {"keys", "predicates", "join_kind", "preserve_input_order"}, {"use_block_hash_join"})
+        required = {"keys", "predicates", "join_kind", "preserve_input_order"}
+        if fields.get("join_kind") == "LeftMark":
+            required.update(("mark_keys", "mark_output"))
+        keys(fields, required, {"use_block_hash_join"})
         if "use_block_hash_join" in fields:
             require(self.execution is not None, "physical join selection on a logical operator")
             boolean(fields["use_block_hash_join"])
         require(fields["preserve_input_order"] is False, "join evaluation dependency is unsupported")
         native_kind = string(fields["join_kind"])
-        require(native_kind in JOIN_KINDS, f"unsupported join kind {native_kind}")
+        require(native_kind in JOIN_KINDS or native_kind == "LeftMark", f"unsupported join kind {native_kind}")
         self.roles(node, set())
         predicates = array(fields["predicates"])
         require(not predicates or left.keys().isdisjoint(right), "ambiguous column in join predicate")
@@ -729,6 +773,17 @@ class Lowerer:
             obligation = cbo.check_join(node, left, right, self.archive.raw.get("join_settings", {}))
             if obligation:
                 self.unstaged_obligation = obligation
+        if native_kind == "LeftMark":
+            require(not predicates, "mark joins cannot have residual filters")
+            mark_keys = array(fields["mark_keys"])
+            for key in mark_keys:
+                keys(key, {"left", "right", "equal_nulls"})
+            if self.execution is not None:
+                require(fields.get("use_block_hash_join") is True, "mark join requires captured BlockHashJoin selection")
+                require(all(not is_decimal_type(left[string(k["left"])][0]) for k in mark_keys),
+                        "physical Decimal mark keys require NaN-aware packing")
+            return {"op": "mark_join", "left": node["children"][0], "right": node["children"][1],
+                    "keys": key_pairs, "mark_keys": mark_keys, "output": string(fields["mark_output"])}
         if self.execution is not None and (predicates or any(key["equal_nulls"] for key in key_pairs)):
             # Only BlockHashJoin implements residual lambdas and null-equal keys.
             # In particular the narrow Cross FlatMap builds an unfiltered product.
@@ -1045,6 +1100,17 @@ class Lowerer:
             require(kind == "Map" and pending <= {d["output"] for d in fields["definitions"]},
                     "Join has unexplained stale output columns")
             pending.clear()
+        for child in children:
+            omitted = self.omitted_copies.get(child)
+            if not omitted:
+                continue
+            if kind == "Map":
+                self.omitted_copies[node_id] = omitted.copy()
+            else:
+                require(kind == "Aggregate" and fields["phase"] == "Undefined" and not fields["distinct_all"]
+                        and omitted.keys().isdisjoint(fields["keys"])
+                        and all(t["input"] not in omitted for t in fields["traits"]),
+                        "unbound Map member must be discarded by an explicit aggregate")
         if kind == "Aggregate" and _key_only_group(fields):
             counts = Counter(array(fields["keys"]))
             self.repeated_keys.update(k for k, n in counts.items() if n > 1 and k in source)
@@ -1172,13 +1238,20 @@ class Lowerer:
             for definition in array(fields["definitions"]):
                 keys(definition, {"output", "expression"})
                 output = string(definition["output"])
-                require(output in self.archive.registry and output not in schema, "Map definition requires a fresh IU")
+                require(output in self.archive.registry and output not in schema
+                        and output not in self.omitted_copies.get(node_id, {}), "Map definition requires a fresh IU")
                 require(definition["expression"] in self.archive.expressions, "dangling Map definition")
                 projection = {"output": output}
                 value = self.expression(definition["expression"], source, node_id, projection)
+                if value is None:
+                    continue
                 projection["expression"] = value.expression
                 columns.append(projection)
                 schema[output] = value.signature
+            if node_id in self.omitted_copies:
+                require(node["type"] and node_id not in self.subplans.roots and all(
+                    self.omitted_copies[node_id].keys().isdisjoint([s["binding"], s["result"], *s["tuple"], *s["dependencies"]])
+                    for s in self.raw["subplans"]), "discarded Map field crosses a subplan boundary")
             require(columns, "empty Map projection is outside this adapter")
             semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": self.endpoint}
         elif kind == "Root":
@@ -1220,7 +1293,13 @@ class Lowerer:
             semantic = {"id": node_id, **self.analytical(node, sources, schema)}
         if kind != "Root" and node["type"] is not None:
             recorded = row_type(node["type"], self.carriers, self.repeated_keys)
-            if kind == "Join" and self.execution is None and (extra := recorded.keys() - sources[0].keys() - sources[1].keys()):
+            if node_id in self.omitted_copies:
+                for name, signature in self.omitted_copies[node_id].items():
+                    require(recorded.pop(name, None) == signature, "discarded Map field differs from its annotation")
+            if kind == "Join" and fields["join_kind"] == "LeftMark":
+                require(recorded == relational.infer_row(node, sources, self.archive.registry),
+                        "mark join must add exactly one Optional<Bool> to the left input")
+            elif kind == "Join" and self.execution is None and (extra := recorded.keys() - sources[0].keys() - sources[1].keys()):
                 # After moving a Map above the join, its outputs can linger
                 # in the join annotation until the next type pass. None of
                 # those fields exists in either input. Check every live

@@ -10,7 +10,7 @@ from typing import Mapping
 
 from . import decimal
 from .ir import (
-    Aggregate, AggregateTrait, Column, EmptySource, Filter, Join, LateralApply, Limit, OuterBind, PlanNode,
+    Aggregate, AggregateTrait, Column, EmptySource, Filter, Join, LateralApply, Limit, MarkJoin, OuterBind, PlanNode,
     PointLookup, Project, Scan, Snapshot, Sort, UnionAll, _fail, expression_columns, plan_node_inputs,
 )
 from .join import Payload, shape
@@ -476,6 +476,13 @@ def validate_void_dataflow(
                     )
                 ):
                     _fail(f"node {node.id!r}", message)
+            continue
+
+        if isinstance(node, MarkJoin):
+            if _void_columns(schemas[node.right]) or any(
+                k.left in _void_columns(schemas[node.left]) for k in (*node.keys, *node.mark_keys)
+            ):
+                _fail(f"node {node.id!r}", message)
             continue
 
         if isinstance(node, Join):

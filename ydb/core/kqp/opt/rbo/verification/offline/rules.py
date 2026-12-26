@@ -17,6 +17,7 @@ POST_LOGICAL = frozenset({
     "Physical rewrites I", "Index selection rules", "Prepare for CBO", "Invoke CBO",
     "Clean up after CBO", "Prune after CBO", "Inline after CBO", "Inline join filters after CBO",
     "Pruning II", "Inline after join filters", "Physical rewrites II", "Expand view index reads",
+    "Materialize join key casts", "Share table reads",
 })
 
 

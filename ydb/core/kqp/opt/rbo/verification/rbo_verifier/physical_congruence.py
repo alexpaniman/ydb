@@ -11,7 +11,7 @@ from .subquery_rules import copy_column, is_key_only_group, simplify_probe_input
 from .distinct_unwrap import common_success
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
-    ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
+    MarkJoin, ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
     _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, column_shard_routes, plan_node_inputs,
     snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
@@ -171,7 +171,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         parent, index, producer = inputs[edge.consumer][edge.consumer_input]
         if edge.kind == "broadcast":
             # With multiple consumers only a join may use the replicated side.
-            if tasks[edge.consumer] != 1 and not isinstance(nodes[parent], Join):
+            if tasks[edge.consumer] != 1 and not isinstance(nodes[parent], (Join, MarkJoin)):
                 return None
         elif edge.kind == "merge":
             source = nodes[producer]
@@ -197,9 +197,10 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         if edge is None or edge.kind == "hash_shuffle":
             return edge
         if edge.kind == "map" and other is not None and other.id in shard_routes:
-            source, keys = shard_routes[other.id]
-            if source == edge.producer:
-                return replace(other, keys=keys)
+            # column_shard_routes has checked this exact sibling Map and
+            # every step back to the scan owning the destination layout.
+            _, keys = shard_routes[other.id]
+            return replace(other, keys=keys)
         # A local projection can add a scalar check between a final group
         # and a Map edge. Require an unchanged copy of every routing key.
         projection = None
@@ -222,6 +223,8 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         if len(broadcast) == 1:
             # Every pair appears on the task owning its nonbroadcast row.
             replicated = broadcast[0]
+            if isinstance(node, MarkJoin):
+                return replicated == 1
             kept = "left" if replicated == 1 else "right"
             return node.kind in {"inner", "cross", kept, kept + "_semi", kept + "_anti"}
         left = hash_partition(edges[0], nodes[node.left], edges[1])
@@ -414,7 +417,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                 return None
             if effects.ranks and node.id in hubs:
                 node = replace(node, logical_window=True)
-        elif isinstance(node, Join):
+        elif isinstance(node, (Join, MarkJoin)):
             if count > 1 and not distributed_join(node):
                 return None
         elif isinstance(node, Sort):

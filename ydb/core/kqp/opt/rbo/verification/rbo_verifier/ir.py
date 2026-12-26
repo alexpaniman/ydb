@@ -460,6 +460,22 @@ class Join:
 
 
 @dataclass(frozen=True, slots=True)
+class MarkJoin:
+    """One occurrence per left row, with the SQL result of IN or EXISTS.
+
+    Group keys restrict the right rows considered for a left row. Mark
+    keys compare the candidate tuple. An empty tuple tests existence.
+    """
+
+    id: str
+    left: str
+    right: str
+    keys: tuple[JoinKey, ...]
+    mark_keys: tuple[JoinKey, ...]
+    output: str
+
+
+@dataclass(frozen=True, slots=True)
 class UnionInput:
     node: str
     columns: tuple[str, ...]
@@ -485,6 +501,7 @@ PlanNode: TypeAlias = (
     | Sort
     | Aggregate
     | Join
+    | MarkJoin
     | UnionAll
 )
 
@@ -848,7 +865,7 @@ def plan_node_inputs(node: PlanNode) -> tuple[str, ...]:
         return ()
     if isinstance(node, (Project, Filter, OuterBind, Limit, Sort, Aggregate, PointLookup)):
         return (node.input,)
-    if isinstance(node, (Join, LateralApply)):
+    if isinstance(node, (Join, MarkJoin, LateralApply)):
         return (node.left, node.right)
     if isinstance(node, UnionAll):
         return tuple(item.node for item in node.inputs)
@@ -1149,6 +1166,35 @@ def stage_input_slots(plan: Plan, stage: Stage) -> tuple[tuple[str, int, str], .
     )
 
 
+def _shard_origin(graph, stages, nodes, mapped, node_id, path):
+    """Trace task ownership back to a scan without inventing a distribution.
+
+    Only local selection and a broadcast Cross on the right can intervene.
+    Both keep the left fields verbatim on their original task. In particular
+    an outer join, a renamed key or a second layout cannot enter this proof.
+    """
+    source = stages[mapped.producer]
+    node = nodes[node_id]
+    while True:
+        if len(source.outputs) != 1:
+            _fail(path, "ColumnShardHashV1 requires a single-output Map path")
+        if isinstance(node, Filter) and node.input in source.nodes:
+            node = nodes[node.input]
+            continue
+        if (isinstance(node, Join) and node.kind in {"cross", "inner"} and not node.keys
+                and source.inputs == (node.left, node.right)):
+            incoming = {e.consumer_input: e for e in graph.edges if e.consumer == source.id}
+            if incoming[0].kind == "map" and incoming[1].kind == "broadcast":
+                source = stages[incoming[0].producer]
+                node = nodes[node.left]
+                continue
+        break
+    if (source.source_storage != "column" or not isinstance(node, Scan) or node.id not in source.nodes
+            or node.pushed_limit is not None):
+        _fail(path, "ColumnShardHashV1 requires a task-preserving Map path from a column-store scan")
+    return source, node
+
+
 def column_shard_routes(snapshot, schemas):
     """Map each storage shuffle to the particular scan assigning its destination tasks."""
     graph = snapshot.stage_graph
@@ -1164,21 +1210,18 @@ def column_shard_routes(snapshot, schemas):
         if len(siblings) != 1 or siblings[0].kind != "map":
             _fail(path, "unsupported hash function ColumnShardHashV1 without a sibling scan Map")
         mapped = siblings[0]
-        source = stages[mapped.producer]
         slots = stage_input_slots(snapshot.plan, stages[edge.consumer])
         join, ordinal, producer = slots[edge.consumer_input]
-        other_join, other_ordinal, scan_id = slots[mapped.consumer_input]
-        scan = nodes[scan_id]
-        if (other_join != join or not isinstance(nodes[join], Join) or other_ordinal == ordinal
-                or source.source_storage != "column" or source.nodes != (scan_id,) or len(source.outputs) != 1
-                or not isinstance(scan, Scan) or scan.predicate is not None or scan.pushed_limit is not None):
-            _fail(path, "ColumnShardHashV1 requires a direct column-store scan Map into the same join")
+        other_join, other_ordinal, mapped_input = slots[mapped.consumer_input]
+        if other_join != join or not isinstance(nodes[join], (Join, MarkJoin)) or other_ordinal == ordinal:
+            _fail(path, "ColumnShardHashV1 requires a sibling Map into the same join")
+        source, scan = _shard_origin(graph, stages, nodes, mapped, mapped_input, path)
         table = tables[scan.table]
         names = {field.source: field.output for field in scan.columns}
         if not table.uniform_column_shard_keys or not all(k in names for k in table.uniform_column_shard_keys):
             _fail(path, "ColumnShardHashV1 requires the catalog's uniform shard keys in the scan output")
         keys = tuple(names[k] for k in table.uniform_column_shard_keys)
-        if tuple(schemas[producer][k].type for k in edge.keys) != tuple(schemas[scan_id][k].type for k in keys):
+        if tuple(schemas[producer][k].type for k in edge.keys) != tuple(schemas[scan.id][k].type for k in keys):
             _fail(path, "ColumnShardHashV1 key types must match the ordered storage keys")
         routes[edge.id] = (source.id, keys)
     return routes

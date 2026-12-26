@@ -5319,10 +5319,7 @@ class InSubplanValidationTest(unittest.TestCase):
 
         raw = _nested_in_snapshot()
         raw["plan"]["subplans"][1]["output"]["type"] = "Int64"
-        with self.assertRaisesRegex(
-            SnapshotError,
-            "types must match exactly",
-        ):
+        with self.assertRaisesRegex(SnapshotError, "declared IN output schema does not match its root"):
             parse_snapshot(raw)
 
     def test_nested_in_must_be_a_leaf_and_acyclic(self):
@@ -5427,8 +5424,14 @@ class InSubplanValidationTest(unittest.TestCase):
                         )
                     )
 
+        raw = _in_snapshot(scalar_type="Int32")
+        raw["plan"]["subplans"][0]["output"]["type"] = "Int64"
+        with self.assertRaisesRegex(SnapshotError, "declared IN output schema does not match its root"):
+            parse_snapshot(raw)
+        raw["schema"]["tables"][1]["columns"][0]["type"] = "Int64"
+        parse_snapshot(raw)
+
         for lookup_type, output_type in (
-            ("Int32", "Int64"),
             ("String", "Utf8"),
             ("String", "Int32"),
         ):

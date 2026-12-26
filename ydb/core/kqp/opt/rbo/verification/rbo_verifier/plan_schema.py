@@ -15,7 +15,7 @@ from .expression_types import infer_expression, validate_order_column
 from .operations import check_shape
 from .join import Payload, shape
 from .ir import (
-    Aggregate, BINARY64_SEMANTIC_MODE, Column, EmptySource, Filter, JOIN_KINDS, Join, LateralApply, Limit,
+    Aggregate, BINARY64_SEMANTIC_MODE, Column, EmptySource, Filter, JOIN_KINDS, Join, JoinKey, LateralApply, Limit, MarkJoin,
     OPERATOR_PHASES, OuterBind, PlanNode, PointLookup, Project, Scan, Snapshot, Sort, Table, UnionAll, ValueType,
     _bool, _fail, _string, _unique, _validate_limit_literal,
 )
@@ -42,6 +42,14 @@ def validate_node_options(node: PlanNode, path: str) -> None:
             _fail(path, "scan storage must be row or column")
         if node.pushed_limit is not None:
             _validate_limit_literal(node.pushed_limit, f"{path}.pushed_limit")
+    elif isinstance(node, MarkJoin):
+        _string(node.output, f"{path}.output")
+        # TOpJoin requires a key and the DQ matcher tracks up to 32
+        # nullable mark columns in one mask. Group keys use a separate set.
+        if not (node.keys or node.mark_keys) or len(node.mark_keys) > 32:
+            _fail(path, "mark join needs a key and supports at most 32 mark keys")
+        if any(key.equal_nulls for key in node.mark_keys):
+            _fail(f"{path}.mark_keys", "mark comparisons require ordinary SQL equality")
     elif isinstance(node, Join):
         if node.kind not in JOIN_KINDS:
             _fail(f"{path}.kind", f"unsupported join kind {node.kind!r}")
@@ -126,6 +134,13 @@ def infer_plan_schemas(
                 )
         elif isinstance(node, Aggregate):
             result = infer_aggregate_schema(node, schema_for(node.input), nodes, snapshot)
+        elif isinstance(node, MarkJoin):
+            left, right = schema_for(node.left), schema_for(node.right)
+            if node.output in left or node.output in right:
+                _fail(f"node {node.id!r}.output", "mark join requires a fresh output column")
+            _validate_join_keys(node.keys, left, right, f"node {node.id!r}.keys")
+            _validate_join_keys(node.mark_keys, left, right, f"node {node.id!r}.mark_keys")
+            result = left | {node.output: Column(node.output, BOOL, True)}
         elif isinstance(node, Join):
             result = _join(node, schema_for(node.left), schema_for(node.right), binary64_mode)
         elif isinstance(node, UnionAll):
@@ -366,33 +381,14 @@ def _nullable_columns(columns: Mapping[str, Column]) -> dict[str, Column]:
     return {name: replace(column, nullable=True) for name, column in columns.items()}
 
 
-def _join(
-    node: Join,
-    left: dict[str, Column],
-    right: dict[str, Column],
-    binary64_mode: bool,
-) -> dict[str, Column]:
-    left_payload, right_payload = shape(node.kind).payloads
-    overlap = left.keys() & right.keys()
-    if overlap and Payload.ABSENT not in (left_payload, right_payload):
-        _fail(
-            f"node {node.id!r}",
-            "join inputs share columns outside a one-sided join: "
-            f"{', '.join(sorted(overlap))}",
-        )
-    if overlap and not (
-        node.predicate.kind == "literal"
-        and node.predicate.result_type == BOOL
-        and node.predicate.nullable is False
-        and node.predicate.value is True
-    ):
-        _fail(
-            f"node {node.id!r}.predicate",
-            "a one-sided join with shared input columns requires "
-            "a literal true residual predicate",
-        )
-    for index, key in enumerate(node.keys):
-        key_path = f"node {node.id!r}.keys[{index}]"
+def _validate_join_keys(
+    keys: tuple[JoinKey, ...],
+    left: Mapping[str, Column],
+    right: Mapping[str, Column],
+    path: str,
+) -> None:
+    for index, key in enumerate(keys):
+        key_path = f"{path}[{index}]"
         left_column = left.get(key.left)
         if left_column is None:
             _fail(
@@ -423,6 +419,34 @@ def _join(
                 "join key equality type mismatch: "
                 f"{left_column.type!r} and {right_column.type!r}",
             )
+
+
+def _join(
+    node: Join,
+    left: dict[str, Column],
+    right: dict[str, Column],
+    binary64_mode: bool,
+) -> dict[str, Column]:
+    left_payload, right_payload = shape(node.kind).payloads
+    overlap = left.keys() & right.keys()
+    if overlap and Payload.ABSENT not in (left_payload, right_payload):
+        _fail(
+            f"node {node.id!r}",
+            "join inputs share columns outside a one-sided join: "
+            f"{', '.join(sorted(overlap))}",
+        )
+    if overlap and not (
+        node.predicate.kind == "literal"
+        and node.predicate.result_type == BOOL
+        and node.predicate.nullable is False
+        and node.predicate.value is True
+    ):
+        _fail(
+            f"node {node.id!r}.predicate",
+            "a one-sided join with shared input columns requires "
+            "a literal true residual predicate",
+        )
+    _validate_join_keys(node.keys, left, right, f"node {node.id!r}.keys")
     predicate_type = infer_expression(
         node.predicate,
         left | right,

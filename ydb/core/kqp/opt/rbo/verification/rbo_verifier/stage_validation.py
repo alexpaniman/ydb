@@ -6,13 +6,14 @@ A physical comparison consumes the same task bounds as this pass.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Mapping
 
 from . import decimal
 from .types import BOOL, DOUBLE, VOID
 from .expression_types import validate_order_column
 from .ir import (
-    Aggregate, Column, Expr, HASH_FUNCTIONS, Join, Plan, PointLookup, Project, STAGE_CONNECTION_FIELDS,
+    Aggregate, Column, Expr, HASH_FUNCTIONS, Join, MarkJoin, Plan, PointLookup, Project, STAGE_CONNECTION_FIELDS,
     Scan, Snapshot, SortOrder, Stage, StageEdge, StageGraph, StageOutput, UnionAll, _bool, _fail, _index, _string,
     _unique, column_shard_routes, plan_node_inputs, stage_input_slots,
 )
@@ -23,6 +24,45 @@ def _names(names: tuple[str, ...], path: str) -> None:
         _fail(path, "expected an immutable tuple of names")
     for index, name in enumerate(names):
         _string(name, f"{path}[{index}]")
+
+
+def split_fused_inputs(plan: Plan, graph: StageGraph, markers: Mapping[int, str]) -> StageGraph:
+    """Undo exactly TryFuseColumnRead for the execution model.
+
+    The reader fixes its consumer's parallelism. A private source connected
+    by a Map has identical per-task streams, including empty tasks. Restore
+    the logical child order and let ordinary graph validation audit every
+    resulting edge, output, task count and shard route.
+    """
+    nodes = plan.node_map()
+    stages, edges = list(graph.stages), list(graph.edges)
+    for index, scan_id in markers.items():
+        path = f"snapshot.stage_graph.stages[{index}].fused_read"
+        stage, scan = stages[index], nodes.get(scan_id)
+        _string(stage.id, path)
+        _names(stage.nodes, path)
+        if (stage.source_storage != "column" or not isinstance(scan, Scan) or scan.storage != "column"
+                or stage.nodes.count(scan_id) != 1):
+            _fail(path, "expected the stage's single column-store scan")
+        uses = [(node, side) for node in plan.nodes
+                for side, child in enumerate(plan_node_inputs(node)) if child == scan_id]
+        if len(uses) != 1 or not isinstance(uses[0][0], (Join, MarkJoin)) or uses[0][0].id not in stage.nodes:
+            _fail(path, "the fused scan must feed exactly one local join")
+        join, side = uses[0]
+        children = (join.left, join.right)
+        incoming = [i for i, edge in enumerate(graph.edges) if edge.consumer == stage.id]
+        if len(incoming) != 1 or stage.inputs != (children[1 - side],) or children[1 - side] in stage.nodes:
+            _fail(path, "expected only the other join input")
+        sibling = edges[incoming[0]]
+        if sibling.kind not in {"broadcast", "hash_shuffle"} or _index(sibling.consumer_input, path) != 0:
+            _fail(path, "expected one Broadcast or HashShuffle in slot zero")
+        source = f"{stage.id}/scan"
+        stages.append(Stage(source, (scan_id,), (), (StageOutput(0, scan_id),), "column"))
+        stages[index] = replace(stage, nodes=tuple(n for n in stage.nodes if n != scan_id),
+                                inputs=children, source_storage=None)
+        edges[incoming[0]] = replace(sibling, consumer_input=1 - side)
+        edges.append(StageEdge(f"{stage.id}/map", source, stage.id, 0, 0, side, "map"))
+    return replace(graph, stages=tuple(stages), edges=tuple(edges))
 
 
 def validate_edge(edge: StageEdge, path: str) -> None:
@@ -70,7 +110,7 @@ def validate_stage_declarations(graph: StageGraph, plan: Plan) -> None:
         _fail(path, "expected a StageGraph with immutable stages and edges")
     _string(graph.root_stage, f"{path}.root_stage")
     if not isinstance(graph.native_block_joins, frozenset) or (
-        graph.native_block_joins and not graph.native_block_joins <= {n.id for n in plan.nodes if isinstance(n, Join)}
+        graph.native_block_joins and not graph.native_block_joins <= {n.id for n in plan.nodes if isinstance(n, (Join, MarkJoin))}
     ):
         _fail(f"{path}.native_block_joins", "expected a frozen set of join IDs")
     for index, stage in enumerate(graph.stages):
@@ -226,7 +266,7 @@ def validate_stage_graph(
             if node_id in owner:
                 _fail(f"{stage_path}.nodes", f"plan node {node_id!r} is also in stage {owner[node_id]!r}")
             local_inputs = [item for item in plan_node_inputs(plan_nodes[node_id]) if item in members]
-            if isinstance(plan_nodes[node_id], (Join, UnionAll, PointLookup)) and local_inputs:
+            if isinstance(plan_nodes[node_id], (Join, MarkJoin, UnionAll, PointLookup)) and local_inputs:
                 _fail(
                     f"{stage_path}.nodes",
                     "Join/UnionAll inputs must cross stage boundaries",

@@ -26,7 +26,7 @@ from .family_comparison import (
     successful_family_reachable,
 )
 from .ir import (
-    Aggregate, Column, EmptySource, Expr, Filter, Join, JoinKey, LateralApply, Limit,
+    Aggregate, Column, EmptySource, Expr, Filter, Join, JoinKey, LateralApply, Limit, MarkJoin,
     OuterBind, PlanNode, PointLookup, Project, ScalarSubplan, Scan, Snapshot, Sort, SortOrder, Subplan, UnionAll,
     expression_columns, has_bound_body, plan_node_inputs,
 )
@@ -238,6 +238,10 @@ class Evaluator:
             return self.aggregates.evaluate(node, self._input(node.id, 0, node.input))
         if isinstance(node, LateralApply):
             return self._lateral_apply(node)
+        if isinstance(node, MarkJoin):
+            left = self._input(node.id, 0, node.left)
+            right = self._input(node.id, 1, node.right)
+            return combine_families((left, right), lambda inputs: self._mark_join(node, *inputs))
         if isinstance(node, Join):
             left = self._input(node.id, 0, node.left)
             right = self._input(node.id, 1, node.right)
@@ -1076,6 +1080,36 @@ class Evaluator:
             frozenset().union(*(row.partition_facts for row in inputs)),
         )
 
+    def _key_matches(self, key: JoinKey, left: Row, right: Row) -> smt.Term:
+        lhs, rhs = left.values[key.left], right.values[key.right]
+        if key.equal_nulls:
+            return self.scalar.not_distinct(lhs, rhs)
+        return self.scalar.is_true(self.scalar.equal(lhs, rhs))
+
+    def _mark_join(self, node: MarkJoin, left: Relation, right: Relation) -> Relation:
+        """Evaluate IN within the matched group, without emitting right rows.
+
+        Missing rows and rows outside the group contribute FALSE even when
+        a mark key is NULL. Within a tuple FALSE dominates UNKNOWN. Across
+        tuples TRUE dominates UNKNOWN. The empty disjunction is FALSE.
+        """
+        left, right = _live_join_input(left), _live_join_input(right)
+        construction.require_row_pairs(len(left.rows) * len(right.rows), "mark join matching")
+        construction.require_rows(len(left.rows), "mark join output")
+        rows = []
+        for probe in left.rows:
+            candidates = []
+            for item in right.rows:
+                group = smt.and_(item.present, *(self._key_matches(k, probe, item) for k in node.keys))
+                # With zero mark keys only the group test remains (EXISTS).
+                comparisons = (self.scalar.equal(probe.values[k.left], item.values[k.right]) for k in node.mark_keys)
+                candidates.append(self.scalar.conjunction((Value(BOOL, smt.FALSE, group), *comparisons)))
+            mark = self.scalar.disjunction(tuple(candidates))
+            rows.append(Row(probe.present, {**probe.values, node.output: mark},
+                            derived_occurrence("mark_join", node.id, probe.occurrence), probe.partition_facts))
+        return Relation(self._columns(node.id), tuple(rows), null_safe_unique_key=left.null_safe_unique_key,
+                        task_partition_key=left.task_partition_key)
+
     def _join_conditions(
         self,
         node: Join,
@@ -1089,20 +1123,7 @@ class Evaluator:
             pair_conditions: list[smt.Term] = []
             for right_row in right.rows:
                 values = dict(left_row.values) | dict(right_row.values)
-                key_matches = tuple(
-                    (
-                        self.scalar.not_distinct(
-                            left_row.values[key.left], right_row.values[key.right],
-                        )
-                        if key.equal_nulls
-                        else self.scalar.is_true(
-                            self.scalar.equal(
-                                left_row.values[key.left], right_row.values[key.right],
-                            )
-                        )
-                    )
-                    for key in node.keys
-                )
+                key_matches = tuple(self._key_matches(key, left_row, right_row) for key in node.keys)
                 pair_conditions.append(
                     smt.and_(
                         *key_matches,

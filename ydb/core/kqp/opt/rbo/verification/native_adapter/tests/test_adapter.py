@@ -1887,6 +1887,51 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(snapshot["plan"]["output"], ["result[0]:key", "result[1]:value", "result[2]:value"])
         self.assertEqual([c.nullable for c in parse_snapshot(snapshot).output_schema()], [False, True, True])
 
+    def test_strict_cast_must_be_lossless_for_all_join_keys(self):
+        for nullable in (False, True):
+            f = Fixture(nullable)
+            arg = f.expr("Argument", "row", annotation=struct_type(f.scope))
+
+            def evaluate(target):
+                cast = f.call("StrictCast", [f.member(arg, "1"), f.descriptor(target, nullable)],
+                              data_type(target, nullable))
+                return Lowerer(f.raw).scalar(cast, arg, f.scope)
+            self.assertEqual(evaluate("Int64").signature, ("Int64", nullable))
+            for invalid in ("Uint64", "Int16"):
+                with self.assertRaisesRegex(AdapterError, "entire input range"):
+                    evaluate(invalid)
+
+    def test_only_a_dead_named_member_and_its_plain_aliases_can_be_erased(self):
+        f = Fixture()
+        f.raw["registry"].append({"id": "3", "alias_hex": hx("t"), "column_hex": hx("again")})
+        old = f.expr("Argument", "old", annotation=struct_type({"t.k": ("Int32", False)}))
+        stale = f.lambda_(lambda _: f.call("Member", [old, f.expr("Atom", "t.k")], data_type()), data_type())
+        f.scope["2"] = ("Int32", False)
+        f.wrap("Map", f.scope, {"need_to_push": False, "definitions": [{"output": "2", "expression": stale}]})
+        copy_field = f.lambda_(lambda arg: f.member(arg, "2"), data_type())
+        alias = f.wrap("Map", {**f.scope, "3": ("Int32", False)},
+                       {"need_to_push": False, "definitions": [{"output": "3", "expression": copy_field}]})
+        with self.assertRaisesRegex(AdapterError, "discarded by an explicit aggregate"):
+            lower(f.raw)
+        fields = {"distinct_all": False, "keys": ["0"], "phase": "Undefined", "pushed_to_olap": False, "traits": []}
+        f.wrap("Aggregate", {"0": ("Int32", False)}, fields)
+        f.raw["operators"][0]["fields"]["columns"].pop()
+        mapped = [n for n in lower(f.raw)["plan"]["nodes"] if n["op"] == "project" and n["id"] == alias["id"]]
+        self.assertEqual([c["output"] for c in mapped[0]["columns"]], ["0", "1"])
+        for name in ("2", "3"):
+            fields["keys"] = [name]
+            with self.assertRaisesRegex(AdapterError, "discarded by an explicit aggregate"):
+                lower(f.raw)
+        fields["keys"] = ["0"]
+        fields["traits"] = [{"input": "3", "output": "1", "function": "max", "distinct": False, "unwrap": False}]
+        with self.assertRaisesRegex(AdapterError, "discarded by an explicit aggregate"):
+            lower(f.raw)
+        fields["traits"] = []
+        alias["fields"]["definitions"][0]["expression"] = f.lambda_(
+            lambda arg: f.call("+", [f.member(arg, "2"), f.literal(1)], data_type()), data_type())
+        with self.assertRaisesRegex(AdapterError, "referenced input"):
+            lower(f.raw)
+
     def test_map_appends_without_losing_input_columns(self):
         fixture = Fixture()
         expression = fixture.lambda_(lambda arg: fixture.member(arg, "1"), result_type=data_type())
@@ -3380,6 +3425,24 @@ class SolverTest(unittest.TestCase):
         fields["preserve_input_order"] = True
         with self.assertRaisesRegex(AdapterError, "evaluation dependency"):
             lower(fixture.raw)
+
+    def test_left_mark_requires_the_declared_boolean_and_exact_group_binding(self):
+        f = Fixture(nullable=True)
+        fields = {"join_kind": "LeftMark", "preserve_input_order": False, "predicates": [], "mark_output": "2",
+                  "keys": [{"left": "0", "right": "0", "equal_nulls": False}],
+                  "mark_keys": [{"left": "1", "right": "1", "equal_nulls": False}]}
+        join = f.wrap("Join", {**f.scope, "2": ("Bool", True)}, fields, extra_inputs=["o2"])
+        f.raw["operators"][0]["fields"]["columns"].append({"id": "2", "label_hex": hx("m")})
+        marked = next(n for n in lower(f.raw)["plan"]["nodes"] if n["op"] == "mark_join")
+        self.assertEqual((marked["output"], marked["keys"], marked["mark_keys"]),
+                         ("2", fields["keys"], fields["mark_keys"]))
+        join["type"] = row_type({**f.scope, "2": ("Bool", False)})
+        with self.assertRaisesRegex(AdapterError, "mark join"):
+            lower(f.raw)
+        join["type"] = row_type({**f.scope, "2": ("Bool", True)})
+        fields["mark_keys"][0]["equal_nulls"] = True
+        with self.assertRaisesRegex((AdapterError, ValueError), "ordinary SQL equality"):
+            lower(f.raw)
 
     def test_unstaged_cbo_join_checks_routing_and_visible_order(self):
         f = Fixture(nullable=True)

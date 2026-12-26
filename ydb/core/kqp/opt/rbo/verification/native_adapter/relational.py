@@ -153,6 +153,10 @@ def infer_row(node, sources, registry):
     if kind == "Join":
         left, right = sources
         join = fields["join_kind"]
+        if join == "LeftMark":
+            mark = string(fields.get("mark_output"))
+            require(mark in registry and mark not in left and mark not in right, "mark join requires a fresh output IU")
+            return left | {mark: ("Bool", True)}
         if join in {"LeftSemi", "LeftOnly"}:
             return dict(left)
         if join in {"RightSemi", "RightOnly"}:

@@ -22,9 +22,10 @@ class TotalUdf:
     result: str
     automap: bool = True
     blocks: bool = False
+    strict: bool = True
 
 
-# Strict UDFs with the default configuration, no captures and no hidden
+# Total UDFs with the default configuration, no captures and no hidden
 # inputs. The adapter verifies both encodings of the complete signature.
 REVIEWED = {
     "Digest.IntHash64": TotalUdf(("Uint64",), "Uint64"),
@@ -38,6 +39,10 @@ REVIEWED = {
     "Digest.FarmHashFingerprint": TotalUdf(("Uint64",), "Uint64"),
     "Digest.FarmHashFingerprint32": TotalUdf(("String",), "Uint32"),
     "Digest.FarmHashFingerprint64": TotalUdf(("String",), "Uint64"),
+    # url_base_udf.h returns either a slice of the input bytes or NULL
+    # (including empty slices). Keep both the slice and absence abstract.
+    "Url.GetHost": TotalUdf(("String?",), "String?", automap=False, blocks=True, strict=False),
+    "Url.CutWWW": TotalUdf(("String?",), "String?", automap=False, blocks=True, strict=False),
     "String.HexDecode": TotalUdf(("String?",), "String?", automap=False, blocks=True),
     # TCheckAllChars in unicode_base_udf.h visits each code point of
     # a well-formed Utf8 value. Its character tables are left abstract.

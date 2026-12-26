@@ -256,6 +256,7 @@ _NODE_GUIDE = {
     ir.Limit: ("limit", "Select a slice. An optional scalar guard checks for a second row."),
     ir.Sort: ("sorting", "Order by the declared keys and NULL policy. Ties can have multiple legal orders."),
     ir.Aggregate: ("aggregate_evaluation", "Group matching keys, including NULL peers. Apply reductions or combine states."),
+    ir.MarkJoin: ("relation", "Keep each left row and attach its three-valued IN or EXISTS result within the matching group."),
     ir.Join: ("join", "Use the join kind to emit matching pairs and individual occurrences from each input."),
     ir.UnionAll: ("relation", "Append all occurrences with the declared column mapping. Preserve duplicates."),
     ir.ScalarSubplan: ("subplan_evaluation", "Return NULL for no rows. A demanded second row raises a cardinality error."),

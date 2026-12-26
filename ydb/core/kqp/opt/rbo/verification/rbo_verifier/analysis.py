@@ -16,7 +16,7 @@ from . import decimal
 from .distinct_unwrap import demanded_keys
 from .physical_scalar import broadcast_guard, drained_join_guards, returned_join_guards
 from .ir import (
-    Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, OuterBind, PlanNode, Project,
+    Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, MarkJoin, OuterBind, PlanNode, Project,
     PointLookup, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_PARTITION_KINDS, WINDOW_ORDERED_KINDS, WINDOW_ROWS_KINDS,
     _plan_descendants, has_bound_body, plan_node_inputs, stage_input_slots, stage_task_counts, validate_snapshot,
 )
@@ -124,7 +124,7 @@ class AnalyzedPlan:
             return True
         if isinstance(node, UnionAll):
             return node.ordered
-        if isinstance(node, (Scan, EmptySource, PointLookup, Join, LateralApply, Aggregate)):
+        if isinstance(node, (Scan, EmptySource, PointLookup, Join, MarkJoin, LateralApply, Aggregate)):
             return False
         raise AnalysisError(f"unknown logical result order for {type(node).__name__}")
 
@@ -343,7 +343,7 @@ def _reject_correlated_limit_fanout(
                 if isinstance(nodes[node_id], Limit) and node_id not in inert_limits
                 else set()
             )
-            if not isinstance(nodes[node_id], (Sort, Aggregate, Join, UnionAll)):
+            if not isinstance(nodes[node_id], (Sort, Aggregate, Join, MarkJoin, UnionAll)):
                 for parent in parents[node_id]:
                     limits.update(reachable_limits(parent))
             cache[node_id] = frozenset(limits)
