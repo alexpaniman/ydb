@@ -152,6 +152,12 @@ transcripts alone cannot reconstruct a proof. Review the checker and the
 | A mismatch depends on an abstract function | Use the model to propose input rows and parameters. Replay leaves interpretations free except for independently established facts. Without confirmation the result stays `UNKNOWN`. |
 | A fixed input gives no difference | `replay_input` returns `WITNESS_NOT_REPRODUCED`. A constrained comparison cannot establish a claim about all inputs. |
 
+[Search hints](rbo_verifier/witness_search.py) suggest inputs, such as a
+pair of equal numbers. [Problem.candidate_predicate](rbo_verifier/problem.py)
+always conjoins the hint with the real mismatch and the domain checks.
+Dropping a hint can cost time. Adding a bad one can miss a witness on that
+attempt. Neither change alters the claim that a successful search must satisfy.
+
 For a SAT result, start with the [witness requirements](rbo_verifier/witness_policy.py).
 The evaluator records the abstractions used by this particular comparison.
 The [solver](rbo_verifier/solver.py) and [replay](rbo_verifier/replay.py)

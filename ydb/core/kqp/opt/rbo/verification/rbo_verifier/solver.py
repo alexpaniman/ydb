@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
-from . import replay, smt, smt_process
+from . import replay, smt, smt_process, witness_search
 from .bounds import RowBound
 from .errors import SolverError, VerificationError
 from .list_parameters import ListWitnessError
@@ -63,21 +63,30 @@ class _ComparisonSolver:
                    for term in (present, missing, value) if term.operation == "symbol")
         return (*values, *bounded)
 
-    def _check(self, branch: MismatchBranch, *, limit_ms: int | None = None,
-               budget: SolverBudget | None = None, probe: bool = False) -> SolverQuery:
-        # A witness probe changes what is asserted. Its model still
-        # describes this comparison, including the side that failed.
-        problem = self.problem
-        query = problem.probe(branch) if probe else problem
+    def _model_values(self) -> RequestedValues:
         # Abstract SAT needs independent replay, including the direction
         # of failure. Only request a concrete model for an exact comparison.
-        requested = self.requested
-        if problem.requires_replay:
-            requested = ()
-        elif problem.script.bounded_text_inputs:
-            requested = self._values_with_text_inputs
+        if self.problem.requires_replay:
+            return ()
+        if self.problem.script.bounded_text_inputs:
+            return self._values_with_text_inputs
+        return self.requested
+
+    def _check(self, branch: MismatchBranch, *, limit_ms: int | None = None) -> SolverQuery:
         return smt_process.query_obligation(
-            query, self.solver, requested, budget or self.budget, branch, limit_ms,
+            self.problem, self.solver, self._model_values(), self.budget, branch, limit_ms,
+            witness_errors=self.problem.witness_errors,
+        )
+
+    def _probe_mismatch(self, name: str, hint: smt.Term, budget: SolverBudget) -> SolverQuery | None:
+        """A probe must establish the same difference, including the model domain."""
+        problem = self.problem
+        predicate = problem.candidate_predicate(hint)
+        if predicate == smt.FALSE:
+            return None
+        branch = MismatchBranch(name, predicate)
+        return smt_process.query_obligation(
+            problem.probe(branch), self.solver, self._model_values(), budget, branch,
             witness_errors=problem.witness_errors,
         )
 
@@ -104,11 +113,11 @@ class _ComparisonSolver:
         if answer.status == "unsat":
             return None
         if answer.status == "sat":
-            return self._reachable_exclusion(domain.predicate)
+            return self._reachable_exclusion()
         reason = "could not rule out a model-domain exclusion: " + (answer.reason or "solver returned unknown")
         return SolverQuery("unknown", {}, reason, QueryPhase.DOMAIN)
 
-    def _reachable_exclusion(self, excluded: smt.Term) -> SolverQuery:
+    def _reachable_exclusion(self) -> SolverQuery:
         # A failing guard on one database rules out a universal proof.
         # Another database can still witness a mismatch if every guard
         # is total there for every legal execution on both sides.
@@ -120,15 +129,11 @@ class _ComparisonSolver:
             witness = replay.confirm_witness(problem, self.solver, self.requested, self.budget)
             if witness is not None:
                 return witness
-        else:
-            in_domain = smt.and_(problem.semantic_mismatch.predicate, smt.not_(excluded))
-            if in_domain != smt.FALSE:
-                branch = MismatchBranch("in_domain_mismatch", in_domain)
-                witness = self._check(branch, probe=True)
-                if witness.status == "sat" or witness.evidence is QueryPhase.SAT_WITHOUT_MODEL:
-                    return self._classify(witness)
-                if witness.status == "unsat":
-                    method = ReportMethod.SMT
+        elif (witness := self._probe_mismatch("in_domain_mismatch", smt.TRUE, self.budget)) is not None:
+            if witness.status == "sat" or witness.evidence is QueryPhase.SAT_WITHOUT_MODEL:
+                return self._classify(witness)
+            if witness.status == "unsat":
+                method = ReportMethod.SMT
 
         # Attribute the disjunction only when all live arms agree.
         reasons = {b.domain_reason for b in problem.soundness_exclusions if b.predicate != smt.FALSE}
@@ -145,20 +150,18 @@ class _ComparisonSolver:
         if (problem.witness_check is WitnessCheck.DISJOINT
                 and {"div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys()):
             # One contributing row can expose a changed AVG argument.
-            hint = replay.single_double_candidate(problem)
+            hint = witness_search.single_double(problem)
             if hint is not None and (budget := self.budget.share(3, 2000)):
                 witness = replay.confirm_witness(problem, self.solver, self.requested, budget, ground_hint=hint)
                 if witness is not None:
                     return witness
-        candidates = list(replay.bit_candidates(problem))
-        if (single := replay.single_row_candidate(problem)) is not None:
-            candidates.append(single)
-        if candidates and (budget := self.budget.share(5, 500)):
-            for candidate in candidates:
+        hints = tuple(witness_search.exact_hints(problem))
+        if hints and (budget := self.budget.share(5, 500)):
+            for name, hint in hints:
                 if budget.remaining_ms() == 0:
                     break
-                probe = self._check(candidate, probe=True, budget=budget)
-                if probe.status == "sat" and probe.values and self.budget.remaining_ms() != 0:
+                probe = self._probe_mismatch(name, hint, budget)
+                if probe and probe.status == "sat" and probe.values and self.budget.remaining_ms() != 0:
                     return self._classify(probe)
         return None
 

@@ -1,0 +1,166 @@
+"""Optional input restrictions for witness search.
+
+Each suggestion is just a Boolean constraint. The caller supplies the
+actual mismatch and excludes unsupported executions. Replay discards
+these hints, even when they happen to select a useful input.
+"""
+
+from __future__ import annotations
+
+from heapq import nsmallest
+from typing import Iterator
+
+from . import floating, smt
+from .problem import Problem
+from .types import INTEGER_TYPES, STRING_TYPES, integer_bounds
+
+
+def literal_text(problem: Problem) -> smt.Term | None:
+    """Try concrete short strings before arbitrary order representatives.
+
+    An absent input slot has no pinned payload during replay. Make the
+    string-bearing rows present so speculative size checks see concrete
+    strings too. This is a search hint, never a premise for a verdict.
+    """
+    if not problem.model.abstract_text:
+        return None
+    literals = nsmallest(16, problem.script.literal_atoms(), key=lambda pair: len(pair[0]))
+    if not literals:
+        return None
+    pins = []
+
+    def suggest(cell):
+        return smt.or_(cell.is_null, *(smt.eq(cell.value, term) for _, term in literals))
+
+    for rows in problem.witness.values():
+        for row in rows:
+            fields = [suggest(c) for c in row.cells.values() if c.type in STRING_TYPES]
+            if fields:
+                pins.append(row.present)
+                pins.extend(fields)
+    pins.extend(suggest(c) for c in problem.parameters.values() if c.type in STRING_TYPES)
+    return smt.and_(*pins) if pins else None
+
+
+def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
+    """Search hint only. The replay query uses the decoded inputs instead."""
+    # Avoid a spurious difference between two unspecified NaN payloads
+    # when both operands are zero. Constants can still force zero.
+    sample = tuple(x for x in floating.REPLAY_INTEGERS if include_zero or x > 0)
+    numbers = tuple(map(smt.int_value, sample))
+    bits = tuple(map(floating.exact_bits, sample))
+    # Floor, ceil and truncation agree on every integral sample.
+    if any(name == "round" or name in floating.ROUNDING_RESULTS for name, _ in problem.model.binary64_primitives):
+        bits += tuple(map(floating.exact_bits, floating.REPLAY_FRACTIONS))
+
+    def small(cell):
+        domain = bits if cell.type == "Double" else numbers if cell.type in INTEGER_TYPES else ()
+        return smt.or_(*(smt.eq(cell.value, value) for value in domain)) if domain else smt.TRUE
+
+    return smt.and_(*(small(c) for rows in problem.witness.values() for row in rows for c in row.cells.values()),
+                    *(small(c) for c in problem.parameters.values()))
+
+
+def single_double(problem: Problem) -> smt.Term | None:
+    """Try one contribution before a change of addition order can mask a changed argument."""
+    constraints = []
+    for rows in problem.witness.values():
+        if not rows:
+            continue
+        columns = [cell for cell in rows[0].cells.values() if cell.type == "Double"]
+        if not columns:
+            continue
+        constraints.extend(smt.not_(row.present) for row in rows[1:])
+        for cell in columns:
+            constraints.append(smt.or_(smt.eq(cell.value, floating.ZERO.bits), smt.eq(cell.value, floating.ONE.bits)))
+    return smt.and_(*constraints) if constraints else None
+
+
+def double_pair(problem: Problem) -> smt.Term | None:
+    """Try duplicate or unequal contributions whose sums and means are sampled."""
+    if len(problem.witness) != 1:
+        return None
+    rows, = problem.witness.values()
+    if len(rows) < 2 or not any(c.type == "Double" for c in rows[0].cells.values()):
+        return None
+    # 1+1 exposes lost multiplicity. For 1+0 both the sum and the
+    # mean (1/2) are covered by replay_facts. Integer keys may differ.
+    hints = [smt.not_(r.present) for r in rows[2:]]
+    for index, row in enumerate(rows[:2]):
+        hints.append(row.present)
+        for cell in row.cells.values():
+            if cell.type != "Double" and cell.type not in INTEGER_TYPES:
+                continue
+            hints.append(smt.not_(cell.is_null))
+            one = smt.eq(cell.value, floating.ONE.bits if cell.type == "Double" else smt.ONE)
+            hints.append(one if index == 0 else smt.or_(one, smt.eq(cell.value, smt.ZERO)))
+    return smt.and_(*hints)
+
+
+def repeated_numeric(problem: Problem) -> smt.Term | None:
+    """Try equal numeric values within a group, allowing one varying integer key field."""
+    hints = []
+    for rows in problem.witness.values():
+        if len(rows) < 2:
+            continue
+        left, right = rows[:2]
+        integers = [(cell, right.cells[name]) for name, cell in left.cells.items() if cell.type in INTEGER_TYPES]
+        doubles = [(cell, right.cells[name]) for name, cell in left.cells.items() if cell.type == "Double"]
+        if not integers and not doubles:
+            continue
+        different = smt.add(*(smt.ite(smt.eq(a.value, b.value), smt.ZERO, smt.ONE) for a, b in integers))
+        allowance = smt.ONE if len(integers) + len(doubles) > 1 else smt.ZERO
+        hints.append(smt.and_(left.present, right.present, smt.not_(smt.lt(allowance, different)),
+                              *(smt.eq(a.value, b.value) for a, b in doubles),
+                              *(smt.not_(cell.is_null) for pair in integers + doubles for cell in pair)))
+    return smt.or_(*hints) if hints else None
+
+
+def _can_sample_rows(problem: Problem) -> bool:
+    return (not problem.diagnostic_only
+            and not problem.requires_replay and not problem.list_parameters
+            and not problem.uses_structural_reduction
+            and sum(map(len, problem.witness.values())) <= 256)
+
+
+def _bit_masks(problem: Problem) -> Iterator[smt.Term]:
+    """Try low bits and complementary masks before solving mixed Int and BV constraints."""
+    if not problem.script.bit_operands or not _can_sample_rows(problem):
+        return
+    fields = [cell for rows in problem.witness.values() if rows for cell in rows[0].cells.values()]
+    fields.extend(problem.parameters.values())
+    involved = problem.script.bit_inputs(cell.value for cell in fields)
+    masks = {}
+    for cell in fields:
+        if cell.value in involved and (bounds := integer_bounds(cell.type)) is not None:
+            low, high = bounds
+            masks[cell.value] = -1 if low < 0 else high - 1
+    if not masks:
+        return
+    # Leave unrelated keys, predicates and NULL flags free.
+    absent = [smt.not_(row.present) for rows in problem.witness.values() for row in rows[1:]]
+    for phase in (None, 0, 1):
+        pins = []
+        for i, (term, mask) in enumerate(masks.items()):
+            value = 1 if phase is None else (mask if i % 2 == phase else 0)
+            pins.append(smt.eq(term, smt.int_value(value)))
+        yield smt.and_(*absent, *pins)
+
+
+def single_row(problem: Problem) -> smt.Term | None:
+    """Try at most one row per table when parallel divisions make solving expensive."""
+    mismatch = problem.semantic_mismatch
+    if (not _can_sample_rows(problem)
+            or not any(len(rows) >= 4 for rows in problem.witness.values())
+            or not smt.has_parallel_divisions(mismatch.predicate)):
+        return None
+    absent = [smt.not_(row.present) for rows in problem.witness.values() for row in rows[1:]]
+    return smt.and_(*absent)
+
+
+def exact_hints(problem: Problem) -> Iterator[tuple[str, smt.Term]]:
+    """Small restrictions worth trying before the full exact comparison."""
+    for mask in _bit_masks(problem):
+        yield "bit_input", mask
+    if (hint := single_row(problem)) is not None:
+        yield "single_row_candidate", hint

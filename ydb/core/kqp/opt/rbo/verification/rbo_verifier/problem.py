@@ -263,6 +263,13 @@ class Problem:
             parameters=self.parameters, list_parameters=self.list_parameters,
         ))
 
+    def candidate_predicate(self, *hints: smt.Term) -> smt.Term:
+        """A search hint may narrow the in-domain mismatch, never replace it."""
+        self.require_comparison()
+        excluded = self.soundness_exclusion
+        allowed = smt.not_(excluded.predicate) if excluded is not None else smt.TRUE
+        return smt.and_(self.semantic_mismatch.predicate, allowed, *hints)
+
     def check_bound(self, requested: RowBound | None) -> None:
         """A caller may repeat the domain, never relabel the result."""
         if requested is not None:

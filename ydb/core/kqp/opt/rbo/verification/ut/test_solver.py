@@ -7,7 +7,7 @@ from itertools import product
 from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
-    comparison_proofs, floating, relation as relation_model, replay as replay_checks, smt, smt_process, solver,
+    comparison_proofs, floating, relation as relation_model, smt, smt_process, solver, witness_search,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import SolverError, VerificationError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
@@ -22,6 +22,37 @@ from .test_proof_contract import fewer_strategies, one_query
 
 
 class ModelProtocolTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_bad_search_hints_cannot_manufacture_or_hide_a_witness(self):
+        for mismatch, status in ((False, "VERIFIED_BOUNDED"), (True, "COUNTEREXAMPLE")):
+            script = smt.Script()
+            present = script.fresh_constant("present", smt.BOOL)
+            row = relation_model.WitnessRow(present, {})
+            problem = one_query(script, present if mismatch else smt.FALSE, witness={"T": (row,)})
+            # A hint with no predicate of its own must still establish a mismatch.
+            # A hint which misses the only counterexample cannot prove equality.
+            hint = smt.not_(present) if mismatch else smt.TRUE
+            with (self.subTest(mismatch=mismatch),
+                  mock.patch.object(witness_search, "exact_hints", return_value=(("bad_hint", hint),)),
+                  mock.patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as ask):
+                result = solve(problem, SOLVER, timeout_ms=5000)
+                self.assertEqual(result.status, status)
+                self.assertEqual(result.witness, {"T": [{}]} if mismatch else None)
+                # The hint is syntactically impossible, so skip the solver
+                # process for it and check the full predicate exactly once.
+                ask.assert_called_once()
+                self.assertIs(ask.call_args.args[4], problem.preferred_branches[0])
+
+    def test_candidate_predicate_always_excludes_unsupported_executions(self):
+        script = smt.Script()
+        excluded = script.fresh_constant("excluded", smt.BOOL)
+        mismatch = script.fresh_constant("mismatch", smt.BOOL)
+        problem = one_query(script, mismatch, exclusions=(relation_model.MismatchBranch("guard", excluded),))
+        self.assertEqual(problem.candidate_predicate(smt.TRUE), smt.and_(mismatch, smt.not_(excluded)))
+        self.assertEqual(problem.candidate_predicate(smt.FALSE), smt.FALSE)
+        with self.assertRaisesRegex(VerificationError, "diagnostic"):
+            problem.probe(problem.semantic_mismatch).candidate_predicate()
+
     def test_only_the_problems_own_obligations_reach_the_solver(self):
         problem = one_query(smt.Script())
         other = one_query(smt.Script())
@@ -674,7 +705,7 @@ class SolverProtocolTest(unittest.TestCase):
 
             problem = build()
             original = problem.formula()
-            self.assertFalse(list(replay_checks.bit_candidates(build(abstract=True))))
+            self.assertFalse(list(witness_search.exact_hints(build(abstract=True))))
             with mock.patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as ask:
                 result = solve(problem, SOLVER, 1, 5000)
             self.assertEqual(problem.formula(), original)
@@ -691,9 +722,12 @@ class SolverProtocolTest(unittest.TestCase):
             {"x": Value("Int64", smt.FALSE, script.fresh_constant("x", smt.INT))},
         ) for _ in range(count))
         x = slots[0].cells["x"].value
-        y = slots[1].cells["x"].value if needs_two else smt.add(x, smt.int_value(2))
+        # With one row, compare x to itself. This needs the solver to
+        # rule out the sample, unlike a syntactic clash of presence flags.
+        y = (smt.ite(slots[1].present, slots[1].cells["x"].value, x)
+             if needs_two else smt.add(x, smt.int_value(2)))
         predicate = smt.and_(
-            slots[0].present, slots[1].present if needs_two else smt.TRUE,
+            slots[0].present,
             smt.not_(smt.eq(smt.div(x, 2), smt.div(y, 2))),
         )
         return one_query(script, predicate, rows=count, witness={"T": slots}, name="quotients",
@@ -720,8 +754,8 @@ class SolverProtocolTest(unittest.TestCase):
 
     def test_single_row_search_shares_deadline_and_respects_exclusions(self):
         problem = self._division_problem(True)
-        self.assertIsNone(replay_checks.single_row_candidate(self._division_problem(True, abstract=True)))
-        self.assertIsNone(replay_checks.single_row_candidate(self._division_problem(True, count=260)))
+        self.assertIsNone(witness_search.single_row(self._division_problem(True, abstract=True)))
+        self.assertIsNone(witness_search.single_row(self._division_problem(True, count=260)))
         unknown = subprocess.CompletedProcess(["solver"], 0, "unknown\n", "")
         unsat = subprocess.CompletedProcess(["solver"], 0, "unsat\n", "")
         # A status-only call should not materialize inputs or change the

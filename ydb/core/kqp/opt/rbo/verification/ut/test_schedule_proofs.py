@@ -14,7 +14,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import replay as replay_checks, smt_process, solver as verdicts
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import replay as replay_checks, smt_process, solver as verdicts, witness_search
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, ordinal_proof, relation, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SortOrder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
@@ -139,7 +139,7 @@ class ScheduleProofTest(unittest.TestCase):
         mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
         problem = assemble_problem(script, {"t": tuple(rows)}, mismatch, [], row_bound=2,
                                    model=ModelSemantics(semantic_mode=mode))
-        self.assertIsNotNone(replay_checks._double_pair_candidate(problem))
+        self.assertIsNotNone(witness_search.double_pair(problem))
         result = verify.solve(problem, SOLVER, 2, 5000)
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIsNone(result.witness)

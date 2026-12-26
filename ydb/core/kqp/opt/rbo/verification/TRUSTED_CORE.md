@@ -680,7 +680,7 @@ distinguish two filters that compare these results with zero.
   one row per table containing a Double, with each Double set to +0 or 1.
   This can expose a changed AVG argument before exploring addition orders.
   Only disjointness on the full problem can certify a witness.
-* For one table with a Double field, the [search](rbo_verifier/replay.py)
+* For one table with a Double field, the [search](rbo_verifier/witness_search.py)
   also tries two rows. The first uses 1 and the second can repeat it or
   use +0. The sample facts cover the sums and means of both pairs.
   The solver first tries setting the free schedule choices to zero.
