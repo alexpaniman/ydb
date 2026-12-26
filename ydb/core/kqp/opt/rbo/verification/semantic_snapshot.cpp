@@ -13999,6 +13999,9 @@ public:
             } else {
                 stage["source_storage"] = SourceStorage(native.StorageType());
             }
+            if (const auto* read = FusedInputs[stageId]) {
+                stage["fused_read"] = NodeId(*read);
+            }
             stages.AppendValue(std::move(stage));
         }
 
@@ -14062,6 +14065,7 @@ private:
             TopologicalStages.push_back(DenseStageIds.at(stage->Id()));
         }
         StageNodes.resize(StageCount);
+        FusedInputs.resize(StageCount, nullptr);
         StageSinks.resize(StageCount, nullptr);
         StagePortHubs.resize(StageCount, nullptr);
         StageInputNodes.resize(StageCount);
@@ -14125,26 +14129,59 @@ private:
         StagePortHubs[stageId] = hub;
     }
 
+    // The executor inherits shard placement through a single Map. The
+    // broadcast side of a Cross cannot change which task owns a left row.
+    // Python rechecks the full path and ordered storage keys in the typed IR.
+    const TOpRead* ColumnShardOrigin(const IOperator& op) const {
+        const auto* node = &op;
+        for (size_t depth = 0; depth < NodeOrder.size(); ++depth) {
+            if (node->GetKind() == EOperator::Source) {
+                return static_cast<const TOpRead*>(node);
+            }
+            if (node->GetKind() == EOperator::Filter) {
+                if (OperatorStage(*node->GetChild(0)) != OperatorStage(*node)) {
+                    return nullptr;
+                }
+            } else if (node->GetKind() == EOperator::Join &&
+                       static_cast<const TOpJoin&>(*node).JoinKind == "Cross") {
+                const auto* right = Root.PlanProps.GetStageInputEdge(*node, 1);
+                const auto* left = Root.PlanProps.GetStageInputEdge(*node, 0);
+                if (!right || !dynamic_cast<const TBroadcastConnection*>(&right->Connection()) ||
+                    !left || !dynamic_cast<const TMapConnection*>(&left->Connection()))
+                {
+                    return nullptr;
+                }
+            } else {
+                return nullptr;
+            }
+            node = node->GetChild(0).Get();
+        }
+        return nullptr;
+    }
+
     bool HasColumnShardMap(const IOperator& join, ui32 mapSide) const {
-        if (join.GetKind() != EOperator::Join || join.GetChild(mapSide)->GetKind() != EOperator::Source) {
+        if (join.GetKind() != EOperator::Join) {
             return false;
         }
         const auto* map = Root.PlanProps.GetStageInputEdge(join, mapSide);
         const auto* other = Root.PlanProps.GetStageInputEdge(join, 1 - mapSide);
         const auto* shuffle = other ? dynamic_cast<const TShuffleConnection*>(&other->Connection()) : nullptr;
-        if (!map || !dynamic_cast<const TMapConnection*>(&map->Connection()) || !shuffle ||
-            shuffle->HashFuncType != NYql::NDq::EHashShuffleFuncType::ColumnShardHashV1 ||
-            Graph.IncomingEdges(map->Consumer()).size() != 2 || !map->Producer().IsSource())
+        if (!shuffle || shuffle->HashFuncType != NYql::NDq::EHashShuffleFuncType::ColumnShardHashV1) {
+            return false;
+        }
+        const auto& stage = other->Consumer();
+        if (map ? (!dynamic_cast<const TMapConnection*>(&map->Connection()) || Graph.IncomingEdges(stage).size() != 2)
+                : (!stage.IsFusedRead() || Graph.IncomingEdges(stage).size() != 1))
         {
             return false;
         }
-        const auto& read = static_cast<const TOpRead&>(*join.GetChild(mapSide));
-        if (read.StorageType != NYql::EStorageType::ColumnStorage || read.SortDir != ESortDir::None ||
-            read.Limit || read.RangeInfo || read.OlapFilterLambda)
+        const auto* read = ColumnShardOrigin(*join.GetChild(mapSide));
+        if (!read || read->StorageType != NYql::EStorageType::ColumnStorage || read->SortDir != ESortDir::None ||
+            read->Limit || read->RangeInfo || read->OlapFilterLambda)
         {
             return false;
         }
-        const auto identity = TableReference(read, Cluster).Identity;
+        const auto identity = TableReference(*read, Cluster).Identity;
         return std::any_of(Catalog.Tables.begin(), Catalog.Tables.end(), [&](const auto& table) {
             return table.Name == identity && !table.UniformColumnShardKeys.empty();
         });
@@ -14153,12 +14190,9 @@ private:
     bool HasExplicitPartition(const IOperator& join, ui32 side) const {
         const auto* edge = Root.PlanProps.GetStageInputEdge(join, side);
         if (!edge) {
-            return false;
+            return HasColumnShardMap(join, side);
         }
-        if (dynamic_cast<const TShuffleConnection*>(&edge->Connection())) {
-            return true;
-        }
-        if (HasColumnShardMap(join, side)) {
+        if (dynamic_cast<const TShuffleConnection*>(&edge->Connection()) || HasColumnShardMap(join, side)) {
             return true;
         }
         if (!dynamic_cast<const TMapConnection*>(&edge->Connection())) {
@@ -14251,11 +14285,27 @@ private:
             {
                 Unsupported("StageGraph source stage membership is inconsistent");
             }
-            // BuildPhysicalStageGraph passes the row reader as the input
-            // to the stage program. Its other nodes run locally just as
-            // they do above a column read. Neither source has input edges.
-            if (sourceStage && !Graph.IncomingEdges(*Graph.Stages()[stageId]).empty()) {
-                Unsupported("StageGraph source stage unexpectedly has stage inputs");
+            // TryFuseColumnRead removes exactly the scan's Map edge. Keep
+            // the actual membership here. Only a direct local join input
+            // can be separated back out as a task-preserving Map in the IR.
+            const auto& stage = *Graph.Stages()[stageId];
+            const auto& incoming = Graph.IncomingEdges(stage);
+            if (sourceStage && !incoming.empty()) {
+                if (!stage.IsFusedRead() || stage.StorageType() != NYql::EStorageType::ColumnStorage ||
+                    incoming.size() != 1 ||
+                    !(dynamic_cast<const TBroadcastConnection*>(&incoming.front()->Connection()) ||
+                      dynamic_cast<const TShuffleConnection*>(&incoming.front()->Connection())))
+                {
+                    Unsupported("StageGraph source stage unexpectedly has stage inputs");
+                }
+                for (auto* op : StageNodes[stageId]) {
+                    if (op->GetKind() == EOperator::Source && sameStageParents.at(op) == 1) {
+                        FusedInputs[stageId] = op;
+                    }
+                }
+                if (!FusedInputs[stageId]) {
+                    Unsupported("StageGraph fused read requires a single local consumer");
+                }
             }
 
             if (portHub) {
@@ -14314,6 +14364,14 @@ private:
                 }
                 const auto producerStage = OperatorStage(*child);
                 if (producerStage == consumerStage) {
+                    if (consumerNode->GetKind() == EOperator::Join && FusedInputs[consumerStage] == child) {
+                        if (Root.PlanProps.GetStageInputEdge(*consumerNode, 1 - i) !=
+                            Graph.IncomingEdges(*Graph.Stages()[consumerStage]).front())
+                        {
+                            Unsupported("StageGraph fused join must consume the other stage input");
+                        }
+                        continue;
+                    }
                     if (consumerNode->GetKind() == EOperator::Join ||
                         consumerNode->GetKind() == EOperator::UnionAll ||
                         consumerNode->GetKind() == EOperator::TableLookup)
@@ -14354,7 +14412,7 @@ private:
                         }
                     }
                 }
-                Unsupported("StageGraph ColumnShardHashV1 requires shard mapping from a direct column-store scan");
+                Unsupported("StageGraph ColumnShardHashV1 requires shard mapping from a column-store scan");
         }
         Unsupported("StageGraph HashShuffle connection has an unsupported hash function");
     }
@@ -14773,6 +14831,7 @@ private:
     size_t StageCount = 0;
     ui32 RootStageId = 0;
     TVector<TVector<IOperator*>> StageNodes;
+    TVector<const IOperator*> FusedInputs;
     TVector<IOperator*> StageSinks;
     TVector<const TReplicate*> StagePortHubs;
     THashSet<const IOperator*> ReplicateStageSinks;

@@ -20,6 +20,7 @@ PEERDIR(
     ydb/core/kqp/ut/common
     yql/essentials/parser/pg_wrapper
     yql/essentials/sql/pg
+    yql/essentials/udfs/common/url_base
 )
 
 YQL_LAST_ABI_VERSION()
