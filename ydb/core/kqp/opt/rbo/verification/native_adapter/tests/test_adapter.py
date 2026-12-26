@@ -1589,7 +1589,8 @@ class AdapterTest(unittest.TestCase):
 
     def test_capture_bound_sweep_reuses_only_universal_proofs(self):
         from rbo_verifier import cli
-        loader = mock.Mock(return_value=(((object(), object()),), {"native_capture_sha256": "capture"}))
+        hashes = {"native_capture_sha256": "capture", "native_structure_sha256": [{"before": "a", "after": "b"}]}
+        loader = mock.Mock(return_value=(((object(), object()),), hashes))
         problem = mock.Mock(observation_kind=None, method=None, proof_method=None, solver_row_bound=None, soundness_exclusions=())
         def build(before, after, bound, timeout, **kwargs):
             if bound == 5:
@@ -2548,7 +2549,8 @@ class SolverTest(unittest.TestCase):
             self.assertEqual((result["status"], result["table_row_bounds"]), (status, {"T": cap}))
             if cap:
                 self.assertEqual(len(result["witness"]["T"]), 1)
-        loader = mock.Mock(return_value=(((before, before),), {}))
+        hashes = {"native_capture_sha256": "capture", "native_structure_sha256": [{"before": "a", "after": "a"}]}
+        loader = mock.Mock(return_value=(((before, before),), hashes))
         def build(left, right, bound, timeout, **kwargs):
             return build_transformation_pair_problem(left, right, bound, timeout, observation_snapshot=left)
         with mock.patch.object(cli, "build_problem", side_effect=build), redirect_stdout(io.StringIO()) as output:
@@ -2603,7 +2605,8 @@ class SolverTest(unittest.TestCase):
         from rbo_verifier import cli
         f = Fixture()
         before, after = [parse_snapshot(lower(raw)) for raw in (f.raw, f.drop_filter())]
-        loader = mock.Mock(return_value=(((before, after),), {}))
+        hashes = {"native_capture_sha256": "capture", "native_structure_sha256": [{"before": "a", "after": "b"}]}
+        loader = mock.Mock(return_value=(((before, after),), hashes))
 
         def build(left, right, bound, timeout, **kwargs):
             if bound.default > 100:

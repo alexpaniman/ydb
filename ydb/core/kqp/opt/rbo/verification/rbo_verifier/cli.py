@@ -317,8 +317,9 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
                     verdict["witness_row_bound"] = 1
                 witness = verdict
             elif (witness is not None and bound >= witness["row_bound"] and verdict["status"] in {"UNKNOWN", "UNSUPPORTED"}
-                  and (options.capture is not None or
-                       verdict.get("native_structure_sha256") == witness["native_structure_sha256"])
+                  and verdict.get("native_structure_sha256")
+                  and verdict["native_structure_sha256"] == witness.get("native_structure_sha256")
+                  and verdict.get("native_capture_sha256") == witness.get("native_capture_sha256")
                   and (not options.table_rows or "table_row_bounds" in verdict)
                   and all(not requested or (field in witness and verdict.get(field) == witness[field])
                           for requested, field in ((options.integer_range, "integer_ranges"),
@@ -756,6 +757,23 @@ def _runtime_warnings(pairs):
             }
 
 
+def _capture_identity(pairs, hashes):
+    """Only the loader identifies the archives. It cannot supply any part of the verdict."""
+    if not isinstance(hashes, dict) or hashes.keys() != {"native_capture_sha256", "native_structure_sha256"}:
+        raise SnapshotError("a native capture must provide only the capture and result archive hashes")
+    capture = hashes["native_capture_sha256"]
+    slots = hashes["native_structure_sha256"]
+    if not isinstance(capture, str) or not capture or not isinstance(slots, list) or not (
+        isinstance(pairs, (tuple, list)) and pairs and len(pairs) == len(slots)
+    ):
+        raise SnapshotError("a native capture needs hashes for every result pair")
+    for pair, slot in zip(pairs, slots, strict=True):
+        if (not isinstance(pair, (tuple, list)) or len(pair) != 2 or not isinstance(slot, dict)
+                or slot.keys() != {"before", "after"} or not all(isinstance(d, str) and d for d in slot.values())):
+            raise SnapshotError("a native capture needs two archive hashes per result pair")
+    return {"native_capture_sha256": capture, "native_structure_sha256": [dict(slot) for slot in slots]}
+
+
 def _check(options, native_loader, native_capture_loader, bundled, comparison_scope, native_observation_loader=None,
            native_context_prover=None, check_link=None, native_function_example=None):
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
@@ -771,8 +789,8 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
     try:
         with _construction_deadline(options.construction_timeout_ms):
             if options.capture is not None:
-                pairs, observation_metadata = native_capture_loader(options.capture)
-                observation_metadata = dict(observation_metadata)
+                pairs, hashes = native_capture_loader(options.capture)
+                observation_metadata.update(_capture_identity(pairs, hashes))
             elif native_loader is not None:
                 before, after, definition, digests = load_native_pair(
                     options.before, options.after, options.diagnostic_observation_snapshot, native_loader, native_observation_loader)

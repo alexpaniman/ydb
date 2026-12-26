@@ -320,7 +320,7 @@ class EndpointProbeTest(unittest.TestCase):
         pair = average(False), average(True)
 
         def load(path):
-            return (pair,), {"native_capture_sha256": "a" * 64}
+            return (pair,), {"native_capture_sha256": "a" * 64, "native_structure_sha256": [{"before": "a", "after": "b"}]}
 
         args = ["--solver", "unused", "--row-bounds", str(BOUND), "1000000"]
         for inputs in (["--capture", "attempt.json"], ["before", "after"]):

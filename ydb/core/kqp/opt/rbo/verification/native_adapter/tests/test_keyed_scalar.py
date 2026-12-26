@@ -398,7 +398,9 @@ class BroadcastScalarTest(unittest.TestCase):
         self.assertIsNone(restricted_lookup_proof(((different, d), (a, b)), 10**18))
 
         stream = io.StringIO()
-        with (mock.patch("native_adapter.endpoints.load_capture", return_value=(((c, d), (a, b)), {})),
+        hashes = {"native_capture_sha256": "capture", "native_structure_sha256": [
+            {"before": "c", "after": "d"}, {"before": "a", "after": "b"}]}
+        with (mock.patch("native_adapter.endpoints.load_capture", return_value=(((c, d), (a, b)), hashes)),
               redirect_stdout(stream), redirect_stderr(stream)):
             main(["verify-endpoint", "--capture", "attempt.json", "--rows", str(10**18),
                   "--max-key-rows=T:k=1", "--solver", SOLVER])

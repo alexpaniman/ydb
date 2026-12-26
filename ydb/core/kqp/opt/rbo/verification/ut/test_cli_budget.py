@@ -16,6 +16,35 @@ from .test_join import SOLVER
 
 
 class LoweredPlanDiagnosticsTest(unittest.TestCase):
+    def test_capture_metadata_cannot_change_a_verdict(self):
+        args = ["--capture", "report", "--solver", "unused"]
+        identity = {"native_capture_sha256": "report", "native_structure_sha256": [{"before": "a", "after": "b"}]}
+        for extra in ({"row_bound": 10**18}, {"status": "VERIFIED_BOUNDED"}, {"proof_method": "smt"},
+                      {"witness": {}}, {"native_structure_sha256": []}, {"native_structure_sha256": [{"after": "b"}]}):
+            with self.subTest(extra=extra), mock.patch.object(cli, "build_problem") as build:
+                loader = mock.Mock(return_value=(((object(), object()),), identity | extra))
+                code, verdict = cli.run(args, native_capture_loader=loader)
+                self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
+                self.assertIn("capture", verdict["reason"])
+                self.assertTrue(extra.keys().isdisjoint(verdict.keys() - {"status"}))
+                build.assert_not_called()
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_witness_requires_the_same_admitted_capture_at_both_bounds(self):
+        from .test_row_lifting import plan, staged_distinct
+
+        pair = plan(("filter", "distinct", 2)), staged_distinct(threshold=12)
+        hashes = {"native_capture_sha256": "report", "native_structure_sha256": [{"before": "a", "after": "b"}]}
+        loader = mock.Mock(side_effect=[cli._ConstructionTimeout("expired while reading"), ((pair,), hashes)])
+        code, report = cli.run(["--capture", "report", "--solver", str(SOLVER), "--row-bounds", "2", "20"],
+                               native_capture_loader=loader)
+        small, large = report["results"]
+        self.assertEqual((code, small["status"], large["status"]), (2, "COUNTEREXAMPLE", "UNKNOWN"))
+        self.assertEqual(small["witness"]["items"][0]["x"], 11)
+        self.assertEqual(large["phase"], "construction")
+        self.assertNotIn("witness", large)
+        self.assertNotIn("native_capture_sha256", large)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_explicit_capture_rechecks_every_bound_and_result(self):
         from .test_row_lifting import plan, staged_distinct
@@ -23,7 +52,8 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
         before = plan(("filter", "distinct", 2))
         for slots in (1, 2):
             pair = before, staged_distinct()
-            loader = mock.Mock(return_value=((pair,) * slots, {"capture": "fixed"}))
+            hashes = {"native_capture_sha256": "fixed", "native_structure_sha256": [{"before": "a", "after": "b"}] * slots}
+            loader = mock.Mock(return_value=((pair,) * slots, hashes))
             output = io.StringIO()
             args = ["--capture", "report", "--solver", str(SOLVER), "--explicit-rows",
                     "--row-bounds", "1", "2", str(10**18)]
