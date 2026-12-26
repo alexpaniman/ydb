@@ -436,11 +436,11 @@ Keep these exports and their native source/binary identities for subsequent
 Python adapter checks. The remaining native tests may require additional test
 data, verifier executables and Z3; the structural-only filter does not run them.
 
-Tests include the build; add `-F '*test-filter*'` for a focused run.
-`native_cpp_ut` uses main's numeric column identities and current operator API.
-The older `cpp_ut` fixtures still require migration from the previous API;
-they remain in the recursive target and currently prevent a successful full
-recursive C++ build. Passing the focused target does not resolve that gap.
+Tests include the build. Add `-F '*test-filter*'` for a focused run.
+Both `cpp_ut` and `native_cpp_ut` use the current operator API and numeric
+column IDs. The first checks exporter contracts and limit rewrites. The second
+also compares native operator fixtures with the offline model, including
+window frames, grouping sets and stage routing.
 The recursive verification target also includes inspector, replay, confirmation,
 localization, prefix-capture, and benchmark tests. The intentionally failing
 [Decimal runtime diagnostic](runtime_ut/README.md) is manual and not recursed.

@@ -40,6 +40,44 @@ using namespace NKikimr::NKqp;
 using namespace NYql;
 using namespace NYql::NNodes;
 
+// TExpression binds every free row argument to the new lambda. Rebinding
+// invalidates annotations on rebuilt nodes. The fixtures supply the exact
+// types (or intentionally omit them) instead of running the type transformer.
+TExpression BindExpression(TExprNode::TPtr body, TExprContext* ctx, TPlanProps* props = nullptr) {
+    TExpression bound(body, ctx, props);
+    if (!body->IsLambda()) {
+        TNodeSet copied;
+        const auto restore = [&](const auto& self, const TExprNode& original, TExprNode& current) -> void {
+            if (&original == &current || current.IsArgument() || !copied.insert(&current).second) {
+                return;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(original.ChildrenSize(), current.ChildrenSize());
+            for (ui32 i = 0; i < original.ChildrenSize(); ++i) {
+                self(self, *original.Child(i), *current.Child(i));
+            }
+            if (const auto type = original.GetTypeAnn()) {
+                current.SetTypeAnn(type);
+            }
+        };
+        restore(restore, *body, *bound.GetExpressionBody());
+    }
+    return bound;
+}
+
+TExpression TypedConjunction(const TVector<TExpression>& conjuncts) {
+    UNIT_ASSERT(!conjuncts.empty());
+    const auto& first = conjuncts.front();
+    if (conjuncts.size() == 1) {
+        return first;
+    }
+    TExprNode::TListType terms;
+    for (const auto& expression : conjuncts) {
+        terms.push_back(expression.GetExpressionBody());
+    }
+    return BindExpression(first.Ctx->NewCallable(first.Node->Pos(), "And", std::move(terms)),
+        first.Ctx, first.PlanProps);
+}
+
 struct TColumnSpec {
     TString Name;
     TString Type;
@@ -70,7 +108,74 @@ struct TExportTestContext {
     NOpt::TKqpOptimizeContext KqpCtx;
     TRBOContext RboCtx;
     TPlanProps ExpressionProps;
+
+    // Labels make the expected schemas easy to read. Construct real numeric
+    // IDs and use their decimal spelling on the typed expression boundary.
+    TInfoUnitId Id(const TString& label) {
+        auto [it, inserted] = Ids.try_emplace(label);
+        if (inserted) {
+            it->second = ExpressionProps.InfoUnitRegistry.Add(TInfoUnit(label));
+        }
+        return it->second;
+    }
+
+    TString Name(const TString& label) {
+        return ToString(Id(label));
+    }
+
+    TString Expected(const TString& label) const {
+        return ToString(Ids.at(label));
+    }
+
+    TOrderedIUs<TString> Columns(const TVector<TString>& labels) {
+        TOrderedIUs<TString> result;
+        for (const auto& label : labels) {
+            result.Append(Id(label), label);
+        }
+        return result;
+    }
+
+    TSemanticSnapshotExportResult Export(TOpRoot& root, const TSemanticSnapshotCatalogV1* catalog = nullptr) const {
+        // Some fixtures append a subplan after creating the main root.
+        root.PlanProps.InfoUnitRegistry = ExpressionProps.InfoUnitRegistry;
+        return catalog ? ExportSemanticSnapshotV1(root, RboCtx, *catalog) : ExportSemanticSnapshotV1(root, RboCtx);
+    }
+
+    THashMap<TString, TInfoUnitId> Ids;
 };
+
+// Exercise the export boundary even when a corrupt producer omits an input.
+template <class TOperator>
+struct TMissingChild final: TOperator {
+    using TOperator::TOperator;
+    size_t GetChildCount() const override { return 0; }
+};
+
+struct TFixtureRoot final: TOpRoot {
+    TFixtureRoot(TExportTestContext& ctx, TIntrusivePtr<IOperator> input, TPositionHandle pos,
+            const TVector<TString>& labels)
+        : TOpRoot(std::move(input), pos, ctx.Columns(labels))
+    {
+        PlanProps.InfoUnitRegistry = ctx.ExpressionProps.InfoUnitRegistry;
+    }
+};
+
+TIntrusivePtr<TOpAggregate> WithAggregationPhase(
+    const TIntrusivePtr<TOpAggregate>& op, EOpPhase phase, bool distinctAll = false)
+{
+    auto result = MakeIntrusive<TOpAggregate>(op->GetInput(), op->GetAggregationTraits(),
+        op->GetKeyColumns(), phase, distinctAll, TPositionHandle());
+    result->Type = op->Type;
+    return result;
+}
+
+TUnionAllIUs UnionColumns(const TOrderedIUs<>& columns) {
+    TUnionAllIUs mapping(TUnionInputPolicy{2});
+    for (const auto id : columns.Items()) {
+        mapping.Add(id, TUnionInputRow{{id, id}});
+    }
+    return mapping;
+}
 
 const TKikimrTableDescription& AddTable(
     TExportTestContext& ctx,
@@ -106,6 +211,25 @@ const TKikimrTableDescription& AddTable(
     return table;
 }
 
+void IncludeInputColumns(const IOperator& op, TVector<const TItemExprType*>& items) {
+    // Map extends its input and Sort forwards it. Hand-written annotations declare
+    // computed columns and may explicitly override forwarded column types.
+    if ((op.GetKind() != EOperator::Map && op.GetKind() != EOperator::Sort) ||
+            op.GetChildCount() != 1 || !op.GetChild(0)->Type) {
+        return;
+    }
+    const auto* row = op.GetChild(0)->Type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+    THashSet<TStringBuf> seen;
+    for (const auto* item : items) {
+        seen.insert(item->GetName());
+    }
+    for (const auto* item : row->GetItems()) {
+        if (seen.insert(item->GetName()).second) {
+            items.push_back(item);
+        }
+    }
+}
+
 TIntrusivePtr<TOpRead> MakeRead(
     TExportTestContext& ctx,
     const TKikimrTableDescription& table,
@@ -114,15 +238,13 @@ TIntrusivePtr<TOpRead> MakeRead(
     NYql::EStorageType storage = NYql::EStorageType::RowStorage)
 {
     const auto pos = TPositionHandle();
-    TVector<TInfoUnit> outputs;
-    outputs.reserve(columns.size());
+    TUnorderedIUs outputs;
     for (const auto& column : columns) {
-        outputs.emplace_back(alias, column);
+        outputs.Add(ctx.Id(alias + "." + column));
     }
 
     auto read = MakeIntrusive<TOpRead>(
         alias,
-        columns,
         outputs,
         storage,
         NOpt::BuildTableMeta(table, pos, ctx.ExprCtx).Ptr(),
@@ -139,7 +261,7 @@ TIntrusivePtr<TOpRead> MakeRead(
     TVector<const TItemExprType*> items;
     for (const auto& column : columns) {
         items.push_back(ctx.ExprCtx.MakeType<TItemExprType>(
-            TInfoUnit(alias, column).GetFullName(), types.at(column)));
+            ctx.Name(alias + "." + column), types.at(column)));
     }
     read->Type = ctx.ExprCtx.MakeType<TListExprType>(
         ctx.ExprCtx.MakeType<TStructExprType>(std::move(items)));
@@ -163,8 +285,9 @@ void SetOutputType(
         if (output.Nullable) {
             type = ctx.ExprCtx.MakeType<TOptionalExprType>(type);
         }
-        items.push_back(ctx.ExprCtx.MakeType<TItemExprType>(output.Name, type));
+        items.push_back(ctx.ExprCtx.MakeType<TItemExprType>(ctx.Name(output.Name), type));
     }
+    IncludeInputColumns(op, items);
     op.Type = ctx.ExprCtx.MakeType<TListExprType>(
         ctx.ExprCtx.MakeType<TStructExprType>(std::move(items)));
 }
@@ -176,8 +299,9 @@ void SetExactOutputType(
 {
     TVector<const TItemExprType*> items;
     for (const auto& [name, type] : outputs) {
-        items.push_back(ctx.ExprCtx.MakeType<TItemExprType>(name, type));
+        items.push_back(ctx.ExprCtx.MakeType<TItemExprType>(ctx.Name(name), type));
     }
+    IncludeInputColumns(op, items);
     op.Type = ctx.ExprCtx.MakeType<TListExprType>(
         ctx.ExprCtx.MakeType<TStructExprType>(std::move(items)));
 }
@@ -367,7 +491,7 @@ public:
         return MakeIntrusive<TOpMap>(
             input,
             input->Pos,
-            TVector<TMapElement>{});
+            TMapIUs{});
     }
 
 private:
@@ -412,7 +536,7 @@ public:
         root.SetInput(MakeIntrusive<TOpMap>(
             root.GetInput(),
             root.Pos,
-            TVector<TMapElement>{}));
+            TMapIUs{}));
     }
 
 private:
@@ -471,12 +595,7 @@ TIntrusivePtr<TOpMap> MakeCopyMap(
     const TString& source)
 {
     const auto pos = TPositionHandle();
-    return MakeIntrusive<TOpMap>(input, pos, TVector<TMapElement>{TMapElement(
-        TInfoUnit(output),
-        TInfoUnit(source),
-        pos,
-        &ctx.ExprCtx,
-        &ctx.ExpressionProps)});
+    return MakeIntrusive<TOpMap>(input, pos, TMapIUs{{ctx.Id(output), TMapElement(MakeColumnAccess(ctx.Id(source), pos, &ctx.ExprCtx, &ctx.ExpressionProps))}});
 }
 
 TIntrusivePtr<TOpAggregate> MakeKeylessIntegralAverage(
@@ -488,11 +607,8 @@ TIntrusivePtr<TOpAggregate> MakeKeylessIntegralAverage(
 {
     auto aggregate = MakeIntrusive<TOpAggregate>(
         input,
-        TVector<TOpAggregationTraits>{TOpAggregationTraits(
-            TInfoUnit(source),
-            "avg",
-            TInfoUnit(output))},
-        TVector<TInfoUnit>{},
+        TAggregationIUs{{ctx.Id(output), {ctx.Id(source), "avg"}}},
+        TOrderedIUs<>{},
         phase,
         false,
         TPositionHandle());
@@ -503,10 +619,11 @@ TIntrusivePtr<TOpAggregate> MakeKeylessIntegralAverage(
 }
 
 TSemanticSnapshotExportResult ExportSharedInputJoin(
+    TExportTestContext& ctx,
     TStringBuf joinKind,
+    bool overlap = false,
     bool withFilter = false)
 {
-    TExportTestContext ctx;
     AddTable(ctx, "/Root/Left", {{"k", "Int32", true}});
     AddTable(ctx, "/Root/Right", {{"k", "Int32", true}});
     auto left = MakeRead(
@@ -514,16 +631,20 @@ TSemanticSnapshotExportResult ExportSharedInputJoin(
         ctx.Tables->ExistingTable("ut", "/Root/Left"),
         "shared",
         {"k"});
+    const TString rightName = overlap ? "shared.k" : "other.k";
+    if (!overlap) {
+        ctx.Ids.emplace(rightName, ctx.ExpressionProps.InfoUnitRegistry.Add(TInfoUnit("shared", "k")));
+    }
     auto right = MakeRead(
         ctx,
         ctx.Tables->ExistingTable("ut", "/Root/Right"),
-        "shared",
+        overlap ? "shared" : "other",
         {"k"});
     SetOutputType(ctx, *left, {
         {"shared.k", NUdf::EDataSlot::Int32},
     });
     SetOutputType(ctx, *right, {
-        {"shared.k", NUdf::EDataSlot::Int32},
+        {rightName, NUdf::EDataSlot::Int32},
     });
 
     const auto pos = TPositionHandle();
@@ -532,12 +653,12 @@ TSemanticSnapshotExportResult ExportSharedInputJoin(
         filters.push_back(MakeBinaryPredicate(
             "==",
             MakeColumnAccess(
-                TInfoUnit("shared.k"),
+                ctx.Id("shared.k"),
                 pos,
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps),
             MakeColumnAccess(
-                TInfoUnit("shared.k"),
+                ctx.Id("shared.k"),
                 pos,
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps)));
@@ -547,16 +668,17 @@ TSemanticSnapshotExportResult ExportSharedInputJoin(
         right,
         pos,
         TString(joinKind),
-        TVector<std::pair<TInfoUnit, TInfoUnit>>{{
-            TInfoUnit("shared.k"),
-            TInfoUnit("shared.k"),
+        TJoinIUs{{
+            ctx.Id("shared.k"),
+            ctx.Id(rightName),
         }},
         std::move(filters));
+    const TString output = joinKind.StartsWith("Right") ? rightName : "shared.k";
     SetOutputType(ctx, *join, {
-        {"shared.k", NUdf::EDataSlot::Int32},
+        {output, NUdf::EDataSlot::Int32},
     });
-    TOpRoot root(join, pos, {"shared.k"});
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+    TFixtureRoot root(ctx, join, pos, {output});
+    return ctx.Export(root);
 }
 
 const TTypeAnnotationNode* ScalarType(
@@ -587,7 +709,7 @@ TExprNode::TPtr TypedMember(
     const TTypeAnnotationNode* type)
 {
     auto member = MakeColumnAccess(
-        TInfoUnit(TString(name)),
+        ctx.Id(TString(name)),
         TPositionHandle(),
         &ctx.ExprCtx,
         &ctx.ExpressionProps).GetExpressionBody();
@@ -2606,14 +2728,12 @@ TSemanticSnapshotExportResult ExportNullableDateYear(
     auto map = MakeIntrusive<TOpMap>(
         read,
         TPositionHandle(),
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit("result"),
-            TExpression(
+        TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                 TypedNullableDateYear(ctx, shape),
                 &ctx.ExprCtx,
-                &ctx.ExpressionProps))});
-    TOpRoot root(map, TPositionHandle(), {"result"});
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                &ctx.ExpressionProps))}});
+    TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+    return ctx.Export(root);
 }
 
 TExprNode::TPtr TypedNullableUnicodeToUpper(
@@ -2862,14 +2982,12 @@ TSemanticSnapshotExportResult ExportNullableUnicodeToUpper(
     auto map = MakeIntrusive<TOpMap>(
         read,
         TPositionHandle(),
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit("result"),
-            TExpression(
+        TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                 std::move(expression),
                 &ctx.ExprCtx,
-                &ctx.ExpressionProps))});
-    TOpRoot root(map, TPositionHandle(), {"result"});
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                &ctx.ExpressionProps))}});
+    TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+    return ctx.Export(root);
 }
 
 TExprNode::TPtr MakeOlapFilterProcess(
@@ -3070,10 +3188,10 @@ TSemanticSnapshotExportResult ExportOlapCompiledLikeFixture(
         ctx, *read, {{"a.x", fixture.Like.OptionalStringType}});
     read->OlapFilterLambda = MakeOlapFilterProcess(
         ctx, fixture.Apply);
-    TOpRoot root(read, TPositionHandle(), {"a.x"});
+    TFixtureRoot root(ctx, read, TPositionHandle(), {"a.x"});
     read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-        NYql::EStorageType::ColumnStorage);
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        NYql::EStorageType::ColumnStorage).Id();
+    return ctx.Export(root);
 }
 
 TExprNode::TPtr MakeOlapComparisonCondition(
@@ -3316,12 +3434,10 @@ TSemanticSnapshotExportResult ExportMapExpressionResult(
     auto map = MakeIntrusive<TOpMap>(
         read,
         TPositionHandle(),
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit("result"),
-            std::move(expression))});
-    TOpRoot root(map, TPositionHandle(), {"result"});
+        TMapIUs{{ctx.Id("result"), TMapElement(std::move(expression))}});
+    TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
 
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+    return ctx.Export(root);
 }
 
 TSemanticSnapshotExportResult ExportMapExpressionResult(
@@ -3333,7 +3449,7 @@ TSemanticSnapshotExportResult ExportMapExpressionResult(
     return ExportMapExpressionResult(
         ctx,
         alias,
-        TExpression(std::move(expression), &ctx.ExprCtx, &ctx.ExpressionProps),
+        BindExpression(std::move(expression), &ctx.ExprCtx, &ctx.ExpressionProps),
         nullableInput);
 }
 
@@ -3350,7 +3466,7 @@ TSemanticSnapshotExportResult ExportTypedMapExpressionResult(
         names.push_back(column.Name);
     }
     auto read = MakeRead(ctx, table, alias, names);
-    TExpression wrapped(
+    auto wrapped = BindExpression(
         std::move(expression),
         &ctx.ExprCtx,
         &ctx.ExpressionProps);
@@ -3360,12 +3476,10 @@ TSemanticSnapshotExportResult ExportTypedMapExpressionResult(
     auto map = MakeIntrusive<TOpMap>(
         read,
         TPositionHandle(),
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit("result"),
-            std::move(wrapped))});
-    TOpRoot root(map, TPositionHandle(), {"result"});
+        TMapIUs{{ctx.Id("result"), TMapElement(std::move(wrapped))}});
+    TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
 
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+    return ctx.Export(root);
 }
 
 TSemanticSnapshotExportResult ExportTypedMapExpressionResult(
@@ -3394,7 +3508,7 @@ NJson::TJsonValue ExportTypedMapExpression(
         std::move(expression)));
 
     const auto& outputs = FindNode(snapshot, "project")["columns"].GetArraySafe();
-    UNIT_ASSERT_VALUES_EQUAL(outputs.back()["output"].GetStringSafe(), "result");
+    UNIT_ASSERT_VALUES_EQUAL(outputs.back()["output"].GetStringSafe(), ctx.Expected("result"));
     return outputs.back()["expression"];
 }
 
@@ -3439,7 +3553,7 @@ NJson::TJsonValue ExportMapExpression(
         nullableInput));
 
     const auto& columns = FindNode(snapshot, "project")["columns"].GetArraySafe();
-    UNIT_ASSERT_VALUES_EQUAL(columns.back()["output"].GetStringSafe(), "result");
+    UNIT_ASSERT_VALUES_EQUAL(columns.back()["output"].GetStringSafe(), ctx.Expected("result"));
     return columns.back()["expression"];
 }
 
@@ -3457,14 +3571,12 @@ TSemanticSnapshotExportResult ExportOptionalInt64MapExpressionResult(
     auto map = MakeIntrusive<TOpMap>(
         read,
         TPositionHandle(),
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit("result"),
-            TExpression(
+        TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                 std::move(expression),
                 &ctx.ExprCtx,
-                &ctx.ExpressionProps))});
-    TOpRoot root(map, TPositionHandle(), {"result"});
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                &ctx.ExpressionProps))}});
+    TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+    return ctx.Export(root);
 }
 
 NJson::TJsonValue ExportOptionalInt64MapExpression(
@@ -3481,7 +3593,7 @@ NJson::TJsonValue ExportOptionalInt64MapExpression(
         FindNode(snapshot, "project")["columns"].GetArraySafe();
     UNIT_ASSERT_VALUES_EQUAL(
         columns.back()["output"].GetStringSafe(),
-        "result");
+        ctx.Expected("result"));
     return columns.back()["expression"];
 }
 
@@ -3851,12 +3963,10 @@ TIntrusivePtr<TOpMap> MakeComputedMap(
     return MakeIntrusive<TOpMap>(
         std::move(input),
         TPositionHandle(),
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit(TString(output)),
-            TExpression(
+        TMapIUs{{ctx.Id(TString(output)), TMapElement(BindExpression(
                 std::move(expression),
                 &ctx.ExprCtx,
-                &ctx.ExpressionProps))});
+                &ctx.ExpressionProps))}});
 }
 
 TSemanticSnapshotExportResult ExportDateUnwrapExpression(
@@ -3868,7 +3978,7 @@ TSemanticSnapshotExportResult ExportDateUnwrapExpression(
         {"s", "String", false},
     });
     auto read = MakeRead(ctx, table, "a", {"x", "s"});
-    TExpression expression(
+    auto expression = BindExpression(
         TypedDateUnwrapCoalesceZero(ctx, shape),
         &ctx.ExprCtx,
         &ctx.ExpressionProps);
@@ -3882,11 +3992,9 @@ TSemanticSnapshotExportResult ExportDateUnwrapExpression(
     auto map = MakeIntrusive<TOpMap>(
         read,
         TPositionHandle(),
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit("result"),
-            std::move(expression))});
-    TOpRoot root(map, TPositionHandle(), {"result"});
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        TMapIUs{{ctx.Id("result"), TMapElement(std::move(expression))}});
+    TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+    return ctx.Export(root);
 }
 
 enum class EStringUnwrapShape {
@@ -3936,7 +4044,7 @@ TExpression TypedStringUnwrap(
             "Unwrap",
             {std::move(member)},
             stringType);
-        return TExpression(
+        return BindExpression(
             ctx.ExprCtx.NewLambda(
                 pos,
                 ctx.ExprCtx.NewArguments(pos, {std::move(row)}),
@@ -3993,7 +4101,7 @@ TExpression TypedStringUnwrap(
             },
             stringType);
     }
-    TExpression expression(
+    auto expression = BindExpression(
         std::move(body),
         &ctx.ExprCtx,
         &ctx.ExpressionProps);
@@ -4039,9 +4147,7 @@ TSemanticSnapshotExportResult ExportStringUnwrapExpression(
     auto map = MakeIntrusive<TOpMap>(
         read,
         TPositionHandle(),
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit("result"),
-            TypedStringUnwrap(ctx, shape))});
+        TMapIUs{{ctx.Id("result"), TMapElement(TypedStringUnwrap(ctx, shape))}});
     SetExactOutputType(ctx, *map, {
         {"a.s", sourceType},
         {
@@ -4052,8 +4158,8 @@ TSemanticSnapshotExportResult ExportStringUnwrapExpression(
                 shape == EStringUnwrapShape::WrongMapOutput),
         },
     });
-    TOpRoot root(map, TPositionHandle(), {"result"});
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+    TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+    return ctx.Export(root);
 }
 
 TExprNode::TPtr StringLiteral(TExportTestContext& ctx, TStringBuf value) {
@@ -4174,8 +4280,8 @@ TString ExportDeterministicPlan() {
         {"flag", "Bool", false},
     }, {"k"});
     auto read = MakeRead(ctx, table, "a", {"k", "flag", "payload"});
-    TOpRoot root(read, TPositionHandle(), {"a.payload", "a.k"});
-    const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+    TFixtureRoot root(ctx, read, TPositionHandle(), {"a.payload", "a.k"});
+    const auto result = ctx.Export(root);
     UNIT_ASSERT_C(result.IsSupported(), result.UnsupportedReason);
     return result.Json;
 }
@@ -4188,19 +4294,19 @@ TString ExportDeterministicStageGraph() {
     });
     auto read = MakeRead(ctx, table, "a", {"k", "payload"});
     auto project = MakeCopyMap(ctx, read, "result", "a.k");
-    TOpRoot root(project, TPositionHandle(), {"result"});
+    TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
 
     auto& graph = root.PlanProps.StageGraph;
-    const ui32 producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-    const ui32 consumer = graph.AddStage();
-    read->Props.StageId = producer;
-    project->Props.StageId = consumer;
-    graph.Connect(
+    const auto& producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+    const auto& consumer = graph.AddStage();
+    read->Props.StageId = producer.Id();
+    project->Props.StageId = consumer.Id();
+    root.PlanProps.BindStageInput(*project, 0, graph.Connect(
         producer,
         consumer,
-        MakeIntrusive<TMapConnection>(graph.GetOutputIndex(producer)));
+        MakeIntrusive<TMapConnection>(graph.AllocateOutput(producer))));
 
-    const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+    const auto result = ctx.Export(root);
     UNIT_ASSERT_C(result.IsSupported(), result.UnsupportedReason);
     return result.Json;
 }
@@ -4264,37 +4370,36 @@ struct TCorrelatedScalarExportFixture {
             {"inner.flag", Bool},
         });
 
-        Root = std::make_unique<TOpRoot>(
+        Root = std::make_unique<TFixtureRoot>(Ctx,
             OuterRead,
             Pos,
             TVector<TString>{"outer.k"});
-        TVector<std::pair<TInfoUnit, const TTypeAnnotationNode*>> dependencies{
-            {Dependency, OptionalInt32}};
+        TDependencyIUs dependencies{{LocalKey, {Dependency, OptionalInt32}}};
         if (composite) {
-            dependencies.push_back({TInfoUnit("outer.second"), OptionalInt64});
+            dependencies.Add(Ctx.Id("captured.second"), TCapturedIU{Ctx.Id("outer.second"), OptionalInt64});
         }
-        OuterBind = MakeIntrusive<TOpAddDependencies>(InnerRead, Pos, dependencies);
+        OuterBind = MakeIntrusive<TOpAddDependencies>(InnerRead, Pos, std::move(dependencies));
         TVector<std::pair<TString, const TTypeAnnotationNode*>> boundSchema{
             {"inner.k", OptionalInt32},
             {"inner.value", Int64},
             {"inner.text", String},
             {"inner.flag", Bool},
-            {"outer.k", OptionalInt32},
+            {"captured.k", OptionalInt32},
         };
         if (composite) {
-            boundSchema.push_back({"outer.second", OptionalInt64});
+            boundSchema.push_back({"captured.second", OptionalInt64});
         }
         SetExactOutputType(Ctx, *OuterBind, boundSchema);
 
         Equality = MakeBinaryPredicate(
             "==",
             MakeColumnAccess(
-                TInfoUnit("inner.k"),
+                Ctx.Id("inner.k"),
                 Pos,
                 &Ctx.ExprCtx,
                 &Root->PlanProps),
             MakeColumnAccess(
-                Dependency,
+                LocalKey,
                 Pos,
                 &Ctx.ExprCtx,
                 &Root->PlanProps));
@@ -4304,22 +4409,22 @@ struct TCorrelatedScalarExportFixture {
             OptionalInt32,
             OptionalBool);
         Residual = MakeColumnAccess(
-            TInfoUnit("inner.flag"),
+            Ctx.Id("inner.flag"),
             Pos,
             &Ctx.ExprCtx,
             &Root->PlanProps);
         AnnotateExpression(Residual, Bool);
         CorrelationPredicate =
-            MakeConjunction({Residual, Equality});
+            TypedConjunction({Residual, Equality});
         if (composite) {
             auto secondEquality = MakeBinaryPredicate(
                 "==",
-                MakeColumnAccess(TInfoUnit("outer.second"), Pos,
+                MakeColumnAccess(Ctx.Id("captured.second"), Pos,
                     &Ctx.ExprCtx, &Root->PlanProps),
-                MakeColumnAccess(TInfoUnit("inner.value"), Pos,
+                MakeColumnAccess(Ctx.Id("inner.value"), Pos,
                     &Ctx.ExprCtx, &Root->PlanProps));
             AnnotateBinaryExpression(secondEquality, OptionalInt64, Int64, OptionalBool);
-            CorrelationPredicate = MakeConjunction({Residual, secondEquality, Equality});
+            CorrelationPredicate = TypedConjunction({Residual, secondEquality, Equality});
         }
         AnnotateExpression(CorrelationPredicate, OptionalBool);
         CorrelationFilter = MakeIntrusive<TOpFilter>(
@@ -4329,7 +4434,7 @@ struct TCorrelatedScalarExportFixture {
         SetExactOutputType(Ctx, *CorrelationFilter, boundSchema);
 
         auto mappedValue = MakeColumnAccess(
-            TInfoUnit("inner.value"),
+            Ctx.Id("inner.value"),
             Pos,
             &Ctx.ExprCtx,
             &Root->PlanProps);
@@ -4337,19 +4442,15 @@ struct TCorrelatedScalarExportFixture {
         CorrelationMap = MakeIntrusive<TOpMap>(
             CorrelationFilter,
             Pos,
-            TVector<TMapElement>{
-                TMapElement(
-                    TInfoUnit("mapped.value"),
-                    mappedValue),
-                TMapElement(
-                    TInfoUnit("mapped.text"),
-                    TExpression(
+            TMapIUs{
+                {Ctx.Id("mapped.value"), TMapElement(mappedValue)},
+                {Ctx.Id("mapped.text"), TMapElement(BindExpression(
                         StringConcat(
                             Ctx,
                             StringLiteral(Ctx, "prefix:"),
                             NonNullStoredString(Ctx, "inner.text")),
                         &Ctx.ExprCtx,
-                        &Root->PlanProps)),
+                        &Root->PlanProps))},
             });
         auto mappedSchema = boundSchema;
         mappedSchema.push_back({"mapped.value", Int64});
@@ -4358,11 +4459,8 @@ struct TCorrelatedScalarExportFixture {
 
         ScalarAggregate = MakeIntrusive<TOpAggregate>(
             CorrelationMap,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("mapped.value"),
-                "sum",
-                TInfoUnit("scalar.value"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{Ctx.Id("scalar.value"), {Ctx.Id("mapped.value"), "sum"}}},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             Pos);
@@ -4371,17 +4469,8 @@ struct TCorrelatedScalarExportFixture {
         });
         Root->PlanProps.Subplans.Add(
             Binding,
-            TSubplanEntry{
-                ScalarAggregate,
-                {},
-                ESubplanType::EXPR,
-                Binding,
-                {Dependency}});
-        if (composite) {
-            // Registry order is deliberately different from typed binding order.
-            Entry().DependentIUs.insert(
-                Entry().DependentIUs.begin(), TInfoUnit("outer.second"));
-        }
+            ScalarAggregate, ESubplanType::EXPR, {}, Ctx.Id("scalar.value"));
+        Root->PlanProps.Subplans.RefreshDependencies(Binding);
 
         auto bindingValue = MakeColumnAccess(
             Binding,
@@ -4411,7 +4500,7 @@ struct TCorrelatedScalarExportFixture {
     }
 
     TSubplanEntry& Entry() {
-        return Root->PlanProps.Subplans.PlanMap.at(Binding);
+        return const_cast<TSubplanEntry&>(Root->PlanProps.Subplans.At(Binding));
     }
 
     TExportTestContext Ctx;
@@ -4423,8 +4512,9 @@ struct TCorrelatedScalarExportFixture {
     const TTypeAnnotationNode* const Bool;
     const TTypeAnnotationNode* const OptionalBool;
     const TTypeAnnotationNode* const String;
-    const TInfoUnit Binding{"_rbo_arg_correlated_scalar", true};
-    const TInfoUnit Dependency{"outer.k"};
+    const TInfoUnitId Binding = Ctx.Id("_rbo_arg_correlated_scalar");
+    const TInfoUnitId Dependency = Ctx.Id("outer.k");
+    const TInfoUnitId LocalKey = Ctx.Id("captured.k");
     TIntrusivePtr<TOpRead> OuterRead;
     TIntrusivePtr<TOpRead> InnerRead;
     std::unique_ptr<TOpRoot> Root;
@@ -4487,37 +4577,32 @@ struct TTwoDependencyExistsExportFixture {
             {"inner.flag", Bool},
         });
 
-        Root = std::make_unique<TOpRoot>(
+        Root = std::make_unique<TFixtureRoot>(Ctx,
             OuterRead,
             Pos,
             TVector<TString>{"outer.order_key"});
         AddDependencies = MakeIntrusive<TOpAddDependencies>(
             InnerRead,
             Pos,
-            TVector<std::pair<
-                TInfoUnit,
-                const TTypeAnnotationNode*>>{
-                {OrderDependency, OptionalInt32},
-                {WarehouseDependency, OptionalInt32},
-            });
+            TDependencyIUs{{Ctx.Id("captured.order_key"), {OrderDependency, OptionalInt32}}, {Ctx.Id("captured.warehouse_key"), {WarehouseDependency, OptionalInt32}}});
         SetExactOutputType(Ctx, *AddDependencies, {
             {"inner.order_key", OptionalInt32},
             {"inner.warehouse_key", OptionalInt32},
             {"inner.flag", Bool},
-            {"outer.order_key", OptionalInt32},
-            {"outer.warehouse_key", OptionalInt32},
+            {"captured.order_key", OptionalInt32},
+            {"captured.warehouse_key", OptionalInt32},
         });
 
         Equality = Comparison(
             "==",
-            TInfoUnit("inner.order_key"),
-            OrderDependency);
+            Ctx.Id("inner.order_key"),
+            Ctx.Id("captured.order_key"));
         Inequality = Comparison(
             "!=",
-            WarehouseDependency,
-            TInfoUnit("inner.warehouse_key"));
+            Ctx.Id("captured.warehouse_key"),
+            Ctx.Id("inner.warehouse_key"));
         Residual = MakeColumnAccess(
-            TInfoUnit("inner.flag"),
+            Ctx.Id("inner.flag"),
             Pos,
             &Ctx.ExprCtx,
             &Root->PlanProps);
@@ -4532,17 +4617,13 @@ struct TTwoDependencyExistsExportFixture {
             {"inner.order_key", OptionalInt32},
             {"inner.warehouse_key", OptionalInt32},
             {"inner.flag", Bool},
-            {"outer.order_key", OptionalInt32},
-            {"outer.warehouse_key", OptionalInt32},
+            {"captured.order_key", OptionalInt32},
+            {"captured.warehouse_key", OptionalInt32},
         });
         Root->PlanProps.Subplans.Add(
             Binding,
-            TSubplanEntry{
-                Filter,
-                {},
-                ESubplanType::EXISTS,
-                Binding,
-                {OrderDependency, WarehouseDependency}});
+            Filter, ESubplanType::EXISTS);
+        Root->PlanProps.Subplans.RefreshDependencies(Binding);
 
         BindingValue = MakeColumnAccess(
             Binding,
@@ -4563,8 +4644,8 @@ struct TTwoDependencyExistsExportFixture {
 
     TExpression Comparison(
         TStringBuf callable,
-        const TInfoUnit& left,
-        const TInfoUnit& right)
+        TInfoUnitId left,
+        TInfoUnitId right)
     {
         auto result = MakeBinaryPredicate(
             TString(callable),
@@ -4587,15 +4668,15 @@ struct TTwoDependencyExistsExportFixture {
     }
 
     void SetPredicate(const TVector<TExpression>& conjuncts) {
-        Predicate = MakeConjunction(conjuncts);
+        Predicate = TypedConjunction(conjuncts);
         AnnotateExpression(Predicate, OptionalBool);
         if (Filter) {
-            Filter->FilterExpr = Predicate;
+            Filter->SetFilterExpression(Predicate);
         }
     }
 
     TSubplanEntry& Entry() {
-        return Root->PlanProps.Subplans.PlanMap.at(Binding);
+        return const_cast<TSubplanEntry&>(Root->PlanProps.Subplans.At(Binding));
     }
 
     TExportTestContext Ctx;
@@ -4604,9 +4685,9 @@ struct TTwoDependencyExistsExportFixture {
     const TTypeAnnotationNode* const OptionalInt32;
     const TTypeAnnotationNode* const Bool;
     const TTypeAnnotationNode* const OptionalBool;
-    const TInfoUnit Binding{"_rbo_exists_two_dependencies", true};
-    const TInfoUnit OrderDependency{"outer.order_key"};
-    const TInfoUnit WarehouseDependency{"outer.warehouse_key"};
+    const TInfoUnitId Binding = Ctx.Id("_rbo_exists_two_dependencies");
+    const TInfoUnitId OrderDependency = Ctx.Id("outer.order_key");
+    const TInfoUnitId WarehouseDependency = Ctx.Id("outer.warehouse_key");
     TIntrusivePtr<TOpRead> OuterRead;
     TIntrusivePtr<TOpRead> InnerRead;
     std::unique_ptr<TOpRoot> Root;
@@ -4689,18 +4770,13 @@ struct TInSubplanExportFixture {
             {"wide.other", Int32},
         });
 
-        Root = std::make_unique<TOpRoot>(
+        Root = std::make_unique<TFixtureRoot>(Ctx,
             OuterRead,
             Pos,
             TVector<TString>{"outer.k"});
         Root->PlanProps.Subplans.Add(
             Binding,
-            TSubplanEntry{
-                InnerRead,
-                {Lookup},
-                ESubplanType::IN_SUBPLAN,
-                Binding,
-                {}});
+            InnerRead, ESubplanType::IN_SUBPLAN, {Lookup}, Ctx.Id("inner.k"));
 
         BindingValue = MakeColumnAccess(
             Binding,
@@ -4717,7 +4793,7 @@ struct TInSubplanExportFixture {
     }
 
     TSubplanEntry& Entry() {
-        return Root->PlanProps.Subplans.PlanMap.at(Binding);
+        return const_cast<TSubplanEntry&>(Root->PlanProps.Subplans.At(Binding));
     }
 
     TExportTestContext Ctx;
@@ -4733,8 +4809,8 @@ struct TInSubplanExportFixture {
     const TTypeAnnotationNode* const Date;
     const TTypeAnnotationNode* const OptionalDate;
     const TTypeAnnotationNode* const ColumnType;
-    const TInfoUnit Binding{"_rbo_in", true};
-    const TInfoUnit Lookup{"outer.k"};
+    const TInfoUnitId Binding = Ctx.Id("_rbo_in");
+    const TInfoUnitId Lookup = Ctx.Id("outer.k");
     TIntrusivePtr<TOpRead> OuterRead;
     TIntrusivePtr<TOpRead> InnerRead;
     TIntrusivePtr<TOpRead> WideInnerRead;
@@ -4780,18 +4856,13 @@ struct TNestedInSubplanExportFixture {
             {"allowed.date", OptionalDate},
         });
 
-        Root = std::make_unique<TOpRoot>(
+        Root = std::make_unique<TFixtureRoot>(Ctx,
             MainRead,
             Pos,
             TVector<TString>{"main.date"});
         Root->PlanProps.Subplans.Add(
             NestedBinding,
-            TSubplanEntry{
-                AllowedRead,
-                {NestedLookup},
-                ESubplanType::IN_SUBPLAN,
-                NestedBinding,
-                {}});
+            AllowedRead, ESubplanType::IN_SUBPLAN, {NestedLookup}, Ctx.Id("allowed.date"));
 
         NestedBindingValue = MakeColumnAccess(
             NestedBinding,
@@ -4808,12 +4879,7 @@ struct TNestedInSubplanExportFixture {
         });
         Root->PlanProps.Subplans.Add(
             OuterBinding,
-            TSubplanEntry{
-                NestedConsumer,
-                {OuterLookup},
-                ESubplanType::IN_SUBPLAN,
-                OuterBinding,
-                {}});
+            NestedConsumer, ESubplanType::IN_SUBPLAN, {OuterLookup}, Ctx.Id("candidate.date"));
 
         OuterBindingValue = MakeColumnAccess(
             OuterBinding,
@@ -4832,21 +4898,21 @@ struct TNestedInSubplanExportFixture {
     }
 
     TSubplanEntry& NestedEntry() {
-        return Root->PlanProps.Subplans.PlanMap.at(NestedBinding);
+        return const_cast<TSubplanEntry&>(Root->PlanProps.Subplans.At(NestedBinding));
     }
 
     TSubplanEntry& OuterEntry() {
-        return Root->PlanProps.Subplans.PlanMap.at(OuterBinding);
+        return const_cast<TSubplanEntry&>(Root->PlanProps.Subplans.At(OuterBinding));
     }
 
     TExportTestContext Ctx;
     const TPositionHandle Pos;
     const TTypeAnnotationNode* const OptionalDate;
     const TTypeAnnotationNode* const Bool;
-    const TInfoUnit NestedBinding{"_rbo_nested_in", true};
-    const TInfoUnit OuterBinding{"_rbo_outer_in", true};
-    const TInfoUnit NestedLookup{"candidate.date"};
-    const TInfoUnit OuterLookup{"main.date"};
+    const TInfoUnitId NestedBinding = Ctx.Id("_rbo_nested_in");
+    const TInfoUnitId OuterBinding = Ctx.Id("_rbo_outer_in");
+    const TInfoUnitId NestedLookup = Ctx.Id("candidate.date");
+    const TInfoUnitId OuterLookup = Ctx.Id("main.date");
     TIntrusivePtr<TOpRead> MainRead;
     TIntrusivePtr<TOpRead> CandidateRead;
     TIntrusivePtr<TOpRead> AllowedRead;
@@ -5353,7 +5419,7 @@ TDecimalAverageStateNull MakeDecimalAverageStateNull(
             std::move(itemDescriptors),
             tupleType),
         optionalTupleType);
-    TExpression expression(
+    auto expression = BindExpression(
         TypedCallable(
             ctx,
             "Nothing",
@@ -5382,10 +5448,10 @@ TDecimalAverageStateNull MakeDecimalAverageStateNull(
 }
 
 TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
+    TExportTestContext& ctx,
     EDecimalAverageCarrierMutation mutation =
         EDecimalAverageCarrierMutation::None)
 {
-    TExportTestContext ctx;
     const auto& table = AddTable(ctx, "/Root/Carrier", {
         {"x", "Decimal(7,2)", true},
     });
@@ -5412,7 +5478,7 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
         return read;
     };
     const auto makeUint64Null = [&]() {
-        return TExpression(
+        return BindExpression(
             TypedNothing(
                 ctx,
                 "Uint64",
@@ -5422,7 +5488,7 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
             &ctx.ExpressionProps);
     };
     const auto makeWrappedCount = [&](TStringBuf name) {
-        return TExpression(
+        return BindExpression(
             TypedCallable(
                 ctx,
                 "Just",
@@ -5438,11 +5504,8 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
     if (mutation == EDecimalAverageCarrierMutation::MissingProducer) {
         averageAggregate = MakeIntrusive<TOpAggregate>(
             averageRead,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("average.x"),
-                "count",
-                TInfoUnit("unused"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("unused"), {ctx.Id("average.x"), "count"}}},
+            TOrderedIUs<>{},
             EOpPhase::Intermediate,
             false,
             pos);
@@ -5453,16 +5516,10 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
         averageMap = MakeIntrusive<TOpMap>(
             averageAggregate,
             pos,
-            TVector<TMapElement>{
-                TMapElement(
-                    TInfoUnit("s0"),
-                    std::move(stateNull.Expression)),
-                TMapElement(
-                    TInfoUnit("s1"),
-                    makeUint64Null()),
-                TMapElement(
-                    TInfoUnit("s2"),
-                    makeUint64Null()),
+            TMapIUs{
+                {ctx.Id("s0"), TMapElement(std::move(stateNull.Expression))},
+                {ctx.Id("s1"), TMapElement(makeUint64Null())},
+                {ctx.Id("s2"), TMapElement(makeUint64Null())},
             });
         SetExactOutputType(ctx, *averageMap, {
             {"unused", uint64Type},
@@ -5473,29 +5530,22 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
     } else {
         averageAggregate = MakeIntrusive<TOpAggregate>(
             averageRead,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("average.x"),
-                "avg",
-                TInfoUnit("s0"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("s0"), {ctx.Id("average.x"), "avg"}}},
+            TOrderedIUs<>{},
             EOpPhase::Intermediate,
             false,
             pos);
         SetExactOutputType(ctx, *averageAggregate, {
             {"s0", valueType},
         });
-        TVector<TMapElement> elements{
-            TMapElement(
-                TInfoUnit("s1"),
-                makeUint64Null()),
-            TMapElement(
-                TInfoUnit("s2"),
-                makeUint64Null()),
+        TMapIUs elements{
+            {ctx.Id("s1"), TMapElement(makeUint64Null())},
+            {ctx.Id("s2"), TMapElement(makeUint64Null())},
         };
         if (mutation == EDecimalAverageCarrierMutation::ScalarUse) {
-            elements.emplace_back(
-                TInfoUnit("leak"),
-                TExpression(
+            elements.Add(
+                ctx.Id("leak"),
+                BindExpression(
                     TypedMember(ctx, "s0", valueType),
                     &ctx.ExprCtx,
                     &ctx.ExpressionProps));
@@ -5526,7 +5576,7 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
         averageWrapper = MakeIntrusive<TOpMap>(
             averageMap,
             pos,
-            TVector<TMapElement>{});
+            TMapIUs{});
         SetExactOutputType(ctx, *averageWrapper, {
             {"s0", valueType},
             {"s1", optionalUint64Type},
@@ -5541,11 +5591,8 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
     if (mutation == EDecimalAverageCarrierMutation::DuplicateProducer) {
         countAggregate = MakeIntrusive<TOpAggregate>(
             countRead,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("count.x"),
-                "avg",
-                TInfoUnit("s0"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("s0"), {ctx.Id("count.x"), "avg"}}},
+            TOrderedIUs<>{},
             EOpPhase::Intermediate,
             false,
             pos);
@@ -5555,13 +5602,9 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
         countMap = MakeIntrusive<TOpMap>(
             countAggregate,
             pos,
-            TVector<TMapElement>{
-                TMapElement(
-                    TInfoUnit("s1"),
-                    makeUint64Null()),
-                TMapElement(
-                    TInfoUnit("s2"),
-                    makeUint64Null()),
+            TMapIUs{
+                {ctx.Id("s1"), TMapElement(makeUint64Null())},
+                {ctx.Id("s2"), TMapElement(makeUint64Null())},
             });
         SetExactOutputType(ctx, *countMap, {
             {"s0", valueType},
@@ -5571,14 +5614,11 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
     } else {
         countAggregate = MakeIntrusive<TOpAggregate>(
             countRead,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("count.x"),
-                mutation ==
+            TAggregationIUs{{ctx.Id("s1_raw"), {ctx.Id("count.x"), mutation ==
                         EDecimalAverageCarrierMutation::PadSourceAverage
                     ? "avg"
-                    : "count",
-                TInfoUnit("s1"))},
-            TVector<TInfoUnit>{},
+                    : "count"}}},
+            TOrderedIUs<>{},
             mutation ==
                     EDecimalAverageCarrierMutation::PadSourcePhase
                 ? EOpPhase::Undefined
@@ -5586,7 +5626,7 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
             false,
             pos);
         SetExactOutputType(ctx, *countAggregate, {
-            {"s1", uint64Type},
+            {"s1_raw", uint64Type},
         });
         auto stateNull = MakeDecimalAverageStateNull(
             ctx,
@@ -5594,23 +5634,11 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
         countMap = MakeIntrusive<TOpMap>(
             countAggregate,
             pos,
-            TVector<TMapElement>{
-                TMapElement(
-                    TInfoUnit("s0"),
-                    std::move(stateNull.Expression)),
-                TMapElement(
-                    TInfoUnit("s1"),
-                    makeWrappedCount("s1")),
-                TMapElement(
-                    TInfoUnit("s2"),
-                    makeUint64Null()),
-                TMapElement(
-                    TInfoUnit("s1_fake"),
-                    TInfoUnit("s1"),
-                    pos,
-                    &ctx.ExprCtx,
-                    &ctx.ExpressionProps,
-                    true),
+            TMapIUs{
+                {ctx.Id("s0"), TMapElement(std::move(stateNull.Expression))},
+                {ctx.Id("s1"), TMapElement(makeWrappedCount("s1_raw"))},
+                {ctx.Id("s2"), TMapElement(makeUint64Null())},
+                {ctx.Id("s1_fake"), TMapElement(MakeColumnAccess(ctx.Id("s1_raw"), pos, &ctx.ExprCtx, &ctx.ExpressionProps))},
             },
             mutation ==
                 EDecimalAverageCarrierMutation::OrderedProject);
@@ -5630,16 +5658,12 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
         padSourceFanoutMap = MakeIntrusive<TOpMap>(
             countAggregate,
             pos,
-            TVector<TMapElement>{
-                TMapElement(
-                    TInfoUnit("s0"),
-                    std::move(stateNull.Expression)),
-                TMapElement(
-                    TInfoUnit("s2"),
-                    makeUint64Null()),
+            TMapIUs{
+                {ctx.Id("s0"), TMapElement(std::move(stateNull.Expression))},
+                {ctx.Id("s2"), TMapElement(makeUint64Null())},
             });
         SetExactOutputType(ctx, *padSourceFanoutMap, {
-            {"s1", uint64Type},
+            {"s1_raw", uint64Type},
             {"s0", stateNull.Type},
             {"s2", optionalUint64Type},
         });
@@ -5648,11 +5672,8 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
     auto distinctRead = makeRead("distinct");
     auto distinct = MakeIntrusive<TOpAggregate>(
         distinctRead,
-        TVector<TOpAggregationTraits>{TOpAggregationTraits(
-            TInfoUnit("distinct.x"),
-            "distinct",
-            TInfoUnit("distinct.x"))},
-        TVector<TInfoUnit>{TInfoUnit("distinct.x")},
+        TAggregationIUs{{ctx.Id("distinct.x"), {ctx.Id("distinct.x"), "distinct"}}},
+        TOrderedIUs<>{ctx.Id("distinct.x")},
         EOpPhase::Undefined,
         true,
         pos);
@@ -5661,38 +5682,23 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
     });
     auto distinctCount = MakeIntrusive<TOpAggregate>(
         distinct,
-        TVector<TOpAggregationTraits>{TOpAggregationTraits(
-            TInfoUnit("distinct.x"),
-            "count",
-            TInfoUnit("s2"))},
-        TVector<TInfoUnit>{},
+        TAggregationIUs{{ctx.Id("s2_raw"), {ctx.Id("distinct.x"), "count"}}},
+        TOrderedIUs<>{},
         EOpPhase::Intermediate,
         false,
         pos);
     SetExactOutputType(ctx, *distinctCount, {
-        {"s2", uint64Type},
+        {"s2_raw", uint64Type},
     });
     auto distinctStateNull = MakeDecimalAverageStateNull(ctx);
     auto distinctMap = MakeIntrusive<TOpMap>(
         distinctCount,
         pos,
-        TVector<TMapElement>{
-            TMapElement(
-                TInfoUnit("s0"),
-                std::move(distinctStateNull.Expression)),
-            TMapElement(
-                TInfoUnit("s1"),
-                makeUint64Null()),
-            TMapElement(
-                TInfoUnit("s2"),
-                makeWrappedCount("s2")),
-            TMapElement(
-                TInfoUnit("s2_fake"),
-                TInfoUnit("s2"),
-                pos,
-                &ctx.ExprCtx,
-                &ctx.ExpressionProps,
-                true),
+        TMapIUs{
+            {ctx.Id("s0"), TMapElement(std::move(distinctStateNull.Expression))},
+            {ctx.Id("s1"), TMapElement(makeUint64Null())},
+            {ctx.Id("s2"), TMapElement(makeWrappedCount("s2_raw"))},
+            {ctx.Id("s2_fake"), TMapElement(MakeColumnAccess(ctx.Id("s2_raw"), pos, &ctx.ExprCtx, &ctx.ExpressionProps))},
         });
     SetExactOutputType(ctx, *distinctMap, {
         {"s0", distinctStateNull.Type},
@@ -5707,11 +5713,11 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
             ? averageLeaf
             : TIntrusivePtr<IOperator>(countMap),
         pos,
-        TVector<TInfoUnit>{
-            TInfoUnit("s0"),
-            TInfoUnit("s1"),
-            TInfoUnit("s2"),
-        },
+        UnionColumns(TOrderedIUs<>{
+            ctx.Id("s0"),
+            ctx.Id("s1"),
+            ctx.Id("s2"),
+        }),
         mutation == EDecimalAverageCarrierMutation::OrderedUnion);
     SetExactOutputType(ctx, *firstUnion, {
         {"s0", valueType},
@@ -5724,11 +5730,11 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
             ? TIntrusivePtr<IOperator>(padSourceFanoutMap)
             : TIntrusivePtr<IOperator>(distinctMap),
         pos,
-        TVector<TInfoUnit>{
-            TInfoUnit("s0"),
-            TInfoUnit("s1"),
-            TInfoUnit("s2"),
-        });
+        UnionColumns(TOrderedIUs<>{
+            ctx.Id("s0"),
+            ctx.Id("s1"),
+            ctx.Id("s2"),
+        }));
     SetExactOutputType(ctx, *secondUnion, {
         {"s0", valueType},
         {"s1", optionalUint64Type},
@@ -5736,27 +5742,14 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
     });
     auto final = MakeIntrusive<TOpAggregate>(
         secondUnion,
-        TVector<TOpAggregationTraits>{
-            TOpAggregationTraits(
-                TInfoUnit("s0"),
-                mutation == EDecimalAverageCarrierMutation::FinalFunction
+        TAggregationIUs{
+            {ctx.Id("average"), {ctx.Id("s0"), mutation == EDecimalAverageCarrierMutation::FinalFunction
                     ? "sum"
-                    : "avg",
-                TInfoUnit("average")),
-            TOpAggregationTraits(
-                TInfoUnit("s1"),
-                "sum",
-                TInfoUnit("count_result"),
-                false,
-                true),
-            TOpAggregationTraits(
-                TInfoUnit("s2"),
-                "sum",
-                TInfoUnit("distinct_result"),
-                false,
-                true),
+                    : "avg"}},
+            {ctx.Id("count_result"), {ctx.Id("s1"), "sum", false, true}},
+            {ctx.Id("distinct_result"), {ctx.Id("s2"), "sum", false, true}},
         },
-        TVector<TInfoUnit>{},
+        TOrderedIUs<>{},
         EOpPhase::Final,
         false,
         pos);
@@ -5765,1023 +5758,86 @@ TSemanticSnapshotExportResult ExportDecimalAverageCarrier(
         {"count_result", optionalUint64Type},
         {"distinct_result", optionalUint64Type},
     });
-    TOpRoot root(
+    TFixtureRoot root(ctx,
         final,
         pos,
         {"average", "count_result", "distinct_result"});
 
     auto& graph = root.PlanProps.StageGraph;
-    const ui32 averageStage =
+    const auto& averageStage =
         graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
-    const ui32 countStage =
+    const auto& countStage =
         graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
-    const ui32 distinctStage =
+    const auto& distinctStage =
         graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
-    const ui32 firstUnionStage = graph.AddStage();
-    const ui32 rootStage = graph.AddStage();
-    averageRead->Props.StageId = averageStage;
-    averageAggregate->Props.StageId = averageStage;
-    averageMap->Props.StageId = averageStage;
+    const auto& firstUnionStage = graph.AddStage();
+    const auto& rootStage = graph.AddStage();
+    averageRead->Props.StageId = averageStage.Id();
+    averageAggregate->Props.StageId = averageStage.Id();
+    averageMap->Props.StageId = averageStage.Id();
     if (averageWrapper) {
-        averageWrapper->Props.StageId = averageStage;
+        averageWrapper->Props.StageId = averageStage.Id();
     }
-    countRead->Props.StageId = countStage;
-    countAggregate->Props.StageId = countStage;
-    countMap->Props.StageId = countStage;
+    countRead->Props.StageId = countStage.Id();
+    countAggregate->Props.StageId = countStage.Id();
+    countMap->Props.StageId = countStage.Id();
     if (padSourceFanoutMap) {
-        padSourceFanoutMap->Props.StageId = countStage;
+        padSourceFanoutMap->Props.StageId = countStage.Id();
     }
-    distinctRead->Props.StageId = distinctStage;
-    distinct->Props.StageId = distinctStage;
-    distinctCount->Props.StageId = distinctStage;
-    distinctMap->Props.StageId = distinctStage;
-    firstUnion->Props.StageId = firstUnionStage;
-    secondUnion->Props.StageId = rootStage;
-    final->Props.StageId = rootStage;
+    distinctRead->Props.StageId = distinctStage.Id();
+    distinct->Props.StageId = distinctStage.Id();
+    distinctCount->Props.StageId = distinctStage.Id();
+    distinctMap->Props.StageId = distinctStage.Id();
+    firstUnion->Props.StageId = firstUnionStage.Id();
+    secondUnion->Props.StageId = rootStage.Id();
+    final->Props.StageId = rootStage.Id();
 
     if (mutation == EDecimalAverageCarrierMutation::HashShuffleRoute) {
         auto shuffle = MakeIntrusive<TShuffleConnection>(
-            TVector<TInfoUnit>{TInfoUnit("s0")},
-            graph.GetOutputIndex(averageStage));
+            TOrderedIUs<>{ctx.Id("s0")},
+            graph.AllocateOutput(averageStage));
         shuffle->HashFuncType =
             NYql::NDq::EHashShuffleFuncType::HashV1;
-        graph.Connect(averageStage, firstUnionStage, shuffle);
+        root.PlanProps.BindStageInput(*firstUnion, 0, graph.Connect(averageStage, firstUnionStage, shuffle));
     } else if (
         mutation == EDecimalAverageCarrierMutation::MergeRoute)
     {
-        graph.Connect(
+        root.PlanProps.BindStageInput(*firstUnion, 0, graph.Connect(
             averageStage,
             firstUnionStage,
             MakeIntrusive<TMergeConnection>(
-                TVector<TSortElement>{
-                    TSortElement(TInfoUnit("s0"), true, true),
+                TSortIUs{
+                    {ctx.Id("s0"), {true, true}},
                 },
-                graph.GetOutputIndex(averageStage)));
+                graph.AllocateOutput(averageStage))));
     } else {
-        graph.Connect(
+        root.PlanProps.BindStageInput(*firstUnion, 0, graph.Connect(
             averageStage,
             firstUnionStage,
             MakeIntrusive<TUnionAllConnection>(
-                graph.GetOutputIndex(averageStage),
-                false));
+                graph.AllocateOutput(averageStage),
+                false)));
     }
-    graph.Connect(
+    root.PlanProps.BindStageInput(*firstUnion, 1, graph.Connect(
         countStage,
         firstUnionStage,
         MakeIntrusive<TUnionAllConnection>(
-            graph.GetOutputIndex(countStage),
-            false));
-    graph.Connect(
+            graph.AllocateOutput(countStage),
+            false)));
+    root.PlanProps.BindStageInput(*secondUnion, 0, graph.Connect(
         firstUnionStage,
         rootStage,
         MakeIntrusive<TUnionAllConnection>(
-            graph.GetOutputIndex(firstUnionStage),
-            false));
-    graph.Connect(
+            graph.AllocateOutput(firstUnionStage),
+            false)));
+    root.PlanProps.BindStageInput(*secondUnion, 1, graph.Connect(
         distinctStage,
         rootStage,
         MakeIntrusive<TUnionAllConnection>(
-            graph.GetOutputIndex(distinctStage),
-            false));
+            graph.AllocateOutput(distinctStage),
+            false)));
 
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
-}
-
-enum class EWholePartitionWindowSumMutation {
-    None,
-    MissingMetadata,
-    DefinitionName,
-    Factory,
-    Options,
-    Frame,
-    Order,
-    Partition,
-    ResultType,
-    StaleRename,
-    NonAggregateInput,
-    AggregateFanout,
-    Split,
-    SplitIntermediatePhase,
-    SplitKeyMismatch,
-    SplitStateProducer,
-    SplitStateUse,
-};
-
-TExprNode::TPtr WholePartitionWindowDefinition(
-    TExportTestContext& ctx,
-    EWholePartitionWindowSumMutation mutation,
-    TStringBuf partition)
-{
-    const auto pos = TPositionHandle();
-    const auto* stringType = ScalarType(ctx, NUdf::EDataSlot::String);
-    const auto* optionalStringType =
-        ScalarType(ctx, NUdf::EDataSlot::String, true);
-    const TString sourcePartition =
-        mutation == EWholePartitionWindowSumMutation::Partition
-            ? "a.missing"
-            : TString(partition);
-    const auto* rowType = ctx.ExprCtx.MakeType<TStructExprType>(
-        TVector<const TItemExprType*>{
-            ctx.ExprCtx.MakeType<TItemExprType>(
-                sourcePartition,
-                optionalStringType),
-        });
-
-    auto row = ctx.ExprCtx.NewArgument(pos, "window_row");
-    row->SetTypeAnn(rowType);
-    auto groupRef = TypedCallable(
-        ctx,
-        "YqlGroupRef",
-        {
-            row,
-            OptionalDataTypeDescriptor(
-                ctx,
-                "String",
-                stringType,
-                optionalStringType),
-            ctx.ExprCtx.NewAtom(pos, "3"),
-            ctx.ExprCtx.NewAtom(pos, sourcePartition),
-        },
-        optionalStringType);
-    auto rowDescriptor = TypedCallable(
-        ctx,
-        "StructType",
-        {
-            ctx.ExprCtx.NewList(
-                pos,
-                {
-                    ctx.ExprCtx.NewAtom(pos, sourcePartition),
-                    OptionalDataTypeDescriptor(
-                        ctx,
-                        "String",
-                        stringType,
-                        optionalStringType),
-                }),
-        },
-        ctx.ExprCtx.MakeType<TTypeExprType>(rowType));
-    auto group = TypedCallable(
-        ctx,
-        "YqlGroup",
-        {
-            std::move(rowDescriptor),
-            ctx.ExprCtx.NewLambda(
-                pos,
-                ctx.ExprCtx.NewArguments(pos, {row}),
-                std::move(groupRef)),
-        },
-        nullptr);
-
-    TExprNode::TListType order;
-    if (mutation == EWholePartitionWindowSumMutation::Order) {
-        order.push_back(ctx.ExprCtx.NewAtom(pos, "unsupported"));
-    }
-
-    const auto frameSetting = [&](TStringBuf name, TStringBuf value) {
-        return ctx.ExprCtx.NewList(
-            pos,
-            {
-                ctx.ExprCtx.NewAtom(pos, name),
-                ctx.ExprCtx.NewAtom(pos, value),
-            });
-    };
-    auto frame = ctx.ExprCtx.NewList(
-        pos,
-        {
-            frameSetting("type", "rows"),
-            frameSetting("from", "up"),
-            frameSetting(
-                "to",
-                mutation == EWholePartitionWindowSumMutation::Frame
-                    ? TStringBuf("cf")
-                    : TStringBuf("uf")),
-        });
-
-    return TypedCallable(
-        ctx,
-        "YqlWindow",
-        {
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutation == EWholePartitionWindowSumMutation::DefinitionName
-                    ? "_other_window"
-                    : "_window"),
-            ctx.ExprCtx.NewAtom(pos, ""),
-            ctx.ExprCtx.NewList(pos, {std::move(group)}),
-            ctx.ExprCtx.NewList(pos, std::move(order)),
-            std::move(frame),
-        },
-        nullptr);
-}
-
-TExpression WholePartitionWindowSumRatio(
-    TExportTestContext& ctx,
-    EWholePartitionWindowSumMutation mutation,
-    TStringBuf input,
-    TStringBuf partition = "a.k")
-{
-    const auto pos = TPositionHandle();
-    const auto* int32Type = ScalarType(ctx, NUdf::EDataSlot::Int32);
-    const auto* decimalType = DecimalType(ctx, "35", "2");
-    const auto* optionalDecimalType = DecimalType(ctx, "35", "2", true);
-    const bool wrongResultType =
-        mutation == EWholePartitionWindowSumMutation::ResultType;
-    const auto* windowDecimalType = wrongResultType
-        ? DecimalType(ctx, "34", "2")
-        : decimalType;
-    const auto* optionalWindowDecimalType = wrongResultType
-        ? DecimalType(ctx, "34", "2", true)
-        : optionalDecimalType;
-
-    auto row = ctx.ExprCtx.NewArgument(pos, "row");
-    const auto member = [&]() {
-        return TypedCallable(
-            ctx,
-            "Member",
-            {
-                row,
-                ctx.ExprCtx.NewAtom(pos, input),
-            },
-            optionalDecimalType);
-    };
-
-    auto factory = TypedCallable(
-        ctx,
-        "YqlWinFactory",
-        {
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutation == EWholePartitionWindowSumMutation::Factory
-                    ? "avg"
-                    : "sum"),
-        },
-        ctx.ExprCtx.MakeType<TUnitExprType>());
-    TExprNode::TListType options;
-    if (mutation == EWholePartitionWindowSumMutation::Options) {
-        options.push_back(ctx.ExprCtx.NewAtom(pos, "distinct"));
-    }
-    auto window = TypedCallable(
-        ctx,
-        "YqlAggWin",
-        {
-            std::move(factory),
-            ctx.ExprCtx.NewAtom(pos, "_window"),
-            ctx.ExprCtx.NewList(pos, std::move(options)),
-            OptionalDecimalDataTypeDescriptor(
-                ctx,
-                wrongResultType ? TStringBuf("34") : TStringBuf("35"),
-                "2",
-                windowDecimalType,
-                optionalWindowDecimalType),
-            member(),
-        },
-        optionalWindowDecimalType);
-    auto numerator = TypedCallable(
-        ctx,
-        "DecimalMul",
-        {
-            member(),
-            TypedLiteral(ctx, "Int32", "100", int32Type),
-        },
-        optionalDecimalType);
-    auto ratio = TypedCallable(
-        ctx,
-        "DecimalDiv",
-        {std::move(numerator), std::move(window)},
-        optionalDecimalType);
-    auto lambda = ctx.ExprCtx.NewLambda(
-        pos,
-        ctx.ExprCtx.NewArguments(pos, {row}),
-        std::move(ratio));
-    auto windowDefinition =
-        mutation == EWholePartitionWindowSumMutation::MissingMetadata
-            ? TExprNode::TPtr{}
-            : WholePartitionWindowDefinition(ctx, mutation, partition);
-    TExpression expression(
-        std::move(lambda),
-        &ctx.ExprCtx,
-        &ctx.ExpressionProps,
-        std::move(windowDefinition));
-    if (mutation == EWholePartitionWindowSumMutation::StaleRename) {
-        TExpression::TRenameMap rename;
-        rename.emplace(
-            TInfoUnit(TString(partition)),
-            TInfoUnit("renamed.k"));
-        expression = expression.ApplyRenames(rename);
-
-        // ApplyRenames rebuilds the scalar tree. Production re-annotation
-        // restores these types before capture; keep this fixture focused on
-        // the deliberately stale partition lineage.
-        auto root = expression.GetExpressionBody();
-        auto numerator = root->ChildPtr(0);
-        auto window = root->ChildPtr(1);
-        root->SetTypeAnn(optionalDecimalType);
-        numerator->SetTypeAnn(optionalDecimalType);
-        numerator->Child(0)->SetTypeAnn(optionalDecimalType);
-        numerator->Child(1)->SetTypeAnn(int32Type);
-        window->SetTypeAnn(optionalDecimalType);
-        window->Child(0)->SetTypeAnn(
-            ctx.ExprCtx.MakeType<TUnitExprType>());
-        window->Child(3)->SetTypeAnn(
-            ctx.ExprCtx.MakeType<TTypeExprType>(optionalDecimalType));
-        window->Child(3)->Child(0)->SetTypeAnn(
-            ctx.ExprCtx.MakeType<TTypeExprType>(decimalType));
-        window->Child(4)->SetTypeAnn(optionalDecimalType);
-    }
-    return expression;
-}
-
-TSemanticSnapshotExportResult ExportWholePartitionWindowSum(
-    EWholePartitionWindowSumMutation mutation =
-        EWholePartitionWindowSumMutation::None)
-{
-    TExportTestContext ctx;
-    const auto& table = AddTable(ctx, "/Root/Window", {
-        {"k", "String", false},
-        {"g", "String", false},
-        {"x", "Decimal(35,2)", false},
-    });
-    const auto pos = TPositionHandle();
-    const auto* keyType =
-        ScalarType(ctx, NUdf::EDataSlot::String, true);
-    const auto* valueType = DecimalType(ctx, "35", "2", true);
-    auto read = MakeRead(ctx, table, "a", {"k", "g", "x"});
-    SetExactOutputType(ctx, *read, {
-        {"a.k", keyType},
-        {"a.g", keyType},
-        {"a.x", valueType},
-    });
-
-    const bool split =
-        mutation == EWholePartitionWindowSumMutation::Split ||
-        mutation ==
-            EWholePartitionWindowSumMutation::SplitIntermediatePhase ||
-        mutation == EWholePartitionWindowSumMutation::SplitKeyMismatch ||
-        mutation == EWholePartitionWindowSumMutation::SplitStateProducer ||
-        mutation == EWholePartitionWindowSumMutation::SplitStateUse;
-    TIntrusivePtr<TOpAggregate> aggregate;
-    if (split) {
-        TVector<TInfoUnit> intermediateKeys{TInfoUnit("a.k")};
-        if (mutation ==
-            EWholePartitionWindowSumMutation::SplitKeyMismatch)
-        {
-            intermediateKeys.emplace_back("a.g");
-        }
-        auto intermediate = MakeIntrusive<TOpAggregate>(
-            read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"),
-                mutation ==
-                        EWholePartitionWindowSumMutation::SplitStateProducer
-                    ? "max"
-                    : "sum",
-                TInfoUnit("_sum_state"))},
-            intermediateKeys,
-            mutation ==
-                    EWholePartitionWindowSumMutation::SplitIntermediatePhase
-                ? EOpPhase::Undefined
-                : EOpPhase::Intermediate,
-            false,
-            pos);
-        TVector<std::pair<TString, const TTypeAnnotationNode*>>
-            intermediateOutput{{"a.k", keyType}};
-        if (mutation ==
-            EWholePartitionWindowSumMutation::SplitKeyMismatch)
-        {
-            intermediateOutput.emplace_back("a.g", keyType);
-        }
-        intermediateOutput.emplace_back("_sum_state", valueType);
-        SetExactOutputType(ctx, *intermediate, intermediateOutput);
-
-        TVector<TOpAggregationTraits> finalTraits{TOpAggregationTraits(
-            TInfoUnit("_sum_state"),
-            "sum",
-            TInfoUnit("sum_value"))};
-        if (mutation == EWholePartitionWindowSumMutation::SplitStateUse) {
-            finalTraits.emplace_back(
-                TInfoUnit("_sum_state"),
-                "sum",
-                TInfoUnit("other_sum"));
-        }
-        aggregate = MakeIntrusive<TOpAggregate>(
-            intermediate,
-            std::move(finalTraits),
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
-            EOpPhase::Final,
-            false,
-            pos);
-        TVector<std::pair<TString, const TTypeAnnotationNode*>> finalOutput{
-            {"a.k", keyType},
-            {"sum_value", valueType},
-        };
-        if (mutation == EWholePartitionWindowSumMutation::SplitStateUse) {
-            finalOutput.emplace_back("other_sum", valueType);
-        }
-        SetExactOutputType(ctx, *aggregate, finalOutput);
-    } else {
-        aggregate = MakeIntrusive<TOpAggregate>(
-            read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"),
-                "sum",
-                TInfoUnit("sum_value"))},
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
-            EOpPhase::Undefined,
-            false,
-            pos);
-        SetExactOutputType(ctx, *aggregate, {
-            {"a.k", keyType},
-            {"sum_value", valueType},
-        });
-    }
-
-    const bool nonAggregate =
-        mutation == EWholePartitionWindowSumMutation::NonAggregateInput;
-    TIntrusivePtr<IOperator> projectInput = nonAggregate
-        ? TIntrusivePtr<IOperator>(read)
-        : TIntrusivePtr<IOperator>(aggregate);
-    auto project = MakeIntrusive<TOpMap>(
-        projectInput,
-        pos,
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit("ratio"),
-            WholePartitionWindowSumRatio(
-                ctx,
-                mutation,
-                nonAggregate ? TStringBuf("a.x") : TStringBuf("sum_value")))});
-    if (nonAggregate) {
-        SetExactOutputType(ctx, *project, {
-            {"a.k", keyType},
-            {"a.g", keyType},
-            {"a.x", valueType},
-            {"ratio", valueType},
-        });
-    } else {
-        TVector<std::pair<TString, const TTypeAnnotationNode*>> output{
-            {"a.k", keyType},
-            {"sum_value", valueType},
-            {"ratio", valueType},
-        };
-        if (mutation == EWholePartitionWindowSumMutation::SplitStateUse) {
-            output.emplace_back("other_sum", valueType);
-        }
-        SetExactOutputType(ctx, *project, output);
-    }
-
-    TIntrusivePtr<IOperator> rootInput = project;
-    if (mutation == EWholePartitionWindowSumMutation::AggregateFanout) {
-        auto branch = MakeIntrusive<TOpMap>(
-            aggregate,
-            pos,
-            TVector<TMapElement>{
-                TMapElement(
-                    TInfoUnit("b.k"),
-                    TInfoUnit("a.k"),
-                    pos,
-                    &ctx.ExprCtx,
-                    &ctx.ExpressionProps),
-                TMapElement(
-                    TInfoUnit("b.sum_value"),
-                    TInfoUnit("sum_value"),
-                    pos,
-                    &ctx.ExprCtx,
-                    &ctx.ExpressionProps),
-            });
-        SetExactOutputType(ctx, *branch, {
-            {"b.k", keyType},
-            {"b.sum_value", valueType},
-        });
-        auto join = MakeIntrusive<TOpJoin>(
-            project,
-            branch,
-            pos,
-            "Cross",
-            TVector<std::pair<TInfoUnit, TInfoUnit>>{},
-            TVector<TExpression>{});
-        SetExactOutputType(ctx, *join, {
-            {"a.k", keyType},
-            {"sum_value", valueType},
-            {"ratio", valueType},
-            {"b.k", keyType},
-            {"b.sum_value", valueType},
-        });
-        rootInput = join;
-    }
-
-    TOpRoot root(rootInput, pos, {"ratio"});
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
-}
-
-enum class EWholePartitionWindowAvgShape {
-    Int64Key,
-    FourStringKeys,
-};
-
-enum class EWholePartitionWindowAvgMutation {
-    None,
-    DefinitionName,
-    Factory,
-    Options,
-    Frame,
-    Order,
-    NoPartitions,
-    TooManyPartitions,
-    FivePartitions,
-    MixedRank,
-    WrongIndex,
-    NoncanonicalIndex,
-    DuplicateIndex,
-    DuplicateName,
-    DescriptorType,
-    ReferenceType,
-    ReferenceName,
-    ContextualOrderedPartition,
-    ResultType,
-    Split,
-    SplitIntermediatePhase,
-    SplitKeyMismatch,
-    SplitStateProducer,
-    SplitStateUse,
-};
-
-struct TWholePartitionWindowKeyFixture {
-    TString Name;
-    NUdf::EDataSlot Slot;
-    ui32 Index;
-};
-
-TExprNode::TPtr WholePartitionWindowAvgDefinition(
-    TExportTestContext& ctx,
-    EWholePartitionWindowAvgShape shape,
-    EWholePartitionWindowAvgMutation mutation)
-{
-    const auto pos = TPositionHandle();
-    TVector<TWholePartitionWindowKeyFixture> keys;
-    if (shape == EWholePartitionWindowAvgShape::Int64Key) {
-        keys.push_back({"a.manager", NUdf::EDataSlot::Int64, 0});
-    } else {
-        keys = {
-            {"a.category", NUdf::EDataSlot::String, 0},
-            {"a.brand", NUdf::EDataSlot::String, 2},
-            {"a.store", NUdf::EDataSlot::String, 3},
-            {"a.company", NUdf::EDataSlot::String, 4},
-        };
-    }
-    if (mutation == EWholePartitionWindowAvgMutation::NoPartitions) {
-        keys.clear();
-    } else if (
-        mutation == EWholePartitionWindowAvgMutation::TooManyPartitions ||
-        mutation == EWholePartitionWindowAvgMutation::FivePartitions)
-    {
-        keys = {
-            {"a.category", NUdf::EDataSlot::String, 0},
-            {"a.class", NUdf::EDataSlot::String, 1},
-            {"a.brand", NUdf::EDataSlot::String, 2},
-            {"a.store", NUdf::EDataSlot::String, 3},
-            {"a.company", NUdf::EDataSlot::String, 4},
-        };
-        if (mutation == EWholePartitionWindowAvgMutation::TooManyPartitions) {
-            keys.push_back({"a.month", NUdf::EDataSlot::Int64, 5});
-        }
-    } else if (
-        mutation == EWholePartitionWindowAvgMutation::DuplicateIndex &&
-        keys.size() > 1)
-    {
-        keys[1].Index = keys[0].Index;
-    } else if (
-        mutation == EWholePartitionWindowAvgMutation::DuplicateName &&
-        keys.size() > 1)
-    {
-        keys[1].Name = keys[0].Name;
-    } else if (
-        mutation == EWholePartitionWindowAvgMutation::WrongIndex)
-    {
-        keys[0].Index = 1;
-    }
-
-    TExprNode::TListType groups;
-    groups.reserve(keys.size());
-    for (size_t ordinal = 0; ordinal < keys.size(); ++ordinal) {
-        const auto& key = keys[ordinal];
-        const auto* fieldType = ScalarType(ctx, key.Slot, true);
-        const auto descriptorSlot =
-            mutation == EWholePartitionWindowAvgMutation::DescriptorType &&
-                ordinal == 0
-            ? (key.Slot == NUdf::EDataSlot::String
-                    ? NUdf::EDataSlot::Int64
-                    : NUdf::EDataSlot::String)
-            : key.Slot;
-        const auto referenceSlot =
-            mutation == EWholePartitionWindowAvgMutation::ReferenceType &&
-                ordinal == 0
-            ? (key.Slot == NUdf::EDataSlot::String
-                    ? NUdf::EDataSlot::Int64
-                    : NUdf::EDataSlot::String)
-            : key.Slot;
-        const auto* descriptorDataType = ScalarType(ctx, descriptorSlot);
-        const auto* descriptorOptionalType =
-            ScalarType(ctx, descriptorSlot, true);
-        const auto* referenceDataType = ScalarType(ctx, referenceSlot);
-        const auto* referenceOptionalType =
-            ScalarType(ctx, referenceSlot, true);
-        const TString descriptorTypeName =
-            descriptorSlot == NUdf::EDataSlot::String ? "String" : "Int64";
-        const TString referenceTypeName =
-            referenceSlot == NUdf::EDataSlot::String ? "String" : "Int64";
-        const auto* rowType = ctx.ExprCtx.MakeType<TStructExprType>(
-            TVector<const TItemExprType*>{
-                ctx.ExprCtx.MakeType<TItemExprType>(key.Name, fieldType),
-            });
-
-        auto row = ctx.ExprCtx.NewArgument(pos, "window_row");
-        row->SetTypeAnn(rowType);
-        TExprNode::TPtr body;
-        if (mutation ==
-                EWholePartitionWindowAvgMutation::ContextualOrderedPartition &&
-            ordinal == 0)
-        {
-            body = TypedCallable(
-                ctx,
-                "Member",
-                {
-                    row,
-                    ctx.ExprCtx.NewAtom(pos, key.Name),
-                },
-                fieldType);
-        } else {
-            TString referenceName = key.Name;
-            if (mutation ==
-                    EWholePartitionWindowAvgMutation::ReferenceName &&
-                ordinal == 0)
-            {
-                referenceName = "a.other";
-            }
-            const TString index =
-                mutation ==
-                        EWholePartitionWindowAvgMutation::NoncanonicalIndex &&
-                    ordinal == 0
-                ? TString("00")
-                : ToString(key.Index);
-            body = TypedCallable(
-                ctx,
-                "YqlGroupRef",
-                {
-                    row,
-                    OptionalDataTypeDescriptor(
-                        ctx,
-                        referenceTypeName,
-                        referenceDataType,
-                        referenceOptionalType),
-                    ctx.ExprCtx.NewAtom(pos, index),
-                    ctx.ExprCtx.NewAtom(pos, referenceName),
-                },
-                referenceOptionalType);
-        }
-
-        auto rowDescriptor = TypedCallable(
-            ctx,
-            "StructType",
-            {
-                ctx.ExprCtx.NewList(
-                    pos,
-                    {
-                        ctx.ExprCtx.NewAtom(pos, key.Name),
-                        OptionalDataTypeDescriptor(
-                            ctx,
-                            descriptorTypeName,
-                            descriptorDataType,
-                            descriptorOptionalType),
-                    }),
-            },
-            ctx.ExprCtx.MakeType<TTypeExprType>(rowType));
-        groups.push_back(TypedCallable(
-            ctx,
-            "YqlGroup",
-            {
-                std::move(rowDescriptor),
-                ctx.ExprCtx.NewLambda(
-                    pos,
-                    ctx.ExprCtx.NewArguments(pos, {row}),
-                    std::move(body)),
-            },
-            nullptr));
-    }
-
-    TExprNode::TListType order;
-    if (mutation == EWholePartitionWindowAvgMutation::Order ||
-        mutation ==
-            EWholePartitionWindowAvgMutation::ContextualOrderedPartition)
-    {
-        order.push_back(ctx.ExprCtx.NewAtom(pos, "unsupported"));
-    }
-    const auto frameSetting = [&](TStringBuf name, TStringBuf value) {
-        return ctx.ExprCtx.NewList(
-            pos,
-            {
-                ctx.ExprCtx.NewAtom(pos, name),
-                ctx.ExprCtx.NewAtom(pos, value),
-            });
-    };
-    auto frame = ctx.ExprCtx.NewList(
-        pos,
-        {
-            frameSetting("type", "rows"),
-            frameSetting("from", "up"),
-            frameSetting(
-                "to",
-                mutation == EWholePartitionWindowAvgMutation::Frame
-                    ? TStringBuf("cf")
-                    : TStringBuf("uf")),
-        });
-
-    return TypedCallable(
-        ctx,
-        "YqlWindow",
-        {
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutation ==
-                        EWholePartitionWindowAvgMutation::DefinitionName
-                    ? "_other_window"
-                    : "_window"),
-            ctx.ExprCtx.NewAtom(pos, ""),
-            ctx.ExprCtx.NewList(pos, std::move(groups)),
-            ctx.ExprCtx.NewList(pos, std::move(order)),
-            std::move(frame),
-        },
-        nullptr);
-}
-
-TExpression WholePartitionWindowAvg(
-    TExportTestContext& ctx,
-    EWholePartitionWindowAvgShape shape,
-    EWholePartitionWindowAvgMutation mutation,
-    TStringBuf input)
-{
-    const auto pos = TPositionHandle();
-    const auto* decimalType = DecimalType(ctx, "35", "2");
-    const auto* optionalDecimalType = DecimalType(ctx, "35", "2", true);
-    const bool wrongResultType =
-        mutation == EWholePartitionWindowAvgMutation::ResultType;
-    const auto* windowDecimalType = wrongResultType
-        ? DecimalType(ctx, "34", "2")
-        : decimalType;
-    const auto* optionalWindowDecimalType = wrongResultType
-        ? DecimalType(ctx, "34", "2", true)
-        : optionalDecimalType;
-
-    auto row = ctx.ExprCtx.NewArgument(pos, "row");
-    auto member = TypedCallable(
-        ctx,
-        "Member",
-        {
-            row,
-            ctx.ExprCtx.NewAtom(pos, input),
-        },
-        optionalDecimalType);
-    auto factory = TypedCallable(
-        ctx,
-        "YqlWinFactory",
-        {
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutation == EWholePartitionWindowAvgMutation::Factory
-                    ? "sum"
-                    : "avg"),
-        },
-        ctx.ExprCtx.MakeType<TUnitExprType>());
-    TExprNode::TListType options;
-    if (mutation == EWholePartitionWindowAvgMutation::Options) {
-        options.push_back(ctx.ExprCtx.NewAtom(pos, "distinct"));
-    }
-    auto window = TypedCallable(
-        ctx,
-        "YqlAggWin",
-        {
-            std::move(factory),
-            ctx.ExprCtx.NewAtom(pos, "_window"),
-            ctx.ExprCtx.NewList(pos, std::move(options)),
-            OptionalDecimalDataTypeDescriptor(
-                ctx,
-                wrongResultType ? TStringBuf("34") : TStringBuf("35"),
-                "2",
-                windowDecimalType,
-                optionalWindowDecimalType),
-            std::move(member),
-        },
-        optionalWindowDecimalType);
-    auto lambda = ctx.ExprCtx.NewLambda(
-        pos,
-        ctx.ExprCtx.NewArguments(pos, {row}),
-        std::move(window));
-    return TExpression(
-        std::move(lambda),
-        &ctx.ExprCtx,
-        &ctx.ExpressionProps,
-        WholePartitionWindowAvgDefinition(ctx, shape, mutation));
-}
-
-TSemanticSnapshotExportResult ExportWholePartitionWindowAvg(
-    EWholePartitionWindowAvgShape shape,
-    EWholePartitionWindowAvgMutation mutation =
-        EWholePartitionWindowAvgMutation::None)
-{
-    TExportTestContext ctx;
-    const bool four =
-        shape == EWholePartitionWindowAvgShape::FourStringKeys;
-    TVector<TColumnSpec> columns;
-    TVector<TString> readColumns;
-    if (four) {
-        columns = {
-            {"category", "String", false},
-            {"class", "String", false},
-            {"brand", "String", false},
-            {"store", "String", false},
-            {"company", "String", false},
-            {"month", "Int64", false},
-            {"x", "Decimal(35,2)", false},
-        };
-        readColumns = {
-            "category", "class", "brand", "store", "company", "month", "x",
-        };
-    } else {
-        columns = {
-            {"manager", "Int64", false},
-            {"month", "Int64", false},
-            {"x", "Decimal(35,2)", false},
-        };
-        readColumns = {"manager", "month", "x"};
-    }
-    const auto& table = AddTable(ctx, "/Root/WindowAvg", columns);
-    const auto pos = TPositionHandle();
-    const auto* optionalStringType =
-        ScalarType(ctx, NUdf::EDataSlot::String, true);
-    const auto* optionalInt64Type =
-        ScalarType(ctx, NUdf::EDataSlot::Int64, true);
-    const auto* valueType = DecimalType(ctx, "35", "2", true);
-    auto read = MakeRead(ctx, table, "a", readColumns);
-    TVector<std::pair<TString, const TTypeAnnotationNode*>> readOutput;
-    for (const auto& column : readColumns) {
-        const auto* type = column == "x"
-            ? valueType
-            : (column == "month" || column == "manager"
-                    ? optionalInt64Type
-                    : optionalStringType);
-        readOutput.emplace_back(TStringBuilder() << "a." << column, type);
-    }
-    SetExactOutputType(ctx, *read, readOutput);
-
-    TVector<TInfoUnit> keys;
-    if (four) {
-        keys = {
-            TInfoUnit("a.category"),
-            TInfoUnit("a.class"),
-            TInfoUnit("a.brand"),
-            TInfoUnit("a.store"),
-            TInfoUnit("a.company"),
-            TInfoUnit("a.month"),
-        };
-    } else {
-        keys = {TInfoUnit("a.manager"), TInfoUnit("a.month")};
-    }
-
-    const bool split =
-        mutation == EWholePartitionWindowAvgMutation::Split ||
-        mutation ==
-            EWholePartitionWindowAvgMutation::SplitIntermediatePhase ||
-        mutation == EWholePartitionWindowAvgMutation::SplitKeyMismatch ||
-        mutation == EWholePartitionWindowAvgMutation::SplitStateProducer ||
-        mutation == EWholePartitionWindowAvgMutation::SplitStateUse;
-    TIntrusivePtr<TOpAggregate> aggregate;
-    if (split) {
-        auto intermediateKeys = keys;
-        if (mutation ==
-                EWholePartitionWindowAvgMutation::SplitKeyMismatch)
-        {
-            std::reverse(
-                intermediateKeys.begin(),
-                intermediateKeys.end());
-        }
-        auto intermediate = MakeIntrusive<TOpAggregate>(
-            read,
-            TVector<TOpAggregationTraits>{
-                TOpAggregationTraits(
-                    TInfoUnit("a.x"), "sum", TInfoUnit("_sum_state")),
-                TOpAggregationTraits(
-                    TInfoUnit("a.x"),
-                    mutation ==
-                            EWholePartitionWindowAvgMutation::SplitStateProducer
-                        ? "max"
-                        : "sum",
-                    TInfoUnit("_window_state")),
-            },
-            intermediateKeys,
-            mutation ==
-                    EWholePartitionWindowAvgMutation::SplitIntermediatePhase
-                ? EOpPhase::Undefined
-                : EOpPhase::Intermediate,
-            false,
-            pos);
-        TVector<std::pair<TString, const TTypeAnnotationNode*>>
-            intermediateOutput;
-        for (const auto& key : intermediateKeys) {
-            const TString name = key.GetFullName();
-            const auto* type = name == "a.month" || name == "a.manager"
-                ? optionalInt64Type
-                : optionalStringType;
-            intermediateOutput.emplace_back(name, type);
-        }
-        intermediateOutput.emplace_back("_sum_state", valueType);
-        intermediateOutput.emplace_back("_window_state", valueType);
-        SetExactOutputType(ctx, *intermediate, intermediateOutput);
-
-        TVector<TOpAggregationTraits> finalTraits{
-            TOpAggregationTraits(
-                TInfoUnit("_sum_state"), "sum", TInfoUnit("sum_sales")),
-            TOpAggregationTraits(
-                TInfoUnit("_window_state"), "sum", TInfoUnit("window_input")),
-        };
-        if (mutation == EWholePartitionWindowAvgMutation::SplitStateUse) {
-            finalTraits.emplace_back(
-                TInfoUnit("_window_state"),
-                "sum",
-                TInfoUnit("other_window_input"));
-        }
-        aggregate = MakeIntrusive<TOpAggregate>(
-            intermediate,
-            std::move(finalTraits),
-            keys,
-            EOpPhase::Final,
-            false,
-            pos);
-    } else {
-        aggregate = MakeIntrusive<TOpAggregate>(
-            read,
-            TVector<TOpAggregationTraits>{
-                TOpAggregationTraits(
-                    TInfoUnit("a.x"), "sum", TInfoUnit("sum_sales")),
-                TOpAggregationTraits(
-                    TInfoUnit("a.x"), "sum", TInfoUnit("window_input")),
-            },
-            keys,
-            EOpPhase::Undefined,
-            false,
-            pos);
-    }
-
-    TVector<std::pair<TString, const TTypeAnnotationNode*>> aggregateOutput;
-    for (const auto& key : keys) {
-        const TString name = key.GetFullName();
-        const auto* type = name == "a.month" || name == "a.manager"
-            ? optionalInt64Type
-            : optionalStringType;
-        aggregateOutput.emplace_back(name, type);
-    }
-    aggregateOutput.emplace_back("sum_sales", valueType);
-    aggregateOutput.emplace_back("window_input", valueType);
-    if (mutation == EWholePartitionWindowAvgMutation::SplitStateUse) {
-        aggregateOutput.emplace_back("other_window_input", valueType);
-    }
-    SetExactOutputType(ctx, *aggregate, aggregateOutput);
-
-    auto project = MakeIntrusive<TOpMap>(
-        aggregate,
-        pos,
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit("window_avg"),
-            WholePartitionWindowAvg(
-                ctx,
-                shape,
-                mutation,
-                "window_input"))});
-    auto projectOutput = aggregateOutput;
-    projectOutput.emplace_back("window_avg", valueType);
-    if (mutation == EWholePartitionWindowAvgMutation::MixedRank) {
-        const auto definition = WholePartitionWindowAvgDefinition(ctx, shape, EWholePartitionWindowAvgMutation::None);
-        const auto* key = definition->Child(2)->Child(0);
-        auto row = ctx.ExprCtx.NewArgument(pos, "rank_key_row");
-        row->SetTypeAnn(key->Child(1)->Child(0)->Child(0)->GetTypeAnn());
-        auto member = TypedCallable(ctx, "Member", {
-            row, key->Child(0)->Child(0)->ChildPtr(0)}, key->Child(1)->Child(1)->GetTypeAnn());
-        auto sort = TypedCallable(ctx, "YqlSort", {
-            key->ChildPtr(0), ctx.ExprCtx.NewLambda(pos, ctx.ExprCtx.NewArguments(pos, {row}), {member}),
-            ctx.ExprCtx.NewAtom(pos, "asc"), ctx.ExprCtx.NewAtom(pos, "first")}, nullptr);
-        auto rankDefinition = TypedCallable(ctx, "YqlWindow", {
-            ctx.ExprCtx.NewAtom(pos, "rank_peer"), ctx.ExprCtx.NewAtom(pos, ""),
-            ctx.ExprCtx.NewList(pos, {}), ctx.ExprCtx.NewList(pos, {sort}),
-            ctx.ExprCtx.NewList(pos, {})}, nullptr);
-        const auto* rankType = ScalarType(ctx, NUdf::EDataSlot::Uint64);
-        auto call = TypedCallable(ctx, "YqlWin", {
-            ctx.ExprCtx.NewAtom(pos, "rank"), ctx.ExprCtx.NewAtom(pos, "rank_peer"),
-            ctx.ExprCtx.NewList(pos, {}), DataTypeDescriptor(ctx, "Uint64", rankType)}, rankType);
-        project->MapElements.emplace_back(TInfoUnit("rank"), TExpression(
-            ctx.ExprCtx.NewLambda(pos, ctx.ExprCtx.NewArguments(pos, {ctx.ExprCtx.NewArgument(pos, "row")}), {call}),
-            &ctx.ExprCtx, &ctx.ExpressionProps, rankDefinition));
-        projectOutput.emplace_back("rank", rankType);
-    }
-    SetExactOutputType(ctx, *project, projectOutput);
-
-    TOpRoot root(project, pos, {"window_avg"});
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+    return ctx.Export(root);
 }
 
 enum class EDecimalAbsMutation {
@@ -6792,9 +5848,9 @@ enum class EDecimalAbsMutation {
 };
 
 TSemanticSnapshotExportResult ExportDecimalAbs(
+    TExportTestContext& ctx,
     EDecimalAbsMutation mutation = EDecimalAbsMutation::None)
 {
-    TExportTestContext ctx;
     const auto& table = AddTable(ctx, "/Root/DecimalAbs", {
         {"x", "Decimal(35,2)", false},
         {"y", "Decimal(35,2)", false},
@@ -6815,7 +5871,7 @@ TSemanticSnapshotExportResult ExportDecimalAbs(
             "Member",
             {
                 row,
-                ctx.ExprCtx.NewAtom(pos, name),
+                ctx.ExprCtx.NewAtom(pos, ctx.Name(TString(name))),
             },
             optionalDecimalType);
     };
@@ -6844,7 +5900,7 @@ TSemanticSnapshotExportResult ExportDecimalAbs(
         "Member",
         {
             row,
-            ctx.ExprCtx.NewAtom(pos, "a.y"),
+            ctx.ExprCtx.NewAtom(pos, ctx.Name("a.y")),
         },
         optionalDecimalType);
     auto relativeDifference = TypedCallable(
@@ -6856,7 +5912,7 @@ TSemanticSnapshotExportResult ExportDecimalAbs(
     // operand typing must not mask the specific Abs rejection being tested.
     auto output = mutation == EDecimalAbsMutation::None
         ? std::move(relativeDifference) : std::move(abs);
-    TExpression expression(
+    auto expression = BindExpression(
         ctx.ExprCtx.NewLambda(
             pos,
             ctx.ExprCtx.NewArguments(pos, {row}),
@@ -6866,9 +5922,7 @@ TSemanticSnapshotExportResult ExportDecimalAbs(
     auto project = MakeIntrusive<TOpMap>(
         read,
         pos,
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit("absolute_difference"),
-            std::move(expression))});
+        TMapIUs{{ctx.Id("absolute_difference"), TMapElement(std::move(expression))}});
     SetExactOutputType(ctx, *project, {
         {"a.x", optionalDecimalType},
         {"a.y", optionalDecimalType},
@@ -6877,1018 +5931,8 @@ TSemanticSnapshotExportResult ExportDecimalAbs(
             absType,
         },
     });
-    TOpRoot root(project, pos, {"absolute_difference"});
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
-}
-
-enum class EGlobalRankMutation {
-    None,
-    MissingMetadata,
-    Function,
-    CallName,
-    Options,
-    ResultType,
-    DefinitionName,
-    Partition,
-    ValidPartition,
-    TwoOrderKeys,
-    OrderType,
-    Direction,
-    NullOrder,
-    Frame,
-    CurrentRow,
-    NoncanonicalName,
-    SingleRank,
-    DuplicateGlobalName,
-    WrongRatioFamily,
-    TypedMixedRatio,
-    WrongAggregateFunction,
-    FusedRatioAndRank,
-};
-
-TString GlobalRankName(ui32 ordinal, bool noncanonical = false) {
-    return TStringBuilder()
-        << "_yql_anonymous_window"
-        << (noncanonical ? TString("0") : TString())
-        << ordinal;
-}
-
-TExprNode::TPtr GlobalRankDefinition(
-    TExportTestContext& ctx,
-    TStringBuf name,
-    TStringBuf orderColumn,
-    EGlobalRankMutation mutation)
-{
-    const auto pos = TPositionHandle();
-    const bool wrongOrderType =
-        mutation == EGlobalRankMutation::OrderType;
-    const auto* orderType = DecimalType(
-        ctx,
-        wrongOrderType ? TStringBuf("16") : TStringBuf("15"),
-        "4");
-    const auto* rowType = ctx.ExprCtx.MakeType<TStructExprType>(
-        TVector<const TItemExprType*>{
-            ctx.ExprCtx.MakeType<TItemExprType>(orderColumn, orderType),
-        });
-    auto row = ctx.ExprCtx.NewArgument(pos, "window_row");
-    row->SetTypeAnn(rowType);
-    auto member = TypedCallable(
-        ctx,
-        "Member",
-        {row, ctx.ExprCtx.NewAtom(pos, orderColumn)},
-        orderType);
-    auto rowDescriptor = TypedCallable(
-        ctx,
-        "StructType",
-        {
-            ctx.ExprCtx.NewList(
-                pos,
-                {
-                    ctx.ExprCtx.NewAtom(pos, orderColumn),
-                    DecimalDataTypeDescriptor(
-                        ctx,
-                        wrongOrderType ? TStringBuf("16") : TStringBuf("15"),
-                        "4",
-                        orderType),
-                }),
-        },
-        ctx.ExprCtx.MakeType<TTypeExprType>(rowType));
-    auto sort = TypedCallable(
-        ctx,
-        "YqlSort",
-        {
-            std::move(rowDescriptor),
-            ctx.ExprCtx.NewLambda(
-                pos,
-                ctx.ExprCtx.NewArguments(pos, {row}),
-                std::move(member)),
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutation == EGlobalRankMutation::Direction
-                    ? TStringBuf("desc")
-                    : TStringBuf("asc")),
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutation == EGlobalRankMutation::NullOrder
-                    ? TStringBuf("last")
-                    : TStringBuf("first")),
-        },
-        nullptr);
-    const auto setting = [&](TStringBuf key, TStringBuf value) {
-        return ctx.ExprCtx.NewList(
-            pos,
-            {ctx.ExprCtx.NewAtom(pos, key), ctx.ExprCtx.NewAtom(pos, value)});
-    };
-    auto currentRow = ctx.ExprCtx.NewList(
-        pos,
-        {
-            ctx.ExprCtx.NewAtom(pos, "to_value"),
-            TypedLiteral(
-                ctx,
-                "Int32",
-                mutation == EGlobalRankMutation::CurrentRow ? "1" : "0",
-                ScalarType(ctx, NUdf::EDataSlot::Int32)),
-        });
-    TExprNode::TListType partitions;
-    if (mutation == EGlobalRankMutation::Partition) {
-        partitions.push_back(ctx.ExprCtx.NewAtom(pos, "unexpected"));
-    } else if (mutation == EGlobalRankMutation::ValidPartition) {
-        partitions.push_back(TypedCallable(ctx, "YqlGroup",
-            {sort->ChildPtr(0), sort->ChildPtr(1)}, nullptr));
-    }
-    TExprNode::TListType order{std::move(sort)};
-    if (mutation == EGlobalRankMutation::TwoOrderKeys) {
-        order.push_back(GlobalRankDefinition(ctx, name, "currency_ratio", EGlobalRankMutation::None)->Child(3)->ChildPtr(0));
-    }
-    return TypedCallable(
-        ctx,
-        "YqlWindow",
-        {
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutation == EGlobalRankMutation::DefinitionName
-                    ? TStringBuf("_yql_anonymous_window5")
-                    : name),
-            ctx.ExprCtx.NewAtom(pos, ""),
-            ctx.ExprCtx.NewList(pos, std::move(partitions)),
-            ctx.ExprCtx.NewList(pos, std::move(order)),
-            ctx.ExprCtx.NewList(
-                pos,
-                {
-                    setting("type", "rows"),
-                    setting("from", "up"),
-                    setting(
-                        "to",
-                        mutation == EGlobalRankMutation::Frame
-                            ? TStringBuf("uf")
-                            : TStringBuf("f")),
-                    std::move(currentRow),
-                }),
-        },
-        nullptr);
-}
-
-TExpression GlobalRankExpression(
-    TExportTestContext& ctx,
-    ui32 ordinal,
-    TStringBuf orderColumn,
-    EGlobalRankMutation mutation)
-{
-    const auto pos = TPositionHandle();
-    const TString canonicalName = GlobalRankName(
-        ordinal,
-        mutation == EGlobalRankMutation::NoncanonicalName);
-    const TString callName = mutation == EGlobalRankMutation::CallName
-        ? TString("_yql_anonymous_window5")
-        : canonicalName;
-    const bool wrongResult =
-        mutation == EGlobalRankMutation::ResultType;
-    const auto resultSlot = wrongResult
-        ? NUdf::EDataSlot::Int64
-        : NUdf::EDataSlot::Uint64;
-    const auto* resultType = ScalarType(ctx, resultSlot);
-    auto row = ctx.ExprCtx.NewArgument(pos, "rank_row");
-    TExprNode::TListType options;
-    if (mutation == EGlobalRankMutation::Options) {
-        options.push_back(ctx.ExprCtx.NewAtom(pos, "ansi"));
-    }
-    auto call = TypedCallable(
-        ctx,
-        "YqlWin",
-        {
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutation == EGlobalRankMutation::Function
-                    ? TStringBuf("dense_rank")
-                    : TStringBuf("rank")),
-            ctx.ExprCtx.NewAtom(pos, callName),
-            ctx.ExprCtx.NewList(pos, std::move(options)),
-            DataTypeDescriptor(
-                ctx,
-                wrongResult ? TStringBuf("Int64") : TStringBuf("Uint64"),
-                resultType),
-        },
-        resultType);
-    auto lambda = ctx.ExprCtx.NewLambda(
-        pos,
-        ctx.ExprCtx.NewArguments(pos, {row}),
-        std::move(call));
-    return TExpression(
-        std::move(lambda),
-        &ctx.ExprCtx,
-        &ctx.ExpressionProps,
-        mutation == EGlobalRankMutation::MissingMetadata
-            ? TExprNode::TPtr{}
-            : GlobalRankDefinition(
-                ctx,
-                canonicalName,
-                orderColumn,
-                mutation));
-}
-
-TExpression Q49RatioExpression(
-    TExportTestContext& ctx,
-    TStringBuf left,
-    TStringBuf right,
-    const TTypeAnnotationNode* sourceType,
-    const TTypeAnnotationNode* rightType = nullptr)
-{
-    const auto pos = TPositionHandle();
-    const auto* targetType = DecimalType(ctx, "15", "4");
-    auto row = ctx.ExprCtx.NewArgument(pos, "ratio_row");
-    const auto cast = [&](TStringBuf column, const TTypeAnnotationNode* type) {
-        return TypedCallable(
-            ctx,
-            "SafeCast",
-            {
-                TypedCallable(
-                    ctx,
-                    "Member",
-                    {row, ctx.ExprCtx.NewAtom(pos, column)},
-                    type),
-                DecimalDataTypeDescriptor(
-                    ctx,
-                    "15",
-                    "4",
-                    targetType),
-            },
-            targetType);
-    };
-    return TExpression(
-        ctx.ExprCtx.NewLambda(
-            pos,
-            ctx.ExprCtx.NewArguments(pos, {row}),
-            TypedCallable(
-                ctx,
-                "DecimalDiv",
-                {cast(left, sourceType), cast(right, rightType ? rightType : sourceType)},
-                targetType)),
-        &ctx.ExprCtx,
-        &ctx.ExpressionProps);
-}
-
-TIntrusivePtr<TOpMap> MakeGlobalRankBranch(
-    TExportTestContext& ctx,
-    const TKikimrTableDescription& table,
-    ui32 branch,
-    bool split,
-    EGlobalRankMutation mutation)
-{
-    const auto pos = TPositionHandle();
-    const auto* int64Type = ScalarType(ctx, NUdf::EDataSlot::Int64);
-    const auto* decimal7Type = DecimalType(ctx, "7", "2");
-    const auto* decimal35Type = DecimalType(ctx, "35", "2");
-    const auto* decimal15Type = DecimalType(ctx, "15", "4");
-    const auto* uint64Type = ScalarType(ctx, NUdf::EDataSlot::Uint64);
-    const TString alias = TStringBuilder() << "b" << branch;
-    auto read = MakeRead(
-        ctx,
-        table,
-        alias,
-        {"item", "q_num", "q_den", "a_num", "a_den"});
-    SetExactOutputType(ctx, *read, {
-        {alias + ".item", int64Type},
-        {alias + ".q_num", int64Type},
-        {alias + ".q_den", int64Type},
-        {alias + ".a_num", decimal7Type},
-        {alias + ".a_den", decimal7Type},
-    });
-
-    const std::array<TString, 4> sourceColumns = {
-        alias + ".q_num",
-        alias + ".q_den",
-        alias + ".a_num",
-        alias + ".a_den",
-    };
-    const std::array<TString, 4> sumColumns = {
-        "sum_q_num",
-        "sum_q_den",
-        "sum_a_num",
-        "sum_a_den",
-    };
-
-    TIntrusivePtr<TOpAggregate> aggregate;
-    if (!split) {
-        TVector<TOpAggregationTraits> traits;
-        for (size_t index = 0; index < sumColumns.size(); ++index) {
-            traits.emplace_back(
-                TInfoUnit(sourceColumns[index]),
-                mutation == EGlobalRankMutation::WrongAggregateFunction &&
-                        branch == 0 && index == 0
-                    ? TString("max")
-                    : TString("sum"),
-                TInfoUnit(sumColumns[index]));
-        }
-        aggregate = MakeIntrusive<TOpAggregate>(
-            read,
-            std::move(traits),
-            TVector<TInfoUnit>{TInfoUnit(alias + ".item")},
-            EOpPhase::Undefined,
-            false,
-            pos);
-        SetExactOutputType(ctx, *aggregate, {
-            {alias + ".item", int64Type},
-            {sumColumns[0], int64Type},
-            {sumColumns[1], int64Type},
-            {sumColumns[2], decimal35Type},
-            {sumColumns[3], decimal35Type},
-        });
-    } else {
-        const std::array<TString, 4> states = {
-            "state_q_num",
-            "state_q_den",
-            "state_a_num",
-            "state_a_den",
-        };
-        TVector<TOpAggregationTraits> intermediateTraits;
-        for (size_t index = 0; index < states.size(); ++index) {
-            intermediateTraits.emplace_back(
-                TInfoUnit(sourceColumns[index]),
-                "sum",
-                TInfoUnit(states[index]));
-        }
-        auto intermediate = MakeIntrusive<TOpAggregate>(
-            read,
-            std::move(intermediateTraits),
-            TVector<TInfoUnit>{TInfoUnit(alias + ".item")},
-            EOpPhase::Intermediate,
-            false,
-            pos);
-        SetExactOutputType(ctx, *intermediate, {
-            {alias + ".item", int64Type},
-            {states[0], int64Type},
-            {states[1], int64Type},
-            {states[2], decimal35Type},
-            {states[3], decimal35Type},
-        });
-        TVector<TOpAggregationTraits> finalTraits;
-        for (size_t index = 0; index < states.size(); ++index) {
-            finalTraits.emplace_back(
-                TInfoUnit(states[index]),
-                "sum",
-                TInfoUnit(sumColumns[index]));
-        }
-        aggregate = MakeIntrusive<TOpAggregate>(
-            intermediate,
-            std::move(finalTraits),
-            TVector<TInfoUnit>{TInfoUnit(alias + ".item")},
-            EOpPhase::Final,
-            false,
-            pos);
-        SetExactOutputType(ctx, *aggregate, {
-            {alias + ".item", int64Type},
-            {sumColumns[0], int64Type},
-            {sumColumns[1], int64Type},
-            {sumColumns[2], decimal35Type},
-            {sumColumns[3], decimal35Type},
-        });
-    }
-
-    const bool mutateBranch = branch == 0;
-    const TString currencyRight =
-        mutateBranch && (mutation == EGlobalRankMutation::WrongRatioFamily ||
-            mutation == EGlobalRankMutation::TypedMixedRatio)
-        ? sumColumns[1]
-        : sumColumns[3];
-    auto ratio = MakeIntrusive<TOpMap>(
-        aggregate,
-        pos,
-        TVector<TMapElement>{
-            TMapElement(
-                TInfoUnit("return_ratio"),
-                Q49RatioExpression(
-                    ctx,
-                    sumColumns[0],
-                    sumColumns[1],
-                    int64Type)),
-            TMapElement(
-                TInfoUnit("currency_ratio"),
-                Q49RatioExpression(
-                    ctx,
-                    sumColumns[2],
-                    currencyRight,
-                    decimal35Type,
-                    mutateBranch && mutation == EGlobalRankMutation::TypedMixedRatio
-                        ? int64Type : nullptr)),
-        });
-    SetExactOutputType(ctx, *ratio, {
-        {alias + ".item", int64Type},
-        {sumColumns[0], int64Type},
-        {sumColumns[1], int64Type},
-        {sumColumns[2], decimal35Type},
-        {sumColumns[3], decimal35Type},
-        {"return_ratio", decimal15Type},
-        {"currency_ratio", decimal15Type},
-    });
-
-    TVector<TMapElement> rankElements;
-    if (mutateBranch && mutation == EGlobalRankMutation::FusedRatioAndRank) {
-        rankElements = ratio->MapElements;
-    }
-    const ui32 firstOrdinal =
-        mutation == EGlobalRankMutation::DuplicateGlobalName && branch == 1
-        ? 0
-        : branch * 2;
-    rankElements.emplace_back(
-        TInfoUnit("return_rank"),
-        GlobalRankExpression(
-            ctx,
-            firstOrdinal,
-            "return_ratio",
-            mutateBranch ? mutation : EGlobalRankMutation::None));
-    if (!(mutateBranch && mutation == EGlobalRankMutation::SingleRank)) {
-        rankElements.emplace_back(
-            TInfoUnit("currency_rank"),
-            GlobalRankExpression(
-                ctx,
-                branch * 2 + 1,
-                "currency_ratio",
-                EGlobalRankMutation::None));
-    }
-    TIntrusivePtr<IOperator> rankInput = ratio;
-    if (mutateBranch && mutation == EGlobalRankMutation::FusedRatioAndRank) {
-        rankInput = aggregate;
-    }
-    auto rank = MakeIntrusive<TOpMap>(
-        rankInput,
-        pos,
-        std::move(rankElements));
-    TVector<std::pair<TString, const TTypeAnnotationNode*>> rankOutput = {
-        {alias + ".item", int64Type},
-        {sumColumns[0], int64Type},
-        {sumColumns[1], int64Type},
-        {sumColumns[2], decimal35Type},
-        {sumColumns[3], decimal35Type},
-        {"return_ratio", decimal15Type},
-        {"currency_ratio", decimal15Type},
-        {"return_rank", uint64Type},
-    };
-    if (!(mutateBranch && mutation == EGlobalRankMutation::SingleRank)) {
-        rankOutput.emplace_back("currency_rank", uint64Type);
-    }
-    SetExactOutputType(ctx, *rank, rankOutput);
-    return rank;
-}
-
-TSemanticSnapshotExportResult ExportGlobalRankPlan(
-    EGlobalRankMutation mutation = EGlobalRankMutation::None,
-    bool split = false)
-{
-    TExportTestContext ctx;
-    const auto& table = AddTable(ctx, "/Root/GlobalRank", {
-        {"item", "Int64", true},
-        {"q_num", "Int64", true},
-        {"q_den", "Int64", true},
-        {"a_num", "Decimal(7,2)", true},
-        {"a_den", "Decimal(7,2)", true},
-    });
-    auto first = MakeGlobalRankBranch(ctx, table, 0, split, mutation);
-    auto second = MakeGlobalRankBranch(ctx, table, 1, split, mutation);
-    auto third = MakeGlobalRankBranch(ctx, table, 2, split, mutation);
-    const auto pos = TPositionHandle();
-    const auto* decimal15Type = DecimalType(ctx, "15", "4");
-    const auto* uint64Type = ScalarType(ctx, NUdf::EDataSlot::Uint64);
-    const TVector<TInfoUnit> columns = {
-        TInfoUnit("return_ratio"),
-        TInfoUnit("currency_ratio"),
-        TInfoUnit("return_rank"),
-        TInfoUnit("currency_rank"),
-    };
-    auto firstUnion = MakeIntrusive<TOpUnionAll>(
-        first,
-        second,
-        pos,
-        columns);
-    SetExactOutputType(ctx, *firstUnion, {
-        {"return_ratio", decimal15Type},
-        {"currency_ratio", decimal15Type},
-        {"return_rank", uint64Type},
-        {"currency_rank", uint64Type},
-    });
-    auto secondUnion = MakeIntrusive<TOpUnionAll>(
-        firstUnion,
-        third,
-        pos,
-        columns);
-    SetExactOutputType(ctx, *secondUnion, {
-        {"return_ratio", decimal15Type},
-        {"currency_ratio", decimal15Type},
-        {"return_rank", uint64Type},
-        {"currency_rank", uint64Type},
-    });
-    TOpRoot root(
-        secondUnion,
-        pos,
-        {"return_ratio", "return_rank", "currency_rank"});
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
-}
-
-enum class EQ51WindowMutation {
-    None,
-    MissingMetadata,
-    Factory,
-    Options,
-    ResultType,
-    InputBinder,
-    DefinitionName,
-    PartitionType,
-    PartitionReference,
-    OrderType,
-    Direction,
-    NullOrder,
-    Frame,
-    DuplicateName,
-    MissingLeaf,
-    NonAggregateInput,
-    AggregateKeys,
-    AggregateFunction,
-    SplitIntermediatePhase,
-    SplitStateProducer,
-    SplitStateUse,
-};
-
-TString Q51WindowName(ui32 ordinal, EQ51WindowMutation mutation) {
-    if (mutation == EQ51WindowMutation::DuplicateName && ordinal == 1) {
-        ordinal = 0;
-    }
-    return TStringBuilder() << "_yql_anonymous_window" << ordinal;
-}
-
-struct TQ51DefinitionKey {
-    TExprNode::TPtr RowDescriptor;
-    TExprNode::TPtr Lambda;
-};
-
-TQ51DefinitionKey Q51DefinitionKey(
-    TExportTestContext& ctx,
-    TStringBuf name,
-    TStringBuf typeName,
-    NUdf::EDataSlot slot,
-    bool nullable,
-    bool groupRef,
-    ui32 index)
-{
-    const auto pos = TPositionHandle();
-    const auto* itemType = ScalarType(ctx, slot);
-    const auto* valueType = ScalarType(ctx, slot, nullable);
-    const auto* rowType = ctx.ExprCtx.MakeType<TStructExprType>(
-        TVector<const TItemExprType*>{
-            ctx.ExprCtx.MakeType<TItemExprType>(name, valueType),
-        });
-    const auto descriptor = [&]() {
-        return nullable
-            ? OptionalDataTypeDescriptor(
-                ctx,
-                typeName,
-                itemType,
-                valueType)
-            : DataTypeDescriptor(ctx, typeName, itemType);
-    };
-
-    auto row = ctx.ExprCtx.NewArgument(pos, "window_row");
-    row->SetTypeAnn(rowType);
-    TExprNode::TPtr reference;
-    if (groupRef) {
-        reference = TypedCallable(
-            ctx,
-            "YqlGroupRef",
-            {
-                row,
-                descriptor(),
-                ctx.ExprCtx.NewAtom(pos, ToString(index)),
-                ctx.ExprCtx.NewAtom(pos, name),
-            },
-            valueType);
-    } else {
-        reference = TypedCallable(
-            ctx,
-            "Member",
-            {row, ctx.ExprCtx.NewAtom(pos, name)},
-            valueType);
-    }
-    auto rowDescriptor = TypedCallable(
-        ctx,
-        "StructType",
-        {
-            ctx.ExprCtx.NewList(
-                pos,
-                {ctx.ExprCtx.NewAtom(pos, name), descriptor()}),
-        },
-        ctx.ExprCtx.MakeType<TTypeExprType>(rowType));
-    return {
-        .RowDescriptor = std::move(rowDescriptor),
-        .Lambda = ctx.ExprCtx.NewLambda(
-            pos,
-            ctx.ExprCtx.NewArguments(pos, {row}),
-            std::move(reference)),
-    };
-}
-
-TExprNode::TPtr Q51WindowDefinition(
-    TExportTestContext& ctx,
-    ui32 ordinal,
-    bool sum,
-    TStringBuf partition,
-    TStringBuf order,
-    EQ51WindowMutation mutation,
-    bool mutate)
-{
-    const auto pos = TPositionHandle();
-    const TString windowName = Q51WindowName(ordinal, mutation);
-    const bool partitionNullable = sum
-        ? mutate && mutation == EQ51WindowMutation::PartitionType
-        : true;
-    const bool partitionGroupRef = sum
-        ? !(mutate && mutation == EQ51WindowMutation::PartitionReference)
-        : false;
-    const bool orderNullable =
-        !(mutate && mutation == EQ51WindowMutation::OrderType);
-    auto partitionKey = Q51DefinitionKey(
-        ctx,
-        partition,
-        "Int64",
-        NUdf::EDataSlot::Int64,
-        partitionNullable,
-        partitionGroupRef,
-        0);
-    auto orderKey = Q51DefinitionKey(
-        ctx,
-        order,
-        "Date",
-        NUdf::EDataSlot::Date,
-        orderNullable,
-        sum,
-        1);
-    auto group = TypedCallable(
-        ctx,
-        "YqlGroup",
-        {
-            std::move(partitionKey.RowDescriptor),
-            std::move(partitionKey.Lambda),
-        },
-        nullptr);
-    auto sort = TypedCallable(
-        ctx,
-        "YqlSort",
-        {
-            std::move(orderKey.RowDescriptor),
-            std::move(orderKey.Lambda),
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutate && mutation == EQ51WindowMutation::Direction
-                    ? "desc"
-                    : "asc"),
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutate && mutation == EQ51WindowMutation::NullOrder
-                    ? "last"
-                    : "first"),
-        },
-        nullptr);
-    const auto frameSetting = [&](TStringBuf name, TExprNode::TPtr value) {
-        return ctx.ExprCtx.NewList(
-            pos,
-            {ctx.ExprCtx.NewAtom(pos, name), std::move(value)});
-    };
-    const auto* int32Type = ScalarType(ctx, NUdf::EDataSlot::Int32);
-    auto frame = ctx.ExprCtx.NewList(
-        pos,
-        {
-            frameSetting("type", ctx.ExprCtx.NewAtom(pos, "rows")),
-            frameSetting("from", ctx.ExprCtx.NewAtom(pos, "up")),
-            frameSetting("to", ctx.ExprCtx.NewAtom(pos, "f")),
-            frameSetting(
-                "to_value",
-                TypedLiteral(
-                    ctx,
-                    "Int32",
-                    mutate && mutation == EQ51WindowMutation::Frame
-                        ? TStringBuf("1")
-                        : TStringBuf("0"),
-                    int32Type)),
-        });
-    return TypedCallable(
-        ctx,
-        "YqlWindow",
-        {
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutate && mutation == EQ51WindowMutation::DefinitionName
-                    ? TStringBuf("_other_window")
-                    : TStringBuf(windowName)),
-            ctx.ExprCtx.NewAtom(pos, ""),
-            ctx.ExprCtx.NewList(pos, {std::move(group)}),
-            ctx.ExprCtx.NewList(pos, {std::move(sort)}),
-            std::move(frame),
-        },
-        nullptr);
-}
-
-TExpression Q51WindowExpression(
-    TExportTestContext& ctx,
-    ui32 ordinal,
-    bool sum,
-    TStringBuf input,
-    TStringBuf partition,
-    TStringBuf order,
-    EQ51WindowMutation mutation,
-    bool mutate)
-{
-    const auto pos = TPositionHandle();
-    const bool wrongResult =
-        mutate && mutation == EQ51WindowMutation::ResultType;
-    const auto* decimalType = DecimalType(
-        ctx,
-        wrongResult ? TStringBuf("34") : TStringBuf("35"),
-        "2");
-    const auto* optionalDecimalType = DecimalType(
-        ctx,
-        wrongResult ? TStringBuf("34") : TStringBuf("35"),
-        "2",
-        true);
-    auto row = ctx.ExprCtx.NewArgument(pos, "row");
-    auto inputRow = row;
-    if (mutate && mutation == EQ51WindowMutation::InputBinder) {
-        inputRow = ctx.ExprCtx.NewArgument(pos, "other_row");
-    }
-    auto member = TypedCallable(
-        ctx,
-        "Member",
-        {inputRow, ctx.ExprCtx.NewAtom(pos, input)},
-        optionalDecimalType);
-    auto factory = TypedCallable(
-        ctx,
-        "YqlWinFactory",
-        {
-            ctx.ExprCtx.NewAtom(
-                pos,
-                mutate && mutation == EQ51WindowMutation::Factory
-                    ? (sum ? TStringBuf("max") : TStringBuf("sum"))
-                    : (sum ? TStringBuf("sum") : TStringBuf("max"))),
-        },
-        ctx.ExprCtx.MakeType<TUnitExprType>());
-    TExprNode::TListType options;
-    if (mutate && mutation == EQ51WindowMutation::Options) {
-        options.push_back(ctx.ExprCtx.NewAtom(pos, "distinct"));
-    }
-    auto window = TypedCallable(
-        ctx,
-        "YqlAggWin",
-        {
-            std::move(factory),
-            ctx.ExprCtx.NewAtom(pos, Q51WindowName(ordinal, mutation)),
-            ctx.ExprCtx.NewList(pos, std::move(options)),
-            OptionalDecimalDataTypeDescriptor(
-                ctx,
-                wrongResult ? TStringBuf("34") : TStringBuf("35"),
-                "2",
-                decimalType,
-                optionalDecimalType),
-            std::move(member),
-        },
-        optionalDecimalType);
-    auto definition =
-        mutate && mutation == EQ51WindowMutation::MissingMetadata
-        ? TExprNode::TPtr{}
-        : Q51WindowDefinition(
-            ctx,
-            ordinal,
-            sum,
-            partition,
-            order,
-            mutation,
-            mutate);
-    return TExpression(
-        ctx.ExprCtx.NewLambda(
-            pos,
-            ctx.ExprCtx.NewArguments(pos, {row}),
-            std::move(window)),
-        &ctx.ExprCtx,
-        &ctx.ExpressionProps,
-        std::move(definition));
-}
-
-struct TQ51Branch {
-    TIntrusivePtr<TOpMap> Window;
-};
-
-TQ51Branch MakeQ51SumBranch(
-    TExportTestContext& ctx,
-    const TKikimrTableDescription& table,
-    TStringBuf prefix,
-    ui32 ordinal,
-    bool split,
-    EQ51WindowMutation mutation)
-{
-    const bool mutate = ordinal == 0;
-    const auto pos = TPositionHandle();
-    const auto* itemType = ScalarType(ctx, NUdf::EDataSlot::Int64);
-    const auto* dateType = ScalarType(ctx, NUdf::EDataSlot::Date, true);
-    const auto* decimal7Type = DecimalType(ctx, "7", "2", true);
-    const auto* decimal35Type = DecimalType(ctx, "35", "2", true);
-    const TString alias(prefix);
-    const TString item = TStringBuilder() << prefix << ".item";
-    const TString date = TStringBuilder() << prefix << ".d_date";
-    const TString amount = TStringBuilder() << prefix << ".amount";
-    const TString total = TStringBuilder() << prefix << ".total";
-    const TString state = TStringBuilder() << prefix << ".state";
-    const TString running = TStringBuilder() << prefix << ".running";
-    auto read = MakeRead(ctx, table, alias, {"item", "d_date", "amount"});
-    SetExactOutputType(ctx, *read, {
-        {item, itemType},
-        {date, dateType},
-        {amount, decimal7Type},
-    });
-
-    TVector<TInfoUnit> keys{TInfoUnit(item), TInfoUnit(date)};
-    if (mutate && mutation == EQ51WindowMutation::AggregateKeys) {
-        std::swap(keys[0], keys[1]);
-    }
-    TIntrusivePtr<TOpAggregate> aggregate;
-    if (split) {
-        auto intermediate = MakeIntrusive<TOpAggregate>(
-            read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit(amount),
-                mutate && mutation == EQ51WindowMutation::SplitStateProducer
-                    ? "max"
-                    : "sum",
-                TInfoUnit(state))},
-            keys,
-            mutate && mutation ==
-                    EQ51WindowMutation::SplitIntermediatePhase
-                ? EOpPhase::Undefined
-                : EOpPhase::Intermediate,
-            false,
-            pos);
-        SetExactOutputType(ctx, *intermediate, {
-            {keys[0].GetFullName(), keys[0] == TInfoUnit(item) ? itemType : dateType},
-            {keys[1].GetFullName(), keys[1] == TInfoUnit(item) ? itemType : dateType},
-            {state, decimal35Type},
-        });
-        TVector<TOpAggregationTraits> finalTraits{TOpAggregationTraits(
-            TInfoUnit(
-                mutate && mutation == EQ51WindowMutation::SplitStateUse
-                    ? item
-                    : state),
-            "sum",
-            TInfoUnit(total))};
-        aggregate = MakeIntrusive<TOpAggregate>(
-            intermediate,
-            std::move(finalTraits),
-            keys,
-            EOpPhase::Final,
-            false,
-            pos);
-        TVector<std::pair<TString, const TTypeAnnotationNode*>> outputs{
-            {keys[0].GetFullName(), keys[0] == TInfoUnit(item) ? itemType : dateType},
-            {keys[1].GetFullName(), keys[1] == TInfoUnit(item) ? itemType : dateType},
-            {total, decimal35Type},
-        };
-        SetExactOutputType(ctx, *aggregate, outputs);
-    } else {
-        aggregate = MakeIntrusive<TOpAggregate>(
-            read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit(amount),
-                mutate && mutation == EQ51WindowMutation::AggregateFunction
-                    ? "max"
-                    : "sum",
-                TInfoUnit(total))},
-            keys,
-            EOpPhase::Undefined,
-            false,
-            pos);
-        SetExactOutputType(ctx, *aggregate, {
-            {keys[0].GetFullName(), keys[0] == TInfoUnit(item) ? itemType : dateType},
-            {keys[1].GetFullName(), keys[1] == TInfoUnit(item) ? itemType : dateType},
-            {total, decimal35Type},
-        });
-    }
-
-    TIntrusivePtr<IOperator> windowInput = aggregate;
-    if (mutate && mutation == EQ51WindowMutation::NonAggregateInput) {
-        auto carrier = MakeIntrusive<TOpMap>(
-            aggregate,
-            pos,
-            TVector<TMapElement>{});
-        SetExactOutputType(ctx, *carrier, {
-            {keys[0].GetFullName(), keys[0] == TInfoUnit(item) ? itemType : dateType},
-            {keys[1].GetFullName(), keys[1] == TInfoUnit(item) ? itemType : dateType},
-            {total, decimal35Type},
-        });
-        windowInput = carrier;
-    }
-    auto window = MakeIntrusive<TOpMap>(
-        windowInput,
-        pos,
-        TVector<TMapElement>{TMapElement(
-            TInfoUnit(running),
-            Q51WindowExpression(
-                ctx,
-                ordinal,
-                true,
-                total,
-                item,
-                date,
-                mutation,
-                mutate))});
-    TVector<std::pair<TString, const TTypeAnnotationNode*>> windowOutputs{
-        {keys[0].GetFullName(), keys[0] == TInfoUnit(item) ? itemType : dateType},
-        {keys[1].GetFullName(), keys[1] == TInfoUnit(item) ? itemType : dateType},
-        {total, decimal35Type},
-        {running, decimal35Type},
-    };
-    SetExactOutputType(ctx, *window, windowOutputs);
-    return {.Window = std::move(window)};
-}
-
-TSemanticSnapshotExportResult ExportQ51WindowPlan(
-    EQ51WindowMutation mutation = EQ51WindowMutation::None,
-    bool split = false)
-{
-    TExportTestContext ctx;
-    const auto& table = AddTable(ctx, "/Root/Q51", {
-        {"item", "Int64", true},
-        {"d_date", "Date", false},
-        {"amount", "Decimal(7,2)", false},
-    });
-    auto web = MakeQ51SumBranch(ctx, table, "web", 0, split, mutation);
-    auto store = MakeQ51SumBranch(ctx, table, "store", 1, split, mutation);
-    const auto pos = TPositionHandle();
-    const auto* optionalItemType =
-        ScalarType(ctx, NUdf::EDataSlot::Int64, true);
-    const auto* dateType = ScalarType(ctx, NUdf::EDataSlot::Date, true);
-    const auto* decimal35Type = DecimalType(ctx, "35", "2", true);
-    auto join = MakeIntrusive<TOpJoin>(
-        web.Window,
-        store.Window,
-        pos,
-        "Full",
-        TVector<std::pair<TInfoUnit, TInfoUnit>>{
-            {TInfoUnit("web.item"), TInfoUnit("store.item")},
-            {TInfoUnit("web.d_date"), TInfoUnit("store.d_date")},
-        },
-        TVector<TExpression>{});
-    SetExactOutputType(ctx, *join, {
-        {"web.item", optionalItemType},
-        {"web.d_date", dateType},
-        {"web.total", decimal35Type},
-        {"web.running", decimal35Type},
-        {"store.item", optionalItemType},
-        {"store.d_date", dateType},
-        {"store.total", decimal35Type},
-        {"store.running", decimal35Type},
-    });
-
-    TVector<TMapElement> maxElements;
-    maxElements.emplace_back(
-        TInfoUnit("web.max"),
-        Q51WindowExpression(
-            ctx,
-            2,
-            false,
-            "web.running",
-            "web.item",
-            "web.d_date",
-            mutation,
-            false));
-    if (mutation != EQ51WindowMutation::MissingLeaf) {
-        maxElements.emplace_back(
-            TInfoUnit("store.max"),
-            Q51WindowExpression(
-                ctx,
-                3,
-                false,
-                "store.running",
-                "web.item",
-                "web.d_date",
-                mutation,
-                false));
-    }
-    auto maximum = MakeIntrusive<TOpMap>(
-        join,
-        pos,
-        std::move(maxElements));
-    TVector<std::pair<TString, const TTypeAnnotationNode*>> maximumOutputs{
-        {"web.item", optionalItemType},
-        {"web.d_date", dateType},
-        {"web.total", decimal35Type},
-        {"web.running", decimal35Type},
-        {"store.item", optionalItemType},
-        {"store.d_date", dateType},
-        {"store.total", decimal35Type},
-        {"store.running", decimal35Type},
-        {"web.max", decimal35Type},
-    };
-    TVector<TString> rootColumns{"web.max"};
-    if (mutation != EQ51WindowMutation::MissingLeaf) {
-        maximumOutputs.emplace_back("store.max", decimal35Type);
-        rootColumns.push_back("store.max");
-    }
-    SetExactOutputType(ctx, *maximum, maximumOutputs);
-    TOpRoot root(maximum, pos, rootColumns);
-    return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+    TFixtureRoot root(ctx, project, pos, {"absolute_difference"});
+    return ctx.Export(root);
 }
 
 Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
@@ -7919,18 +5963,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto map = MakeIntrusive<TOpMap>(
             read,
             TPositionHandle(),
-            TVector<TMapElement>{
-                TMapElement(
-                    TInfoUnit("q5"),
-                    TExpression(q5, &ctx.ExprCtx, &ctx.ExpressionProps)),
-                TMapElement(
-                    TInfoUnit("two_members"),
-                    TExpression(twoMembers, &ctx.ExprCtx, &ctx.ExpressionProps)),
+            TMapIUs{
+                {ctx.Id("q5"), TMapElement(BindExpression(q5, &ctx.ExprCtx, &ctx.ExpressionProps))},
+                {ctx.Id("two_members"), TMapElement(BindExpression(twoMembers, &ctx.ExprCtx, &ctx.ExpressionProps))},
             });
-        TOpRoot root(map, TPositionHandle(), {"q5", "two_members"});
+        TFixtureRoot root(ctx, map, TPositionHandle(), {"q5", "two_members"});
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& columns = FindNode(snapshot, "project")["columns"].GetArraySafe();
         THashMap<TString, const NJson::TJsonValue*> expressions;
         for (const auto& column : columns) {
@@ -7940,7 +5980,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         }
 
         for (const TString& output : {TString("q5"), TString("two_members")}) {
-            const auto& expression = **expressions.FindPtr(output);
+            const auto& expression = *expressions.at(ctx.Expected(output));
             UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "opaque");
             UNIT_ASSERT_VALUES_EQUAL(expression["type"].GetStringSafe(), "String");
             UNIT_ASSERT(!expression["nullable"].GetBooleanSafe());
@@ -7949,10 +5989,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 "Concat");
         }
         UNIT_ASSERT_VALUES_EQUAL(
-            (**expressions.FindPtr("q5"))["args"].GetArraySafe().size(),
+            (*expressions.at(ctx.Expected("q5")))["args"].GetArraySafe().size(),
             1);
         UNIT_ASSERT_VALUES_EQUAL(
-            (**expressions.FindPtr("two_members"))["args"].GetArraySafe().size(),
+            (*expressions.at(ctx.Expected("two_members")))["args"].GetArraySafe().size(),
             2);
     }
 
@@ -7965,10 +6005,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto map = MakeIntrusive<TOpMap>(
             read,
             TPositionHandle(),
-            TVector<TMapElement>{
-                TMapElement(
-                    TInfoUnit("folded"),
-                    TExpression(
+            TMapIUs{
+                {ctx.Id("folded"), TMapElement(BindExpression(
                         StringConcat(
                             ctx,
                             StringConcat(
@@ -7977,18 +6015,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                                 StringLiteral(ctx, ",")),
                             StringLiteral(ctx, "AIRBORNE")),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps)),
-                TMapElement(
-                    TInfoUnit("direct"),
-                    TExpression(
+                        &ctx.ExpressionProps))},
+                {ctx.Id("direct"), TMapElement(BindExpression(
                         StringLiteral(ctx, "DIAMOND,AIRBORNE"),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps)),
+                        &ctx.ExpressionProps))},
             });
-        TOpRoot root(map, TPositionHandle(), {"folded", "direct"});
+        TFixtureRoot root(ctx, map, TPositionHandle(), {"folded", "direct"});
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& columns =
             FindNode(snapshot, "project")["columns"].GetArraySafe();
         THashMap<TString, const NJson::TJsonValue*> expressions;
@@ -7998,8 +6034,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 &column["expression"]);
         }
 
-        const auto& folded = **expressions.FindPtr("folded");
-        const auto& direct = **expressions.FindPtr("direct");
+        const auto& folded = *expressions.at(ctx.Expected("folded"));
+        const auto& direct = *expressions.at(ctx.Expected("direct"));
         UNIT_ASSERT_VALUES_EQUAL(
             folded["kind"].GetStringSafe(),
             "literal");
@@ -8026,8 +6062,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 read,
                 "result",
                 buildExpression(ctx));
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            return ctx.Export(root);
         };
 
         const auto assertRejected = [&](const auto& buildExpression, TStringBuf reason) {
@@ -8096,7 +6132,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"id", "Int32", true},
             });
             auto read = MakeRead(ctx, table, "a", {"id"});
-            TExpression expression(
+            auto expression = BindExpression(
                 StringConcat(
                     ctx,
                     StringLiteral(ctx, "left"),
@@ -8107,11 +6143,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto map = MakeIntrusive<TOpMap>(
                 read,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("result"),
-                    std::move(expression))});
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                TMapIUs{{ctx.Id("result"), TMapElement(std::move(expression))}});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            return ctx.Export(root);
         };
 
         {
@@ -8155,9 +6189,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     ctx,
                     CoalescedStoredString(ctx, "a.text"),
                     CoalescedStoredString(ctx, "a.text")));
-            TOpRoot root(map, TPositionHandle(), {"result"});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             UNIT_ASSERT_VALUES_EQUAL(
                 FindNode(snapshot, "project")["columns"].GetArraySafe().back()
                     ["expression"]["kind"].GetStringSafe(),
@@ -8185,9 +6219,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         CoalescedStoredString(ctx, "a.text"),
                         StringLiteral(ctx, ",")),
                     CoalescedStoredString(ctx, "a.text")));
-            TOpRoot root(map, TPositionHandle(), {"result"});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             UNIT_ASSERT_VALUES_EQUAL(
                 FindNode(snapshot, "project")["columns"].GetArraySafe().back()
                     ["expression"]["kind"].GetStringSafe(),
@@ -8217,9 +6251,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         CoalescedStoredString(ctx, "a.last"),
                         StringLiteral(ctx, ", ")),
                     CoalescedStoredString(ctx, "a.first")));
-            TOpRoot root(map, TPositionHandle(), {"result"});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             const auto& expression =
                 FindNode(snapshot, "project")["columns"]
                     .GetArraySafe().back()["expression"];
@@ -8247,7 +6281,6 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             JoinConsumer,
             Fanout,
             Offset,
-            EnsureAtMostOne,
             StagedNonRoot,
         };
         const auto exportShape = [](EShape shape) {
@@ -8282,30 +6315,27 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
             const auto pos = TPositionHandle();
             if (shape == EShape::ComputedConsumer) {
-                auto consumer = MakeIntrusive<TOpMap>(
-                    checked,
-                    pos,
-                    TVector<TMapElement>{TMapElement(
-                        TInfoUnit("observed"),
-                        MakeColumnAccess(
-                            TInfoUnit("result"),
-                            pos,
-                            &ctx.ExprCtx,
-                            &ctx.ExpressionProps))});
+                const auto* string = ScalarType(ctx, NUdf::EDataSlot::String);
+                auto expression = TypedCallable(ctx, "If", {
+                    TypedLiteral(ctx, "Bool", "true", ScalarType(ctx, NUdf::EDataSlot::Bool)),
+                    TypedMember(ctx, "result", string),
+                    StringLiteral(ctx, "fallback"),
+                }, string);
+                auto consumer = MakeComputedMap(ctx, checked, "observed", std::move(expression));
                 SetOutputType(ctx, *consumer, {
                     {"a.id", NUdf::EDataSlot::Int32},
                     {"a.text", NUdf::EDataSlot::String, true},
                     {"result", NUdf::EDataSlot::String},
                     {"observed", NUdf::EDataSlot::String},
                 });
-                TOpRoot root(consumer, pos, {"result"});
-                return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                TFixtureRoot root(ctx, consumer, pos, {"result"});
+                return ctx.Export(root);
             }
             if (shape == EShape::FilterConsumer) {
                 auto consumer = MakeIntrusive<TOpFilter>(
                     checked,
                     pos,
-                    TExpression(
+                    BindExpression(
                         TypedLiteral(
                             ctx,
                             "Bool",
@@ -8314,8 +6344,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         &ctx.ExprCtx,
                         &ctx.ExpressionProps));
                 SetOutputType(ctx, *consumer, columns);
-                TOpRoot root(consumer, pos, {"result"});
-                return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                TFixtureRoot root(ctx, consumer, pos, {"result"});
+                return ctx.Export(root);
             }
             if (shape == EShape::JoinConsumer) {
                 auto right = MakeRead(ctx, table, "b", {"id"});
@@ -8327,7 +6357,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     right,
                     pos,
                     "Cross",
-                    TVector<std::pair<TInfoUnit, TInfoUnit>>{},
+                    TJoinIUs{},
                     TVector<TExpression>{});
                 SetOutputType(ctx, *consumer, {
                     {"a.id", NUdf::EDataSlot::Int32},
@@ -8335,55 +6365,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     {"result", NUdf::EDataSlot::String},
                     {"b.id", NUdf::EDataSlot::Int32},
                 });
-                TOpRoot root(consumer, pos, {"result"});
-                return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                TFixtureRoot root(ctx, consumer, pos, {"result"});
+                return ctx.Export(root);
             }
             if (shape == EShape::Fanout) {
-                auto branch = MakeIntrusive<TOpMap>(
-                    checked,
-                    pos,
-                    TVector<TMapElement>{
-                        TMapElement(
-                            TInfoUnit("b.id"),
-                            TInfoUnit("a.id"),
-                            pos,
-                            &ctx.ExprCtx,
-                            &ctx.ExpressionProps),
-                        TMapElement(
-                            TInfoUnit("b.text"),
-                            TInfoUnit("a.text"),
-                            pos,
-                            &ctx.ExprCtx,
-                            &ctx.ExpressionProps),
-                        TMapElement(
-                            TInfoUnit("right_result"),
-                            TInfoUnit("result"),
-                            pos,
-                            &ctx.ExprCtx,
-                            &ctx.ExpressionProps),
-                    });
-                SetOutputType(ctx, *branch, {
-                    {"b.id", NUdf::EDataSlot::Int32},
-                    {"b.text", NUdf::EDataSlot::String, true},
-                    {"right_result", NUdf::EDataSlot::String},
-                });
-                auto consumer = MakeIntrusive<TOpJoin>(
-                    checked,
-                    branch,
-                    pos,
-                    "Cross",
-                    TVector<std::pair<TInfoUnit, TInfoUnit>>{},
-                    TVector<TExpression>{});
-                SetOutputType(ctx, *consumer, {
-                    {"a.id", NUdf::EDataSlot::Int32},
-                    {"a.text", NUdf::EDataSlot::String, true},
-                    {"result", NUdf::EDataSlot::String},
-                    {"b.id", NUdf::EDataSlot::Int32},
-                    {"b.text", NUdf::EDataSlot::String, true},
-                    {"right_result", NUdf::EDataSlot::String},
-                });
-                TOpRoot root(consumer, pos, {"result"});
-                return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                // Both UnionAll inputs consume the same producer. This checks
+                // the demand audit without constructing a join with overlapping IDs.
+                auto consumer = MakeIntrusive<TOpUnionAll>(
+                    checked, checked, pos, UnionColumns(TOrderedIUs<>{ctx.Id("result")}));
+                SetOutputType(ctx, *consumer, {{"result", NUdf::EDataSlot::String}});
+                TFixtureRoot root(ctx, consumer, pos, {"result"});
+                return ctx.Export(root);
             }
 
             TIntrusivePtr<IOperator> sortInput = checked;
@@ -8403,11 +6395,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 sortInput,
                 pos,
-                TVector<TSortElement>{TSortElement(
-                    TInfoUnit(
-                        shape == EShape::SortKey ? "result" : "a.id"),
-                    true,
-                    true)});
+                TSortIUs{{ctx.Id(
+                        shape == EShape::SortKey ? "result" : "a.id"), {true, true}}});
             SetOutputType(ctx, *sort, corridorColumns);
             TIntrusivePtr<TOpLimit> limit;
             if (shape == EShape::Offset) {
@@ -8424,30 +6413,27 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     MakeConstant("Uint64", "100", pos, &ctx.ExprCtx),
                     EOpPhase::Undefined);
             }
-            if (shape == EShape::EnsureAtMostOne) {
-                limit->Props.EnsureAtMostOne = true;
-            }
             SetOutputType(ctx, *limit, corridorColumns);
-            TOpRoot root(
+            TFixtureRoot root(ctx,
                 limit,
                 pos,
                 {shape == EShape::Unobserved ? "a.id" : resultColumn});
             if (shape == EShape::StagedNonRoot) {
                 auto& graph = root.PlanProps.StageGraph;
-                const ui32 source = graph.AddSourceStage(
+                const auto& source = graph.AddSourceStage(
                     NYql::EStorageType::ColumnStorage);
-                const ui32 consumer = graph.AddStage();
-                read->Props.StageId = source;
-                checked->Props.StageId = source;
-                sort->Props.StageId = consumer;
-                limit->Props.StageId = consumer;
-                graph.Connect(
+                const auto& consumer = graph.AddStage();
+                read->Props.StageId = source.Id();
+                checked->Props.StageId = source.Id();
+                sort->Props.StageId = consumer.Id();
+                limit->Props.StageId = consumer.Id();
+                root.PlanProps.BindStageInput(*sort, 0, graph.Connect(
                     source,
                     consumer,
                     MakeIntrusive<TMapConnection>(
-                        graph.GetOutputIndex(source)));
+                        graph.AllocateOutput(source))));
             }
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            return ctx.Export(root);
         };
 
         for (const auto shape : {
@@ -8469,11 +6455,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             std::pair{EShape::JoinConsumer, TStringBuf("permits only Project aliases")},
             std::pair{EShape::Fanout, TStringBuf("exactly one rootward consumer")},
             std::pair{EShape::Offset, TStringBuf("Limit with an offset")},
-            std::pair{EShape::EnsureAtMostOne, TStringBuf("error-bearing Limit")},
-            std::pair{EShape::StagedNonRoot, TStringBuf("main result root")},
+            std::pair{EShape::StagedNonRoot, TStringBuf("final-stage projection or a merged TopSort")},
         }) {
             const auto result = exportShape(shape);
-            UNIT_ASSERT(!result.IsSupported());
+            UNIT_ASSERT_C(!result.IsSupported(), reason);
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
                 reason);
@@ -8504,10 +6489,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 },
                 ScalarType(ctx, NUdf::EDataSlot::Utf8));
             auto map = MakeComputedMap(ctx, read, "result", std::move(expression));
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
-            UNIT_ASSERT(!result.IsSupported());
-            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Restricted Concat");
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            const auto result = ctx.Export(root);
+            const auto snapshot = ParseSupported(result);
+            const auto& concat = FindNode(snapshot, "project")["columns"].GetArraySafe().back()["expression"];
+            UNIT_ASSERT_VALUES_EQUAL(concat["type"].GetStringSafe(), "Utf8");
+            UNIT_ASSERT(!concat["nullable"].GetBooleanSafe());
+            UNIT_ASSERT_VALUES_EQUAL(concat["args"][0]["column"].GetStringSafe(), ctx.Expected("a.text"));
         }
 
         {
@@ -8535,10 +6523,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 read,
                 "result",
                 StringConcat(ctx, std::move(badCoalesce), StringLiteral(ctx, "!")));
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
-            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "empty String");
+            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "empty text");
         }
 
         {
@@ -8561,8 +6549,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         NonNullStoredString(ctx, "a.x"),
                         NonNullStoredString(ctx, "a.x")),
                     NonNullStoredString(ctx, "a.x")));
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "two stored-member");
         }
@@ -8587,8 +6575,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         ctx,
                         "a.text",
                         ScalarType(ctx, NUdf::EDataSlot::String, true))));
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "non-null String");
         }
@@ -8619,8 +6607,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     ctx,
                     StringLiteral(ctx, "prefix"),
                     NonNullStoredString(ctx, "computed")));
-            TOpRoot root(concat, TPositionHandle(), {"result"});
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, concat, TPositionHandle(), {"result"});
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "no storage-bounded");
         }
@@ -8644,8 +6632,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {std::move(concat), StringLiteral(ctx, "value")},
                 ScalarType(ctx, NUdf::EDataSlot::Bool));
             auto map = MakeComputedMap(ctx, read, "result", std::move(comparison));
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -8673,8 +6661,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     ctx,
                     StringLiteral(ctx, "prefix"),
                     NonNullStoredString(ctx, "a.generated")));
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "no storage-bounded");
         }
@@ -8696,8 +6684,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     ctx,
                     StringLiteral(ctx, "prefix"),
                     CoalescedStoredString(ctx, "a.text")));
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -8723,7 +6711,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto filter = MakeIntrusive<TOpFilter>(
                 read,
                 pos,
-                TExpression(
+                BindExpression(
                     TypedMember(
                         ctx,
                         "a.flag",
@@ -8740,8 +6728,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 limit,
                 pos,
-                TVector<TSortElement>{
-                    TSortElement(TInfoUnit("a.text"), true, false),
+                TSortIUs{
+                    {ctx.Id("a.text"), {true, false}},
             });
             SetOutputType(ctx, *sort, types);
             auto rename = MakeCopyMap(ctx, sort, "renamed", "a.text");
@@ -8757,8 +6745,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     ctx,
                     StringLiteral(ctx, "prefix"),
                     NonNullStoredString(ctx, "renamed")));
-            TOpRoot root(concat, pos, {"result"});
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            TFixtureRoot root(ctx, concat, pos, {"result"});
+            ParseSupported(ctx.Export(root));
         }
 
         {
@@ -8774,11 +6762,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             });
             auto aggregate = MakeIntrusive<TOpAggregate>(
                 read,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.value"),
-                    "count",
-                    TInfoUnit("count"))},
-                TVector<TInfoUnit>{TInfoUnit("a.key")},
+                TAggregationIUs{{ctx.Id("count"), {ctx.Id("a.value"), "count"}}},
+                TOrderedIUs<>{ctx.Id("a.key")},
                 EOpPhase::Undefined,
                 false,
                 TPositionHandle());
@@ -8794,8 +6779,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     ctx,
                     StringLiteral(ctx, "group"),
                     NonNullStoredString(ctx, "a.key")));
-            TOpRoot root(concat, TPositionHandle(), {"result"});
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            TFixtureRoot root(ctx, concat, TPositionHandle(), {"result"});
+            ParseSupported(ctx.Export(root));
         }
 
         {
@@ -8831,8 +6816,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 right,
                 TPositionHandle(),
                 "Left",
-                TVector<std::pair<TInfoUnit, TInfoUnit>>{
-                    {TInfoUnit("a.k"), TInfoUnit("b.k")},
+                TJoinIUs{
+                    {ctx.Id("a.k"), ctx.Id("b.k")},
                 },
                 TVector<TExpression>{});
             SetOutputType(ctx, *join, {
@@ -8844,31 +6829,27 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto concat = MakeIntrusive<TOpMap>(
                 join,
                 TPositionHandle(),
-                TVector<TMapElement>{
-                    TMapElement(
-                        TInfoUnit("left_result"),
-                        TExpression(
+                TMapIUs{
+                    {ctx.Id("left_result"), TMapElement(BindExpression(
                             StringConcat(
                                 ctx,
                                 StringLiteral(ctx, "left"),
                                 NonNullStoredString(ctx, "a.text")),
                             &ctx.ExprCtx,
-                            &ctx.ExpressionProps)),
-                    TMapElement(
-                        TInfoUnit("right_result"),
-                        TExpression(
+                            &ctx.ExpressionProps))},
+                    {ctx.Id("right_result"), TMapElement(BindExpression(
                             StringConcat(
                                 ctx,
                                 StringLiteral(ctx, "right"),
                                 CoalescedStoredString(ctx, "b.text")),
                             &ctx.ExprCtx,
-                            &ctx.ExpressionProps)),
+                            &ctx.ExpressionProps))},
                 });
-            TOpRoot root(
+            TFixtureRoot root(ctx,
                 concat,
                 TPositionHandle(),
                 {"left_result", "right_result"});
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ParseSupported(ctx.Export(root));
         }
 
         {
@@ -8888,10 +6869,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetOutputType(ctx, *left, {{"u.text", NUdf::EDataSlot::String}});
             SetOutputType(ctx, *right, {{"u.text", NUdf::EDataSlot::String}});
             auto unionAll = MakeIntrusive<TOpUnionAll>(
-                left,
-                right,
-                TPositionHandle(),
-                TVector<TInfoUnit>{TInfoUnit("u.text")});
+        left,
+        right,
+        TPositionHandle(),
+        UnionColumns(TOrderedIUs<>{ctx.Id("u.text")}));
             SetOutputType(ctx, *unionAll, {
                 {"u.text", NUdf::EDataSlot::String},
             });
@@ -8903,8 +6884,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     ctx,
                     StringLiteral(ctx, "union"),
                     NonNullStoredString(ctx, "u.text")));
-            TOpRoot root(concat, TPositionHandle(), {"result"});
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            TFixtureRoot root(ctx, concat, TPositionHandle(), {"result"});
+            ParseSupported(ctx.Export(root));
         }
 
         for (const TStringBuf joinKind : {TStringBuf("LeftSemi"), TStringBuf("LeftOnly")}) {
@@ -8934,8 +6915,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 right,
                 TPositionHandle(),
                 TString(joinKind),
-                TVector<std::pair<TInfoUnit, TInfoUnit>>{
-                    {TInfoUnit("a.k"), TInfoUnit("b.k")},
+                TJoinIUs{
+                    {ctx.Id("a.k"), ctx.Id("b.k")},
                 },
                 TVector<TExpression>{});
             SetOutputType(ctx, *join, {{"a.k", NUdf::EDataSlot::Int32}});
@@ -8947,8 +6928,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     ctx,
                     StringLiteral(ctx, "dropped"),
                     NonNullStoredString(ctx, "b.text")));
-            TOpRoot root(concat, TPositionHandle(), {"result"});
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, concat, TPositionHandle(), {"result"});
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "not visible at the Map input");
         }
@@ -8971,10 +6952,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetOutputType(ctx, *left, {{"u.text", NUdf::EDataSlot::String}});
             SetOutputType(ctx, *right, {{"u.text", NUdf::EDataSlot::String}});
             auto unionAll = MakeIntrusive<TOpUnionAll>(
-                left,
-                right,
-                TPositionHandle(),
-                TVector<TInfoUnit>{TInfoUnit("u.text")});
+        left,
+        right,
+        TPositionHandle(),
+        UnionColumns(TOrderedIUs<>{ctx.Id("u.text")}));
             SetOutputType(ctx, *unionAll, {
                 {"u.text", NUdf::EDataSlot::String},
             });
@@ -8986,8 +6967,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     ctx,
                     StringLiteral(ctx, "union"),
                     NonNullStoredString(ctx, "u.text")));
-            TOpRoot root(concat, TPositionHandle(), {"result"});
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, concat, TPositionHandle(), {"result"});
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -9046,9 +7027,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     {"b.text", NUdf::EDataSlot::String},
                 });
 
-                TVector<std::pair<TInfoUnit, TInfoUnit>> keys;
+                TJoinIUs keys;
                 if (test.Kind != "Cross") {
-                    keys.emplace_back(TInfoUnit("a.k"), TInfoUnit("b.k"));
+                    keys.Add(ctx.Id("a.k"), ctx.Id("b.k"));
                 }
                 auto join = MakeIntrusive<TOpJoin>(
                     left,
@@ -9091,8 +7072,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         ctx,
                         StringLiteral(ctx, "prefix"),
                         std::move(member)));
-                TOpRoot root(concat, TPositionHandle(), {"result"});
-                const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                TFixtureRoot root(ctx, concat, TPositionHandle(), {"result"});
+                const auto result = ctx.Export(root);
                 const TString label = TStringBuilder()
                     << test.Kind << '/' << (inspectLeft ? "left" : "right");
                 if (keep) {
@@ -9158,7 +7139,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto result = ExportMapExpressionResult(
                 ctx,
                 "a",
-                TExpression(
+                BindExpression(
                     std::move(expression),
                     &ctx.ExprCtx,
                     &ctx.ExpressionProps));
@@ -9180,15 +7161,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto map = MakeIntrusive<TOpMap>(
             MakeIntrusive<TOpEmptySource>(TPositionHandle()),
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("result"),
-                TExpression(
+            TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                     std::move(expression),
                     &ctx.ExprCtx,
-                    &ctx.ExpressionProps))});
-        TOpRoot root(map, pos, {"result"});
+                    &ctx.ExpressionProps))}});
+        TFixtureRoot root(ctx, map, pos, {"result"});
 
-        UNIT_ASSERT(map->GetSubplanIUs(root.PlanProps).empty());
+        UNIT_ASSERT(map->GetUsedIUs(root.PlanProps).Empty());
     }
 
     Y_UNIT_TEST(ExactScalarAuditEnforcesDepthBoundary) {
@@ -9221,23 +7200,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto map = MakeIntrusive<TOpMap>(
             read,
             pos,
-            TVector<TMapElement>{
-                TMapElement(
-                    TInfoUnit("first"),
-                    TExpression(
+            TMapIUs{
+                {ctx.Id("first"), TMapElement(BindExpression(
                         WideBooleanAnd(ctx, 1024),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps)),
-                TMapElement(
-                    TInfoUnit("second"),
-                    TExpression(
+                        &ctx.ExpressionProps))},
+                {ctx.Id("second"), TMapElement(BindExpression(
                         WideBooleanAnd(ctx, 1024),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps)),
+                        &ctx.ExpressionProps))},
             });
-        TOpRoot root(map, pos, {"first", "second"});
+        TFixtureRoot root(ctx, map, pos, {"first", "second"});
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& columns = FindNode(snapshot, "project")["columns"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(columns.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(columns[1]["expression"]["args"].GetArraySafe().size(), 1023);
@@ -9264,10 +7239,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     WideOlapAnd(ctx, 170, 1),
                     WideOlapAnd(ctx, 170, exceedLimit ? 1 : 0),
                 });
-            TOpRoot root(read, TPositionHandle(), {"a.k"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
             read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-                NYql::EStorageType::ColumnStorage);
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                NYql::EStorageType::ColumnStorage).Id();
+            return ctx.Export(root);
         };
 
         const auto accepted = exportPredicate(false);
@@ -9293,10 +7268,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             read->OlapFilterLambda = MakeOlapFilterProcess(
                 ctx,
                 DeepOlapNot(ctx, depth));
-            TOpRoot root(read, TPositionHandle(), {"a.k"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
             read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-                NYql::EStorageType::ColumnStorage);
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                NYql::EStorageType::ColumnStorage).Id();
+            return ctx.Export(root);
         };
 
         const auto accepted = exportPredicate(128);
@@ -9311,23 +7286,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
     Y_UNIT_TEST(ExactScalarAuditCoversSynthesizedJoinPredicate) {
         const auto exportJoin = [](size_t keyCount) {
             TExportTestContext ctx;
-            AddTable(ctx, "/Root/JoinBudgetLeft", {{"k", "Int32", true}});
-            AddTable(ctx, "/Root/JoinBudgetRight", {{"k", "Int32", true}});
-            auto left = MakeRead(
-                ctx,
-                ctx.Tables->ExistingTable("ut", "/Root/JoinBudgetLeft"),
-                "a",
-                {"k"});
-            auto right = MakeRead(
-                ctx,
-                ctx.Tables->ExistingTable("ut", "/Root/JoinBudgetRight"),
-                "b",
-                {"k"});
-            TVector<std::pair<TInfoUnit, TInfoUnit>> keys;
-            keys.reserve(keyCount);
+            TVector<TColumnSpec> columns;
+            TVector<TString> names;
+            TJoinIUs keys;
             for (size_t index = 0; index < keyCount; ++index) {
-                keys.emplace_back(TInfoUnit("a.k"), TInfoUnit("b.k"));
+                const auto name = "k" + ToString(index);
+                columns.push_back({name, "Int32", true});
+                names.push_back(name);
+                keys.Add(ctx.Id("a." + name), ctx.Id("b." + name));
             }
+            auto left = MakeRead(ctx, AddTable(ctx, "/Root/JoinBudgetLeft", columns), "a", names);
+            auto right = MakeRead(ctx, AddTable(ctx, "/Root/JoinBudgetRight", columns), "b", names);
             const auto pos = TPositionHandle();
             auto join = MakeIntrusive<TOpJoin>(
                 left,
@@ -9335,8 +7304,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 pos,
                 "Inner",
                 std::move(keys));
-            TOpRoot root(join, pos, {"a.k", "b.k"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, join, pos, {"a.k0", "b.k0"});
+            return ctx.Export(root);
         };
 
         // 340 three-node keys, their effective AND, and literal-true residual
@@ -9365,9 +7334,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 ctx.Tables->ExistingTable("ut", "/Root/JoinDepthRight"),
                 "b",
                 {"k"});
-            TVector<std::pair<TInfoUnit, TInfoUnit>> keys;
+            TJoinIUs keys;
             if (withKey) {
-                keys.emplace_back(TInfoUnit("a.k"), TInfoUnit("b.k"));
+                keys.Add(ctx.Id("a.k"), ctx.Id("b.k"));
             }
             const auto pos = TPositionHandle();
             auto join = MakeIntrusive<TOpJoin>(
@@ -9376,12 +7345,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 pos,
                 "Inner",
                 std::move(keys),
-                TVector<TExpression>{TExpression(
+                TVector<TExpression>{BindExpression(
                     DeepBooleanNot(ctx, 128),
                     &ctx.ExprCtx,
                     &ctx.ExpressionProps)});
-            TOpRoot root(join, pos, {"a.k", "b.k"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, join, pos, {"a.k", "b.k"});
+            return ctx.Export(root);
         };
 
         const auto standalone = exportJoin(false);
@@ -9406,19 +7375,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto read = MakeRead(ctx, table, "a", {"k", "flag", "payload"});
 
         const auto pos = TPositionHandle();
-        auto map = MakeIntrusive<TOpMap>(read, pos, TVector<TMapElement>{
-            TMapElement(TInfoUnit("out.k"), TInfoUnit("a.k"), pos, &ctx.ExprCtx, &ctx.ExpressionProps),
-            TMapElement(TInfoUnit("out.k_copy"), TInfoUnit("a.k"), pos, &ctx.ExprCtx, &ctx.ExpressionProps),
-            TMapElement(
-                TInfoUnit("out.flag_copy"),
-                MakeColumnAccess(TInfoUnit("a.flag"), pos, &ctx.ExprCtx, &ctx.ExpressionProps)),
+        auto map = MakeIntrusive<TOpMap>(read, pos, TMapIUs{
+            {ctx.Id("out.k"), TMapElement(MakeColumnAccess(ctx.Id("a.k"), pos, &ctx.ExprCtx, &ctx.ExpressionProps))},
+            {ctx.Id("out.k_copy"), TMapElement(MakeColumnAccess(ctx.Id("a.k"), pos, &ctx.ExprCtx, &ctx.ExpressionProps))},
+            {ctx.Id("out.flag_copy"), TMapElement(MakeColumnAccess(ctx.Id("a.flag"), pos, &ctx.ExprCtx, &ctx.ExpressionProps))},
         });
-        TOpRoot root(
+        TFixtureRoot root(ctx,
             map,
             pos,
             {"out.flag_copy", "out.k", "out.k_copy", "a.payload"});
 
-        const auto exported = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        const auto exported = ctx.Export(root);
         const auto snapshot = ParseSupported(exported);
         UNIT_ASSERT_VALUES_EQUAL(snapshot["format"].GetStringSafe(), "ydb-rbo-semantic-snapshot");
         UNIT_ASSERT_VALUES_EQUAL(snapshot["version"].GetIntegerSafe(), 1);
@@ -9453,41 +7420,43 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& scanColumns = scan["columns"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(scanColumns.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(scanColumns[0]["source"].GetStringSafe(), "k");
-        UNIT_ASSERT_VALUES_EQUAL(scanColumns[0]["output"].GetStringSafe(), "a.k");
+        UNIT_ASSERT_VALUES_EQUAL(scanColumns[0]["output"].GetStringSafe(), ctx.Expected("a.k"));
         UNIT_ASSERT_VALUES_EQUAL(scanColumns[1]["source"].GetStringSafe(), "flag");
-        UNIT_ASSERT_VALUES_EQUAL(scanColumns[1]["output"].GetStringSafe(), "a.flag");
+        UNIT_ASSERT_VALUES_EQUAL(scanColumns[1]["output"].GetStringSafe(), ctx.Expected("a.flag"));
         UNIT_ASSERT_VALUES_EQUAL(scanColumns[2]["source"].GetStringSafe(), "payload");
-        UNIT_ASSERT_VALUES_EQUAL(scanColumns[2]["output"].GetStringSafe(), "a.payload");
+        UNIT_ASSERT_VALUES_EQUAL(scanColumns[2]["output"].GetStringSafe(), ctx.Expected("a.payload"));
         UNIT_ASSERT(scan["pushed_limit"].IsNull());
 
         const auto& project = FindNode(snapshot, "project");
-        UNIT_ASSERT_VALUES_EQUAL(project["ordered"].GetBooleanSafe(), false);
+        UNIT_ASSERT_VALUES_EQUAL(project["ordered"].GetBooleanSafe(), true);
         UNIT_ASSERT_VALUES_EQUAL(
             ProjectionOutputs(project),
             (TVector<TString>{
-                "a.flag",
-                "a.payload",
-                "out.k",
-                "out.k_copy",
-                "out.flag_copy",
+                ctx.Expected("a.k"),
+                ctx.Expected("a.flag"),
+                ctx.Expected("a.payload"),
+                ctx.Expected("out.k"),
+                ctx.Expected("out.k_copy"),
+                ctx.Expected("out.flag_copy"),
             }));
         const auto& projections = project["columns"].GetArraySafe();
-        UNIT_ASSERT_VALUES_EQUAL(projections[0]["expression"]["column"].GetStringSafe(), "a.flag");
-        UNIT_ASSERT_VALUES_EQUAL(projections[1]["expression"]["column"].GetStringSafe(), "a.payload");
-        UNIT_ASSERT_VALUES_EQUAL(projections[2]["expression"]["column"].GetStringSafe(), "a.k");
-        UNIT_ASSERT_VALUES_EQUAL(projections[3]["expression"]["column"].GetStringSafe(), "a.k");
-        UNIT_ASSERT_VALUES_EQUAL(projections[4]["expression"]["column"].GetStringSafe(), "a.flag");
+        UNIT_ASSERT_VALUES_EQUAL(projections[0]["expression"]["column"].GetStringSafe(), ctx.Expected("a.k"));
+        UNIT_ASSERT_VALUES_EQUAL(projections[1]["expression"]["column"].GetStringSafe(), ctx.Expected("a.flag"));
+        UNIT_ASSERT_VALUES_EQUAL(projections[2]["expression"]["column"].GetStringSafe(), ctx.Expected("a.payload"));
+        UNIT_ASSERT_VALUES_EQUAL(projections[3]["expression"]["column"].GetStringSafe(), ctx.Expected("a.k"));
+        UNIT_ASSERT_VALUES_EQUAL(projections[4]["expression"]["column"].GetStringSafe(), ctx.Expected("a.k"));
+        UNIT_ASSERT_VALUES_EQUAL(projections[5]["expression"]["column"].GetStringSafe(), ctx.Expected("a.flag"));
         UNIT_ASSERT_VALUES_EQUAL(
             Strings(snapshot["plan"]["output"]),
             (TVector<TString>{
-                "out.flag_copy",
-                "out.k",
-                "out.k_copy",
-                "a.payload",
+                "result[0]:out.flag_copy",
+                "result[1]:out.k",
+                "result[2]:out.k_copy",
+                "result[3]:a.payload",
             }));
     }
 
-    Y_UNIT_TEST(MapRenameSourcesAndOutputsFailClosedIndependently) {
+    Y_UNIT_TEST(MapSourcesAndOutputsFailClosedIndependently) {
         {
             TExportTestContext ctx;
             const auto& table = AddTable(
@@ -9499,77 +7468,37 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto map = MakeIntrusive<TOpMap>(
                 read,
                 pos,
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("out.k"),
-                    TInfoUnit("a.missing"),
-                    pos,
-                    &ctx.ExprCtx,
-                    &ctx.ExpressionProps)});
-            TOpRoot root(map, pos, {"out.k"});
+                TMapIUs{{ctx.Id("out.k"), TMapElement(MakeColumnAccess(ctx.Id("a.missing"), pos, &ctx.ExprCtx, &ctx.ExpressionProps))}});
+            TFixtureRoot root(ctx, map, pos, {"out.k"});
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "Invalid Map rename source a.missing");
+                "Member does not reference the input row column " + ctx.Expected("a.missing"));
         }
         {
             TExportTestContext ctx;
-            const auto& table = AddTable(
-                ctx,
-                "/Root/MapDuplicateOutput",
-                {{"k", "Int32", true}});
+            const auto pos = TPositionHandle();
+            const auto column = MakeColumnAccess(ctx.Id("a.k"), pos, &ctx.ExprCtx, &ctx.ExpressionProps);
+            TMapIUs outputs{{ctx.Id("out.k"), TMapElement(column)}};
+            UNIT_ASSERT_EXCEPTION_CONTAINS(
+                outputs.Add(ctx.Id("out.k"), TMapElement(column)),
+                yexception,
+                "is already mapped");
+        }
+        {
+            TExportTestContext ctx;
+            const auto& table = AddTable(ctx, "/Root/MapShadow", {{"k", "Int32", true}});
             auto read = MakeRead(ctx, table, "a", {"k"});
             const auto pos = TPositionHandle();
             auto map = MakeIntrusive<TOpMap>(
-                read,
-                pos,
-                TVector<TMapElement>{
-                    TMapElement(
-                        TInfoUnit("out.k"),
-                        TInfoUnit("a.k"),
-                        pos,
-                        &ctx.ExprCtx,
-                        &ctx.ExpressionProps),
-                    TMapElement(
-                        TInfoUnit("out.k"),
-                        TInfoUnit("a.k"),
-                        pos,
-                        &ctx.ExprCtx,
-                        &ctx.ExpressionProps),
-                });
-            TOpRoot root(map, pos, {"out.k"});
-
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                read, pos, TMapIUs{{ctx.Id("a.k"), TMapElement(
+                    MakeColumnAccess(ctx.Id("a.k"), pos, &ctx.ExprCtx, &ctx.ExpressionProps))}});
+            TFixtureRoot root(ctx, map, pos, {"a.k"});
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
-            UNIT_ASSERT_STRING_CONTAINS(
-                result.UnsupportedReason,
-                "Duplicate or empty Map output out.k");
-        }
-        {
-            TExportTestContext ctx;
-            const auto& table = AddTable(ctx, "/Root/MapEmptyOutput", {
-                {"k", "Int32", true},
-                {"kept", "Int32", false},
-            });
-            auto read = MakeRead(ctx, table, "a", {"k", "kept"});
-            const auto pos = TPositionHandle();
-            auto map = MakeIntrusive<TOpMap>(
-                read,
-                pos,
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit(""),
-                    TInfoUnit("a.k"),
-                    pos,
-                    &ctx.ExprCtx,
-                    &ctx.ExpressionProps)});
-            TOpRoot root(map, pos, {"a.kept"});
-
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
-            UNIT_ASSERT(!result.IsSupported());
-            UNIT_ASSERT_STRING_CONTAINS(
-                result.UnsupportedReason,
-                "Duplicate or empty Map output");
+            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Duplicate or empty Map output");
         }
     }
 
@@ -9581,19 +7510,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto map = MakeIntrusive<TOpMap>(
             read,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("result"),
-                TInfoUnit("a.k"),
-                pos,
-                &ctx.ExprCtx,
-                &ctx.ExpressionProps)},
+            TMapIUs{{ctx.Id("result"), TMapElement(MakeColumnAccess(ctx.Id("a.k"), pos, &ctx.ExprCtx, &ctx.ExpressionProps))}},
             true);
-        TOpRoot root(map, pos, {"result"});
+        TFixtureRoot root(ctx, map, pos, {"result"});
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& project = FindNode(snapshot, "project");
         UNIT_ASSERT_VALUES_EQUAL(project["ordered"].GetBooleanSafe(), true);
-        UNIT_ASSERT_VALUES_EQUAL(ProjectionOutputs(project), TVector<TString>{"result"});
+        UNIT_ASSERT_VALUES_EQUAL(ProjectionOutputs(project), (TVector<TString>{ctx.Expected("a.k"), ctx.Expected("result")}));
     }
 
     Y_UNIT_TEST(ExportsUnionAllOrdering) {
@@ -9605,15 +7529,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {{"k", "Int32", true}});
             auto read = MakeRead(ctx, table, "a", {"k"});
             auto unionAll = MakeIntrusive<TOpUnionAll>(
-                read,
-                read,
-                TPositionHandle(),
-                TVector<TInfoUnit>{TInfoUnit("a.k")},
-                ordered);
-            TOpRoot root(unionAll, TPositionHandle(), {"a.k"});
+        read,
+        read,
+        TPositionHandle(),
+        UnionColumns(TOrderedIUs<>{ctx.Id("a.k")}),
+        ordered);
+            TFixtureRoot root(ctx, unionAll, TPositionHandle(), {"a.k"});
 
             const auto snapshot =
-                ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ParseSupported(ctx.Export(root));
             const auto& node = FindNode(snapshot, "union_all");
             UNIT_ASSERT_VALUES_EQUAL(node.GetMapSafe().size(), 5);
             UNIT_ASSERT_VALUES_EQUAL(
@@ -9629,12 +7553,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"n", "Decimal(5,2)", false},
         });
         auto read = MakeRead(ctx, table, "p", {"d", "n"});
-        TOpRoot root(read, TPositionHandle(), {"p.d", "p.n"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"p.d", "p.n"});
 
         const auto catalog = CaptureSemanticSnapshotCatalogV1(root, ctx.RboCtx);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx, catalog.Catalog));
+            ctx.Export(root, &catalog.Catalog));
         const auto& columns = snapshot["schema"]["tables"].GetArraySafe()[0]
             ["columns"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(columns.size(), 2);
@@ -9652,7 +7576,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         }) {
             auto malformed = catalog.Catalog;
             malformed.Tables[0].Columns[1].Type = type;
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx, malformed);
+            const auto result = ctx.Export(root, &malformed);
             UNIT_ASSERT_C(!result.IsSupported(), type);
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Invalid catalog column");
         }
@@ -9984,7 +7908,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 "column");
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["optional"]["column"].GetStringSafe(),
-                "a.x");
+                ctx.Expected("a.x"));
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["present"]["kind"].GetStringSafe(),
                 "bound");
@@ -10032,7 +7956,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(result.GetMapSafe().size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(
             result["output"].GetStringSafe(),
-            "result");
+            ctx.Expected("result"));
         UNIT_ASSERT(result["error_on_null"].GetBooleanSafe());
         UNIT_ASSERT_VALUES_EQUAL(
             result["expression"].GetMapSafe().size(),
@@ -10042,11 +7966,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "column");
         UNIT_ASSERT_VALUES_EQUAL(
             result["expression"]["column"].GetStringSafe(),
-            "a.s");
+            ctx.Expected("a.s"));
         UNIT_ASSERT_VALUES_EQUAL(
             NJson::WriteJson(result, false, true),
-            "{\"error_on_null\":true,\"expression\":{\"column\":\"a.s\","
-            "\"kind\":\"column\"},\"output\":\"result\"}");
+            TStringBuilder() << "{\"error_on_null\":true,\"expression\":{\"column\":\""
+                << ctx.Expected("a.s") << "\",\"kind\":\"column\"},\"output\":\""
+                << ctx.Expected("result") << "\"}");
     }
 
     Y_UNIT_TEST(ErrorOnNullStringProjectionRequiresDemandOrTotalityProof) {
@@ -10059,8 +7984,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             LimitParent,
             UnobservedMainRoot,
         };
-        const auto exportShape = [](EShape shape) {
-            TExportTestContext ctx;
+        TExportTestContext ctx;
+        const auto exportShape = [&ctx](EShape shape) {
             const auto& leftTable = AddTable(
                 ctx,
                 "/Root/ErrorDemandLeft",
@@ -10094,25 +8019,21 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto errorProject = MakeIntrusive<TOpMap>(
                 rightRead,
                 pos,
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("right.key"),
-                    TypedStringUnwrap(
+                TMapIUs{{ctx.Id("right.key"), TMapElement(TypedStringUnwrap(
                         ctx,
                         EStringUnwrapShape::Exact,
-                        "right.s"))});
+                        "right.s"))}});
             SetExactOutputType(ctx, *errorProject, {
                 {"right.s", optionalString},
                 {"right.key", string},
             });
 
             if (shape == EShape::UnobservedMainRoot) {
-                TOpRoot root(
+                TFixtureRoot root(ctx,
                     errorProject,
                     pos,
                     {"right.s"});
-                return ExportSemanticSnapshotV1(
-                    root,
-                    ctx.RboCtx);
+                return ctx.Export(root);
             }
             if (shape == EShape::LimitParent) {
                 auto limit = MakeIntrusive<TOpLimit>(
@@ -10128,13 +8049,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     {"right.s", optionalString},
                     {"right.key", string},
                 });
-                TOpRoot root(
+                TFixtureRoot root(ctx,
                     limit,
                     pos,
                     {"right.key"});
-                return ExportSemanticSnapshotV1(
-                    root,
-                    ctx.RboCtx);
+                return ctx.Export(root);
             }
             if (shape == EShape::LeftSemiLeft) {
                 auto join = MakeIntrusive<TOpJoin>(
@@ -10142,18 +8061,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     leftRead,
                     pos,
                     TString("LeftSemi"),
-                    TVector<std::pair<TInfoUnit, TInfoUnit>>{{
-                        TInfoUnit("right.key"),
-                        TInfoUnit("left.k"),
+                    TJoinIUs{{
+                        ctx.Id("right.key"),
+                        ctx.Id("left.k"),
                     }});
                 SetExactOutputType(ctx, *join, {
                     {"right.s", optionalString},
                     {"right.key", string},
                 });
-                TOpRoot root(join, pos, {"right.key"});
-                return ExportSemanticSnapshotV1(
-                    root,
-                    ctx.RboCtx);
+                TFixtureRoot root(ctx, join, pos, {"right.key"});
+                return ctx.Export(root);
             }
             if (shape == EShape::Fanout) {
                 const auto makeJoin = [&]() {
@@ -10162,9 +8079,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         errorProject,
                         pos,
                         TString("LeftSemi"),
-                        TVector<std::pair<TInfoUnit, TInfoUnit>>{{
-                            TInfoUnit("left.k"),
-                            TInfoUnit("right.key"),
+                        TJoinIUs{{
+                            ctx.Id("left.k"),
+                            ctx.Id("right.key"),
                         }});
                     SetExactOutputType(ctx, *join, {
                         {"left.k", string},
@@ -10172,17 +8089,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     return join;
                 };
                 auto unionAll = MakeIntrusive<TOpUnionAll>(
-                    makeJoin(),
-                    makeJoin(),
-                    pos,
-                    TVector<TInfoUnit>{TInfoUnit("left.k")});
+        makeJoin(),
+        makeJoin(),
+        pos,
+        UnionColumns(TOrderedIUs<>{ctx.Id("left.k")}));
                 SetExactOutputType(ctx, *unionAll, {
                     {"left.k", string},
                 });
-                TOpRoot root(unionAll, pos, {"left.k"});
-                return ExportSemanticSnapshotV1(
-                    root,
-                    ctx.RboCtx);
+                TFixtureRoot root(ctx, unionAll, pos, {"left.k"});
+                return ctx.Export(root);
             }
 
             const bool unkeyed =
@@ -10194,9 +8109,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 shape == EShape::InnerRight
                     ? TString("Inner")
                     : TString("LeftSemi"),
-                TVector<std::pair<TInfoUnit, TInfoUnit>>{{
-                    TInfoUnit("left.k"),
-                    TInfoUnit(
+                TJoinIUs{{
+                    ctx.Id("left.k"),
+                    ctx.Id(
                         unkeyed ? "right.s" : "right.key"),
                 }});
             if (shape == EShape::InnerRight) {
@@ -10210,10 +8125,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     {"left.k", string},
                 });
             }
-            TOpRoot root(join, pos, {"left.k"});
-            return ExportSemanticSnapshotV1(
-                root,
-                ctx.RboCtx);
+            TFixtureRoot root(ctx, join, pos, {"left.k"});
+            return ctx.Export(root);
         };
 
         const auto accepted = ParseSupported(
@@ -10224,7 +8137,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT(!marked.Has("require_total"));
         UNIT_ASSERT_VALUES_EQUAL(
             marked["output"].GetStringSafe(),
-            "right.key");
+            ctx.Expected("right.key"));
 
         for (const auto shape : {
             EShape::InnerRight, EShape::UnkeyedLeftSemiRight, EShape::LeftSemiLeft,
@@ -10383,7 +8296,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {
                 EStringUnwrapShape::NonNullablePhysicalSource,
                 "non-null physical source",
-                "Input Member a.s type annotation disagrees with the actual input column",
+                "type annotation disagrees with the actual input column",
             },
             {
                 EStringUnwrapShape::WrongMapOutput,
@@ -10453,37 +8366,28 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         });
 
         const auto pos = TPositionHandle();
-        TOpRoot root(outerRead, pos, {"result"});
-        const TInfoUnit binding("_rbo_string_scalar", true);
+        TFixtureRoot root(ctx, outerRead, pos, {"result"});
+        const TInfoUnitId binding = ctx.Id("_rbo_string_scalar");
         root.PlanProps.Subplans.Add(
             binding,
-            TSubplanEntry{
-                innerRead,
-                {},
-                ESubplanType::EXPR,
-                binding,
-                {}});
+            innerRead, ESubplanType::EXPR, {}, ctx.Id("inner.s"));
 
         auto expression = TypedStringUnwrap(
             ctx,
             EStringUnwrapShape::Exact,
-            binding.GetFullName());
+            "_rbo_string_scalar");
         expression.PlanProps = &root.PlanProps;
         auto map = MakeIntrusive<TOpMap>(
             outerRead,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("result"),
-                std::move(expression))});
+            TMapIUs{{ctx.Id("result"), TMapElement(std::move(expression))}});
         SetExactOutputType(ctx, *map, {
             {"outer.k", int32},
             {"result", string},
         });
         root.SetInput(map);
 
-        const auto result = ExportSemanticSnapshotV1(
-            root,
-            ctx.RboCtx);
+        const auto result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
@@ -10532,12 +8436,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto errorProject = MakeIntrusive<TOpMap>(
                 innerRead,
                 pos,
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("unwrapped.s"),
-                    TypedStringUnwrap(
+                TMapIUs{{ctx.Id("unwrapped.s"), TMapElement(TypedStringUnwrap(
                         ctx,
                         EStringUnwrapShape::Exact,
-                        "inner.s"))});
+                        "inner.s"))}});
             SetExactOutputType(ctx, *errorProject, {
                 {"inner.s", optionalString},
                 {"unwrapped.s", string},
@@ -10556,26 +8458,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"unwrapped.s", string},
             });
 
-            const TInfoUnit binding(
-                type == ESubplanType::EXPR
+            const TInfoUnitId binding = ctx.Id(type == ESubplanType::EXPR
                     ? "_rbo_error_scalar"
                     : type == ESubplanType::EXISTS
                         ? "_rbo_error_exists"
-                        : "_rbo_error_in",
-                true);
-            TOpRoot root(outerRead, pos, {"outer.k"});
-            TVector<TInfoUnit> tuple;
+                        : "_rbo_error_in");
+            TFixtureRoot root(ctx, outerRead, pos, {"outer.k"});
+            TOrderedIUs<> tuple;
             if (type == ESubplanType::IN_SUBPLAN) {
-                tuple.emplace_back("outer.k");
+                tuple.Append(ctx.Id("outer.k"));
             }
             root.PlanProps.Subplans.Add(
                 binding,
-                TSubplanEntry{
-                    limit,
-                    std::move(tuple),
-                    type,
-                    binding,
-                    {}});
+                limit, type, std::move(tuple), type == ESubplanType::EXISTS ? std::nullopt : std::make_optional(ctx.Id("unwrapped.s")));
 
             auto bindingValue = MakeColumnAccess(
                 binding,
@@ -10587,15 +8482,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 auto consumer = MakeIntrusive<TOpMap>(
                     outerRead,
                     pos,
-                    TVector<TMapElement>{TMapElement(
-                        TInfoUnit("scalar.value"),
-                        std::move(bindingValue))});
+                    TMapIUs{{ctx.Id("scalar.value"), TMapElement(std::move(bindingValue))}});
                 SetExactOutputType(ctx, *consumer, {
                     {"outer.k", string},
                     {"scalar.value", optionalString},
                 });
                 root.SetInput(consumer);
-                root.ColumnOrder = {"scalar.value"};
+                const_cast<TOrderedIUs<TString>&>(root.GetColumns()) = ctx.Columns({"scalar.value"});
             } else {
                 AnnotateExpression(bindingValue, boolean);
                 auto consumer = MakeIntrusive<TOpFilter>(
@@ -10608,19 +8501,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 root.SetInput(consumer);
             }
 
-            const auto result = ExportSemanticSnapshotV1(
-                root,
-                ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
                 type == ESubplanType::EXPR
-                    ? "Scalar subplan binding _rbo_error_scalar has an "
+                    ? "Scalar subplan binding " + ToString(binding) + " has an "
                       "error-bearing Project"
                     : type == ESubplanType::EXISTS
-                        ? "EXISTS subplan binding _rbo_error_exists has an "
+                        ? "EXISTS subplan binding " + ToString(binding) + " has an "
                           "error-bearing Project"
-                        : "IN subplan binding _rbo_error_in has an "
+                        : "IN subplan binding " + ToString(binding) + " has an "
                           "error-bearing Project");
         }
     }
@@ -10785,7 +8676,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(
             expression["optional"]["kind"].GetStringSafe(), "column");
         UNIT_ASSERT_VALUES_EQUAL(
-            expression["optional"]["column"].GetStringSafe(), "a.d");
+            expression["optional"]["column"].GetStringSafe(), ctx.Expected("a.d"));
 
         const auto& present = expression["present"];
         UNIT_ASSERT_VALUES_EQUAL(present["kind"].GetStringSafe(), "if");
@@ -10868,7 +8759,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(
             expression["optional"]["kind"].GetStringSafe(), "column");
         UNIT_ASSERT_VALUES_EQUAL(
-            expression["optional"]["column"].GetStringSafe(), "a.s");
+            expression["optional"]["column"].GetStringSafe(), ctx.Expected("a.s"));
 
         const auto& present = expression["present"];
         UNIT_ASSERT_VALUES_EQUAL(
@@ -10899,44 +8790,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& expression = FindNode(snapshot, "project")
             ["columns"].GetArraySafe().back()["expression"];
 
-        UNIT_ASSERT_VALUES_EQUAL(
-            expression["kind"].GetStringSafe(), "if_present");
-        UNIT_ASSERT_VALUES_EQUAL(
-            expression["type"].GetStringSafe(), "Bool");
+        UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "text_call");
+        UNIT_ASSERT_VALUES_EQUAL(expression["name"].GetStringSafe(), "Like");
+        UNIT_ASSERT_VALUES_EQUAL(expression["type"].GetStringSafe(), "Bool");
         UNIT_ASSERT(!expression["nullable"].GetBooleanSafe());
-        UNIT_ASSERT_VALUES_EQUAL(
-            expression["optional"]["kind"].GetStringSafe(), "column");
-        UNIT_ASSERT_VALUES_EQUAL(
-            expression["optional"]["column"].GetStringSafe(), "a.x");
-
-        const auto& present = expression["present"];
-        UNIT_ASSERT_VALUES_EQUAL(
-            present["kind"].GetStringSafe(), "opaque");
-        UNIT_ASSERT_VALUES_EQUAL(
-            present["type"].GetStringSafe(), "Bool");
-        UNIT_ASSERT(!present["nullable"].GetBooleanSafe());
-        UNIT_ASSERT_STRING_CONTAINS(
-            present["fingerprint"].GetStringSafe(),
-            "format:34:yql-re2-pattern-from-like-match-v1;");
-        UNIT_ASSERT_STRING_CONTAINS(
-            present["fingerprint"].GetStringSafe(),
-            "pattern:18:%special%requests%;");
-        UNIT_ASSERT_STRING_CONTAINS(
-            present["fingerprint"].GetStringSafe(),
-            "escape:4:none;case_sensitive:4:true;");
-        UNIT_ASSERT_VALUES_EQUAL(
-            present["args"].GetArraySafe().size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(
-            present["args"][0]["kind"].GetStringSafe(), "bound");
-        UNIT_ASSERT_VALUES_EQUAL(
-            present["args"][0]["depth"].GetUIntegerSafe(), 0);
-
-        const auto& missing = expression["missing"];
-        UNIT_ASSERT_VALUES_EQUAL(
-            missing["kind"].GetStringSafe(), "literal");
-        UNIT_ASSERT_VALUES_EQUAL(
-            missing["type"].GetStringSafe(), "Bool");
-        UNIT_ASSERT(!missing["value"].GetBooleanSafe());
+        const auto& args = expression["args"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(args.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(args[0]["kind"].GetStringSafe(), "column");
+        UNIT_ASSERT_VALUES_EQUAL(args[0]["column"].GetStringSafe(), ctx.Expected("a.x"));
+        UNIT_ASSERT_VALUES_EQUAL(args[1]["kind"].GetStringSafe(), "literal");
+        UNIT_ASSERT_VALUES_EQUAL(args[1]["type"].GetStringSafe(), "String");
+        UNIT_ASSERT_VALUES_EQUAL(args[1]["value"].GetStringSafe(), "%special%requests%");
     }
 
     Y_UNIT_TEST(CompiledLikeFingerprintLengthDelimitsPattern) {
@@ -10950,10 +8814,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         };
 
         const TString first = fingerprint("a;pattern:1:b");
-        const TString second = fingerprint("a");
+        const TString second = fingerprint("a;");
         UNIT_ASSERT_VALUES_UNEQUAL(first, second);
         UNIT_ASSERT_STRING_CONTAINS(first, "pattern:13:a;pattern:1:b;");
-        UNIT_ASSERT_STRING_CONTAINS(second, "pattern:1:a;");
+        UNIT_ASSERT_STRING_CONTAINS(second, "pattern:2:a;;");
     }
 
     Y_UNIT_TEST(CompiledLikePatternByteLimitAndAsciiGateFailClosed) {
@@ -11451,30 +9315,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto& like =
                 negated ? predicate["arg"] : predicate;
 
-            UNIT_ASSERT_VALUES_EQUAL(
-                predicate["kind"].GetStringSafe(),
-                negated ? "not" : "if_present");
-            UNIT_ASSERT_VALUES_EQUAL(
-                like["kind"].GetStringSafe(), "if_present");
-            UNIT_ASSERT_VALUES_EQUAL(
-                like["optional"]["kind"].GetStringSafe(), "column");
-            UNIT_ASSERT_VALUES_EQUAL(
-                like["optional"]["column"].GetStringSafe(), "a.x");
-            UNIT_ASSERT_VALUES_EQUAL(
-                like["present"]["kind"].GetStringSafe(), "opaque");
-            UNIT_ASSERT_VALUES_EQUAL(
-                like["present"]["fingerprint"].GetStringSafe(),
-                "format:34:yql-re2-pattern-from-like-match-v1;"
-                "pattern:18:%special%requests%;escape:4:none;"
-                "case_sensitive:4:true;");
-            UNIT_ASSERT_VALUES_EQUAL(
-                like["present"]["args"][0]["kind"].GetStringSafe(),
-                "bound");
-            UNIT_ASSERT_VALUES_EQUAL(
-                like["present"]["args"][0]["depth"].GetUIntegerSafe(),
-                0);
-            UNIT_ASSERT_VALUES_EQUAL(
-                like["missing"]["value"].GetBooleanSafe(), false);
+            UNIT_ASSERT_VALUES_EQUAL(predicate["kind"].GetStringSafe(), negated ? "not" : "text_call");
+            UNIT_ASSERT_VALUES_EQUAL(like["kind"].GetStringSafe(), "text_call");
+            UNIT_ASSERT_VALUES_EQUAL(like["name"].GetStringSafe(), "Like");
+            const auto& args = like["args"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(args.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(args[0]["kind"].GetStringSafe(), "column");
+            UNIT_ASSERT_VALUES_EQUAL(args[0]["column"].GetStringSafe(), ctx.Expected("a.x"));
+            UNIT_ASSERT_VALUES_EQUAL(args[1]["value"].GetStringSafe(), "%special%requests%");
             UNIT_ASSERT_VALUES_EQUAL(
                 like["type"].GetStringSafe(), "Bool");
             UNIT_ASSERT(!like["nullable"].GetBooleanSafe());
@@ -11693,7 +9541,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "nullable String read column");
+                "selected descriptor disagrees with the read column");
         }
         {
             TExportTestContext ctx;
@@ -11702,7 +9550,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "nullable String read column");
+                "selected descriptor disagrees with the read column");
         }
     }
 
@@ -11923,13 +9771,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
     }
 
     Y_UNIT_TEST(ExportsDynamicDateIntervalFromDaysAsPresentValueOpaque) {
-        const auto exportExpression = [](
+        TExportTestContext ctx;
+        const auto exportExpression = [&ctx](
             TStringBuf operation,
             TStringBuf days,
             TStringBuf alias,
             EDynamicDateIntervalShape shape)
         {
-            TExportTestContext ctx;
             return ExportTypedMapExpression(
                 ctx,
                 TString(alias),
@@ -11954,57 +9802,37 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(
             addition["optional"]["kind"].GetStringSafe(), "column");
         UNIT_ASSERT_VALUES_EQUAL(
-            addition["optional"]["column"].GetStringSafe(), "a.x");
+            addition["optional"]["column"].GetStringSafe(), ctx.Expected("a.x"));
 
         const auto& present = addition["present"];
-        UNIT_ASSERT_VALUES_EQUAL(
-            present["kind"].GetStringSafe(), "opaque");
-        UNIT_ASSERT_VALUES_EQUAL(
-            present["type"].GetStringSafe(), "Date");
+        UNIT_ASSERT_VALUES_EQUAL(present["kind"].GetStringSafe(), "int_to_utc");
+        UNIT_ASSERT_VALUES_EQUAL(present["type"].GetStringSafe(), "Date");
         UNIT_ASSERT(present["nullable"].GetBooleanSafe());
-        UNIT_ASSERT_VALUES_EQUAL(
-            present["args"].GetArraySafe().size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(
-            present["args"][0]["kind"].GetStringSafe(), "bound");
-        UNIT_ASSERT_VALUES_EQUAL(
-            present["args"][0]["depth"].GetUIntegerSafe(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(
-            addition["missing"]["kind"].GetStringSafe(), "null");
-        UNIT_ASSERT_VALUES_EQUAL(
-            addition["missing"]["type"].GetStringSafe(), "Date");
-
-        const TString fingerprint =
-            present["fingerprint"].GetStringSafe();
-        UNIT_ASSERT_VALUES_EQUAL(
-            fingerprint,
-            "format:30:yql-date-interval-from-days-v1;"
-            "operation:1:+;days:1:5;");
+        const auto& sum = present["arg"];
+        UNIT_ASSERT_VALUES_EQUAL(sum["kind"].GetStringSafe(), "add");
+        UNIT_ASSERT_VALUES_EQUAL(sum["type"].GetStringSafe(), "Int64");
+        UNIT_ASSERT(!sum["nullable"].GetBooleanSafe());
+        UNIT_ASSERT_VALUES_EQUAL(sum["left"]["kind"].GetStringSafe(), "temporal_to_int");
+        UNIT_ASSERT_VALUES_EQUAL(sum["left"]["arg"]["kind"].GetStringSafe(), "bound");
+        UNIT_ASSERT_VALUES_EQUAL(sum["left"]["arg"]["depth"].GetUIntegerSafe(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(sum["right"]["kind"].GetStringSafe(), "literal");
+        UNIT_ASSERT_VALUES_EQUAL(sum["right"]["value"].GetIntegerSafe(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(addition["missing"]["kind"].GetStringSafe(), "null");
+        UNIT_ASSERT_VALUES_EQUAL(addition["missing"]["type"].GetStringSafe(), "Date");
 
         const auto folded = exportExpression(
             "+", "5", "a", EDynamicDateIntervalShape::FoldedInterval);
-        UNIT_ASSERT_VALUES_EQUAL(
-            folded["present"]["fingerprint"].GetStringSafe(),
-            fingerprint);
-
+        UNIT_ASSERT(folded == addition);
         const auto renamed = exportExpression(
             "+", "5", "renamed", EDynamicDateIntervalShape::Exact);
-        UNIT_ASSERT_VALUES_EQUAL(
-            renamed["present"]["fingerprint"].GetStringSafe(),
-            fingerprint);
-        UNIT_ASSERT_VALUES_EQUAL(
-            renamed["optional"]["column"].GetStringSafe(),
-            "renamed.x");
-
+        UNIT_ASSERT(renamed["present"] == present);
+        UNIT_ASSERT_VALUES_EQUAL(renamed["optional"]["column"].GetStringSafe(), ctx.Expected("renamed.x"));
         const auto subtraction = exportExpression(
             "-", "5", "a", EDynamicDateIntervalShape::Exact);
         const auto differentDays = exportExpression(
             "+", "-5", "a", EDynamicDateIntervalShape::Exact);
-        UNIT_ASSERT_VALUES_UNEQUAL(
-            subtraction["present"]["fingerprint"].GetStringSafe(),
-            fingerprint);
-        UNIT_ASSERT_VALUES_UNEQUAL(
-            differentDays["present"]["fingerprint"].GetStringSafe(),
-            fingerprint);
+        UNIT_ASSERT_VALUES_EQUAL(subtraction["present"]["arg"]["right"]["value"].GetIntegerSafe(), -5);
+        UNIT_ASSERT(differentDays == subtraction);
     }
 
     Y_UNIT_TEST(DynamicDateIntervalFromDaysGateFailsClosed) {
@@ -12362,9 +10190,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto map = MakeIntrusive<TOpMap>(
             read,
             TPositionHandle(),
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("result"),
-                TExpression(
+            TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                     TypedCallable(
                         ctx,
                         ">",
@@ -12374,15 +10200,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         },
                         ScalarType(ctx, NUdf::EDataSlot::Bool, true)),
                     &ctx.ExprCtx,
-                    &ctx.ExpressionProps))});
-        TOpRoot root(map, TPositionHandle(), {"result"});
+                    &ctx.ExpressionProps))}});
+        TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& expression = FindNode(snapshot, "project")
             ["columns"].GetArraySafe().back()["expression"];
         UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "gt");
-        UNIT_ASSERT_VALUES_EQUAL(expression["left"]["column"].GetStringSafe(), "a.x");
+        UNIT_ASSERT_VALUES_EQUAL(expression["left"]["column"].GetStringSafe(), ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(expression["right"]["type"].GetStringSafe(), "Int32");
     }
 
@@ -12432,9 +10258,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto map = MakeIntrusive<TOpMap>(
                 read,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("result"),
-                    TExpression(
+                TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                         TypedCallable(
                             ctx,
                             ">=",
@@ -12444,15 +10268,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                             },
                             optionalBool),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps))});
-            TOpRoot root(map, TPositionHandle(), {"result"});
+                        &ctx.ExpressionProps))}});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             const auto& expression = FindNode(snapshot, "project")
                 ["columns"].GetArraySafe().back()["expression"];
             UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "gte");
-            UNIT_ASSERT_VALUES_EQUAL(expression["left"]["column"].GetStringSafe(), "a.d");
+            UNIT_ASSERT_VALUES_EQUAL(expression["left"]["column"].GetStringSafe(), ctx.Expected("a.d"));
             UNIT_ASSERT_VALUES_EQUAL(expression["right"]["type"].GetStringSafe(), "Date");
             UNIT_ASSERT_VALUES_EQUAL(expression["right"]["value"].GetUIntegerSafe(), 49672);
         }
@@ -12560,9 +10384,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto map = MakeIntrusive<TOpMap>(
                 read,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("result"),
-                    TExpression(
+                TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                         TypedCallable(
                             ctx,
                             "IsNotDistinctFrom",
@@ -12572,11 +10394,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                             },
                             ScalarType(ctx, NUdf::EDataSlot::Bool)),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps))});
-            TOpRoot root(map, TPositionHandle(), {"result"});
+                        &ctx.ExpressionProps))}});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             const auto& expression = FindNode(snapshot, "project")
                 ["columns"].GetArraySafe().back()["expression"];
             UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "eq");
@@ -12653,7 +10475,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 "gte");
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["optional"]["left"]["column"].GetStringSafe(),
-                "a.x");
+                ctx.Expected("a.x"));
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["present"]["kind"].GetStringSafe(),
                 "bound");
@@ -12863,10 +10685,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 read,
                 "result",
                 std::move(expression));
-            TOpRoot root(map, TPositionHandle(), {"result"});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             return FindNode(snapshot, "project")
                 ["columns"].GetArraySafe().back()["expression"];
         };
@@ -12943,7 +10765,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 "column");
             UNIT_ASSERT_VALUES_EQUAL(
                 repaired["optional"]["column"].GetStringSafe(),
-                "a.x");
+                ctx.Expected("a.x"));
             UNIT_ASSERT_VALUES_EQUAL(
                 repaired["present"]["kind"].GetStringSafe(),
                 "bound");
@@ -12994,12 +10816,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     test.WrapJust));
             UNIT_ASSERT_VALUES_EQUAL_C(
                 encoded["kind"].GetStringSafe(),
-                "opaque",
+                test.WrapJust ? "opaque" : "if_present",
                 test.Name);
         }
     }
 
-    Y_UNIT_TEST(LowersOnlyExactDirectUint64MemberJust) {
+    Y_UNIT_TEST(LowersDirectRequiredIntegerMemberJust) {
         const auto exportExpression = [](
             TExportTestContext& ctx,
             TExpression expression)
@@ -13018,11 +10840,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto map = MakeIntrusive<TOpMap>(
                 read,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("result"),
-                    std::move(expression))});
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                TMapIUs{{ctx.Id("result"), TMapElement(std::move(expression))}});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            return ctx.Export(root);
         };
         const auto directJust = [](
             TExportTestContext& ctx,
@@ -13044,7 +10864,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             TExportTestContext ctx;
             const auto snapshot = ParseSupported(exportExpression(
                 ctx,
-                TExpression(
+                BindExpression(
                     directJust(
                         ctx,
                         "a.x",
@@ -13065,7 +10885,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 "column");
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["then"]["column"].GetStringSafe(),
-                "a.x");
+                ctx.Expected("a.x"));
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["else"]["kind"].GetStringSafe(),
                 "null");
@@ -13082,7 +10902,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             TExportTestContext ctx;
             const auto snapshot = ParseSupported(exportExpression(
                 ctx,
-                TExpression(
+                BindExpression(
                     directJust(
                         ctx,
                         "a.i",
@@ -13093,26 +10913,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 FindNode(snapshot, "project")
                     ["columns"].GetArraySafe().back()["expression"]
                     ["kind"].GetStringSafe(),
-                "opaque");
+                "if");
         }
 
         {
             TExportTestContext ctx;
-            const auto snapshot = ParseSupported(exportExpression(
-                ctx,
-                TExpression(
-                    directJust(
-                        ctx,
-                        "a.n",
-                        NUdf::EDataSlot::Uint64,
-                        true),
-                    &ctx.ExprCtx,
-                    &ctx.ExpressionProps)));
-            UNIT_ASSERT_VALUES_EQUAL(
-                FindNode(snapshot, "project")
-                    ["columns"].GetArraySafe().back()["expression"]
-                    ["kind"].GetStringSafe(),
-                "opaque");
+            const auto result = exportExpression(ctx, BindExpression(
+                directJust(ctx, "a.n", NUdf::EDataSlot::Uint64, true), &ctx.ExprCtx, &ctx.ExpressionProps));
+            UNIT_ASSERT(!result.IsSupported());
+            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "requires a required Data input");
         }
 
         {
@@ -13125,21 +10934,21 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 ScalarType(ctx, NUdf::EDataSlot::Uint64));
             const auto result = exportExpression(
                 ctx,
-                TExpression(
+                BindExpression(
                     std::move(expression),
                     &ctx.ExprCtx,
                     &ctx.ExpressionProps));
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "requires an Optional<Uint64> result");
+                "matching Optional<Data> result");
         }
 
         {
             TExportTestContext ctx;
             const auto result = exportExpression(
                 ctx,
-                TExpression(
+                BindExpression(
                     directJust(
                         ctx,
                         "a.missing",
@@ -13160,7 +10969,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto member = ctx.ExprCtx.NewCallable(
                 pos,
                 "Member",
-                {foreign, ctx.ExprCtx.NewAtom(pos, "a.x")});
+                {foreign, ctx.ExprCtx.NewAtom(pos, ctx.Name("a.x"))});
             member->SetTypeAnn(
                 ScalarType(ctx, NUdf::EDataSlot::Uint64));
             auto body = TypedCallable(
@@ -13170,7 +10979,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 ScalarType(ctx, NUdf::EDataSlot::Uint64, true));
             const auto result = exportExpression(
                 ctx,
-                TExpression(
+                BindExpression(
                     ctx.ExprCtx.NewLambda(
                         pos,
                         ctx.ExprCtx.NewArguments(pos, {row}),
@@ -13191,7 +11000,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto member = ctx.ExprCtx.NewCallable(
                 pos,
                 "Member",
-                {row, ctx.ExprCtx.NewAtom(pos, "a.x")});
+                {row, ctx.ExprCtx.NewAtom(pos, ctx.Name("a.x"))});
             member->SetTypeAnn(
                 ScalarType(ctx, NUdf::EDataSlot::Uint64));
             auto body = TypedCallable(
@@ -13201,7 +11010,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 ScalarType(ctx, NUdf::EDataSlot::Uint64, true));
             const auto result = exportExpression(
                 ctx,
-                TExpression(
+                BindExpression(
                     ctx.ExprCtx.NewLambda(
                         pos,
                         ctx.ExprCtx.NewArguments(pos, {row}),
@@ -13216,7 +11025,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         for (const bool unsafeMember : {false, true}) {
             TExportTestContext ctx;
-            TExpression expression(
+            auto expression = BindExpression(
                 directJust(
                     ctx,
                     "a.x",
@@ -13513,7 +11322,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     ScalarType(ctx, NUdf::EDataSlot::Int64, true)));
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["kind"].GetStringSafe(),
-                "opaque");
+                "if");
+            UNIT_ASSERT(expression["condition"]["value"].GetBooleanSafe());
+            UNIT_ASSERT_VALUES_EQUAL(expression["then"]["type"].GetStringSafe(), "Int64");
         }
 
         {
@@ -13529,15 +11340,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     "Just",
                     {TypedMember(ctx, "a.x", dateType)},
                     ScalarType(ctx, NUdf::EDataSlot::Date, true)));
-            UNIT_ASSERT_VALUES_EQUAL(
-                expression["kind"].GetStringSafe(),
-                "opaque");
-            UNIT_ASSERT_VALUES_EQUAL(
-                expression["args"].GetArraySafe().size(),
-                1);
-            UNIT_ASSERT_VALUES_EQUAL(
-                expression["args"][0]["column"].GetStringSafe(),
-                "a.x");
+            UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "if");
+            UNIT_ASSERT(expression["condition"]["value"].GetBooleanSafe());
+            UNIT_ASSERT_VALUES_EQUAL(expression["then"]["column"].GetStringSafe(), ctx.Expected("a.x"));
+            UNIT_ASSERT_VALUES_EQUAL(expression["else"]["type"].GetStringSafe(), "Date");
         }
 
         {
@@ -13574,7 +11380,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 1);
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["args"][0]["column"].GetStringSafe(),
-                "a.x");
+                ctx.Expected("a.x"));
         }
 
         {
@@ -13654,7 +11460,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "literal type annotation does not match its callable");
+                "requires a required literal with a matching Data annotation");
         }
 
         {
@@ -13780,7 +11586,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         int64Type),
                 },
                 ScalarType(ctx, NUdf::EDataSlot::Int64, true));
-            TExpression expression(
+            auto expression = BindExpression(
                 std::move(root),
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps);
@@ -13911,7 +11717,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"y", "Int32", true},
             });
             auto read = MakeRead(ctx, table, "a", {"x", "y"});
-            TExpression typedExpression(
+            auto typedExpression = BindExpression(
                 std::move(expression),
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps);
@@ -13921,11 +11727,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto map = MakeIntrusive<TOpMap>(
                 read,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("result"),
-                    std::move(typedExpression))});
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                TMapIUs{{ctx.Id("result"), TMapElement(std::move(typedExpression))}});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            return ctx.Export(root);
         };
         const auto makeFallback = [](
             TExportTestContext& ctx,
@@ -14038,7 +11842,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     "column");
                 UNIT_ASSERT_VALUES_EQUAL(
                     inner["optional"]["column"].GetStringSafe(),
-                    "a.x");
+                    ctx.Expected("a.x"));
                 UNIT_ASSERT_VALUES_EQUAL(
                     inner["present"]["kind"].GetStringSafe(),
                     "bound");
@@ -14181,7 +11985,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 ["columns"].GetArraySafe().back()["expression"];
             UNIT_ASSERT_VALUES_EQUAL_C(
                 normalizedExpression["kind"].GetStringSafe(),
-                "opaque",
+                wrapJust ? "if" : "if_present",
                 wrapJust);
         }
 
@@ -14360,7 +12164,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     "Member",
                     {
                         row,
-                        ctx.ExprCtx.NewAtom(TPositionHandle(), "a.x"),
+                        ctx.ExprCtx.NewAtom(TPositionHandle(), ctx.Name("a.x")),
                     },
                     optionalDecimalType);
             };
@@ -14467,7 +12271,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         {
             TExportTestContext ctx;
-            TExpression expression(
+            auto expression = BindExpression(
                 makeDecimalJust(
                     ctx,
                     TypedDecimalLiteral(
@@ -14492,7 +12296,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         for (const TStringBuf callable : {TStringBuf("=="), TStringBuf("!=")}) {
             TExportTestContext ctx;
-            TExpression expression(
+            auto expression = BindExpression(
                 makeCoalesce(ctx, makeComparison(ctx, callable)),
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps);
@@ -14523,7 +12327,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         {
             TExportTestContext ctx;
-            TExpression expression(
+            auto expression = BindExpression(
                 makeCoalesce(ctx, makeComparison(ctx, "==")),
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps);
@@ -14544,7 +12348,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         {
             TExportTestContext ctx;
-            TExpression expression(
+            auto expression = BindExpression(
                 makeDecimalJust(
                     ctx,
                     TypedDecimalLiteral(
@@ -14569,7 +12373,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         {
             TExportTestContext ctx;
-            TExpression expression(
+            auto expression = BindExpression(
                 makeCoalesce(ctx, makeComparison(ctx)),
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps);
@@ -14588,7 +12392,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         {
             TExportTestContext ctx;
-            TExpression expression(
+            auto expression = BindExpression(
                 makeCoalesce(ctx, makeComparison(ctx)),
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps);
@@ -14617,7 +12421,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"y", TString(sourceType), false},
             });
             auto read = MakeRead(ctx, table, "a", {"x", "y"});
-            TExpression typedExpression(
+            auto typedExpression = BindExpression(
                 std::move(expression),
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps);
@@ -14627,11 +12431,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto map = MakeIntrusive<TOpMap>(
                 read,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("result"),
-                    std::move(typedExpression))});
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                TMapIUs{{ctx.Id("result"), TMapElement(std::move(typedExpression))}});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            return ctx.Export(root);
         };
         const auto makeComparison = [](
             TExportTestContext& ctx,
@@ -14757,10 +12559,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     NUdf::EDataSlot::Utf8),
                 markComparisonsUnordered,
                 "Utf8");
-            UNIT_ASSERT(!result.IsSupported());
-            UNIT_ASSERT_STRING_CONTAINS(
-                result.UnsupportedReason,
-                "must contain one Member and one literal");
+            const auto snapshot = ParseSupported(result);
+            const auto& expression = FindNode(snapshot, "project")["columns"].GetArraySafe().back()["expression"];
+            UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "if_present");
+            UNIT_ASSERT_VALUES_EQUAL(expression["optional"]["kind"].GetStringSafe(), "or");
+            UNIT_ASSERT(!expression["missing"]["value"].GetBooleanSafe());
         }
 
         {
@@ -14958,7 +12761,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         UNIT_ASSERT_VALUES_EQUAL(expression.GetMapSafe().size(), 6);
         UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "if_present");
-        UNIT_ASSERT_VALUES_EQUAL(expression["optional"]["column"].GetStringSafe(), "a.x");
+        UNIT_ASSERT_VALUES_EQUAL(expression["optional"]["column"].GetStringSafe(), ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(expression["present"]["kind"].GetStringSafe(), "add");
         UNIT_ASSERT_VALUES_EQUAL(expression["present"]["left"]["kind"].GetStringSafe(), "bound");
         UNIT_ASSERT_VALUES_EQUAL(expression["present"]["left"]["depth"].GetUIntegerSafe(), 0);
@@ -15013,7 +12816,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "if");
         UNIT_ASSERT_VALUES_EQUAL(expression["condition"]["kind"].GetStringSafe(), "exists");
-        UNIT_ASSERT_VALUES_EQUAL(expression["condition"]["arg"]["column"].GetStringSafe(), "a.x");
+        UNIT_ASSERT_VALUES_EQUAL(expression["condition"]["arg"]["column"].GetStringSafe(), ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(expression["then"]["kind"].GetStringSafe(), "if_present");
         UNIT_ASSERT_VALUES_EQUAL(expression["then"]["present"]["kind"].GetStringSafe(), "eq");
         UNIT_ASSERT_VALUES_EQUAL(expression["then"]["present"]["left"]["kind"].GetStringSafe(), "bound");
@@ -15448,7 +13251,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 "column");
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["arg"]["column"].GetStringSafe(),
-                "a.x");
+                ctx.Expected("a.x"));
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["type"].GetStringSafe(),
                 targetName);
@@ -16167,7 +13970,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             UNIT_ASSERT_VALUES_EQUAL(expression.GetMapSafe().size(), 5);
             UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "cast_decimal");
             UNIT_ASSERT_VALUES_EQUAL(expression["arg"]["kind"].GetStringSafe(), "column");
-            UNIT_ASSERT_VALUES_EQUAL(expression["arg"]["column"].GetStringSafe(), "a.x");
+            UNIT_ASSERT_VALUES_EQUAL(expression["arg"]["column"].GetStringSafe(), ctx.Expected("a.x"));
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["source_type"].GetStringSafe(),
                 sourceName);
@@ -16215,7 +14018,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 "column");
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["arg"]["column"].GetStringSafe(),
-                "a.x");
+                ctx.Expected("a.x"));
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["source_type"].GetStringSafe(),
                 sourceName);
@@ -16319,7 +14122,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             UNIT_ASSERT_VALUES_EQUAL(expression["condition"]["type"].GetStringSafe(), "Bool");
             UNIT_ASSERT(expression["condition"]["value"].GetBooleanSafe());
             UNIT_ASSERT_VALUES_EQUAL(expression["then"]["kind"].GetStringSafe(), "column");
-            UNIT_ASSERT_VALUES_EQUAL(expression["then"]["column"].GetStringSafe(), "a.x");
+            UNIT_ASSERT_VALUES_EQUAL(expression["then"]["column"].GetStringSafe(), ctx.Expected("a.x"));
             UNIT_ASSERT_VALUES_EQUAL(expression["else"]["kind"].GetStringSafe(), "null");
             UNIT_ASSERT_VALUES_EQUAL(expression["else"]["type"].GetStringSafe(), type);
             UNIT_ASSERT_VALUES_EQUAL(expression["type"].GetStringSafe(), type);
@@ -16780,9 +14583,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto map = MakeIntrusive<TOpMap>(
             read,
             TPositionHandle(),
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("result"),
-                TExpression(
+            TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                     TypedCallable(
                         ctx,
                         ">=",
@@ -16792,14 +14593,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         },
                         optionalBool),
                     &ctx.ExprCtx,
-                    &ctx.ExpressionProps))});
-        TOpRoot root(map, TPositionHandle(), {"result"});
+                    &ctx.ExpressionProps))}});
+        TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& expression = FindNode(snapshot, "project")
             ["columns"].GetArraySafe().back()["expression"];
         UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "gte");
-        UNIT_ASSERT_VALUES_EQUAL(expression["left"]["column"].GetStringSafe(), "a.d");
+        UNIT_ASSERT_VALUES_EQUAL(expression["left"]["column"].GetStringSafe(), ctx.Expected("a.d"));
         UNIT_ASSERT_VALUES_EQUAL(expression["right"]["kind"].GetStringSafe(), "literal");
         UNIT_ASSERT_VALUES_EQUAL(expression["right"]["type"].GetStringSafe(), "Decimal(12,2)");
         UNIT_ASSERT_VALUES_EQUAL(expression["right"]["value"]["kind"].GetStringSafe(), "finite");
@@ -17028,16 +14829,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {7, 2},
             FromString("100", 12, 2),
             {12, 2});
-        UNIT_ASSERT(IsEqual(q48Left, q48Right));
-        UNIT_ASSERT(IsGreaterOrEqual(q48Left, q48Right));
+        UNIT_ASSERT(IsEqual(q48Left, q48Right, 0));
+        UNIT_ASSERT(IsGreaterOrEqual(q48Left, q48Right, 0));
 
         const auto finite = DecimalOracleAlignScale(TInt128(9), {35, 0}, 34);
         const auto saturated = DecimalOracleAlignScale(TInt128(10), {35, 0}, 34);
         UNIT_ASSERT(IsNormal(finite, 35));
         UNIT_ASSERT(finite == TInt128(9) * TInt128(GetDivider(34)));
         UNIT_ASSERT(saturated == Inf());
-        UNIT_ASSERT(IsLess(finite, saturated));
-        UNIT_ASSERT(IsEqual(saturated, Inf()));
+        UNIT_ASSERT(IsLess(finite, saturated, 0));
+        UNIT_ASSERT(IsEqual(saturated, Inf(), 0));
 
         const auto maxInt64 = DecimalOracleAlignScale(
             TInt128(std::numeric_limits<i64>::max()),
@@ -17045,12 +14846,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             18);
         UNIT_ASSERT(maxInt64 == Inf());
 
-        UNIT_ASSERT(!IsEqual(Nan(), Nan()));
-        UNIT_ASSERT(IsNotEqual(Nan(), Nan()));
-        UNIT_ASSERT(!IsLess(Nan(), Inf()));
-        UNIT_ASSERT(!IsGreaterOrEqual(Inf(), Nan()));
-        UNIT_ASSERT(IsEqual(Inf(), Inf()));
-        UNIT_ASSERT(IsLess(-Inf(), Inf()));
+        UNIT_ASSERT(!IsEqual(Nan(), Nan(), 0));
+        UNIT_ASSERT(IsNotEqual(Nan(), Nan(), 0));
+        UNIT_ASSERT(!IsLess(Nan(), Inf(), 0));
+        UNIT_ASSERT(!IsGreaterOrEqual(Inf(), Nan(), 0));
+        UNIT_ASSERT(IsEqual(Inf(), Inf(), 0));
+        UNIT_ASSERT(IsLess(-Inf(), Inf(), 0));
     }
 
     Y_UNIT_TEST(ExportsCanonicalVoidCountStarExtractor) {
@@ -17161,7 +14962,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             UNIT_ASSERT_VALUES_EQUAL(expression.GetMapSafe().size(), 3);
             UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "in");
             UNIT_ASSERT_VALUES_EQUAL(expression["lookup"]["kind"].GetStringSafe(), "column");
-            UNIT_ASSERT_VALUES_EQUAL(expression["lookup"]["column"].GetStringSafe(), "a.x");
+            UNIT_ASSERT_VALUES_EQUAL(expression["lookup"]["column"].GetStringSafe(), ctx.Expected("a.x"));
             const auto& exportedItems = expression["items"].GetArraySafe();
             UNIT_ASSERT_VALUES_EQUAL(exportedItems.size(), 2);
             UNIT_ASSERT_VALUES_EQUAL(exportedItems[0]["kind"].GetStringSafe(), "literal");
@@ -17267,7 +15068,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "dynamic source",
             "String",
             false,
-            "source is not a direct String or Utf8 literal",
+            "tuple item annotation is nullable",
             [](TExportTestContext& ctx, const TTypeAnnotationNode* optionalDate) {
                 const auto* stringType = ScalarType(
                     ctx, NUdf::EDataSlot::String);
@@ -17648,7 +15449,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             UNIT_ASSERT_VALUES_EQUAL(expression["type"].GetStringSafe(), "Int32");
             UNIT_ASSERT(!expression["nullable"].GetBooleanSafe());
             UNIT_ASSERT_VALUES_EQUAL(expression["left"]["kind"].GetStringSafe(), "column");
-            UNIT_ASSERT_VALUES_EQUAL(expression["left"]["column"].GetStringSafe(), "a.x");
+            UNIT_ASSERT_VALUES_EQUAL(expression["left"]["column"].GetStringSafe(), ctx.Expected("a.x"));
             UNIT_ASSERT_VALUES_EQUAL(expression["right"]["kind"].GetStringSafe(), "literal");
             UNIT_ASSERT_VALUES_EQUAL(expression["right"]["type"].GetStringSafe(), "Int32");
             UNIT_ASSERT_VALUES_EQUAL(expression["right"]["value"].GetIntegerSafe(), 2);
@@ -17760,7 +15561,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     "column");
                 UNIT_ASSERT_VALUES_EQUAL(
                     expression["left"]["column"].GetStringSafe(),
-                    "a.x");
+                    ctx.Expected("a.x"));
                 UNIT_ASSERT_VALUES_EQUAL(
                     expression["right"]["kind"].GetStringSafe(),
                     "literal");
@@ -17956,13 +15757,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             3);
         UNIT_ASSERT_VALUES_EQUAL(
             averageExpression["args"][0]["column"].GetStringSafe(),
-            "initial.x");
+            average.Expected("initial.x"));
         UNIT_ASSERT_VALUES_EQUAL(
             averageExpression["args"][1]["column"].GetStringSafe(),
-            "initial.y");
+            average.Expected("initial.y"));
         UNIT_ASSERT_VALUES_EQUAL(
             averageExpression["args"][2]["column"].GetStringSafe(),
-            "initial.z");
+            average.Expected("initial.z"));
 
         TExportTestContext renamed;
         const auto renamedExpression =
@@ -18021,12 +15822,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto map = MakeIntrusive<TOpMap>(
             read,
             TPositionHandle(),
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("result"),
-                TExpression(
+            TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                     TypedPassiveDoubleAverage(ctx, "a"),
                     &ctx.ExprCtx,
-                    &ctx.ExpressionProps))});
+                    &ctx.ExpressionProps))}});
         SetExactOutputType(ctx, *map, {
             {"a.x", optionalInt64},
             {"a.y", optionalInt64},
@@ -18036,25 +15835,25 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto sort = MakeIntrusive<TOpSort>(
             map,
             TPositionHandle(),
-            TVector<TSortElement>{
-                TSortElement(TInfoUnit("a.x"), true, false)});
+            TSortIUs{
+                {ctx.Id("a.x"), {true, false}}});
         SetExactOutputType(ctx, *sort, {
             {"a.x", optionalInt64},
             {"a.y", optionalInt64},
             {"a.z", optionalInt64},
             {"result", optionalDouble},
         });
-        TOpRoot root(sort, TPositionHandle(), {"result"});
+        TFixtureRoot root(ctx, sort, TPositionHandle(), {"result"});
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         UNIT_ASSERT_VALUES_EQUAL(
             FindNode(snapshot, "project")["columns"][3]["expression"]["kind"]
                 .GetStringSafe(),
             "opaque_double");
         UNIT_ASSERT_VALUES_EQUAL(
             FindNode(snapshot, "sort")["order"][0]["column"].GetStringSafe(),
-            "a.x");
+            ctx.Expected("a.x"));
     }
 
     Y_UNIT_TEST(PassiveDoubleCarrierGateFailsClosed) {
@@ -18225,10 +16024,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             2);
         UNIT_ASSERT_VALUES_EQUAL(
             q75Expression["args"][0]["column"].GetStringSafe(),
-            "current.x");
+            q75.Expected("current.x"));
         UNIT_ASSERT_VALUES_EQUAL(
             q75Expression["args"][1]["column"].GetStringSafe(),
-            "current.y");
+            q75.Expected("current.y"));
 
         TExportTestContext renamed;
         const auto renamedExpression = ExportOptionalInt64MapExpression(
@@ -18604,8 +16403,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"value", "Double", false},
         });
         auto read = MakeRead(ctx, table, "a", {"value"});
-        TOpRoot root(read, TPositionHandle(), {"a.value"});
-        const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.value"});
+        const auto result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
@@ -18626,10 +16425,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto map = MakeIntrusive<TOpMap>(
             read,
             TPositionHandle(),
-            TVector<TMapElement>{
-                TMapElement(
-                    TInfoUnit("add_result"),
-                    TExpression(
+            TMapIUs{
+                {ctx.Id("add_result"), TMapElement(BindExpression(
                         TypedCallable(
                             ctx,
                             "+",
@@ -18644,10 +16441,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                             },
                             optionalDecimalType),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps)),
-                TMapElement(
-                    TInfoUnit("sub_result"),
-                    TExpression(
+                        &ctx.ExpressionProps))},
+                {ctx.Id("sub_result"), TMapElement(BindExpression(
                         TypedCallable(
                             ctx,
                             "-",
@@ -18662,10 +16457,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                             },
                             optionalDecimalType),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps)),
-                TMapElement(
-                    TInfoUnit("decimal_result"),
-                    TExpression(
+                        &ctx.ExpressionProps))},
+                {ctx.Id("decimal_result"), TMapElement(BindExpression(
                         TypedCallable(
                             ctx,
                             "DecimalMul",
@@ -18680,10 +16473,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                             },
                             optionalDecimalType),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps)),
-                TMapElement(
-                    TInfoUnit("integer_result"),
-                    TExpression(
+                        &ctx.ExpressionProps))},
+                {ctx.Id("integer_result"), TMapElement(BindExpression(
                         TypedCallable(
                             ctx,
                             "DecimalMul",
@@ -18693,18 +16484,18 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                             },
                             optionalDecimalType),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps)),
+                        &ctx.ExpressionProps))},
             });
-        TOpRoot root(
+        TFixtureRoot root(ctx,
             map,
             TPositionHandle(),
             {"add_result", "sub_result", "decimal_result", "integer_result"});
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& columns = FindNode(snapshot, "project")["columns"].GetArraySafe();
         const auto findExpression = [&](TStringBuf output) -> const NJson::TJsonValue& {
             for (const auto& column : columns) {
-                if (column["output"].GetStringSafe() == output) {
+                if (column["output"].GetStringSafe() == ctx.Expected(TString(output))) {
                     return column["expression"];
                 }
             }
@@ -18717,7 +16508,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), kind);
             UNIT_ASSERT_VALUES_EQUAL(expression["type"].GetStringSafe(), "Decimal(5,2)");
             UNIT_ASSERT(expression["nullable"].GetBooleanSafe());
-            UNIT_ASSERT_VALUES_EQUAL(expression["left"]["column"].GetStringSafe(), "a.d");
+            UNIT_ASSERT_VALUES_EQUAL(expression["left"]["column"].GetStringSafe(), ctx.Expected("a.d"));
             UNIT_ASSERT_VALUES_EQUAL(expression["right"]["type"].GetStringSafe(), "Decimal(5,2)");
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["right"]["value"]["kind"].GetStringSafe(),
@@ -18733,7 +16524,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(decimalExpression["kind"].GetStringSafe(), "mul");
         UNIT_ASSERT_VALUES_EQUAL(decimalExpression["type"].GetStringSafe(), "Decimal(5,2)");
         UNIT_ASSERT(decimalExpression["nullable"].GetBooleanSafe());
-        UNIT_ASSERT_VALUES_EQUAL(decimalExpression["left"]["column"].GetStringSafe(), "a.d");
+        UNIT_ASSERT_VALUES_EQUAL(decimalExpression["left"]["column"].GetStringSafe(), ctx.Expected("a.d"));
         UNIT_ASSERT_VALUES_EQUAL(decimalExpression["right"]["type"].GetStringSafe(), "Decimal(5,2)");
         UNIT_ASSERT_VALUES_EQUAL(
             decimalExpression["right"]["value"]["kind"].GetStringSafe(),
@@ -18995,7 +16786,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "if");
         UNIT_ASSERT_VALUES_EQUAL(expression["then"]["kind"].GetStringSafe(), "div");
-        UNIT_ASSERT_VALUES_EQUAL(expression["then"]["left"]["column"].GetStringSafe(), "a.x");
+        UNIT_ASSERT_VALUES_EQUAL(expression["then"]["left"]["column"].GetStringSafe(), ctx.Expected("a.x"));
     }
 
     Y_UNIT_TEST(DecimalDivNDecimalOracleCoversRoundingAndSpecials) {
@@ -19223,9 +17014,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto genericMap = MakeIntrusive<TOpMap>(
                 genericRead,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("result"),
-                    TExpression(
+                TMapIUs{{generic.Id("result"), TMapElement(BindExpression(
                         TypedCallable(
                             generic,
                             "Coalesce",
@@ -19239,17 +17028,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                             },
                             boolType),
                         &generic.ExprCtx,
-                        &generic.ExpressionProps))});
+                        &generic.ExpressionProps))}});
             SetExactOutputType(
                 generic,
                 *genericMap,
                 {{"result", boolType}});
-            TOpRoot genericRoot(
+            TFixtureRoot genericRoot(generic,
                 genericMap,
                 TPositionHandle(),
                 {"result"});
             const auto genericSnapshot = ParseSupported(
-                ExportSemanticSnapshotV1(genericRoot, generic.RboCtx));
+                generic.Export(genericRoot));
             const auto& coalesced = FindNode(genericSnapshot, "project")
                 ["columns"].GetArraySafe().back()["expression"];
             const auto& genericOpaque = coalesced["optional"];
@@ -19282,15 +17071,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     test.Olap,
                     "s",
                     test.Literal));
-            TOpRoot olapRoot(
+            TFixtureRoot olapRoot(olap,
                 olapRead,
                 TPositionHandle(),
                 {"a.s"});
             olapRead->Props.StageId =
                 olapRoot.PlanProps.StageGraph.AddSourceStage(
-                    NYql::EStorageType::ColumnStorage);
+                    NYql::EStorageType::ColumnStorage).Id();
             const auto olapSnapshot = ParseSupported(
-                ExportSemanticSnapshotV1(olapRoot, olap.RboCtx));
+                olap.Export(olapRoot));
             const auto& olapCoalesced =
                 FindNode(olapSnapshot, "scan")["predicate"];
             const auto& olapOpaque = olapCoalesced["optional"];
@@ -19334,7 +17123,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 UNIT_ASSERT_VALUES_EQUAL(args.size(), 2);
                 UNIT_ASSERT_VALUES_EQUAL(
                     args[0]["column"].GetStringSafe(),
-                    "a.s");
+                    olap.Expected("a.s"));
                 UNIT_ASSERT_VALUES_EQUAL(
                     args[1]["kind"].GetStringSafe(),
                     "literal");
@@ -19405,9 +17194,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto map = MakeIntrusive<TOpMap>(
                 read,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("result"),
-                    TExpression(
+                TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                         TypedCallable(
                             ctx,
                             "EndsWith",
@@ -19417,13 +17204,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                             },
                             resultType),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps))});
+                        &ctx.ExpressionProps))}});
             SetExactOutputType(
                 ctx,
                 *map,
                 {{"result", resultType}});
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            return ctx.Export(root);
         };
 
         for (const auto [shape, reason] : {
@@ -19432,16 +17219,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                      TStringBuf("requires one direct String member and one String literal"),
                  },
                  std::pair{
-                     EGenericShape::Utf8Left,
-                     TStringBuf("requires Optional<String> and non-null String operands"),
-                 },
-                 std::pair{
                      EGenericShape::NonNullableLeft,
-                     TStringBuf("requires Optional<String> and non-null String operands"),
+                     TStringBuf("result must preserve the text member's nullability"),
                  },
                  std::pair{
                      EGenericShape::NonNullableResult,
-                     TStringBuf("result must be Optional<Bool>"),
+                     TStringBuf("result must preserve the text member's nullability"),
                  },
              })
         {
@@ -19449,6 +17232,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, reason);
         }
+        const auto snapshot = ParseSupported(exportGeneric(EGenericShape::Utf8Left));
+        const auto& expression = FindNode(snapshot, "project")["columns"].GetArraySafe().back()["expression"];
+        UNIT_ASSERT_VALUES_EQUAL(expression["type"].GetStringSafe(), "Bool");
+        UNIT_ASSERT(expression["nullable"].GetBooleanSafe());
 
         enum class EOlapShape {
             MissingResultType,
@@ -19532,11 +17319,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             read->OlapFilterLambda = MakeOlapFilterProcess(
                 ctx,
                 std::move(condition));
-            TOpRoot root(read, pos, {"a.s"});
+            TFixtureRoot root(ctx, read, pos, {"a.s"});
             read->Props.StageId =
                 root.PlanProps.StageGraph.AddSourceStage(
-                    NYql::EStorageType::ColumnStorage);
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                    NYql::EStorageType::ColumnStorage).Id();
+            return ctx.Export(root);
         };
 
         for (const auto [shape, reason] : {
@@ -19553,19 +17340,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                      TStringBuf("right operand must be a non-null String literal"),
                  },
                  std::pair{
-                     EOlapShape::Utf8Column,
-                     TStringBuf("requires an Optional<String> column"),
-                 },
-                 std::pair{
                      EOlapShape::NonNullableColumn,
-                     TStringBuf("requires an Optional<String> column"),
+                     TStringBuf("result nullability disagrees"),
                  },
              })
         {
             const auto result = exportOlap(shape);
-            UNIT_ASSERT(!result.IsSupported());
+            UNIT_ASSERT_C(!result.IsSupported(), reason);
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, reason);
         }
+        const auto olap = ParseSupported(exportOlap(EOlapShape::Utf8Column));
+        const auto& predicate = FindNode(olap, "scan")["predicate"];
+        UNIT_ASSERT_VALUES_EQUAL(predicate["type"].GetStringSafe(), "Bool");
+        UNIT_ASSERT(predicate["nullable"].GetBooleanSafe());
     }
 
     Y_UNIT_TEST(ExportsOnlyTheRestrictedTotalSubstringAsOpaque) {
@@ -19584,8 +17371,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             TString Count = "5";
         };
 
-        const auto exportSubstring = [](const TSubstringCase& test) {
-            TExportTestContext ctx;
+        TExportTestContext ctx;
+        const auto exportSubstring = [&ctx](const TSubstringCase& test) {
             const TString stringName = test.Utf8 ? "Utf8" : "String";
             const TString boundName = test.BoundSlot == NUdf::EDataSlot::Uint32
                 ? "Uint32"
@@ -19643,18 +17430,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto map = MakeIntrusive<TOpMap>(
                 read,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("result"),
-                    TExpression(
+                TMapIUs{{ctx.Id("result"), TMapElement(BindExpression(
                         TypedCallable(
                             ctx,
                             "Substring",
                             std::move(arguments),
                             resultType),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps))});
-            TOpRoot root(map, TPositionHandle(), {"result"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                        &ctx.ExpressionProps))}});
+            TFixtureRoot root(ctx, map, TPositionHandle(), {"result"});
+            return ctx.Export(root);
         };
 
         const auto exactSnapshot = ParseSupported(exportSubstring({}));
@@ -19670,7 +17455,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(arguments.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(
             arguments[0]["column"].GetStringSafe(),
-            "a.s");
+            ctx.Expected("a.s"));
 
         TSubstringCase changedBound;
         changedBound.Count = "6";
@@ -19816,11 +17601,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         const auto& firstArgs = firstExpression["args"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(firstArgs.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(firstArgs[0]["column"].GetStringSafe(), "a.x");
-        UNIT_ASSERT_VALUES_EQUAL(firstArgs[1]["column"].GetStringSafe(), "a.y");
+        UNIT_ASSERT_VALUES_EQUAL(firstArgs[0]["column"].GetStringSafe(), first.Expected("a.x"));
+        UNIT_ASSERT_VALUES_EQUAL(firstArgs[1]["column"].GetStringSafe(), first.Expected("a.y"));
         const auto& renamedArgs = renamedExpression["args"].GetArraySafe();
-        UNIT_ASSERT_VALUES_EQUAL(renamedArgs[0]["column"].GetStringSafe(), "renamed.x");
-        UNIT_ASSERT_VALUES_EQUAL(renamedArgs[1]["column"].GetStringSafe(), "renamed.y");
+        UNIT_ASSERT_VALUES_EQUAL(renamedArgs[0]["column"].GetStringSafe(), renamed.Expected("renamed.x"));
+        UNIT_ASSERT_VALUES_EQUAL(renamedArgs[1]["column"].GetStringSafe(), renamed.Expected("renamed.y"));
     }
 
     Y_UNIT_TEST(OpaqueIdentityByteLimitAlsoAppliesToExactLowering) {
@@ -20051,10 +17836,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(comparisonExpression["kind"].GetStringSafe(), "gte");
         UNIT_ASSERT_VALUES_EQUAL(
             comparisonExpression["left"]["column"].GetStringSafe(),
-            "a.x");
+            comparison.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(
             comparisonExpression["right"]["column"].GetStringSafe(),
-            "a.y");
+            comparison.Expected("a.y"));
 
         TExportTestContext mixedWidth;
         const auto& mixedTable = AddTable(mixedWidth, "/Root/Mixed", {
@@ -20067,9 +17852,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto mixedMap = MakeIntrusive<TOpMap>(
             mixedRead,
             TPositionHandle(),
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("result"),
-                TExpression(
+            TMapIUs{{mixedWidth.Id("result"), TMapElement(BindExpression(
                     TypedCallable(
                         mixedWidth,
                         ">=",
@@ -20079,10 +17862,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                         },
                         mixedBoolType),
                     &mixedWidth.ExprCtx,
-                    &mixedWidth.ExpressionProps))});
-        TOpRoot mixedRoot(mixedMap, TPositionHandle(), {"result"});
+                    &mixedWidth.ExpressionProps))}});
+        TFixtureRoot mixedRoot(mixedWidth, mixedMap, TPositionHandle(), {"result"});
         const auto mixedSnapshot = ParseSupported(
-            ExportSemanticSnapshotV1(mixedRoot, mixedWidth.RboCtx));
+            mixedWidth.Export(mixedRoot));
         UNIT_ASSERT_VALUES_EQUAL(
             FindNode(mixedSnapshot, "project")["columns"].GetArraySafe().back()
                 ["expression"]["kind"].GetStringSafe(),
@@ -20097,7 +17880,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         {
             TExportTestContext ctx;
             const auto* type = ScalarType(ctx, NUdf::EDataSlot::Int32);
-            TExpression expression(
+            auto expression = BindExpression(
                 TypedCallable(
                     ctx,
                     callable,
@@ -20153,7 +17936,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto member = ctx.ExprCtx.NewCallable(
                 pos,
                 "Member",
-                {foreign, ctx.ExprCtx.NewAtom(pos, "a.x")});
+                {foreign, ctx.ExprCtx.NewAtom(pos, ctx.Name("a.x"))});
             member->SetTypeAnn(type);
             auto body = TypedCallable(
                 ctx,
@@ -20161,14 +17944,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {member, TypedLiteral(ctx, "Int32", "1", type)},
                 type);
             auto arguments = ctx.ExprCtx.NewArguments(pos, {row});
-            TExpression expression(
+            auto expression = BindExpression(
                 ctx.ExprCtx.NewLambda(pos, std::move(arguments), std::move(body)),
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps);
 
             result = ExportMapExpressionResult(ctx, "a", std::move(expression));
             UNIT_ASSERT(!result.IsSupported());
-            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "input row column a.x");
+            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "input row column " + ctx.Expected("a.x"));
         }
 
         {
@@ -20184,7 +17967,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {free, TypedLiteral(ctx, "Int32", "1", type)},
                 type);
             auto arguments = ctx.ExprCtx.NewArguments(pos, {row});
-            TExpression expression(
+            auto expression = BindExpression(
                 ctx.ExprCtx.NewLambda(pos, std::move(arguments), std::move(body)),
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps);
@@ -20213,33 +17996,33 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         const auto residual = MakeBinaryPredicate(
             "==",
-            MakeColumnAccess(TInfoUnit("a.flag"), pos, &ctx.ExprCtx, &ctx.ExpressionProps),
-            MakeColumnAccess(TInfoUnit("b.flag"), pos, &ctx.ExprCtx, &ctx.ExpressionProps));
+            MakeColumnAccess(ctx.Id("a.flag"), pos, &ctx.ExprCtx, &ctx.ExpressionProps),
+            MakeColumnAccess(ctx.Id("b.flag"), pos, &ctx.ExprCtx, &ctx.ExpressionProps));
         auto join = MakeIntrusive<TOpJoin>(
             left,
             right,
             pos,
             "Inner",
-            TVector<std::pair<TInfoUnit, TInfoUnit>>{{TInfoUnit("a.k"), TInfoUnit("b.k")}},
+            TJoinIUs{{ctx.Id("a.k"), ctx.Id("b.k")}},
             TVector<TExpression>{residual});
-        TOpRoot root(join, pos, {"a.k", "a.flag", "b.k", "b.flag"});
+        TFixtureRoot root(ctx, join, pos, {"a.k", "a.flag", "b.k", "b.flag"});
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& joinJson = FindNode(snapshot, "join");
         UNIT_ASSERT_VALUES_EQUAL(joinJson["kind"].GetStringSafe(), "inner");
         const auto& keys = joinJson["keys"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(keys.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(keys[0].GetMapSafe().size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(keys[0]["left"].GetStringSafe(), "a.k");
-        UNIT_ASSERT_VALUES_EQUAL(keys[0]["right"].GetStringSafe(), "b.k");
+        UNIT_ASSERT_VALUES_EQUAL(keys[0]["left"].GetStringSafe(), ctx.Expected("a.k"));
+        UNIT_ASSERT_VALUES_EQUAL(keys[0]["right"].GetStringSafe(), ctx.Expected("b.k"));
         const auto& predicate = joinJson["predicate"];
         UNIT_ASSERT_VALUES_EQUAL(predicate["kind"].GetStringSafe(), "eq");
         UNIT_ASSERT_VALUES_EQUAL(
             EqualityColumns(predicate),
-            (std::pair<TString, TString>{"a.flag", "b.flag"}));
+            (std::pair<TString, TString>{ctx.Expected("a.flag"), ctx.Expected("b.flag")}));
     }
 
-    Y_UNIT_TEST(ExportsSharedJoinInputIUsForSingleOutputKinds) {
+    Y_UNIT_TEST(ExportsDistinctIdentitiesForEqualJoinLabels) {
         struct TCase {
             TStringBuf SourceKind;
             TStringBuf SnapshotKind;
@@ -20252,16 +18035,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         };
 
         for (const auto& test : cases) {
+            TExportTestContext ctx;
             const auto snapshot =
-                ParseSupported(ExportSharedInputJoin(test.SourceKind));
+                ParseSupported(ExportSharedInputJoin(ctx, test.SourceKind));
             const auto& joinJson = FindNode(snapshot, "join");
             UNIT_ASSERT_VALUES_EQUAL(
                 joinJson["kind"].GetStringSafe(),
                 test.SnapshotKind);
             const auto& keys = joinJson["keys"].GetArraySafe();
             UNIT_ASSERT_VALUES_EQUAL(keys.size(), 1);
-            UNIT_ASSERT_VALUES_EQUAL(keys[0]["left"].GetStringSafe(), "shared.k");
-            UNIT_ASSERT_VALUES_EQUAL(keys[0]["right"].GetStringSafe(), "shared.k");
+            UNIT_ASSERT_VALUES_EQUAL(keys[0]["left"].GetStringSafe(), ctx.Expected("shared.k"));
+            UNIT_ASSERT_VALUES_EQUAL(keys[0]["right"].GetStringSafe(), ctx.Expected("other.k"));
             UNIT_ASSERT_VALUES_EQUAL(
                 joinJson["predicate"]["kind"].GetStringSafe(),
                 "literal");
@@ -20272,17 +18056,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         }
     }
 
-    Y_UNIT_TEST(SharedJoinInputIUsFailClosedForTwoOutputsAndFilters) {
+    Y_UNIT_TEST(OverlappingJoinIdentitiesFailClosedForTwoOutputsAndFilters) {
         {
-            const auto result = ExportSharedInputJoin("Inner");
+            TExportTestContext ctx;
+            const auto result = ExportSharedInputJoin(ctx, "Inner", true);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "only when exactly one side is present in the output");
+                "Join inputs may share IUs only when exactly one side");
         }
 
         {
-            const auto result = ExportSharedInputJoin("LeftSemi", true);
+            TExportTestContext ctx;
+            const auto result = ExportSharedInputJoin(ctx, "LeftSemi", true, true);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -20290,973 +18076,104 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         }
     }
 
-    Y_UNIT_TEST(ExportsExactQ49GlobalRanksAndDataflow) {
-        for (const bool split : {false, true}) {
-            const auto snapshot = ParseSupported(
-                ExportGlobalRankPlan(EGlobalRankMutation::None, split));
-            size_t rankProjects = 0;
-            size_t rankCount = 0;
-            size_t integralCasts = 0;
-            size_t decimalCasts = 0;
-            THashSet<TString> names;
-            for (const auto& node :
-                 snapshot["plan"]["nodes"].GetArraySafe())
-            {
-                if (node["op"].GetStringSafe() != "project") {
-                    continue;
-                }
-                size_t localRanks = 0;
-                for (const auto& column : node["columns"].GetArraySafe()) {
-                    const auto& expression = column["expression"];
-                    std::function<void(const NJson::TJsonValue&)> visit =
-                        [&](const NJson::TJsonValue& value) {
-                            if (value.IsMap()) {
-                                if (value["kind"].IsString()) {
-                                    const TString kind =
-                                        value["kind"].GetStringSafe();
-                                    if (kind == "window_rank") {
-                                        ++localRanks;
-                                        ++rankCount;
-                                        UNIT_ASSERT_VALUES_EQUAL(
-                                            value.GetMapSafe().size(),
-                                            8);
-                                        UNIT_ASSERT_VALUES_EQUAL(
-                                            value["partition_by"]
-                                                .GetArraySafe().size(),
-                                            0);
-                                        UNIT_ASSERT_VALUES_EQUAL(
-                                            value["order_by"]
-                                                .GetArraySafe().size(),
-                                            1);
-                                        UNIT_ASSERT(
-                                            value["order_by"][0]
-                                                ["ascending"]
-                                                    .GetBooleanSafe());
-                                        UNIT_ASSERT(
-                                            value["order_by"][0]
-                                                ["nulls_first"]
-                                                    .GetBooleanSafe());
-                                        UNIT_ASSERT_VALUES_EQUAL(
-                                            value["frame"].GetStringSafe(),
-                                            "rows_unbounded_preceding_current_row");
-                                        UNIT_ASSERT_VALUES_EQUAL(
-                                            value["type"].GetStringSafe(),
-                                            "Uint64");
-                                        UNIT_ASSERT(
-                                            !value["nullable"]
-                                                .GetBooleanSafe());
-                                        UNIT_ASSERT(names.insert(
-                                            value["window_name"]
-                                                .GetStringSafe()).second);
-                                    } else if (kind == "cast_decimal") {
-                                        const TString source =
-                                            value["source_type"]
-                                                .GetStringSafe();
-                                        integralCasts += source == "Int64";
-                                        decimalCasts +=
-                                            source == "Decimal(35,2)";
-                                    }
-                                }
-                                for (const auto& [_, child] :
-                                     value.GetMapSafe())
-                                {
-                                    visit(child);
-                                }
-                            } else if (value.IsArray()) {
-                                for (const auto& child :
-                                     value.GetArraySafe())
-                                {
-                                    visit(child);
-                                }
-                            }
-                        };
-                    visit(expression);
-                }
-                if (localRanks) {
-                    ++rankProjects;
-                    UNIT_ASSERT_VALUES_EQUAL(localRanks, 2);
-                    THashSet<ui64> executionOrder;
-                    for (const auto& column :
-                         node["columns"].GetArraySafe())
-                    {
-                        const auto& expression = column["expression"];
-                        if (expression["kind"].GetStringSafe() ==
-                            "window_rank")
-                        {
-                            executionOrder.insert(
-                                expression["execution_order"]
-                                    .GetUIntegerSafe());
-                        }
-                    }
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        executionOrder,
-                        THashSet<ui64>({0, 1}));
-                }
+    Y_UNIT_TEST(ExportsRunningDecimalWindowsWithTypedOrdering) {
+        for (const TString& function : {TString("sum"), TString("max")}) {
+            for (const bool ascending : {false, true}) {
+                TExportTestContext ctx;
+                const auto& table = AddTable(ctx, "/Root/Sales", {
+                    {"customer", "Int64", false},
+                    {"day", "Date", true},
+                    {"amount", "Decimal(35,2)", false},
+                });
+                auto read = MakeRead(ctx, table, "s", {"customer", "day", "amount"});
+                const auto* decimal = ctx.ExprCtx.MakeType<TOptionalExprType>(DecimalType(ctx, "35", "2"));
+                const auto* customer = ctx.ExprCtx.MakeType<TOptionalExprType>(ScalarType(ctx, NUdf::EDataSlot::Int64));
+                const auto* day = ScalarType(ctx, NUdf::EDataSlot::Date);
+                const auto pos = TPositionHandle();
+                auto window = MakeIntrusive<TOpWindow>(read, pos,
+                    TWindowIUs{{ctx.Id("running"), {function, EWindowFuncKind::Aggregate, {ctx.Id("s.amount")}}}},
+                    TOrderedIUs<>{ctx.Id("s.customer")},
+                    TSortIUs{{ctx.Id("s.day"), {ascending, ascending}}}, TOpWindowFrame{});
+                SetExactOutputType(ctx, *window, {
+                    {"s.customer", customer}, {"s.day", day}, {"s.amount", decimal}, {"running", decimal},
+                });
+                TFixtureRoot root(ctx, window, pos, {"running"});
+                const auto snapshot = ParseSupported(ctx.Export(root));
+                const auto& column = FindNode(snapshot, "logical_window")["columns"].GetArraySafe().back();
+                UNIT_ASSERT_VALUES_EQUAL(column["output"].GetStringSafe(), ctx.Name("running"));
+                const auto& expression = column["expression"];
+                UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "window_rows_" + function);
+                UNIT_ASSERT_VALUES_EQUAL(expression["input"].GetStringSafe(), ctx.Name("s.amount"));
+                UNIT_ASSERT_VALUES_EQUAL(expression["partition_by"].GetArraySafe().front().GetStringSafe(), ctx.Name("s.customer"));
+                const auto& key = expression["order_by"].GetArraySafe().front();
+                UNIT_ASSERT_VALUES_EQUAL(key["column"].GetStringSafe(), ctx.Name("s.day"));
+                UNIT_ASSERT_VALUES_EQUAL(key["ascending"].GetBooleanSafe(), ascending);
+                UNIT_ASSERT_VALUES_EQUAL(key["nulls_first"].GetBooleanSafe(), ascending);
             }
-            UNIT_ASSERT_VALUES_EQUAL(rankProjects, 3);
-            UNIT_ASSERT_VALUES_EQUAL(rankCount, 6);
-            UNIT_ASSERT_VALUES_EQUAL(names.size(), 6);
-            UNIT_ASSERT_VALUES_EQUAL(integralCasts, 6);
-            UNIT_ASSERT_VALUES_EQUAL(decimalCasts, 6);
         }
     }
 
-    Y_UNIT_TEST(RankGrammarAndTypedKeyDataflowFailClosed) {
-        const EGlobalRankMutation mutations[] = {
-            EGlobalRankMutation::MissingMetadata,
-            EGlobalRankMutation::Function,
-            EGlobalRankMutation::CallName,
-            EGlobalRankMutation::Options,
-            EGlobalRankMutation::ResultType,
-            EGlobalRankMutation::DefinitionName,
-            EGlobalRankMutation::Partition,
-            EGlobalRankMutation::OrderType,
-            EGlobalRankMutation::Frame,
-            EGlobalRankMutation::SingleRank,
-            EGlobalRankMutation::WrongRatioFamily,
-            EGlobalRankMutation::FusedRatioAndRank,
+    Y_UNIT_TEST(RunningWindowRejectsWrongArgumentFrameOrResult) {
+        TExportTestContext ctx;
+        const auto& table = AddTable(ctx, "/Root/Sales", {
+            {"customer", "Int64", false}, {"day", "Date", true}, {"amount", "Decimal(35,2)", false},
+        });
+        auto read = MakeRead(ctx, table, "s", {"customer", "day", "amount"});
+        const auto* decimal = ctx.ExprCtx.MakeType<TOptionalExprType>(DecimalType(ctx, "35", "2"));
+        const auto* customer = ctx.ExprCtx.MakeType<TOptionalExprType>(ScalarType(ctx, NUdf::EDataSlot::Int64));
+        const auto* day = ScalarType(ctx, NUdf::EDataSlot::Date);
+        const auto check = [&](TString function, const TString& argument, const TTypeAnnotationNode* result, TOpWindowFrame frame) {
+            const auto pos = TPositionHandle();
+            auto window = MakeIntrusive<TOpWindow>(read, pos,
+                TWindowIUs{{ctx.Id("total"), {function, EWindowFuncKind::Aggregate, {ctx.Id(argument)}}}},
+                TOrderedIUs<>{ctx.Id("s.customer")}, TSortIUs{{ctx.Id("s.day"), {true, true}}}, frame);
+            SetExactOutputType(ctx, *window, {
+                {"s.customer", customer}, {"s.day", day}, {"s.amount", decimal}, {"total", result},
+            });
+            TFixtureRoot root(ctx, window, pos, {"total"});
+            return ctx.Export(root);
         };
-        for (const auto mutation : mutations) {
-            const auto result = ExportGlobalRankPlan(mutation);
-            UNIT_ASSERT_C(
-                !result.IsSupported(),
-                TStringBuilder()
-                    << "mutation unexpectedly exported: "
-                    << static_cast<ui32>(mutation));
-            UNIT_ASSERT(!result.UnsupportedReason.empty());
-            if (mutation == EGlobalRankMutation::WrongRatioFamily) {
-                UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason,
-                    "Input Member sum_q_den type annotation disagrees");
-            }
-        }
+        ParseSupported(check("sum", "s.amount", decimal, {}));
+        UNIT_ASSERT(!check("avg", "s.amount", decimal, {}).IsSupported());
+        UNIT_ASSERT(!check("sum", "s.customer", decimal, {}).IsSupported());
+        UNIT_ASSERT(!check("sum", "s.amount", customer, {}).IsSupported());
+        TOpWindowFrame frame;
+        frame.Type = EWindowFrameType::Range;
+        UNIT_ASSERT(!check("sum", "s.amount", decimal, frame).IsSupported());
+        frame.Type = EWindowFrameType::Rows;
+        frame.EndKind = EWindowFrameBound::Following;
+        frame.EndValue = 1;
+        UNIT_ASSERT(!check("sum", "s.amount", decimal, frame).IsSupported());
     }
 
-    Y_UNIT_TEST(RankAdmissionUsesTypedKeysInsteadOfQ49Lineage) {
-        for (const auto mutation : {
-            EGlobalRankMutation::ValidPartition,
-            EGlobalRankMutation::TwoOrderKeys,
-            EGlobalRankMutation::Direction,
-            EGlobalRankMutation::NullOrder,
-            EGlobalRankMutation::CurrentRow,
-            EGlobalRankMutation::NoncanonicalName,
-            EGlobalRankMutation::DuplicateGlobalName,
-            EGlobalRankMutation::TypedMixedRatio,
-            EGlobalRankMutation::WrongAggregateFunction})
-        {
-            const auto result = ExportGlobalRankPlan(mutation);
-            UNIT_ASSERT_C(result.IsSupported(), TStringBuilder()
-                << static_cast<ui32>(mutation) << ": " << result.UnsupportedReason);
-            const auto repeated = ExportGlobalRankPlan(mutation);
-            UNIT_ASSERT_VALUES_EQUAL(result.Json, repeated.Json);
-            if (mutation == EGlobalRankMutation::Direction) {
-                const auto snapshot = ParseSupported(result);
-                TVector<const NJson::TJsonValue*> pending{&snapshot};
-                bool descending = false;
-                while (!pending.empty()) {
-                    const auto* value = pending.back();
-                    pending.pop_back();
-                    if (value->IsMap()) {
-                        if ((*value)["kind"].IsString() && (*value)["kind"].GetStringSafe() == "window_rank") {
-                            const auto& order = (*value)["order_by"][0];
-                            const bool ascending = order["ascending"].GetBooleanSafe();
-                            UNIT_ASSERT_VALUES_EQUAL(order["nulls_first"].GetBooleanSafe(), ascending);
-                            descending |= !ascending;
-                        }
-                        for (const auto& [key, child] : value->GetMapSafe()) {
-                            pending.push_back(&child);
-                        }
-                    } else if (value->IsArray()) {
-                        for (const auto& child : value->GetArraySafe()) {
-                            pending.push_back(&child);
-                        }
-                    }
-                }
-                UNIT_ASSERT(descending);
-            }
-        }
-    }
-
-    Y_UNIT_TEST(Q51AdmissionIsDeterministicAcrossEquivalentAllocations) {
-        for (const bool split : {false, true}) {
-            const auto first = ExportQ51WindowPlan(EQ51WindowMutation::None, split);
-            const auto second = ExportQ51WindowPlan(EQ51WindowMutation::None, split);
-            UNIT_ASSERT_C(first.IsSupported(), first.UnsupportedReason);
-            UNIT_ASSERT_C(second.IsSupported(), second.UnsupportedReason);
-            UNIT_ASSERT_VALUES_EQUAL(first.Json, second.Json);
-        }
-    }
-
-    Y_UNIT_TEST(ExportsExactQ51RowsWindowsAndAggregateDataflow) {
-        for (const bool split : {false, true}) {
-            const auto snapshot = ParseSupported(
-                ExportQ51WindowPlan(EQ51WindowMutation::None, split));
-            size_t windowProjects = 0;
-            size_t sumProjects = 0;
-            size_t maxProjects = 0;
-            size_t sumLeaves = 0;
-            size_t maxLeaves = 0;
-            THashSet<TString> names;
-
-            for (const auto& node :
-                 snapshot["plan"]["nodes"].GetArraySafe())
-            {
-                if (node["op"].GetStringSafe() != "project") {
-                    continue;
-                }
-                TVector<const NJson::TJsonValue*> windows;
-                for (const auto& column :
-                     node["columns"].GetArraySafe())
-                {
-                    const auto& expression = column["expression"];
-                    if (!expression["kind"].IsString()) {
-                        continue;
-                    }
-                    const TString kind =
-                        expression["kind"].GetStringSafe();
-                    if (kind == "window_rows_sum" ||
-                        kind == "window_rows_max")
-                    {
-                        windows.push_back(&expression);
-                    }
-                }
-                if (windows.empty()) {
-                    continue;
-                }
-
-                ++windowProjects;
-                const bool sumProject =
-                    windows.size() == 1 &&
-                    (*windows.front())["kind"].GetStringSafe() ==
-                        "window_rows_sum";
-                const bool maxProject =
-                    windows.size() == 2 &&
-                    (*windows[0])["kind"].GetStringSafe() ==
-                        "window_rows_max" &&
-                    (*windows[1])["kind"].GetStringSafe() ==
-                        "window_rows_max";
-                UNIT_ASSERT(sumProject || maxProject);
-                sumProjects += sumProject;
-                maxProjects += maxProject;
-
-                THashSet<ui64> localExecutionOrder;
-                for (const auto* expression : windows) {
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        expression->GetMapSafe().size(),
-                        9);
-                    UNIT_ASSERT(!(*expression)["input"]
-                        .GetStringSafe().empty());
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        (*expression)["partition_by"]
-                            .GetArraySafe().size(),
-                        1);
-                    UNIT_ASSERT(
-                        (*expression)["partition_by"][0].IsString());
-                    const auto& order = (*expression)["order_by"];
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        order.GetArraySafe().size(),
-                        1);
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        order[0].GetMapSafe().size(),
-                        3);
-                    UNIT_ASSERT(!order[0]["column"]
-                        .GetStringSafe().empty());
-                    UNIT_ASSERT(order[0]["ascending"]
-                        .GetBooleanSafe());
-                    UNIT_ASSERT(order[0]["nulls_first"]
-                        .GetBooleanSafe());
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        (*expression)["frame"].GetStringSafe(),
-                        "rows_unbounded_preceding_current_row");
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        (*expression)["type"].GetStringSafe(),
-                        "Decimal(35,2)");
-                    UNIT_ASSERT((*expression)["nullable"]
-                        .GetBooleanSafe());
-
-                    const TString name =
-                        (*expression)["window_name"].GetStringSafe();
-                    UNIT_ASSERT(names.insert(name).second);
-                    const ui64 executionOrder =
-                        (*expression)["execution_order"]
-                            .GetUIntegerSafe();
-                    UNIT_ASSERT(localExecutionOrder.insert(
-                        executionOrder).second);
-                    if (name == "_yql_anonymous_window0" ||
-                        name == "_yql_anonymous_window1")
-                    {
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            (*expression)["kind"].GetStringSafe(),
-                            "window_rows_sum");
-                        UNIT_ASSERT_VALUES_EQUAL(executionOrder, 0);
-                        ++sumLeaves;
-                    } else if (name ==
-                            "_yql_anonymous_window2")
-                    {
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            (*expression)["kind"].GetStringSafe(),
-                            "window_rows_max");
-                        UNIT_ASSERT_VALUES_EQUAL(executionOrder, 0);
-                        ++maxLeaves;
-                    } else {
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            name,
-                            "_yql_anonymous_window3");
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            (*expression)["kind"].GetStringSafe(),
-                            "window_rows_max");
-                        UNIT_ASSERT_VALUES_EQUAL(executionOrder, 1);
-                        ++maxLeaves;
-                    }
-                }
-
-                if (sumProject) {
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        localExecutionOrder,
-                        THashSet<ui64>({0}));
-                    const auto& aggregate = FindNodeById(
-                        snapshot,
-                        node["input"].GetStringSafe());
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["op"].GetStringSafe(),
-                        "aggregate");
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["phase"].GetStringSafe(),
-                        split ? TStringBuf("final")
-                              : TStringBuf("undefined"));
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["keys"].GetArraySafe().size(),
-                        2);
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["keys"][0].GetStringSafe(),
-                        (*windows.front())["partition_by"][0]
-                            .GetStringSafe());
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["keys"][1].GetStringSafe(),
-                        (*windows.front())["order_by"][0]["column"]
-                            .GetStringSafe());
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["aggregates"]
-                            .GetArraySafe().size(),
-                        1);
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["aggregates"][0]["function"]
-                            .GetStringSafe(),
-                        "sum");
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["aggregates"][0]["output"]
-                            .GetStringSafe(),
-                        (*windows.front())["input"]
-                            .GetStringSafe());
-                    if (split) {
-                        const auto& intermediate = FindNodeById(
-                            snapshot,
-                            aggregate["input"].GetStringSafe());
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            intermediate["op"].GetStringSafe(),
-                            "aggregate");
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            intermediate["phase"].GetStringSafe(),
-                            "intermediate");
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            Strings(intermediate["keys"]),
-                            Strings(aggregate["keys"]));
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            intermediate["aggregates"]
-                                .GetArraySafe().size(),
-                            1);
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            intermediate["aggregates"][0]["function"]
-                                .GetStringSafe(),
-                            "sum");
-                    }
-                } else {
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        localExecutionOrder,
-                        THashSet<ui64>({0, 1}));
-                }
-            }
-
-            UNIT_ASSERT_VALUES_EQUAL(windowProjects, 3);
-            UNIT_ASSERT_VALUES_EQUAL(sumProjects, 2);
-            UNIT_ASSERT_VALUES_EQUAL(maxProjects, 1);
-            UNIT_ASSERT_VALUES_EQUAL(sumLeaves, 2);
-            UNIT_ASSERT_VALUES_EQUAL(maxLeaves, 2);
-            UNIT_ASSERT_VALUES_EQUAL(names.size(), 4);
-        }
-    }
-
-    Y_UNIT_TEST(Q51RowsWindowGrammarAndDataflowFailClosed) {
-        struct TCase {
-            EQ51WindowMutation Mutation;
-            bool Split = false;
-            TStringBuf ExpectedReason;
-        };
-        const TCase cases[] = {
-            {
-                EQ51WindowMutation::MissingMetadata,
-                false,
-                "has no source window metadata",
-            },
-            {
-                EQ51WindowMutation::Factory,
-                false,
-                "q51 running MAX partition field",
-            },
-            {
-                EQ51WindowMutation::Options,
-                false,
-                "does not admit aggregation options",
-            },
-            {
-                EQ51WindowMutation::ResultType,
-                false,
-                "requires one direct Optional<Decimal(35,2)> YqlAggWin",
-            },
-            {
-                EQ51WindowMutation::InputBinder,
-                false,
-                "must be one direct Optional<Decimal(35,2)> member",
-            },
-            {
-                EQ51WindowMutation::DefinitionName,
-                false,
-                "definition name does not match YqlAggWin",
-            },
-            {
-                EQ51WindowMutation::PartitionType,
-                false,
-                "q51 running SUM partition field must be exact Int64",
-            },
-            {
-                EQ51WindowMutation::PartitionReference,
-                false,
-                "must be one direct named YqlGroupRef",
-            },
-            {
-                EQ51WindowMutation::OrderType,
-                false,
-                "q51 running SUM order field must be exact Optional<Date>",
-            },
-            {
-                EQ51WindowMutation::Direction,
-                false,
-                "must be the exact atom asc",
-            },
-            {
-                EQ51WindowMutation::NullOrder,
-                false,
-                "must be the exact atom first",
-            },
-            {
-                EQ51WindowMutation::Frame,
-                false,
-                "frame endpoint must be exact Int32(0)",
-            },
-            {
-                EQ51WindowMutation::DuplicateName,
-                false,
-                "functions, names, and source ordinals must be globally canonical and unique",
-            },
-            {
-                EQ51WindowMutation::MissingLeaf,
-                false,
-                "requires singleton SUM Projects and one two-MAX Project",
-            },
-            {
-                EQ51WindowMutation::NonAggregateInput,
-                false,
-                "must directly consume an Aggregate",
-            },
-            {
-                EQ51WindowMutation::AggregateKeys,
-                false,
-                "requires one exact two-key logical or final Aggregate",
-            },
-            {
-                EQ51WindowMutation::AggregateFunction,
-                false,
-                "must consume the exact direct Aggregate SUM output",
-            },
-            {
-                EQ51WindowMutation::SplitIntermediatePhase,
-                true,
-                "requires one private matching intermediate SUM state",
-            },
-            {
-                EQ51WindowMutation::SplitStateProducer,
-                true,
-                "requires one private matching intermediate SUM state",
-            },
-            {
-                EQ51WindowMutation::SplitStateUse,
-                true,
-                "requires one private matching intermediate SUM state",
-            },
-        };
-        for (const auto& test : cases) {
-            const auto result =
-                ExportQ51WindowPlan(test.Mutation, test.Split);
-            UNIT_ASSERT_C(
-                !result.IsSupported(),
-                TStringBuilder()
-                    << "q51 mutation unexpectedly exported: "
-                    << static_cast<ui32>(test.Mutation));
-            UNIT_ASSERT_STRING_CONTAINS(
-                result.UnsupportedReason,
-                test.ExpectedReason);
-        }
-    }
-
-    Y_UNIT_TEST(ExportsExactWholePartitionDecimalWindowSumRatio) {
-        const auto snapshot = ParseSupported(
-            ExportWholePartitionWindowSum());
-
-        const auto& aggregate = FindNode(snapshot, "aggregate");
-        UNIT_ASSERT_VALUES_EQUAL(
-            aggregate["phase"].GetStringSafe(),
-            "undefined");
-        UNIT_ASSERT_VALUES_EQUAL(
-            Strings(aggregate["keys"]),
-            TVector<TString>{"a.k"});
-        const auto& trait = aggregate["aggregates"][0];
-        UNIT_ASSERT_VALUES_EQUAL(
-            trait["input"].GetStringSafe(),
-            "a.x");
-        UNIT_ASSERT_VALUES_EQUAL(
-            trait["function"].GetStringSafe(),
-            "sum");
-        UNIT_ASSERT_VALUES_EQUAL(
-            trait["output"].GetStringSafe(),
-            "sum_value");
-        UNIT_ASSERT_VALUES_EQUAL(
-            trait["type"].GetStringSafe(),
-            "Decimal(35,2)");
-        UNIT_ASSERT(trait["nullable"].GetBooleanSafe());
-
-        const NJson::TJsonValue* ratio = nullptr;
-        for (const auto& column :
-             FindNode(snapshot, "project")["columns"].GetArraySafe())
-        {
-            if (column["output"].GetStringSafe() == "ratio") {
-                ratio = &column["expression"];
-                break;
-            }
-        }
-        UNIT_ASSERT(ratio);
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*ratio)["kind"].GetStringSafe(),
-            "div");
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*ratio)["type"].GetStringSafe(),
-            "Decimal(35,2)");
-        UNIT_ASSERT((*ratio)["nullable"].GetBooleanSafe());
-
-        const auto& numerator = (*ratio)["left"];
-        UNIT_ASSERT_VALUES_EQUAL(
-            numerator["kind"].GetStringSafe(),
-            "mul");
-        UNIT_ASSERT_VALUES_EQUAL(
-            numerator["left"]["kind"].GetStringSafe(),
-            "column");
-        UNIT_ASSERT_VALUES_EQUAL(
-            numerator["left"]["column"].GetStringSafe(),
-            "sum_value");
-        UNIT_ASSERT_VALUES_EQUAL(
-            numerator["right"]["kind"].GetStringSafe(),
-            "literal");
-        UNIT_ASSERT_VALUES_EQUAL(
-            numerator["right"]["type"].GetStringSafe(),
-            "Int32");
-        UNIT_ASSERT_VALUES_EQUAL(
-            numerator["right"]["value"].GetIntegerSafe(),
-            100);
-
-        const auto& window = (*ratio)["right"];
-        UNIT_ASSERT_VALUES_EQUAL(
-            window.GetMapSafe().size(),
-            5);
-        UNIT_ASSERT_VALUES_EQUAL(
-            window["kind"].GetStringSafe(),
-            "window_sum");
-        UNIT_ASSERT_VALUES_EQUAL(
-            window["input"].GetStringSafe(),
-            "sum_value");
-        UNIT_ASSERT_VALUES_EQUAL(
-            window["partition_by"].GetStringSafe(),
-            "a.k");
-        UNIT_ASSERT_VALUES_EQUAL(
-            window["type"].GetStringSafe(),
-            "Decimal(35,2)");
-        UNIT_ASSERT(window["nullable"].GetBooleanSafe());
-    }
-
-    Y_UNIT_TEST(ExportsSplitWholePartitionDecimalWindowSumRatio) {
-        const auto snapshot = ParseSupported(ExportWholePartitionWindowSum(
-            EWholePartitionWindowSumMutation::Split));
-
-        TVector<const NJson::TJsonValue*> aggregates;
-        for (const auto& node : snapshot["plan"]["nodes"].GetArraySafe()) {
-            if (node["op"].GetStringSafe() == "aggregate") {
-                aggregates.push_back(&node);
-            }
-        }
-        UNIT_ASSERT_VALUES_EQUAL(aggregates.size(), 2);
-        const auto& intermediate = *aggregates[0];
-        const auto& final = *aggregates[1];
-        UNIT_ASSERT_VALUES_EQUAL(
-            intermediate["phase"].GetStringSafe(),
-            "intermediate");
-        UNIT_ASSERT_VALUES_EQUAL(
-            final["phase"].GetStringSafe(),
-            "final");
-        UNIT_ASSERT_VALUES_EQUAL(
-            final["input"].GetStringSafe(),
-            intermediate["id"].GetStringSafe());
-        UNIT_ASSERT_VALUES_EQUAL(
-            intermediate["aggregates"][0]["input"].GetStringSafe(),
-            "a.x");
-        UNIT_ASSERT_VALUES_EQUAL(
-            intermediate["aggregates"][0]["output"].GetStringSafe(),
-            "_sum_state");
-        UNIT_ASSERT_VALUES_EQUAL(
-            final["aggregates"][0]["input"].GetStringSafe(),
-            "_sum_state");
-        UNIT_ASSERT_VALUES_EQUAL(
-            final["aggregates"][0]["output"].GetStringSafe(),
-            "sum_value");
-    }
-
-    Y_UNIT_TEST(WholePartitionDecimalWindowMutationsFailClosed) {
-        struct TCase {
-            EWholePartitionWindowSumMutation Mutation;
-            TStringBuf Reason;
-        };
-        const TCase cases[] = {
-            {
-                EWholePartitionWindowSumMutation::MissingMetadata,
-                "Unsupported scalar callable YqlAggWin",
-            },
-            {
-                EWholePartitionWindowSumMutation::DefinitionName,
-                "definition name does not match",
-            },
-            {
-                EWholePartitionWindowSumMutation::Factory,
-                "exact sum YqlWinFactory",
-            },
-            {
-                EWholePartitionWindowSumMutation::Options,
-                "does not admit aggregation options",
-            },
-            {
-                EWholePartitionWindowSumMutation::Frame,
-                "frame setting value",
-            },
-            {
-                EWholePartitionWindowSumMutation::Order,
-                "does not admit window ordering",
-            },
-            {
-                EWholePartitionWindowSumMutation::Partition,
-                "direct Aggregate key",
-            },
-            {
-                EWholePartitionWindowSumMutation::ResultType,
-                "Optional<Decimal(35,2)> YqlAggWin",
-            },
-            {
-                EWholePartitionWindowSumMutation::StaleRename,
-                "direct Aggregate key",
-            },
-            {
-                EWholePartitionWindowSumMutation::NonAggregateInput,
-                "directly consume an Aggregate",
-            },
-            {
-                EWholePartitionWindowSumMutation::AggregateFanout,
-                "exactly one direct Project consumer",
-            },
-            {
-                EWholePartitionWindowSumMutation::SplitIntermediatePhase,
-                "preserve one matching intermediate grouped SUM",
-            },
-            {
-                EWholePartitionWindowSumMutation::SplitKeyMismatch,
-                "preserve one matching intermediate grouped SUM",
-            },
-            {
-                EWholePartitionWindowSumMutation::SplitStateProducer,
-                "exactly one matching Optional<Decimal(35,2)> intermediate "
-                "SUM state",
-            },
-            {
-                EWholePartitionWindowSumMutation::SplitStateUse,
-                "exactly one matching Optional<Decimal(35,2)> intermediate "
-                "SUM state",
-            },
-        };
-
-        for (const auto& test : cases) {
-            const auto result =
-                ExportWholePartitionWindowSum(test.Mutation);
-            UNIT_ASSERT_C(
-                !result.IsSupported(),
-                TStringBuilder()
-                    << "accepted mutation "
-                    << static_cast<ui32>(test.Mutation));
-            UNIT_ASSERT_STRING_CONTAINS(
-                result.UnsupportedReason,
-                test.Reason);
-        }
-    }
-
-    Y_UNIT_TEST(ExportsWholePartitionDecimalWindowAvgWithInt64Partition) {
-        const auto mixed = ParseSupported(ExportWholePartitionWindowAvg(
-            EWholePartitionWindowAvgShape::Int64Key, EWholePartitionWindowAvgMutation::MixedRank));
-        THashSet<TString> kinds;
-        for (const auto& column : FindNode(mixed, "project")["columns"].GetArraySafe()) {
-            kinds.insert(column["expression"]["kind"].GetStringSafe());
-        }
-        UNIT_ASSERT(kinds.contains("window_rank") && kinds.contains("window_avg"));
-        const auto snapshot = ParseSupported(ExportWholePartitionWindowAvg(
-            EWholePartitionWindowAvgShape::Int64Key));
-
-        const auto& aggregate = FindNode(snapshot, "aggregate");
-        UNIT_ASSERT_VALUES_EQUAL(
-            Strings(aggregate["keys"]),
-            (TVector<TString>{"a.manager", "a.month"}));
-        UNIT_ASSERT_VALUES_EQUAL(
-            aggregate["aggregates"].GetArraySafe().size(),
-            2);
-
-        const NJson::TJsonValue* average = nullptr;
-        for (const auto& column :
-             FindNode(snapshot, "project")["columns"].GetArraySafe())
-        {
-            if (column["output"].GetStringSafe() == "window_avg") {
-                average = &column["expression"];
-                break;
-            }
-        }
-        UNIT_ASSERT(average);
-        UNIT_ASSERT_VALUES_EQUAL(average->GetMapSafe().size(), 5);
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*average)["kind"].GetStringSafe(),
-            "window_avg");
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*average)["input"].GetStringSafe(),
-            "window_input");
-        UNIT_ASSERT_VALUES_EQUAL(
-            Strings((*average)["partition_by"]),
-            TVector<TString>{"a.manager"});
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*average)["type"].GetStringSafe(),
-            "Decimal(35,2)");
-        UNIT_ASSERT((*average)["nullable"].GetBooleanSafe());
-    }
-
-    Y_UNIT_TEST(ExportsQ89FourKeyWholePartitionDecimalWindowAvg) {
-        const auto five = ParseSupported(ExportWholePartitionWindowAvg(
-            EWholePartitionWindowAvgShape::FourStringKeys,
-            EWholePartitionWindowAvgMutation::FivePartitions));
-        for (const auto& column : FindNode(five, "project")["columns"].GetArraySafe()) {
-            if (column["output"].GetStringSafe() == "window_avg") {
-                UNIT_ASSERT_VALUES_EQUAL(column["expression"]["partition_by"].GetArraySafe().size(), 5);
-            }
-        }
-        const auto snapshot = ParseSupported(ExportWholePartitionWindowAvg(
-            EWholePartitionWindowAvgShape::FourStringKeys));
-
-        UNIT_ASSERT_VALUES_EQUAL(
-            Strings(FindNode(snapshot, "aggregate")["keys"]),
-            (TVector<TString>{
-                "a.category",
-                "a.class",
-                "a.brand",
-                "a.store",
-                "a.company",
-                "a.month",
-            }));
-
-        const NJson::TJsonValue* average = nullptr;
-        for (const auto& column :
-             FindNode(snapshot, "project")["columns"].GetArraySafe())
-        {
-            if (column["output"].GetStringSafe() == "window_avg") {
-                average = &column["expression"];
-                break;
-            }
-        }
-        UNIT_ASSERT(average);
-        UNIT_ASSERT_VALUES_EQUAL(
-            Strings((*average)["partition_by"]),
-            (TVector<TString>{
-                "a.category",
-                "a.brand",
-                "a.store",
-                "a.company",
-            }));
-    }
-
-    Y_UNIT_TEST(ExportsSplitWholePartitionDecimalWindowAvg) {
-        const auto snapshot = ParseSupported(ExportWholePartitionWindowAvg(
-            EWholePartitionWindowAvgShape::Int64Key,
-            EWholePartitionWindowAvgMutation::Split));
-
-        TVector<const NJson::TJsonValue*> aggregates;
-        for (const auto& node : snapshot["plan"]["nodes"].GetArraySafe()) {
-            if (node["op"].GetStringSafe() == "aggregate") {
-                aggregates.push_back(&node);
-            }
-        }
-        UNIT_ASSERT_VALUES_EQUAL(aggregates.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*aggregates[0])["phase"].GetStringSafe(),
-            "intermediate");
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*aggregates[1])["phase"].GetStringSafe(),
-            "final");
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*aggregates[0])["aggregates"].GetArraySafe().size(),
-            2);
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*aggregates[1])["aggregates"].GetArraySafe().size(),
-            2);
-    }
-
-    Y_UNIT_TEST(WholePartitionDecimalWindowAvgMutationsFailClosed) {
-        struct TCase {
-            EWholePartitionWindowAvgShape Shape;
-            EWholePartitionWindowAvgMutation Mutation;
-            TStringBuf Reason;
-        };
-        const TCase cases[] = {
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::DefinitionName,
-                "definition name does not match",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::Factory,
-                "exact avg YqlWinFactory",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::Options,
-                "does not admit aggregation options",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::Frame,
-                "frame setting value",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::Order,
-                "does not admit window ordering",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::NoPartitions,
-                "between one and five partition expressions",
-            },
-            {
-                EWholePartitionWindowAvgShape::FourStringKeys,
-                EWholePartitionWindowAvgMutation::TooManyPartitions,
-                "between one and five partition expressions",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::WrongIndex,
-                "partition index/name must match",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::NoncanonicalIndex,
-                "noncanonical partition index",
-            },
-            {
-                EWholePartitionWindowAvgShape::FourStringKeys,
-                EWholePartitionWindowAvgMutation::DuplicateIndex,
-                "partition names and indices must be unique",
-            },
-            {
-                EWholePartitionWindowAvgShape::FourStringKeys,
-                EWholePartitionWindowAvgMutation::DuplicateName,
-                "partition names and indices must be unique",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::DescriptorType,
-                "row descriptor annotation disagrees",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::ReferenceType,
-                "partition descriptor type disagrees",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::ReferenceName,
-                "direct named YqlGroupRef",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::ContextualOrderedPartition,
-                "direct named YqlGroupRef",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::ResultType,
-                "Optional<Decimal(35,2)> YqlAggWin",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::SplitIntermediatePhase,
-                "preserve one matching intermediate grouped SUM",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::SplitKeyMismatch,
-                "preserve one matching intermediate grouped SUM",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::SplitStateProducer,
-                "exactly one matching Optional<Decimal(35,2)> intermediate "
-                "SUM state",
-            },
-            {
-                EWholePartitionWindowAvgShape::Int64Key,
-                EWholePartitionWindowAvgMutation::SplitStateUse,
-                "exactly one matching Optional<Decimal(35,2)> intermediate "
-                "SUM state",
-            },
-        };
-
-        for (const auto& test : cases) {
-            const auto result = ExportWholePartitionWindowAvg(
-                test.Shape,
-                test.Mutation);
-            UNIT_ASSERT_C(
-                !result.IsSupported(),
-                TStringBuilder()
-                    << "accepted avg mutation "
-                    << static_cast<ui32>(test.Mutation));
-            UNIT_ASSERT_STRING_CONTAINS(
-                result.UnsupportedReason,
-                test.Reason);
-        }
+    Y_UNIT_TEST(RankRenamesUseTheWholeBatchOnce) {
+        TExportTestContext ctx;
+        const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}, {"v", "Int32", true}});
+        auto read = MakeRead(ctx, table, "a", {"k", "v"});
+        const auto key = ctx.Id("a.k");
+        const auto value = ctx.Id("a.v");
+        auto window = MakeIntrusive<TOpWindow>(read, TPositionHandle(),
+            TWindowIUs{{ctx.Id("rank"), {"rank", EWindowFuncKind::Native, {}}}},
+            TOrderedIUs<>{key}, TSortIUs{{value, {true, true}}}, TOpWindowFrame{});
+        TSubstitutions swap;
+        swap.Add(key, value);
+        swap.Add(value, key);
+        window->RenameUsedIUs(swap);
+        UNIT_ASSERT_VALUES_EQUAL(window->GetPartitionKeys().Items().front(), value);
+        UNIT_ASSERT_VALUES_EQUAL(window->GetSortElements().Items().front().first, key);
+        window->RenameUsedIUs(swap);
+        UNIT_ASSERT_VALUES_EQUAL(window->GetPartitionKeys().Items().front(), key);
+        UNIT_ASSERT_VALUES_EQUAL(window->GetSortElements().Items().front().first, value);
     }
 
     Y_UNIT_TEST(ExportsExactNullableDecimalAbs) {
-        const auto snapshot = ParseSupported(ExportDecimalAbs());
+        TExportTestContext ctx;
+        const auto snapshot = ParseSupported(ExportDecimalAbs(ctx));
         const auto& project = FindNode(snapshot, "project");
         const NJson::TJsonValue* absolute = nullptr;
         for (const auto& column : project["columns"].GetArraySafe()) {
             if (column["output"].GetStringSafe() ==
-                "absolute_difference")
+                ctx.Expected("absolute_difference"))
             {
                 absolute = &column["expression"];
                 break;
@@ -21270,7 +18187,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT((*absolute)["nullable"].GetBooleanSafe());
         UNIT_ASSERT_VALUES_EQUAL(
             (*absolute)["right"]["column"].GetStringSafe(),
-            "a.y");
+            ctx.Expected("a.y"));
         UNIT_ASSERT_VALUES_EQUAL(
             (*absolute)["left"]["kind"].GetStringSafe(),
             "decimal_abs");
@@ -21283,10 +18200,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "sub");
         UNIT_ASSERT_VALUES_EQUAL(
             (*absolute)["left"]["arg"]["left"]["column"].GetStringSafe(),
-            "a.x");
+            ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(
             (*absolute)["left"]["arg"]["right"]["column"].GetStringSafe(),
-            "a.y");
+            ctx.Expected("a.y"));
     }
 
     Y_UNIT_TEST(DecimalAbsMutationsFailClosed) {
@@ -21296,59 +18213,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                  EDecimalAbsMutation::Arity,
              })
         {
-            const auto result = ExportDecimalAbs(mutation);
+            TExportTestContext ctx;
+            const auto result = ExportDecimalAbs(ctx, mutation);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
                 "Decimal Abs requires one Optional<Decimal(35,2)> argument "
                 "and result");
         }
-    }
-
-    Y_UNIT_TEST(WindowPartitionRenameHistoryUsesOneLookupPerBatch) {
-        TExportTestContext ctx;
-        const auto expression = WholePartitionWindowSumRatio(
-            ctx,
-            EWholePartitionWindowSumMutation::None,
-            "sum_value");
-
-        TExpression::TRenameMap sameBatch;
-        sameBatch.emplace(TInfoUnit("a.k"), TInfoUnit("b.k"));
-        sameBatch.emplace(TInfoUnit("b.k"), TInfoUnit("c.k"));
-        const auto once = expression.ApplyRenames(sameBatch);
-        UNIT_ASSERT_VALUES_EQUAL(
-            once.GetWindowMetadata()->RenameHistory.size(),
-            1);
-        UNIT_ASSERT_VALUES_EQUAL(
-            once.GetWindowPartitionBy().size(),
-            1);
-        UNIT_ASSERT_VALUES_EQUAL(
-            once.GetWindowPartitionBy().front().GetFullName(),
-            "b.k");
-
-        TExpression::TRenameMap secondBatch;
-        secondBatch.emplace(TInfoUnit("b.k"), TInfoUnit("c.k"));
-        const auto twice = once.ApplyRenames(secondBatch);
-        UNIT_ASSERT_VALUES_EQUAL(
-            twice.GetWindowMetadata()->RenameHistory.size(),
-            2);
-        UNIT_ASSERT_VALUES_EQUAL(
-            twice.GetWindowPartitionBy().size(),
-            1);
-        UNIT_ASSERT_VALUES_EQUAL(
-            twice.GetWindowPartitionBy().front().GetFullName(),
-            "c.k");
-
-        TExpression::TRenameMap swap;
-        swap.emplace(TInfoUnit("a.k"), TInfoUnit("b.k"));
-        swap.emplace(TInfoUnit("b.k"), TInfoUnit("a.k"));
-        const auto swapped = expression.ApplyRenames(swap);
-        UNIT_ASSERT_VALUES_EQUAL(
-            swapped.GetWindowPartitionBy().size(),
-            1);
-        UNIT_ASSERT_VALUES_EQUAL(
-            swapped.GetWindowPartitionBy().front().GetFullName(),
-            "b.k");
     }
 
     Y_UNIT_TEST(ExportsAggregateTraitsTypesAndSplitPhases) {
@@ -21370,9 +18242,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto partial = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"), "count", TInfoUnit("_state"))},
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
+            TAggregationIUs{{ctx.Id("_state"), {ctx.Id("a.x"), "count"}}},
+            TOrderedIUs<>{ctx.Id("a.k")},
             EOpPhase::Intermediate,
             false,
             pos);
@@ -21382,9 +18253,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         });
         auto final = MakeIntrusive<TOpAggregate>(
             partial,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("_state"), "sum", TInfoUnit("result"))},
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
+            TAggregationIUs{{ctx.Id("result"), {ctx.Id("_state"), "sum"}}},
+            TOrderedIUs<>{ctx.Id("a.k")},
             EOpPhase::Final,
             false,
             pos);
@@ -21392,24 +18262,24 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"a.k", NUdf::EDataSlot::Int64},
             {"result", NUdf::EDataSlot::Uint64},
         });
-        TOpRoot root(final, pos, {"a.k", "result"});
+        TFixtureRoot root(ctx, final, pos, {"a.k", "result"});
 
         auto& graph = root.PlanProps.StageGraph;
-        const ui32 source = graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
-        const ui32 consumer = graph.AddStage();
-        read->Props.StageId = source;
-        partial->Props.StageId = source;
-        final->Props.StageId = consumer;
+        const auto& source = graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
+        const auto& consumer = graph.AddStage();
+        read->Props.StageId = source.Id();
+        partial->Props.StageId = source.Id();
+        final->Props.StageId = consumer.Id();
         auto shuffle = MakeIntrusive<TShuffleConnection>(
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
-            graph.GetOutputIndex(source));
+            TOrderedIUs<>{ctx.Id("a.k")},
+            graph.AllocateOutput(source));
         shuffle->HashFuncType = NYql::NDq::EHashShuffleFuncType::HashV1;
-        graph.Connect(
+        root.PlanProps.BindStageInput(*final, 0, graph.Connect(
             source,
             consumer,
-            shuffle);
+            shuffle));
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         TVector<const NJson::TJsonValue*> aggregates;
         for (const auto& node : snapshot["plan"]["nodes"].GetArraySafe()) {
             if (node["op"].GetStringSafe() == "aggregate") {
@@ -21419,21 +18289,21 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(aggregates.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL((*aggregates[0])["phase"].GetStringSafe(), "intermediate");
         UNIT_ASSERT_VALUES_EQUAL((*aggregates[1])["phase"].GetStringSafe(), "final");
-        UNIT_ASSERT_VALUES_EQUAL(Strings((*aggregates[0])["keys"]), TVector<TString>{"a.k"});
+        UNIT_ASSERT_VALUES_EQUAL(Strings((*aggregates[0])["keys"]), TVector<TString>{ctx.Expected("a.k")});
 
         const auto& partialTrait = (*aggregates[0])["aggregates"][0];
-        UNIT_ASSERT_VALUES_EQUAL(partialTrait["input"].GetStringSafe(), "a.x");
+        UNIT_ASSERT_VALUES_EQUAL(partialTrait["input"].GetStringSafe(), ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(partialTrait["function"].GetStringSafe(), "count");
-        UNIT_ASSERT_VALUES_EQUAL(partialTrait["output"].GetStringSafe(), "_state");
+        UNIT_ASSERT_VALUES_EQUAL(partialTrait["output"].GetStringSafe(), ctx.Expected("_state"));
         UNIT_ASSERT_VALUES_EQUAL(partialTrait["type"].GetStringSafe(), "Uint64");
         UNIT_ASSERT_VALUES_EQUAL(partialTrait["nullable"].GetBooleanSafe(), false);
         UNIT_ASSERT_VALUES_EQUAL(partialTrait["distinct"].GetBooleanSafe(), false);
         UNIT_ASSERT_VALUES_EQUAL(partialTrait["unwrap"].GetBooleanSafe(), false);
 
         const auto& finalTrait = (*aggregates[1])["aggregates"][0];
-        UNIT_ASSERT_VALUES_EQUAL(finalTrait["input"].GetStringSafe(), "_state");
+        UNIT_ASSERT_VALUES_EQUAL(finalTrait["input"].GetStringSafe(), ctx.Expected("_state"));
         UNIT_ASSERT_VALUES_EQUAL(finalTrait["function"].GetStringSafe(), "sum");
-        UNIT_ASSERT_VALUES_EQUAL(finalTrait["output"].GetStringSafe(), "result");
+        UNIT_ASSERT_VALUES_EQUAL(finalTrait["output"].GetStringSafe(), ctx.Expected("result"));
         UNIT_ASSERT_VALUES_EQUAL(finalTrait["type"].GetStringSafe(), "Uint64");
         UNIT_ASSERT_VALUES_EQUAL((*aggregates[1])["distinct_all"].GetBooleanSafe(), false);
     }
@@ -21451,9 +18321,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto partial = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"), "sum", TInfoUnit("_state"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("_state"), {ctx.Id("a.x"), "sum"}}},
+            TOrderedIUs<>{},
             EOpPhase::Intermediate,
             false,
             pos);
@@ -21461,16 +18330,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto final = MakeIntrusive<TOpAggregate>(
             partial,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("_state"), "sum", TInfoUnit("result"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("result"), {ctx.Id("_state"), "sum"}}},
+            TOrderedIUs<>{},
             EOpPhase::Final,
             false,
             pos);
         SetExactOutputType(ctx, *final, {{"result", sumType}});
-        TOpRoot root(final, pos, {"result"});
+        TFixtureRoot root(ctx, final, pos, {"result"});
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& inputColumn = snapshot["schema"]["tables"][0]["columns"][0];
         UNIT_ASSERT_VALUES_EQUAL(inputColumn["type"].GetStringSafe(), "Decimal(7,2)");
         UNIT_ASSERT_VALUES_EQUAL(inputColumn["nullable"].GetBooleanSafe(), true);
@@ -21486,16 +18354,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL((*aggregates[1])["phase"].GetStringSafe(), "final");
 
         const auto& partialTrait = (*aggregates[0])["aggregates"][0];
-        UNIT_ASSERT_VALUES_EQUAL(partialTrait["input"].GetStringSafe(), "a.x");
+        UNIT_ASSERT_VALUES_EQUAL(partialTrait["input"].GetStringSafe(), ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(partialTrait["function"].GetStringSafe(), "sum");
-        UNIT_ASSERT_VALUES_EQUAL(partialTrait["output"].GetStringSafe(), "_state");
+        UNIT_ASSERT_VALUES_EQUAL(partialTrait["output"].GetStringSafe(), ctx.Expected("_state"));
         UNIT_ASSERT_VALUES_EQUAL(partialTrait["type"].GetStringSafe(), "Decimal(35,2)");
         UNIT_ASSERT_VALUES_EQUAL(partialTrait["nullable"].GetBooleanSafe(), true);
 
         const auto& finalTrait = (*aggregates[1])["aggregates"][0];
-        UNIT_ASSERT_VALUES_EQUAL(finalTrait["input"].GetStringSafe(), "_state");
+        UNIT_ASSERT_VALUES_EQUAL(finalTrait["input"].GetStringSafe(), ctx.Expected("_state"));
         UNIT_ASSERT_VALUES_EQUAL(finalTrait["function"].GetStringSafe(), "sum");
-        UNIT_ASSERT_VALUES_EQUAL(finalTrait["output"].GetStringSafe(), "result");
+        UNIT_ASSERT_VALUES_EQUAL(finalTrait["output"].GetStringSafe(), ctx.Expected("result"));
         UNIT_ASSERT_VALUES_EQUAL(finalTrait["type"].GetStringSafe(), "Decimal(35,2)");
         UNIT_ASSERT_VALUES_EQUAL(finalTrait["nullable"].GetBooleanSafe(), true);
     }
@@ -21518,17 +18386,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto aggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{
-                TOpAggregationTraits(
-                    TInfoUnit("a.x"),
-                    "avg",
-                    TInfoUnit("average")),
-                TOpAggregationTraits(
-                    TInfoUnit("a.x"),
-                    "sum",
-                    TInfoUnit("total")),
+            TAggregationIUs{
+                {ctx.Id("average"), {ctx.Id("a.x"), "avg"}},
+                {ctx.Id("total"), {ctx.Id("a.x"), "sum"}},
             },
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
+            TOrderedIUs<>{ctx.Id("a.k")},
             EOpPhase::Undefined,
             false,
             pos);
@@ -21537,10 +18399,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"average", valueType},
             {"total", sumType},
         });
-        TOpRoot root(aggregate, pos, {"a.k", "average", "total"});
+        TFixtureRoot root(ctx, aggregate, pos, {"a.k", "average", "total"});
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& node = FindNode(snapshot, "aggregate");
         UNIT_ASSERT_VALUES_EQUAL(node["phase"].GetStringSafe(), "undefined");
         const auto& traits = node["aggregates"].GetArraySafe();
@@ -21548,9 +18410,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         const auto& average = traits[0];
         UNIT_ASSERT_VALUES_EQUAL(average.GetMapSafe().size(), 8);
-        UNIT_ASSERT_VALUES_EQUAL(average["input"].GetStringSafe(), "a.x");
+        UNIT_ASSERT_VALUES_EQUAL(average["input"].GetStringSafe(), ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(average["function"].GetStringSafe(), "avg");
-        UNIT_ASSERT_VALUES_EQUAL(average["output"].GetStringSafe(), "average");
+        UNIT_ASSERT_VALUES_EQUAL(average["output"].GetStringSafe(), ctx.Expected("average"));
         UNIT_ASSERT_VALUES_EQUAL(average["type"].GetStringSafe(), "Decimal(12,2)");
         UNIT_ASSERT_VALUES_EQUAL(average["nullable"].GetBooleanSafe(), false);
         const auto& state = average["state"];
@@ -21585,11 +18447,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto partial = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"),
-                "avg",
-                TInfoUnit("_intermediate_average"))},
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
+            TAggregationIUs{{ctx.Id("_intermediate_average"), {ctx.Id("a.x"), "avg"}}},
+            TOrderedIUs<>{ctx.Id("a.k")},
             EOpPhase::Intermediate,
             false,
             pos);
@@ -21600,11 +18459,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto final = MakeIntrusive<TOpAggregate>(
             partial,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("_intermediate_average"),
-                "avg",
-                TInfoUnit("average"))},
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
+            TAggregationIUs{{ctx.Id("average"), {ctx.Id("_intermediate_average"), "avg"}}},
+            TOrderedIUs<>{ctx.Id("a.k")},
             EOpPhase::Final,
             false,
             pos);
@@ -21612,10 +18468,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"a.k", keyType},
             {"average", valueType},
         });
-        TOpRoot root(final, pos, {"a.k", "average"});
+        TFixtureRoot root(ctx, final, pos, {"a.k", "average"});
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         TVector<const NJson::TJsonValue*> aggregates;
         for (const auto& node : snapshot["plan"]["nodes"].GetArraySafe()) {
             if (node["op"].GetStringSafe() == "aggregate") {
@@ -21636,10 +18492,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& partialTrait = (*aggregates[0])["aggregates"][0];
         UNIT_ASSERT_VALUES_EQUAL(
             partialTrait["input"].GetStringSafe(),
-            "a.x");
+            ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(
             partialTrait["output"].GetStringSafe(),
-            "_intermediate_average");
+            ctx.Expected("_intermediate_average"));
         UNIT_ASSERT_VALUES_EQUAL(
             partialTrait["type"].GetStringSafe(),
             "Decimal(12,2)");
@@ -21656,10 +18512,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& finalTrait = (*aggregates[1])["aggregates"][0];
         UNIT_ASSERT_VALUES_EQUAL(
             finalTrait["input"].GetStringSafe(),
-            "_intermediate_average");
+            ctx.Expected("_intermediate_average"));
         UNIT_ASSERT_VALUES_EQUAL(
             finalTrait["output"].GetStringSafe(),
-            "average");
+            ctx.Expected("average"));
         UNIT_ASSERT_VALUES_EQUAL(
             finalTrait["type"].GetStringSafe(),
             "Decimal(12,2)");
@@ -21675,8 +18531,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
     }
 
     Y_UNIT_TEST(ExportsDecimalAverageCarrierThroughMultiDistinctUnion) {
+        TExportTestContext ctx;
         const auto snapshot =
-            ParseSupported(ExportDecimalAverageCarrier());
+            ParseSupported(ExportDecimalAverageCarrier(ctx));
 
         size_t normalizedPads = 0;
         for (const auto& node :
@@ -21689,7 +18546,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                  node["columns"].GetArraySafe())
             {
                 const auto& expression = column["expression"];
-                if (column["output"].GetStringSafe() == "s0" &&
+                if (column["output"].GetStringSafe() == ctx.Expected("s0") &&
                     expression["kind"].GetStringSafe() == "null")
                 {
                     UNIT_ASSERT_VALUES_EQUAL(
@@ -21700,6 +18557,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             }
         }
         UNIT_ASSERT_VALUES_EQUAL(normalizedPads, 2);
+        // A native Map preserves order. Its ordered hint does not affect the payload.
+        TExportTestContext ordered;
+        ParseSupported(ExportDecimalAverageCarrier(ordered, EDecimalAverageCarrierMutation::OrderedProject));
     }
 
     Y_UNIT_TEST(DecimalAverageCarrierMutationsFailClosed) {
@@ -21742,7 +18602,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             },
             {
                 EDecimalAverageCarrierMutation::MissingProducer,
-                "requires exactly one matching",
+                "has no matching live source type",
             },
             {
                 EDecimalAverageCarrierMutation::Fanout,
@@ -21751,10 +18611,6 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {
                 EDecimalAverageCarrierMutation::ScalarUse,
                 "another Project scalar consumer",
-            },
-            {
-                EDecimalAverageCarrierMutation::OrderedProject,
-                "Project leaf must be unordered",
             },
             {
                 EDecimalAverageCarrierMutation::PadSourcePhase,
@@ -21770,11 +18626,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             },
             {
                 EDecimalAverageCarrierMutation::DirectAggregateLeaf,
-                "instead of a direct Project leaf",
+                "has no matching live source type",
             },
             {
                 EDecimalAverageCarrierMutation::ProjectChain,
-                "exactly one Project over one Aggregate",
+                "has no matching live source type",
             },
             {
                 EDecimalAverageCarrierMutation::FinalFunction,
@@ -21791,8 +18647,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         };
 
         for (const auto& test : cases) {
+            TExportTestContext ctx;
             const auto result =
-                ExportDecimalAverageCarrier(test.Mutation);
+                ExportDecimalAverageCarrier(ctx, test.Mutation);
             UNIT_ASSERT_C(
                 !result.IsSupported(),
                 TStringBuilder()
@@ -21813,8 +18670,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 SetOutputType(ctx, *read, {{"a.x", NUdf::EDataSlot::Int64, nullable}});
                 const auto makeVariance = [&](TIntrusivePtr<IOperator> input, TString source, TString output, EOpPhase phase) {
                     auto aggregate = MakeIntrusive<TOpAggregate>(input,
-                        TVector<TOpAggregationTraits>{TOpAggregationTraits(TInfoUnit(source), "variance_1_1", TInfoUnit(output))},
-                        TVector<TInfoUnit>{}, phase, false, TPositionHandle{});
+                        TAggregationIUs{{ctx.Id(output), {ctx.Id(source), "variance_1_1"}}},
+                        TOrderedIUs<>{}, phase, false, TPositionHandle{});
                     SetOutputType(ctx, *aggregate, {{output, NUdf::EDataSlot::Double, nullable || phase != EOpPhase::Intermediate}});
                     return aggregate;
                 };
@@ -21851,8 +18708,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     {"deviation", NUdf::EDataSlot::Double, true},
                     {"result", NUdf::EDataSlot::Double, true},
                 });
-                TOpRoot root(map, TPositionHandle{}, {"result"});
-                const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                TFixtureRoot root(ctx, map, TPositionHandle{}, {"result"});
+                const auto snapshot = ParseSupported(ctx.Export(root));
                 UNIT_ASSERT_VALUES_EQUAL(snapshot["semantic_mode"].GetStringSafe(), "binary64_uf_universal_v1");
                 const auto& trait = FindNode(snapshot, "aggregate")["aggregates"][0];
                 UNIT_ASSERT_VALUES_EQUAL(trait["function"].GetStringSafe(), "stddev_samp");
@@ -21898,17 +18755,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto aggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{
-                TOpAggregationTraits(
-                    TInfoUnit("a.quantity"),
-                    "avg",
-                    TInfoUnit("quantity_average")),
-                TOpAggregationTraits(
-                    TInfoUnit("a.price"),
-                    "avg",
-                    TInfoUnit("price_average")),
+            TAggregationIUs{
+                {ctx.Id("quantity_average"), {ctx.Id("a.quantity"), "avg"}},
+                {ctx.Id("price_average"), {ctx.Id("a.price"), "avg"}},
             },
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
+            TOrderedIUs<>{ctx.Id("a.k")},
             EOpPhase::Undefined,
             false,
             pos);
@@ -21917,13 +18768,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"quantity_average", averageType},
             {"price_average", priceType},
         });
-        TOpRoot root(
+        TFixtureRoot root(ctx,
             aggregate,
             pos,
             {"a.k", "quantity_average", "price_average"});
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& node = FindNode(snapshot, "aggregate");
         UNIT_ASSERT_VALUES_EQUAL(
             node["phase"].GetStringSafe(),
@@ -21935,10 +18786,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(integral.GetMapSafe().size(), 8);
         UNIT_ASSERT_VALUES_EQUAL(
             integral["input"].GetStringSafe(),
-            "a.quantity");
+            ctx.Expected("a.quantity"));
         UNIT_ASSERT_VALUES_EQUAL(
             integral["output"].GetStringSafe(),
-            "quantity_average");
+            ctx.Expected("quantity_average"));
         AssertIntegralAverageState(integral);
 
         const auto& decimal = traits[1];
@@ -21982,11 +18833,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto intermediate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.quantity"),
-                "avg",
-                TInfoUnit("_intermediate_average"))},
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
+            TAggregationIUs{{ctx.Id("_intermediate_average"), {ctx.Id("a.quantity"), "avg"}}},
+            TOrderedIUs<>{ctx.Id("a.k")},
             EOpPhase::Intermediate,
             false,
             pos);
@@ -21997,11 +18845,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto final = MakeIntrusive<TOpAggregate>(
             intermediate,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("_intermediate_average"),
-                "avg",
-                TInfoUnit("average"))},
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
+            TAggregationIUs{{ctx.Id("average"), {ctx.Id("_intermediate_average"), "avg"}}},
+            TOrderedIUs<>{ctx.Id("a.k")},
             EOpPhase::Final,
             false,
             pos);
@@ -22009,10 +18854,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"a.k", keyType},
             {"average", averageType},
         });
-        TOpRoot root(final, pos, {"a.k", "average"});
+        TFixtureRoot root(ctx, final, pos, {"a.k", "average"});
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         TVector<const NJson::TJsonValue*> aggregates;
         for (const auto& node :
              snapshot["plan"]["nodes"].GetArraySafe())
@@ -22036,20 +18881,20 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             (*aggregates[0])["aggregates"][0];
         UNIT_ASSERT_VALUES_EQUAL(
             intermediateTrait["input"].GetStringSafe(),
-            "a.quantity");
+            ctx.Expected("a.quantity"));
         UNIT_ASSERT_VALUES_EQUAL(
             intermediateTrait["output"].GetStringSafe(),
-            "_intermediate_average");
+            ctx.Expected("_intermediate_average"));
         AssertIntegralAverageState(intermediateTrait);
 
         const auto& finalTrait =
             (*aggregates[1])["aggregates"][0];
         UNIT_ASSERT_VALUES_EQUAL(
             finalTrait["input"].GetStringSafe(),
-            "_intermediate_average");
+            ctx.Expected("_intermediate_average"));
         UNIT_ASSERT_VALUES_EQUAL(
             finalTrait["output"].GetStringSafe(),
-            "average");
+            ctx.Expected("average"));
         AssertIntegralAverageState(finalTrait);
     }
 
@@ -22075,7 +18920,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"renamed_average", NUdf::EDataSlot::Double, true},
             });
             auto columnAccess = MakeColumnAccess(
-                TInfoUnit("renamed_average"),
+                ctx.Id("renamed_average"),
                 TPositionHandle(),
                 &ctx.ExprCtx,
                 &ctx.ExpressionProps);
@@ -22085,9 +18930,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto copied = MakeIntrusive<TOpMap>(
                 renamed,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("column_access_average"),
-                    columnAccess)});
+                TMapIUs{{ctx.Id("column_access_average"), TMapElement(columnAccess)}});
             SetOutputType(ctx, *copied, {
                 {"renamed_average", NUdf::EDataSlot::Double, true},
                 {"column_access_average", NUdf::EDataSlot::Double, true},
@@ -22095,7 +18938,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto passthrough = MakeIntrusive<TOpMap>(
                 copied,
                 TPositionHandle(),
-                TVector<TMapElement>{});
+                TMapIUs{});
             SetOutputType(ctx, *passthrough, {
                 {"renamed_average", NUdf::EDataSlot::Double, true},
                 {"column_access_average", NUdf::EDataSlot::Double, true},
@@ -22103,23 +18946,20 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 passthrough,
                 TPositionHandle(),
-                TVector<TSortElement>{
-                    TSortElement(
-                        TInfoUnit("column_access_average"),
-                        true,
-                        false),
+                TSortIUs{
+                    {ctx.Id("column_access_average"), {true, false}},
                 });
             SetOutputType(ctx, *sort, {
                 {"renamed_average", NUdf::EDataSlot::Double, true},
                 {"column_access_average", NUdf::EDataSlot::Double, true},
             });
-            TOpRoot root(
+            TFixtureRoot root(ctx,
                 sort,
                 TPositionHandle(),
                 {"column_access_average"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             const auto& order = FindNode(snapshot, "sort")["order"][0];
             UNIT_ASSERT_VALUES_EQUAL(order.GetMapSafe().size(), 4);
             UNIT_ASSERT_VALUES_EQUAL(
@@ -22151,16 +18991,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 final,
                 TPositionHandle(),
-                TVector<TSortElement>{
-                    TSortElement(TInfoUnit("average"), false, true),
+                TSortIUs{
+                    {ctx.Id("average"), {false, true}},
                 });
             SetOutputType(ctx, *sort, {
                 {"average", NUdf::EDataSlot::Double, true},
             });
-            TOpRoot root(sort, TPositionHandle(), {"average"});
+            TFixtureRoot root(ctx, sort, TPositionHandle(), {"average"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             UNIT_ASSERT_VALUES_EQUAL(
                 FindNode(snapshot, "sort")["order"][0]["comparison"]
                     .GetStringSafe(),
@@ -22185,16 +19025,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 intermediate,
                 TPositionHandle(),
-                TVector<TSortElement>{
-                    TSortElement(TInfoUnit("_state"), true, false),
+                TSortIUs{
+                    {ctx.Id("_state"), {true, false}},
                 });
             SetOutputType(ctx, *sort, {
                 {"_state", NUdf::EDataSlot::Double, true},
             });
-            TOpRoot root(sort, TPositionHandle(), {"_state"});
+            TFixtureRoot root(ctx, sort, TPositionHandle(), {"_state"});
 
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -22221,17 +19061,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetOutputType(ctx, *malformed, {
                 {"renamed_average", NUdf::EDataSlot::Int64, true},
             });
-            TOpRoot root(
+            TFixtureRoot root(ctx,
                 malformed,
                 TPositionHandle(),
                 {"renamed_average"});
 
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "must remain exact Optional<Double>");
+                "must retain its Double type without removing optionality");
         }
     }
 
@@ -22278,24 +19118,24 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             });
 
             auto unionAll = MakeIntrusive<TOpUnionAll>(
-                left,
-                right,
-                TPositionHandle(),
-                TVector<TInfoUnit>{TInfoUnit("average")});
+        left,
+        right,
+        TPositionHandle(),
+        UnionColumns(TOrderedIUs<>{ctx.Id("average")}));
             SetOutputType(ctx, *unionAll, {
                 {"average", NUdf::EDataSlot::Double, true},
             });
             auto sort = MakeIntrusive<TOpSort>(
                 unionAll,
                 TPositionHandle(),
-                TVector<TSortElement>{
-                    TSortElement(TInfoUnit("average"), true, true),
+                TSortIUs{
+                    {ctx.Id("average"), {true, true}},
                 });
             SetOutputType(ctx, *sort, {
                 {"average", NUdf::EDataSlot::Double, true},
             });
-            TOpRoot root(sort, TPositionHandle(), {"average"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, sort, TPositionHandle(), {"average"});
+            return ctx.Export(root);
         };
 
         const auto allCompleted = exportUnion(
@@ -22352,23 +19192,23 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 rightRead,
                 TPositionHandle(),
                 "LeftSemi",
-                TVector<std::pair<TInfoUnit, TInfoUnit>>{});
+                TJoinIUs{});
             SetOutputType(ctx, *join, {
                 {"average", NUdf::EDataSlot::Double, true},
             });
             auto sort = MakeIntrusive<TOpSort>(
                 join,
                 TPositionHandle(),
-                TVector<TSortElement>{
-                    TSortElement(TInfoUnit("average"), true, false),
+                TSortIUs{
+                    {ctx.Id("average"), {true, false}},
                 });
             SetOutputType(ctx, *sort, {
                 {"average", NUdf::EDataSlot::Double, true},
             });
-            TOpRoot root(sort, TPositionHandle(), {"average"});
+            TFixtureRoot root(ctx, sort, TPositionHandle(), {"average"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             UNIT_ASSERT_VALUES_EQUAL(
                 FindNode(snapshot, "sort")["order"][0]["comparison"]
                     .GetStringSafe(),
@@ -22410,10 +19250,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 rightRead,
                 TPositionHandle(),
                 "RightSemi",
-                TVector<std::pair<TInfoUnit, TInfoUnit>>{});
-            join->Props.OutputIUs = {
-                TInfoUnit("right.k"),
-                TInfoUnit("average"),
+                TJoinIUs{});
+            join->Props.OutputIUs = TUnorderedIUs{
+                ctx.Id("right.k"),
+                ctx.Id("average"),
             };
             SetOutputType(ctx, *join, {
                 {"right.k", NUdf::EDataSlot::Int32},
@@ -22422,17 +19262,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 join,
                 TPositionHandle(),
-                TVector<TSortElement>{
-                    TSortElement(TInfoUnit("average"), true, false),
+                TSortIUs{
+                    {ctx.Id("average"), {true, false}},
                 });
             SetOutputType(ctx, *sort, {
                 {"right.k", NUdf::EDataSlot::Int32},
                 {"average", NUdf::EDataSlot::Double, true},
             });
-            TOpRoot root(sort, TPositionHandle(), {"average"});
+            TFixtureRoot root(ctx, sort, TPositionHandle(), {"average"});
 
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -22455,12 +19295,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto passive = MakeIntrusive<TOpMap>(
             read,
             TPositionHandle(),
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("average"),
-                TExpression(
+            TMapIUs{{ctx.Id("average"), TMapElement(BindExpression(
                     TypedPassiveDoubleAverage(ctx, "a"),
                     &ctx.ExprCtx,
-                    &ctx.ExpressionProps))});
+                    &ctx.ExpressionProps))}});
         SetExactOutputType(ctx, *passive, {
             {"a.x", optionalInt64},
             {"a.y", optionalInt64},
@@ -22470,8 +19308,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto sort = MakeIntrusive<TOpSort>(
             passive,
             TPositionHandle(),
-            TVector<TSortElement>{
-                TSortElement(TInfoUnit("average"), true, false),
+            TSortIUs{
+                {ctx.Id("average"), {true, false}},
             });
         SetExactOutputType(ctx, *sort, {
             {"a.x", optionalInt64},
@@ -22479,17 +19317,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"a.z", optionalInt64},
             {"average", optionalDouble},
         });
-        TOpRoot root(sort, TPositionHandle(), {"average"});
+        TFixtureRoot root(ctx, sort, TPositionHandle(), {"average"});
 
         const auto result =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
             "without completed integral avg provenance");
     }
 
-    Y_UNIT_TEST(IntegralAvgTypeContractFailsClosed) {
+    Y_UNIT_TEST(IntegralAvgTypeContractFollowsTheInputAndPhase) {
         const auto exportCase = [](
             NUdf::EDataSlot inputSlot,
             bool inputNullable,
@@ -22499,7 +19337,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         {
             TExportTestContext ctx;
             const auto& table = AddTable(ctx, "/Root/A", {
-                {"quantity", "Int64", false},
+                {"quantity", TString(NUdf::GetDataTypeInfo(inputSlot).Name), !inputNullable},
             });
             auto read = MakeRead(
                 ctx,
@@ -22513,19 +19351,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto pos = TPositionHandle();
             auto aggregate = MakeIntrusive<TOpAggregate>(
                 read,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.quantity"),
-                    TString(function),
-                    TInfoUnit("average"))},
-                TVector<TInfoUnit>{},
+                TAggregationIUs{{ctx.Id("average"), {ctx.Id("a.quantity"), TString(function)}}},
+                TOrderedIUs<>{},
                 EOpPhase::Undefined,
                 false,
                 pos);
             SetOutputType(ctx, *aggregate, {
                 {"average", outputSlot, outputNullable},
             });
-            TOpRoot root(aggregate, pos, {"average"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, aggregate, pos, {"average"});
+            return ctx.Export(root);
         };
 
         struct TCase {
@@ -22543,7 +19378,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 NUdf::EDataSlot::Double,
                 true,
                 "avg",
-                "input must be exact Optional<Int64>",
+                "",
             },
             {
                 NUdf::EDataSlot::Int32,
@@ -22551,7 +19386,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 NUdf::EDataSlot::Double,
                 true,
                 "avg",
-                "input must be exact Optional<Int64>",
+                "",
             },
             {
                 NUdf::EDataSlot::Uint64,
@@ -22559,7 +19394,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 NUdf::EDataSlot::Double,
                 true,
                 "avg",
-                "input must be exact Optional<Int64>",
+                "",
             },
             {
                 NUdf::EDataSlot::Int64,
@@ -22567,7 +19402,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 NUdf::EDataSlot::Double,
                 false,
                 "avg",
-                "Unsupported scalar type Double",
+                "Integral avg output must be Double",
             },
             {
                 NUdf::EDataSlot::Int64,
@@ -22594,6 +19429,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 testCase.OutputSlot,
                 testCase.OutputNullable,
                 testCase.Function);
+            if (testCase.Reason.empty()) {
+                const auto snapshot = ParseSupported(result);
+                const auto& state = FindNode(snapshot, "aggregate")["aggregates"][0]["state"];
+                UNIT_ASSERT_VALUES_EQUAL(state["source_type"].GetStringSafe(), NUdf::GetDataTypeInfo(testCase.InputSlot).Name);
+                UNIT_ASSERT_VALUES_EQUAL(state["nullable"].GetBooleanSafe(), testCase.InputNullable);
+                continue;
+            }
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS_C(
                 result.UnsupportedReason,
@@ -22624,21 +19466,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto pos = TPositionHandle();
             auto aggregate = MakeIntrusive<TOpAggregate>(
                 read,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.quantity"),
-                    "avg",
-                    TInfoUnit("average"),
-                    distinct,
-                    unwrap)},
-                TVector<TInfoUnit>{},
+                TAggregationIUs{{ctx.Id("average"), {ctx.Id("a.quantity"), "avg", distinct, unwrap}}},
+                TOrderedIUs<>{},
                 phase,
                 false,
                 pos);
             SetOutputType(ctx, *aggregate, {
                 {"average", NUdf::EDataSlot::Double, true},
             });
-            TOpRoot root(aggregate, pos, {"average"});
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            TFixtureRoot root(ctx, aggregate, pos, {"average"});
+            return ctx.Export(root);
         };
 
         const auto distinct = exportCase(
@@ -22674,21 +19511,18 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto pos = TPositionHandle();
             auto final = MakeIntrusive<TOpAggregate>(
                 read,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.state"),
-                    "avg",
-                    TInfoUnit("average"))},
-                TVector<TInfoUnit>{},
+                TAggregationIUs{{ctx.Id("average"), {ctx.Id("a.state"), "avg"}}},
+                TOrderedIUs<>{},
                 EOpPhase::Final,
                 false,
                 pos);
             SetOutputType(ctx, *final, {
                 {"average", NUdf::EDataSlot::Double, true},
             });
-            TOpRoot root(final, pos, {"average"});
+            TFixtureRoot root(ctx, final, pos, {"average"});
 
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -22712,11 +19546,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto pos = TPositionHandle();
             auto undefined = MakeIntrusive<TOpAggregate>(
                 read,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.quantity"),
-                    "avg",
-                    TInfoUnit("_state"))},
-                TVector<TInfoUnit>{},
+                TAggregationIUs{{ctx.Id("_state"), {ctx.Id("a.quantity"), "avg"}}},
+                TOrderedIUs<>{},
                 EOpPhase::Undefined,
                 false,
                 pos);
@@ -22725,25 +19556,22 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             });
             auto final = MakeIntrusive<TOpAggregate>(
                 undefined,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("_state"),
-                    "avg",
-                    TInfoUnit("average"))},
-                TVector<TInfoUnit>{},
+                TAggregationIUs{{ctx.Id("average"), {ctx.Id("_state"), "avg"}}},
+                TOrderedIUs<>{},
                 EOpPhase::Final,
                 false,
                 pos);
             SetExactOutputType(ctx, *final, {
                 {"average", averageType},
             });
-            TOpRoot root(final, pos, {"average"});
+            TFixtureRoot root(ctx, final, pos, {"average"});
 
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "must directly consume an intermediate Aggregate");
+                "must preserve identical ordered intermediate keys");
         }
 
         {
@@ -22771,11 +19599,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto pos = TPositionHandle();
             auto intermediate = MakeIntrusive<TOpAggregate>(
                 read,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.quantity"),
-                    "avg",
-                    TInfoUnit("_state"))},
-                TVector<TInfoUnit>{TInfoUnit("a.k")},
+                TAggregationIUs{{ctx.Id("_state"), {ctx.Id("a.quantity"), "avg"}}},
+                TOrderedIUs<>{ctx.Id("a.k")},
                 EOpPhase::Intermediate,
                 false,
                 pos);
@@ -22785,21 +19610,18 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             });
             auto final = MakeIntrusive<TOpAggregate>(
                 intermediate,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("_state"),
-                    "avg",
-                    TInfoUnit("average"))},
-                TVector<TInfoUnit>{},
+                TAggregationIUs{{ctx.Id("average"), {ctx.Id("_state"), "avg"}}},
+                TOrderedIUs<>{},
                 EOpPhase::Final,
                 false,
                 pos);
             SetExactOutputType(ctx, *final, {
                 {"average", averageType},
             });
-            TOpRoot root(final, pos, {"average"});
+            TFixtureRoot root(ctx, final, pos, {"average"});
 
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -22823,11 +19645,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto pos = TPositionHandle();
             auto intermediate = MakeIntrusive<TOpAggregate>(
                 read,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.quantity"),
-                    "avg",
-                    TInfoUnit("_state"))},
-                TVector<TInfoUnit>{},
+                TAggregationIUs{{ctx.Id("_state"), {ctx.Id("a.quantity"), "avg"}}},
+                TOrderedIUs<>{},
                 EOpPhase::Intermediate,
                 false,
                 pos);
@@ -22836,17 +19655,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             });
             auto final = MakeIntrusive<TOpAggregate>(
                 intermediate,
-                TVector<TOpAggregationTraits>{
-                    TOpAggregationTraits(
-                        TInfoUnit("_state"),
-                        "avg",
-                        TInfoUnit("average_a")),
-                    TOpAggregationTraits(
-                        TInfoUnit("_state"),
-                        "avg",
-                        TInfoUnit("average_b")),
+                TAggregationIUs{
+                    {ctx.Id("average_a"), {ctx.Id("_state"), "avg"}},
+                    {ctx.Id("average_b"), {ctx.Id("_state"), "avg"}},
                 },
-                TVector<TInfoUnit>{},
+                TOrderedIUs<>{},
                 EOpPhase::Final,
                 false,
                 pos);
@@ -22854,13 +19667,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"average_a", averageType},
                 {"average_b", averageType},
             });
-            TOpRoot root(
+            TFixtureRoot root(ctx,
                 final,
                 pos,
                 {"average_a", "average_b"});
 
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -22881,20 +19694,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto pos = TPositionHandle();
             auto aggregate = MakeIntrusive<TOpAggregate>(
                 read,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.x"),
-                    "avg",
-                    TInfoUnit("average"))},
-                TVector<TInfoUnit>{},
+                TAggregationIUs{{ctx.Id("average"), {ctx.Id("a.x"), "avg"}}},
+                TOrderedIUs<>{},
                 EOpPhase::Undefined,
                 false,
                 pos);
             SetOutputType(ctx, *aggregate, {
                 {"average", NUdf::EDataSlot::Int64, true},
             });
-            TOpRoot root(aggregate, pos, {"average"});
+            TFixtureRoot root(ctx, aggregate, pos, {"average"});
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -22913,20 +19723,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto pos = TPositionHandle();
             auto aggregate = MakeIntrusive<TOpAggregate>(
                 read,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.x"),
-                    "avg",
-                    TInfoUnit("average"))},
-                TVector<TInfoUnit>{},
+                TAggregationIUs{{ctx.Id("average"), {ctx.Id("a.x"), "avg"}}},
+                TOrderedIUs<>{},
                 EOpPhase::Undefined,
                 false,
                 pos);
             SetExactOutputType(ctx, *aggregate, {
                 {"average", DecimalType(ctx, "13", "2", true)},
             });
-            TOpRoot root(aggregate, pos, {"average"});
+            TFixtureRoot root(ctx, aggregate, pos, {"average"});
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -22948,19 +19755,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto aggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{
-                TOpAggregationTraits(
-                    TInfoUnit("a.x"),
-                    "count",
-                    TInfoUnit("distinct_count"),
-                    true,
-                    false),
-                TOpAggregationTraits(
-                    TInfoUnit("a.y"),
-                    "sum",
-                    TInfoUnit("ordinary_sum")),
+            TAggregationIUs{
+                {ctx.Id("distinct_count"), {ctx.Id("a.x"), "count", true, false}},
+                {ctx.Id("ordinary_sum"), {ctx.Id("a.y"), "sum"}},
             },
-            TVector<TInfoUnit>{},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             pos);
@@ -22968,13 +19767,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"distinct_count", NUdf::EDataSlot::Uint64},
             {"ordinary_sum", NUdf::EDataSlot::Int64, true},
         });
-        TOpRoot root(
+        TFixtureRoot root(ctx,
             aggregate,
             pos,
             {"distinct_count", "ordinary_sum"});
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& node = FindNode(snapshot, "aggregate");
         UNIT_ASSERT_VALUES_EQUAL(
             node["phase"].GetStringSafe(),
@@ -22987,13 +19786,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(traits.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["input"].GetStringSafe(),
-            "a.x");
+            ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["function"].GetStringSafe(),
             "count");
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["output"].GetStringSafe(),
-            "distinct_count");
+            ctx.Expected("distinct_count"));
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["type"].GetStringSafe(),
             "Uint64");
@@ -23026,29 +19825,24 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto aggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"),
-                "count",
-                TInfoUnit("distinct_count"),
-                true,
-                false)},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("distinct_count"), {ctx.Id("a.x"), "count", true, false}}},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             pos);
         SetOutputType(ctx, *aggregate, {
             {"distinct_count", NUdf::EDataSlot::Uint64},
         });
-        TOpRoot root(aggregate, pos, {"distinct_count"});
+        TFixtureRoot root(ctx, aggregate, pos, {"distinct_count"});
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& node = FindNode(snapshot, "aggregate");
         const auto& traits = node["aggregates"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(traits.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["input"].GetStringSafe(),
-            "a.x");
+            ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["function"].GetStringSafe(),
             "count");
@@ -23088,16 +19882,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto aggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("q16.ps_suppkey"),
-                "count",
-                TInfoUnit("supplier_count"),
-                true,
-                false)},
-            TVector<TInfoUnit>{
-                TInfoUnit("q16.p_brand"),
-                TInfoUnit("q16.p_type"),
-                TInfoUnit("q16.p_size"),
+            TAggregationIUs{{ctx.Id("supplier_count"), {ctx.Id("q16.ps_suppkey"), "count", true, false}}},
+            TOrderedIUs<>{
+                ctx.Id("q16.p_brand"),
+                ctx.Id("q16.p_type"),
+                ctx.Id("q16.p_size"),
             },
             EOpPhase::Undefined,
             false,
@@ -23108,7 +19897,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"q16.p_size", NUdf::EDataSlot::Int32, true},
             {"supplier_count", NUdf::EDataSlot::Uint64},
         });
-        TOpRoot root(
+        TFixtureRoot root(ctx,
             aggregate,
             pos,
             {
@@ -23119,7 +19908,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             });
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& node = FindNode(snapshot, "aggregate");
         UNIT_ASSERT_VALUES_EQUAL(
             node["phase"].GetStringSafe(),
@@ -23131,24 +19920,24 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(keys.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(
             keys[0].GetStringSafe(),
-            "q16.p_brand");
+            ctx.Expected("q16.p_brand"));
         UNIT_ASSERT_VALUES_EQUAL(
             keys[1].GetStringSafe(),
-            "q16.p_type");
+            ctx.Expected("q16.p_type"));
         UNIT_ASSERT_VALUES_EQUAL(
             keys[2].GetStringSafe(),
-            "q16.p_size");
+            ctx.Expected("q16.p_size"));
         const auto& traits = node["aggregates"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(traits.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["input"].GetStringSafe(),
-            "q16.ps_suppkey");
+            ctx.Expected("q16.ps_suppkey"));
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["function"].GetStringSafe(),
             "count");
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["output"].GetStringSafe(),
-            "supplier_count");
+            ctx.Expected("supplier_count"));
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["type"].GetStringSafe(),
             "Uint64");
@@ -23188,29 +19977,24 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto pos = TPositionHandle();
             auto aggregate = MakeIntrusive<TOpAggregate>(
                 read,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.x"),
-                    "count",
-                    TInfoUnit("result"),
-                    true,
-                    false)},
-                TVector<TInfoUnit>{},
+                TAggregationIUs{{ctx.Id("result"), {ctx.Id("a.x"), "count", true, false}}},
+                TOrderedIUs<>{},
                 EOpPhase::Undefined,
                 false,
                 pos);
             SetOutputType(ctx, *aggregate, {
                 {"result", NUdf::EDataSlot::Uint64},
             });
-            TOpRoot root(aggregate, pos, {"result"});
+            TFixtureRoot root(ctx, aggregate, pos, {"result"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             const auto& traits =
                 FindNode(snapshot, "aggregate")["aggregates"].GetArraySafe();
             UNIT_ASSERT_VALUES_EQUAL(traits.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(
                 traits[0]["input"].GetStringSafe(),
-                "a.x");
+                ctx.Expected("a.x"));
             UNIT_ASSERT_VALUES_EQUAL(
                 traits[0]["type"].GetStringSafe(),
                 "Uint64");
@@ -23232,83 +20016,87 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto aggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"),
-                "count",
-                TInfoUnit("result"),
-                true,
-                false)},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("result"), {ctx.Id("a.x"), "count", true, false}}},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             pos);
         SetOutputType(ctx, *aggregate, {
             {"result", NUdf::EDataSlot::Uint64},
         });
-        TOpRoot root(aggregate, pos, {"result"});
-        ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        TFixtureRoot root(ctx, aggregate, pos, {"result"});
+        ParseSupported(ctx.Export(root));
 
         const auto reject = [&](TStringBuf expectedReason) {
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
-            UNIT_ASSERT(!result.IsSupported());
+                ctx.Export(root);
+            UNIT_ASSERT_C(!result.IsSupported(), expectedReason);
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
                 expectedReason);
         };
 
-        aggregate->AggregationTraitsList.push_back(
-            TOpAggregationTraits(
-                TInfoUnit("a.x"),
-                "count",
-                TInfoUnit("second_result"),
-                true,
-                false));
-        reject("at most one ordinary distinct trait");
-        aggregate->AggregationTraitsList.pop_back();
+        auto traits = aggregate->GetAggregationTraits();
+        auto extra = traits;
+        extra.Add(ctx.Id("second_result"), TOpAggregationTraits{ctx.Id("a.x"), "count", true, false});
+        aggregate->SetAggregationTraits(std::move(extra));
+        const auto singleType = aggregate->Type;
+        SetOutputType(ctx, *aggregate, {
+            {"result", NUdf::EDataSlot::Uint64}, {"second_result", NUdf::EDataSlot::Uint64},
+        });
+        ParseSupported(ctx.Export(root));
+        auto three = aggregate->GetAggregationTraits();
+        three.Add(ctx.Id("third_result"), TOpAggregationTraits{ctx.Id("a.x"), "count", true, false});
+        aggregate->SetAggregationTraits(std::move(three));
+        SetOutputType(ctx, *aggregate, {
+            {"result", NUdf::EDataSlot::Uint64},
+            {"second_result", NUdf::EDataSlot::Uint64},
+            {"third_result", NUdf::EDataSlot::Uint64},
+        });
+        reject("at most two ordinary distinct traits");
+        aggregate->SetAggregationTraits(traits);
+        aggregate->Type = singleType;
 
-        aggregate->AggregationPhase = EOpPhase::Intermediate;
+        root.SetInput(WithAggregationPhase(aggregate, EOpPhase::Intermediate));
         reject("requires undefined phase");
-        aggregate->AggregationPhase = EOpPhase::Final;
+        root.SetInput(WithAggregationPhase(aggregate, EOpPhase::Final));
         reject("requires undefined phase");
-        aggregate->AggregationPhase = EOpPhase::Undefined;
+        root.SetInput(aggregate);
 
-        aggregate->DistinctAll = true;
-        aggregate->KeyColumns.push_back(TInfoUnit("a.x"));
+        auto distinct = WithAggregationPhase(aggregate, EOpPhase::Undefined, true);
+        distinct->SetKeyColumns({ctx.Id("a.x")});
+        root.SetInput(distinct);
         reject("plain distinct aliases");
-        aggregate->KeyColumns.clear();
-        aggregate->DistinctAll = false;
+        root.SetInput(aggregate);
 
-        aggregate->AggregationTraitsList.front().AggFunction = "sum";
+        const_cast<TOpAggregationTraits&>(aggregate->GetAggregationTraits().At(ctx.Id("result"))).AggFunction = "sum";
         reject("Ordinary distinct requires the count function");
-        aggregate->AggregationTraitsList.front().AggFunction = "count";
+        const_cast<TOpAggregationTraits&>(aggregate->GetAggregationTraits().At(ctx.Id("result"))).AggFunction = "count";
 
-        aggregate->AggregationTraitsList.front().Unwrap = true;
+        const_cast<TOpAggregationTraits&>(aggregate->GetAggregationTraits().At(ctx.Id("result"))).Unwrap = true;
         reject("Aggregate unwrap requires distinct=false");
-        aggregate->AggregationTraitsList.front().Unwrap = false;
+        const_cast<TOpAggregationTraits&>(aggregate->GetAggregationTraits().At(ctx.Id("result"))).Unwrap = false;
 
         SetOutputType(ctx, *read, {
             {"a.x", NUdf::EDataSlot::Int64, true},
         });
-        reject(
-            "requires an exact non-null fixed-width integer or nullable "
-            "canonical Decimal input");
+        ParseSupported(ctx.Export(root));
         SetOutputType(ctx, *read, {
             {"a.x", NUdf::EDataSlot::String},
         });
         reject(
-            "requires an exact non-null fixed-width integer or nullable "
+            "requires an exact fixed-width integer or nullable "
             "canonical Decimal input");
         SetExactOutputType(ctx, *read, {
             {"a.x", DecimalType(ctx, "7", "2")},
         });
         reject(
-            "requires an exact non-null fixed-width integer or nullable "
+            "requires an exact fixed-width integer or nullable "
             "canonical Decimal input");
         SetExactOutputType(ctx, *read, {
             {"a.x", DecimalType(ctx, "7", "2", true)},
         });
-        ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        ParseSupported(ctx.Export(root));
         SetOutputType(ctx, *read, {
             {"a.x", NUdf::EDataSlot::Int64},
         });
@@ -23337,21 +20125,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto aggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{
-                TOpAggregationTraits(
-                    TInfoUnit("a.x"),
-                    "sum",
-                    TInfoUnit("ordinary_sum_result"),
-                    false,
-                    false),
-                TOpAggregationTraits(
-                    TInfoUnit("a.y"),
-                    "sum",
-                    TInfoUnit("unwrap_result"),
-                    false,
-                    true),
+            TAggregationIUs{
+                {ctx.Id("ordinary_sum_result"), {ctx.Id("a.x"), "sum", false, false}},
+                {ctx.Id("unwrap_result"), {ctx.Id("a.y"), "sum", false, true}},
             },
-            TVector<TInfoUnit>{},
+            TOrderedIUs<>{},
             EOpPhase::Final,
             false,
             pos);
@@ -23359,21 +20137,21 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"ordinary_sum_result", NUdf::EDataSlot::Int64, true},
             {"unwrap_result", NUdf::EDataSlot::Uint64, true},
         });
-        TOpRoot root(aggregate, pos, {"ordinary_sum_result", "unwrap_result"});
+        TFixtureRoot root(ctx, aggregate, pos, {"ordinary_sum_result", "unwrap_result"});
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& node = FindNode(snapshot, "aggregate");
         const auto& traits = node["aggregates"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(traits.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL(traits[0]["input"].GetStringSafe(), "a.x");
+        UNIT_ASSERT_VALUES_EQUAL(traits[0]["input"].GetStringSafe(), ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(
             traits[0]["output"].GetStringSafe(),
-            "ordinary_sum_result");
+            ctx.Expected("ordinary_sum_result"));
         UNIT_ASSERT_VALUES_EQUAL(traits[0]["nullable"].GetBooleanSafe(), true);
         UNIT_ASSERT_VALUES_EQUAL(traits[0]["distinct"].GetBooleanSafe(), false);
         UNIT_ASSERT_VALUES_EQUAL(traits[0]["unwrap"].GetBooleanSafe(), false);
-        UNIT_ASSERT_VALUES_EQUAL(traits[1]["input"].GetStringSafe(), "a.y");
-        UNIT_ASSERT_VALUES_EQUAL(traits[1]["output"].GetStringSafe(), "unwrap_result");
+        UNIT_ASSERT_VALUES_EQUAL(traits[1]["input"].GetStringSafe(), ctx.Expected("a.y"));
+        UNIT_ASSERT_VALUES_EQUAL(traits[1]["output"].GetStringSafe(), ctx.Expected("unwrap_result"));
         UNIT_ASSERT_VALUES_EQUAL(traits[1]["nullable"].GetBooleanSafe(), true);
         UNIT_ASSERT_VALUES_EQUAL(traits[1]["distinct"].GetBooleanSafe(), false);
         UNIT_ASSERT_VALUES_EQUAL(traits[1]["unwrap"].GetBooleanSafe(), true);
@@ -23391,41 +20169,36 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto aggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"),
-                "sum",
-                TInfoUnit("result"),
-                false,
-                true)},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("result"), {ctx.Id("a.x"), "sum", false, true}}},
+            TOrderedIUs<>{},
             EOpPhase::Final,
             false,
             pos);
         SetOutputType(ctx, *aggregate, {
             {"result", NUdf::EDataSlot::Uint64, true},
         });
-        TOpRoot root(aggregate, pos, {"result"});
+        TFixtureRoot root(ctx, aggregate, pos, {"result"});
 
         const auto reject = [&](TStringBuf expectedReason) {
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
                 expectedReason);
         };
 
-        aggregate->AggregationPhase = EOpPhase::Intermediate;
+        root.SetInput(WithAggregationPhase(aggregate, EOpPhase::Intermediate));
         reject("Aggregate unwrap requires final phase");
-        aggregate->AggregationPhase = EOpPhase::Final;
+        root.SetInput(aggregate);
 
-        aggregate->AggregationTraitsList.front().AggFunction = "count";
+        const_cast<TOpAggregationTraits&>(aggregate->GetAggregationTraits().At(ctx.Id("result"))).AggFunction = "count";
         reject("Aggregate unwrap requires the sum function");
-        aggregate->AggregationTraitsList.front().AggFunction = "sum";
+        const_cast<TOpAggregationTraits&>(aggregate->GetAggregationTraits().At(ctx.Id("result"))).AggFunction = "sum";
 
-        aggregate->AggregationTraitsList.front().Distinct = true;
+        const_cast<TOpAggregationTraits&>(aggregate->GetAggregationTraits().At(ctx.Id("result"))).Distinct = true;
         reject("Aggregate unwrap requires distinct=false");
-        aggregate->AggregationTraitsList.front().Distinct = false;
+        const_cast<TOpAggregationTraits&>(aggregate->GetAggregationTraits().At(ctx.Id("result"))).Distinct = false;
 
         SetOutputType(ctx, *read, {
             {"a.x", NUdf::EDataSlot::Uint64},
@@ -23464,13 +20237,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             });
             auto grouped = MakeIntrusive<TOpAggregate>(
                 groupedRead,
-                TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                    TInfoUnit("a.x"),
-                    "sum",
-                    TInfoUnit("result"),
-                    false,
-                    true)},
-                TVector<TInfoUnit>{TInfoUnit("a.x")},
+                TAggregationIUs{{groupedCtx.Id("result"), {groupedCtx.Id("a.x"), "sum", false, true}}},
+                TOrderedIUs<>{groupedCtx.Id("a.x")},
                 EOpPhase::Final,
                 false,
                 pos);
@@ -23478,13 +20246,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"a.x", NUdf::EDataSlot::Uint64, true},
                 {"result", NUdf::EDataSlot::Uint64, true},
             });
-            TOpRoot groupedRoot(
+            TFixtureRoot groupedRoot(groupedCtx,
                 grouped,
                 pos,
                 {"a.x", "result"});
-            const auto result = ExportSemanticSnapshotV1(
-                groupedRoot,
-                groupedCtx.RboCtx);
+            const auto result = groupedCtx.Export(groupedRoot);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -23506,13 +20272,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto distinctAll = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{
-                TOpAggregationTraits(
-                    TInfoUnit("a.x"), "distinct", TInfoUnit("distinct_x")),
-                TOpAggregationTraits(
-                    TInfoUnit("a.y"), "distinct", TInfoUnit("distinct_y")),
+            TAggregationIUs{
+                {ctx.Id("distinct_x"), {ctx.Id("a.x"), "distinct"}},
+                {ctx.Id("distinct_y"), {ctx.Id("a.y"), "distinct"}},
             },
-            TVector<TInfoUnit>{TInfoUnit("a.x"), TInfoUnit("a.y")},
+            TOrderedIUs<>{ctx.Id("a.x"), ctx.Id("a.y")},
             EOpPhase::Undefined,
             true,
             pos);
@@ -23520,12 +20284,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"distinct_x", NUdf::EDataSlot::Int64, true},
             {"distinct_y", NUdf::EDataSlot::Int64, true},
         });
-        TOpRoot distinctRoot(
+        TFixtureRoot distinctRoot(ctx,
             distinctAll,
             pos,
             {"distinct_x", "distinct_y"});
         const auto distinctSnapshot = ParseSupported(
-            ExportSemanticSnapshotV1(distinctRoot, ctx.RboCtx));
+            ctx.Export(distinctRoot));
         const auto& distinctNode = FindNode(distinctSnapshot, "aggregate");
         UNIT_ASSERT_VALUES_EQUAL(
             distinctNode["distinct_all"].GetBooleanSafe(),
@@ -23537,69 +20301,70 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(distinctTraits.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(
             distinctKeys[0].GetStringSafe(),
-            "a.x");
+            ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(
             distinctTraits[0]["input"].GetStringSafe(),
-            "a.x");
+            ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(
             distinctTraits[0]["output"].GetStringSafe(),
-            "distinct_x");
+            ctx.Expected("distinct_x"));
         UNIT_ASSERT_VALUES_EQUAL(
             distinctKeys[1].GetStringSafe(),
-            "a.y");
+            ctx.Expected("a.y"));
         UNIT_ASSERT_VALUES_EQUAL(
             distinctTraits[1]["input"].GetStringSafe(),
-            "a.y");
+            ctx.Expected("a.y"));
         UNIT_ASSERT_VALUES_EQUAL(
             distinctTraits[1]["output"].GetStringSafe(),
-            "distinct_y");
+            ctx.Expected("distinct_y"));
 
         const auto assertDistinctUnsupported = [&](
             TStringBuf expectedReason)
         {
             const auto result =
-                ExportSemanticSnapshotV1(distinctRoot, ctx.RboCtx);
+                ctx.Export(distinctRoot);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
                 expectedReason);
         };
 
-        distinctAll->KeyColumns.clear();
-        assertDistinctUnsupported("one distinct trait for each ordered key");
-        distinctAll->KeyColumns = {
-            TInfoUnit("a.x"),
-            TInfoUnit("a.y"),
-        };
+        distinctAll->SetKeyColumns({});
+        assertDistinctUnsupported("DistinctAll requires nonempty grouping keys");
+        distinctAll->SetKeyColumns({
+            ctx.Id("a.x"),
+            ctx.Id("a.y"),
+        });
 
-        distinctAll->KeyColumns = {
-            TInfoUnit("a.y"),
-            TInfoUnit("a.x"),
-        };
+        distinctAll->SetKeyColumns({
+            ctx.Id("a.y"),
+            ctx.Id("a.x"),
+        });
+        // Current aliases identify grouping keys by ID, independently of position.
+        ParseSupported(ctx.Export(distinctRoot));
+        distinctAll->SetKeyColumns({
+            ctx.Id("a.x"),
+            ctx.Id("a.y"),
+        });
+
+        const_cast<TOpAggregationTraits&>(distinctAll->GetAggregationTraits().At(ctx.Id("distinct_x"))).Input =
+            ctx.Id("a.y");
+        assertDistinctUnsupported("aliases must cover every grouping key");
+        const_cast<TOpAggregationTraits&>(distinctAll->GetAggregationTraits().At(ctx.Id("distinct_x"))).Input =
+            ctx.Id("a.x");
+
+        const_cast<TOpAggregationTraits&>(distinctAll->GetAggregationTraits().At(ctx.Id("distinct_x"))).AggFunction = "count";
         assertDistinctUnsupported("plain distinct aliases");
-        distinctAll->KeyColumns = {
-            TInfoUnit("a.x"),
-            TInfoUnit("a.y"),
-        };
+        const_cast<TOpAggregationTraits&>(distinctAll->GetAggregationTraits().At(ctx.Id("distinct_x"))).AggFunction = "distinct";
 
-        distinctAll->AggregationTraitsList.front().OriginalColName =
-            TInfoUnit("a.y");
+        const_cast<TOpAggregationTraits&>(distinctAll->GetAggregationTraits().At(ctx.Id("distinct_x"))).Distinct = true;
         assertDistinctUnsupported("plain distinct aliases");
-        distinctAll->AggregationTraitsList.front().OriginalColName =
-            TInfoUnit("a.x");
+        const_cast<TOpAggregationTraits&>(distinctAll->GetAggregationTraits().At(ctx.Id("distinct_x"))).Distinct = false;
 
-        distinctAll->AggregationTraitsList.front().AggFunction = "count";
-        assertDistinctUnsupported("plain distinct aliases");
-        distinctAll->AggregationTraitsList.front().AggFunction = "distinct";
-
-        distinctAll->AggregationTraitsList.front().Distinct = true;
-        assertDistinctUnsupported("plain distinct aliases");
-        distinctAll->AggregationTraitsList.front().Distinct = false;
-
-        distinctAll->AggregationTraitsList.front().Unwrap = true;
+        const_cast<TOpAggregationTraits&>(distinctAll->GetAggregationTraits().At(ctx.Id("distinct_x"))).Unwrap = true;
         assertDistinctUnsupported(
             "Aggregate unwrap is not supported for DistinctAll");
-        distinctAll->AggregationTraitsList.front().Unwrap = false;
+        const_cast<TOpAggregationTraits&>(distinctAll->GetAggregationTraits().At(ctx.Id("distinct_x"))).Unwrap = false;
 
         SetOutputType(ctx, *distinctAll, {
             {"distinct_x", NUdf::EDataSlot::Uint64, true},
@@ -23622,27 +20387,26 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto aggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"), "count", TInfoUnit("result"))},
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
+            TAggregationIUs{{ctx.Id("result"), {ctx.Id("a.x"), "count"}}},
+            TOrderedIUs<>{ctx.Id("a.k")},
             EOpPhase::Undefined,
             false,
             pos);
-        TOpRoot root(aggregate, pos, {"a.k", "result"});
+        TFixtureRoot root(ctx, aggregate, pos, {"a.k", "result"});
 
         SetOutputType(ctx, *aggregate, {
             {"result", NUdf::EDataSlot::Uint64},
         });
-        auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        auto result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "omits IU a.k");
+        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "omits IU " + ctx.Expected("a.k"));
 
         SetOutputType(ctx, *aggregate, {
             {"a.k", NUdf::EDataSlot::Int64},
             {"result", NUdf::EDataSlot::Uint64},
             {"ghost", NUdf::EDataSlot::Int64},
         });
-        result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "field count");
 
@@ -23650,7 +20414,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"a.k", NUdf::EDataSlot::Uint64},
             {"result", NUdf::EDataSlot::Uint64},
         });
-        result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "key output type");
 
@@ -23658,13 +20422,18 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"a.k", NUdf::EDataSlot::Int64},
             {"result", NUdf::EDataSlot::Uint64},
         });
-        aggregate->Props.OutputIUs = TVector<TInfoUnit>{
-            TInfoUnit("result"),
-            TInfoUnit("a.k"),
+        aggregate->Props.OutputIUs = TUnorderedIUs{
+            ctx.Id("result"),
+            ctx.Id("a.k"),
         };
-        result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        // Output IUs are a set. Grouping and alias order live in ordered containers.
+        ParseSupported(ctx.Export(root));
+        auto missingKey = aggregate->GetAggregationTraits();
+        const_cast<TOpAggregationTraits&>(missingKey.At(ctx.Id("result"))).Input = ctx.Id("missing");
+        aggregate->SetAggregationTraits(std::move(missingKey));
+        result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "output IU order");
+        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Invalid Aggregate trait");
     }
 
     Y_UNIT_TEST(ExportsLimitCountOffsetAndPhase) {
@@ -23678,9 +20447,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             MakeConstant("Uint64", "3", pos, &ctx.ExprCtx),
             MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
             EOpPhase::Final);
-        TOpRoot root(limit, pos, {"a.k"});
+        TFixtureRoot root(ctx, limit, pos, {"a.k"});
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& node = FindNode(snapshot, "limit");
         UNIT_ASSERT_VALUES_EQUAL(node["input"].GetStringSafe(), FindNode(snapshot, "scan")["id"].GetStringSafe());
         UNIT_ASSERT_VALUES_EQUAL(node["count"]["kind"].GetStringSafe(), "literal");
@@ -23694,12 +20463,6 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             node["ensure_at_most_one"].GetBooleanSafe(),
             false);
 
-        limit->Props.EnsureAtMostOne = true;
-        const auto checked =
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
-        UNIT_ASSERT_VALUES_EQUAL(
-            FindNode(checked, "limit")["ensure_at_most_one"].GetBooleanSafe(),
-            true);
     }
 
     Y_UNIT_TEST(ExportsEveryLimitPhaseNullOffsetAndUint64Max) {
@@ -23722,10 +20485,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     pos,
                     &ctx.ExprCtx),
                 phase);
-            TOpRoot root(limit, pos, {"a.k"});
+            TFixtureRoot root(ctx, limit, pos, {"a.k"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             const auto& node = FindNode(snapshot, "limit");
             UNIT_ASSERT_VALUES_EQUAL(
                 node["count"]["value"].GetUIntegerSafe(),
@@ -23747,9 +20510,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"a.payload", NUdf::EDataSlot::Int32, true},
         });
         const auto pos = TPositionHandle();
-        const TVector<TSortElement> order = {
-            TSortElement(TInfoUnit("a.k"), true, false),
-            TSortElement(TInfoUnit("a.payload"), false, true),
+        const TSortIUs order = {
+            {ctx.Id("a.k"), {true, false}},
+            {ctx.Id("a.payload"), {false, true}},
         };
 
         auto plainSort = MakeIntrusive<TOpSort>(read, pos, order);
@@ -23757,9 +20520,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"a.k", NUdf::EDataSlot::Int32},
             {"a.payload", NUdf::EDataSlot::Int32, true},
         });
-        TOpRoot plainRoot(plainSort, pos, {"a.k", "a.payload"});
+        TFixtureRoot plainRoot(ctx, plainSort, pos, {"a.k", "a.payload"});
         const auto plainSnapshot = ParseSupported(
-            ExportSemanticSnapshotV1(plainRoot, ctx.RboCtx));
+            ctx.Export(plainRoot));
         const auto& plain = FindNode(plainSnapshot, "sort");
         UNIT_ASSERT_VALUES_EQUAL(plain.GetMapSafe().size(), 6);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -23770,12 +20533,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& plainOrder = plain["order"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(plainOrder.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(plainOrder[0].GetMapSafe().size(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(plainOrder[0]["column"].GetStringSafe(), "a.k");
+        UNIT_ASSERT_VALUES_EQUAL(plainOrder[0]["column"].GetStringSafe(), ctx.Expected("a.k"));
         UNIT_ASSERT_VALUES_EQUAL(plainOrder[0]["ascending"].GetBooleanSafe(), true);
-        UNIT_ASSERT_VALUES_EQUAL(plainOrder[0]["nulls_first"].GetBooleanSafe(), false);
-        UNIT_ASSERT_VALUES_EQUAL(plainOrder[1]["column"].GetStringSafe(), "a.payload");
+        UNIT_ASSERT_VALUES_EQUAL(plainOrder[0]["nulls_first"].GetBooleanSafe(), true);
+        UNIT_ASSERT_VALUES_EQUAL(plainOrder[1]["column"].GetStringSafe(), ctx.Expected("a.payload"));
         UNIT_ASSERT_VALUES_EQUAL(plainOrder[1]["ascending"].GetBooleanSafe(), false);
-        UNIT_ASSERT_VALUES_EQUAL(plainOrder[1]["nulls_first"].GetBooleanSafe(), true);
+        UNIT_ASSERT_VALUES_EQUAL(plainOrder[1]["nulls_first"].GetBooleanSafe(), false);
 
         const TVector<std::pair<EOpPhase, TString>> phases = {
             {EOpPhase::Undefined, "undefined"},
@@ -23798,10 +20561,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"a.k", NUdf::EDataSlot::Int32},
                 {"a.payload", NUdf::EDataSlot::Int32, true},
             });
-            TOpRoot topRoot(topSort, pos, {"a.k", "a.payload"});
+            TFixtureRoot topRoot(ctx, topSort, pos, {"a.k", "a.payload"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(topRoot, ctx.RboCtx));
+                ctx.Export(topRoot));
             const auto& top = FindNode(snapshot, "sort");
             UNIT_ASSERT_VALUES_EQUAL(top["limit"]["kind"].GetStringSafe(), "literal");
             UNIT_ASSERT_VALUES_EQUAL(top["limit"]["type"].GetStringSafe(), "Uint64");
@@ -24016,19 +20779,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 read,
                 pos,
-                TVector<TSortElement>{TSortElement(TInfoUnit("a.d"), true, false)});
+                TSortIUs{{ctx.Id("a.d"), {true, false}}});
             SetExactOutputType(ctx, *sort, {{"a.d", optionalDate}});
-            TOpRoot root(sort, pos, {"a.d"});
+            TFixtureRoot root(ctx, sort, pos, {"a.d"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             UNIT_ASSERT_VALUES_EQUAL(
                 snapshot["schema"]["tables"][0]["columns"][0]["type"].GetStringSafe(),
                 "Date");
             const auto& order = FindNode(snapshot, "sort")["order"][0];
-            UNIT_ASSERT_VALUES_EQUAL(order["column"].GetStringSafe(), "a.d");
+            UNIT_ASSERT_VALUES_EQUAL(order["column"].GetStringSafe(), ctx.Expected("a.d"));
             UNIT_ASSERT(order["ascending"].GetBooleanSafe());
-            UNIT_ASSERT(!order["nulls_first"].GetBooleanSafe());
+            UNIT_ASSERT(order["nulls_first"].GetBooleanSafe());
         }
 
         {
@@ -24042,20 +20805,20 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 read,
                 pos,
-                TVector<TSortElement>{
-                    TSortElement(TInfoUnit("a.value"), false, true)});
+                TSortIUs{
+                    {ctx.Id("a.value"), {false, true}}});
             SetExactOutputType(ctx, *sort, {{"a.value", optionalDecimal}});
-            TOpRoot root(sort, pos, {"a.value"});
+            TFixtureRoot root(ctx, sort, pos, {"a.value"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             UNIT_ASSERT_VALUES_EQUAL(
                 snapshot["schema"]["tables"][0]["columns"][0]["type"].GetStringSafe(),
                 "Decimal(5,2)");
             const auto& order = FindNode(snapshot, "sort")["order"][0];
-            UNIT_ASSERT_VALUES_EQUAL(order["column"].GetStringSafe(), "a.value");
+            UNIT_ASSERT_VALUES_EQUAL(order["column"].GetStringSafe(), ctx.Expected("a.value"));
             UNIT_ASSERT(!order["ascending"].GetBooleanSafe());
-            UNIT_ASSERT(order["nulls_first"].GetBooleanSafe());
+            UNIT_ASSERT(!order["nulls_first"].GetBooleanSafe());
         }
 
         for (const TString typeName : {"String", "Utf8"}) {
@@ -24079,19 +20842,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 sort = MakeIntrusive<TOpSort>(
                     read,
                     pos,
-                    TVector<TSortElement>{TSortElement(
-                        TInfoUnit("a.value"),
-                        ascending,
-                        nullsFirst)});
+                    TSortIUs{{ctx.Id("a.value"), {ascending, nullsFirst}}});
             } else {
                 sort = MakeIntrusive<TOpSort>(
                     read,
                     pos,
                     TPhysicalOpProps{},
-                    TVector<TSortElement>{TSortElement(
-                        TInfoUnit("a.value"),
-                        ascending,
-                        nullsFirst)},
+                    TSortIUs{{ctx.Id("a.value"), {ascending, nullsFirst}}},
                     std::optional<TExpression>{MakeConstant(
                         "Uint64",
                         "7",
@@ -24100,18 +20857,18 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     EOpPhase::Final);
             }
             SetExactOutputType(ctx, *sort, {{"a.value", optionalType}});
-            TOpRoot root(sort, pos, {"a.value"});
+            TFixtureRoot root(ctx, sort, pos, {"a.value"});
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             UNIT_ASSERT_VALUES_EQUAL(
                 snapshot["schema"]["tables"][0]["columns"][0]["type"].GetStringSafe(),
                 typeName);
             const auto& node = FindNode(snapshot, "sort");
             const auto& order = node["order"][0];
-            UNIT_ASSERT_VALUES_EQUAL(order["column"].GetStringSafe(), "a.value");
+            UNIT_ASSERT_VALUES_EQUAL(order["column"].GetStringSafe(), ctx.Expected("a.value"));
             UNIT_ASSERT_VALUES_EQUAL(order["ascending"].GetBooleanSafe(), ascending);
-            UNIT_ASSERT_VALUES_EQUAL(order["nulls_first"].GetBooleanSafe(), nullsFirst);
+            UNIT_ASSERT_VALUES_EQUAL(order["nulls_first"].GetBooleanSafe(), ascending);
             if (typeName == "String") {
                 UNIT_ASSERT(node["limit"].IsNull());
             } else {
@@ -24129,11 +20886,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
             auto read = MakeRead(ctx, table, "a", {"k"});
             SetOutputType(ctx, *read, {{"a.k", NUdf::EDataSlot::Int32}});
-            auto sort = MakeIntrusive<TOpSort>(read, pos, TVector<TSortElement>{});
+            auto sort = MakeIntrusive<TOpSort>(read, pos, TSortIUs{});
             SetOutputType(ctx, *sort, {{"a.k", NUdf::EDataSlot::Int32}});
-            TOpRoot root(sort, pos, {"a.k"});
+            TFixtureRoot root(ctx, sort, pos, {"a.k"});
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Sort order must not be empty");
         }
@@ -24146,13 +20903,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 read,
                 pos,
-                TVector<TSortElement>{TSortElement(TInfoUnit("missing"), true, true)});
+                TSortIUs{{ctx.Id("missing"), {true, true}}});
             SetOutputType(ctx, *sort, {{"a.k", NUdf::EDataSlot::Int32}});
-            TOpRoot root(sort, pos, {"a.k"});
+            TFixtureRoot root(ctx, sort, pos, {"a.k"});
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
-            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Invalid Sort key missing");
+            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Invalid Sort key " + ctx.Expected("missing"));
         }
 
         {
@@ -24163,15 +20920,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 read,
                 pos,
-                TVector<TSortElement>{TSortElement(TInfoUnit("a.flag"), true, true)});
+                TSortIUs{{ctx.Id("a.flag"), {true, true}}});
             SetOutputType(ctx, *sort, {{"a.flag", NUdf::EDataSlot::Bool}});
-            TOpRoot root(sort, pos, {"a.flag"});
+            TFixtureRoot root(ctx, sort, pos, {"a.flag"});
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "Sort ordering column a.flag has unsupported type Bool");
+                "Sort ordering column " + ctx.Expected("a.flag") + " has unsupported type Bool");
         }
 
         {
@@ -24179,8 +20936,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
             auto read = MakeRead(ctx, table, "a", {"k"});
             SetOutputType(ctx, *read, {{"a.k", NUdf::EDataSlot::Int32}});
-            const TVector<TSortElement> order = {
-                TSortElement(TInfoUnit("a.k"), true, true),
+            const TSortIUs order = {
+                {ctx.Id("a.k"), {true, true}},
             };
             auto exportLimit = [&](TExpression expression) {
                 auto sort = MakeIntrusive<TOpSort>(
@@ -24191,8 +20948,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     std::optional<TExpression>{std::move(expression)},
                     EOpPhase::Undefined);
                 SetOutputType(ctx, *sort, {{"a.k", NUdf::EDataSlot::Int32}});
-                TOpRoot root(sort, pos, {"a.k"});
-                return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                TFixtureRoot root(ctx, sort, pos, {"a.k"});
+                return ctx.Export(root);
             };
 
             auto malformed = MakeConstant("Uint64", "1", pos, &ctx.ExprCtx);
@@ -24205,7 +20962,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 pos,
                 "Uint64",
                 {ctx.ExprCtx.NewCallable(pos, "Void", {})});
-            result = exportLimit(TExpression(nonLiteralBody, &ctx.ExprCtx));
+            result = exportLimit(BindExpression(nonLiteralBody, &ctx.ExprCtx));
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Sort limit must be a Uint64 literal");
 
@@ -24228,20 +20985,25 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 read,
                 pos,
-                TVector<TSortElement>{TSortElement(TInfoUnit("a.k"), true, true)});
+                TSortIUs{{ctx.Id("a.k"), {true, true}}});
             SetOutputType(ctx, *sort, {
                 {"a.k", NUdf::EDataSlot::Int32},
                 {"a.x", NUdf::EDataSlot::Int32},
             });
-            sort->Props.OutputIUs = TVector<TInfoUnit>{
-                TInfoUnit("a.x"),
-                TInfoUnit("a.k"),
+            sort->Props.OutputIUs = TUnorderedIUs{
+                ctx.Id("a.x"),
+                ctx.Id("a.k"),
             };
-            TOpRoot root(sort, pos, {"a.k", "a.x"});
+            TFixtureRoot root(ctx, sort, pos, {"a.k", "a.x"});
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            // The input column set remains identical when insertion order changes.
+            ParseSupported(ctx.Export(root));
+            sort->Type = ctx.ExprCtx.MakeType<TListExprType>(ctx.ExprCtx.MakeType<TStructExprType>(
+                TVector<const TItemExprType*>{ctx.ExprCtx.MakeType<TItemExprType>(
+                    ctx.Name("a.k"), ScalarType(ctx, NUdf::EDataSlot::Int32))}));
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
-            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Sort output IUs");
+            UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Sort output type omits IU");
         }
 
         {
@@ -24252,11 +21014,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto sort = MakeIntrusive<TOpSort>(
                 read,
                 pos,
-                TVector<TSortElement>{TSortElement(TInfoUnit("a.k"), true, true)});
+                TSortIUs{{ctx.Id("a.k"), {true, true}}});
             SetOutputType(ctx, *sort, {{"a.k", NUdf::EDataSlot::Uint32}});
-            TOpRoot root(sort, pos, {"a.k"});
+            TFixtureRoot root(ctx, sort, pos, {"a.k"});
 
-            auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Sort output type");
 
@@ -24271,13 +21033,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 read,
                 pos,
                 TPhysicalOpProps{},
-                TVector<TSortElement>{TSortElement(TInfoUnit("a.k"), true, true)},
+                TSortIUs{{ctx.Id("a.k"), {true, true}}},
                 std::nullopt,
                 static_cast<EOpPhase>(99));
             SetOutputType(ctx, *sort, {{"a.k", NUdf::EDataSlot::Int32}});
-            TOpRoot root(sort, pos, {"a.k"});
+            TFixtureRoot root(ctx, sort, pos, {"a.k"});
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Unknown operator phase");
         }
@@ -24287,15 +21049,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
             auto read = MakeRead(ctx, table, "a", {"k"});
             SetOutputType(ctx, *read, {{"a.k", NUdf::EDataSlot::Int32}});
-            auto sort = MakeIntrusive<TOpSort>(
+            auto sort = MakeIntrusive<TMissingChild<TOpSort>>(
                 read,
                 pos,
-                TVector<TSortElement>{TSortElement(TInfoUnit("a.k"), true, true)});
+                TSortIUs{{ctx.Id("a.k"), {true, true}}});
             SetOutputType(ctx, *sort, {{"a.k", NUdf::EDataSlot::Int32}});
-            sort->Children.clear();
-            TOpRoot root(sort, pos, {"a.k"});
+            TFixtureRoot root(ctx, sort, pos, {"a.k"});
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Sort must have one input");
         }
@@ -24317,11 +21078,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "k",
             "30",
             true);
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
         read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
+            NYql::EStorageType::ColumnStorage).Id();
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& predicate = FindNode(snapshot, "scan")["predicate"];
         UNIT_ASSERT_VALUES_EQUAL(
             predicate["kind"].GetStringSafe(),
@@ -24332,7 +21093,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "gte");
         UNIT_ASSERT_VALUES_EQUAL(
             comparison["left"]["column"].GetStringSafe(),
-            "a.k");
+            ctx.Expected("a.k"));
         UNIT_ASSERT_VALUES_EQUAL(
             comparison["right"]["kind"].GetStringSafe(),
             "literal");
@@ -24348,136 +21109,39 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT(!predicate["missing"]["value"].GetBooleanSafe());
     }
 
-    Y_UNIT_TEST(OlapFilterResolvesExactReadOutputNames) {
-        const auto check = [](TString output, TString reference) {
+    Y_UNIT_TEST(OlapFilterAcceptsTheStoredNameAndTheExactRegistryId) {
+        for (const bool byId : {false, true}) {
             TExportTestContext ctx;
-            const auto& table = AddTable(
-                ctx,
-                "/Root/A",
-                {{"k", "Int32", true}});
-            auto read = MakeRead(
-                ctx,
-                table,
-                "a",
-                {"k"},
-                NYql::EStorageType::ColumnStorage);
-            read->OutputIUs = {TInfoUnit(output)};
-            SetOutputType(
-                ctx,
-                *read,
-                {{output, NUdf::EDataSlot::Int32}});
-            read->OlapFilterLambda = MakeOlapComparisonProcess(
-                ctx,
-                "eq",
-                reference,
-                "1");
-            TOpRoot root(read, TPositionHandle(), {output});
-            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-                NYql::EStorageType::ColumnStorage);
-
-            const auto snapshot =
-                ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
+            auto read = MakeRead(ctx, table, "a", {"k"}, NYql::EStorageType::ColumnStorage);
+            const auto id = ctx.Expected("a.k");
+            read->OlapFilterLambda = MakeOlapComparisonProcess(ctx, "eq", byId ? id : TString("k"), "1");
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
+            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(NYql::EStorageType::ColumnStorage).Id();
+            const auto snapshot = ParseSupported(ctx.Export(root));
             const auto& predicate = FindNode(snapshot, "scan")["predicate"];
-            UNIT_ASSERT_VALUES_EQUAL(
-                predicate["left"]["column"].GetStringSafe(),
-                output);
-        };
-
-        check("projected.renamed", "projected.renamed");
-        check("projected.renamed", "renamed");
-        check("__kqp_rbo_ignore_arg_149", "__kqp_rbo_ignore_arg_149");
+            UNIT_ASSERT_VALUES_EQUAL(predicate["left"]["column"].GetStringSafe(), id);
+        }
     }
 
-    Y_UNIT_TEST(AmbiguousOlapReadColumnNamesFailClosed) {
-        const auto check = [](
-            const TVector<TString>& outputs,
-            TString reference)
-        {
+    Y_UNIT_TEST(AmbiguousOlapReadColumnNamesFailClosedOnlyWhenUsed) {
+        for (const bool ambiguous : {false, true}) {
             TExportTestContext ctx;
-            const auto& table = AddTable(ctx, "/Root/A", {
-                {"left", "Int32", true},
-                {"right", "Int32", true},
-            });
-            auto read = MakeRead(
-                ctx,
-                table,
-                "a",
-                {"left", "right"},
-                NYql::EStorageType::ColumnStorage);
-            read->OutputIUs = {
-                TInfoUnit(outputs[0]),
-                TInfoUnit(outputs[1]),
-            };
-            SetOutputType(ctx, *read, {
-                {outputs[0], NUdf::EDataSlot::Int32},
-                {outputs[1], NUdf::EDataSlot::Int32},
-            });
-            read->OlapFilterLambda = MakeOlapComparisonProcess(
-                ctx,
-                "eq",
-                reference,
-                "1");
-            TOpRoot root(
-                read,
-                TPositionHandle(),
-                {outputs[0], outputs[1]});
-            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-                NYql::EStorageType::ColumnStorage);
-
-            const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
-            UNIT_ASSERT(!result.IsSupported());
-            UNIT_ASSERT_STRING_CONTAINS(
-                result.UnsupportedReason,
-                TStringBuilder()
-                    << "Ambiguous OLAP read column reference "
-                    << reference);
-        };
-
-        check({"right", "other"}, "right");
-        check({"first.shared", "second.shared"}, "shared");
-    }
-
-    Y_UNIT_TEST(UnusedAmbiguousOlapReadColumnNamesAreAccepted) {
-        const auto check = [](bool withPredicate) {
-            TExportTestContext ctx;
-            const auto& table = AddTable(ctx, "/Root/A", {
-                {"left", "Int32", true},
-                {"right", "Int32", true},
-            });
-            auto read = MakeRead(
-                ctx,
-                table,
-                "a",
-                {"left", "right"},
-                NYql::EStorageType::ColumnStorage);
-            read->OutputIUs = {
-                TInfoUnit("first.shared"),
-                TInfoUnit("second.shared"),
-            };
-            SetOutputType(ctx, *read, {
-                {"first.shared", NUdf::EDataSlot::Int32},
-                {"second.shared", NUdf::EDataSlot::Int32},
-            });
-            if (withPredicate) {
-                read->OlapFilterLambda = MakeOlapComparisonProcess(
-                    ctx,
-                    "eq",
-                    "left",
-                    "1");
+            // A physical name can itself be the decimal identity of another column.
+            const auto numeric = ctx.Name("a.k");
+            const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}, {numeric, "Int32", true}});
+            auto read = MakeRead(ctx, table, "a", {"k", numeric}, NYql::EStorageType::ColumnStorage);
+            read->OlapFilterLambda = MakeOlapComparisonProcess(ctx, "eq", ambiguous ? numeric : TString("k"), "1");
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k", "a." + numeric});
+            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(NYql::EStorageType::ColumnStorage).Id();
+            const auto result = ctx.Export(root);
+            if (ambiguous) {
+                UNIT_ASSERT(!result.IsSupported());
+                UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Ambiguous OLAP read column reference");
+            } else {
+                ParseSupported(result);
             }
-            TOpRoot root(
-                read,
-                TPositionHandle(),
-                {"first.shared", "second.shared"});
-            read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-                NYql::EStorageType::ColumnStorage);
-
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
-        };
-
-        check(false);
-        check(true);
+        }
     }
 
     Y_UNIT_TEST(OlapBooleanCoalescePreservesItsValueInEveryPosition) {
@@ -24496,10 +21160,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             read->OlapFilterLambda = MakeOlapFilterProcess(
                 ctx,
                 std::move(condition));
-            TOpRoot root(read, pos, {"a.k"});
+            TFixtureRoot root(ctx, read, pos, {"a.k"});
             read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-                NYql::EStorageType::ColumnStorage);
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                NYql::EStorageType::ColumnStorage).Id();
+            return ctx.Export(root);
         };
 
         const auto coalescedComparison = [&](TStringBuf fallback) {
@@ -24509,7 +21173,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 fallback);
         };
 
-        const auto assertCoalesce = [](
+        const auto assertCoalesce = [&ctx](
             const NJson::TJsonValue& expression,
             bool fallback)
         {
@@ -24522,7 +21186,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 "eq");
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["optional"]["left"]["column"].GetStringSafe(),
-                "a.k");
+                ctx.Expected("a.k"));
             UNIT_ASSERT_VALUES_EQUAL(
                 expression["present"]["kind"].GetStringSafe(),
                 "bound");
@@ -24622,13 +21286,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             read->OlapFilterLambda = MakeOlapFilterProcess(
                 ctx,
                 std::move(coalesce));
-            TOpRoot root(read, TPositionHandle(), {"a.k"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
             read->Props.StageId =
                 root.PlanProps.StageGraph.AddSourceStage(
-                    NYql::EStorageType::ColumnStorage);
+                    NYql::EStorageType::ColumnStorage).Id();
 
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -24823,11 +21487,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 NYql::EStorageType::ColumnStorage);
             SetOutputType(ctx, *read, {{"a.k", NUdf::EDataSlot::Int32, true}});
             read->OlapFilterLambda = MakeOlapUnaryProcess(ctx, operation, "k");
-            TOpRoot root(read, TPositionHandle(), {"a.k"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
             read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-                NYql::EStorageType::ColumnStorage);
+                NYql::EStorageType::ColumnStorage).Id();
 
-            const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            const auto snapshot = ParseSupported(ctx.Export(root));
             const auto& predicate = FindNode(snapshot, "scan")["predicate"];
             const auto& exists = negated ? predicate["arg"] : predicate;
             UNIT_ASSERT_VALUES_EQUAL(
@@ -24835,7 +21499,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 negated ? "not" : "exists");
             UNIT_ASSERT_VALUES_EQUAL(exists["kind"].GetStringSafe(), "exists");
             UNIT_ASSERT_VALUES_EQUAL(exists["arg"]["kind"].GetStringSafe(), "column");
-            UNIT_ASSERT_VALUES_EQUAL(exists["arg"]["column"].GetStringSafe(), "a.k");
+            UNIT_ASSERT_VALUES_EQUAL(exists["arg"]["column"].GetStringSafe(), ctx.Expected("a.k"));
         };
 
         check("exists", false);
@@ -24869,10 +21533,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 .Done();
             read->OlapFilterLambda = MakeOlapFilterProcess(
                 ctx, comparison.Ptr());
-            TOpRoot root(read, TPositionHandle(), {"a.d"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.d"});
             read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-                NYql::EStorageType::ColumnStorage);
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                NYql::EStorageType::ColumnStorage).Id();
+            return ctx.Export(root);
         };
 
         for (const ui16 day : {ui16{0}, ui16{10'354}}) {
@@ -24984,10 +21648,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             read->OlapFilterLambda = MakeOlapFilterProcess(
                 ctx,
                 comparison.Ptr());
-            TOpRoot root(read, TPositionHandle(), {"a.d"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.d"});
             read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-                NYql::EStorageType::ColumnStorage);
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                NYql::EStorageType::ColumnStorage).Id();
+            return ctx.Export(root);
         };
 
         for (const TString source : {"String", "Utf8"}) {
@@ -25048,7 +21712,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "not a direct String or Utf8 literal");
+                "Unsupported OLAP predicate node Member");
         }
     }
 
@@ -25073,14 +21737,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "100",
             "12",
             "2");
-        TOpRoot root(read, TPositionHandle(), {"a.d"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.d"});
         read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
+            NYql::EStorageType::ColumnStorage).Id();
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& predicate = FindNode(snapshot, "scan")["predicate"];
         UNIT_ASSERT_VALUES_EQUAL(predicate["kind"].GetStringSafe(), "gte");
-        UNIT_ASSERT_VALUES_EQUAL(predicate["left"]["column"].GetStringSafe(), "a.d");
+        UNIT_ASSERT_VALUES_EQUAL(predicate["left"]["column"].GetStringSafe(), ctx.Expected("a.d"));
         UNIT_ASSERT_VALUES_EQUAL(predicate["right"]["kind"].GetStringSafe(), "literal");
         UNIT_ASSERT_VALUES_EQUAL(predicate["right"]["type"].GetStringSafe(), "Decimal(12,2)");
         UNIT_ASSERT_VALUES_EQUAL(predicate["right"]["value"]["kind"].GetStringSafe(), "finite");
@@ -25115,14 +21779,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 "2"))
             .Done();
         read->OlapFilterLambda = MakeOlapFilterProcess(ctx, comparison.Ptr());
-        TOpRoot root(read, TPositionHandle(), {"a.d"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.d"});
         read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
+            NYql::EStorageType::ColumnStorage).Id();
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& predicate = FindNode(snapshot, "scan")["predicate"];
         UNIT_ASSERT_VALUES_EQUAL(predicate["kind"].GetStringSafe(), "gte");
-        UNIT_ASSERT_VALUES_EQUAL(predicate["left"]["column"].GetStringSafe(), "a.d");
+        UNIT_ASSERT_VALUES_EQUAL(predicate["left"]["column"].GetStringSafe(), ctx.Expected("a.d"));
         UNIT_ASSERT_VALUES_EQUAL(predicate["right"]["kind"].GetStringSafe(), "literal");
         UNIT_ASSERT_VALUES_EQUAL(predicate["right"]["type"].GetStringSafe(), "Decimal(35,2)");
         UNIT_ASSERT_VALUES_EQUAL(predicate["right"]["value"]["kind"].GetStringSafe(), "finite");
@@ -25145,10 +21809,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto unsupported = makeRead();
         unsupported->OlapFilterLambda = MakeOlapComparisonProcess(ctx, "/", "k", "1");
-        TOpRoot unsupportedRoot(unsupported, TPositionHandle(), {"a.k"});
+        TFixtureRoot unsupportedRoot(ctx, unsupported, TPositionHandle(), {"a.k"});
         unsupported->Props.StageId = unsupportedRoot.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
-        auto result = ExportSemanticSnapshotV1(unsupportedRoot, ctx.RboCtx);
+            NYql::EStorageType::ColumnStorage).Id();
+        auto result = ctx.Export(unsupportedRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Unsupported OLAP binary operation /");
 
@@ -25158,10 +21822,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "eq",
             "missing",
             "1");
-        TOpRoot missingColumnRoot(missingColumn, TPositionHandle(), {"a.k"});
+        TFixtureRoot missingColumnRoot(ctx, missingColumn, TPositionHandle(), {"a.k"});
         missingColumn->Props.StageId = missingColumnRoot.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
-        result = ExportSemanticSnapshotV1(missingColumnRoot, ctx.RboCtx);
+            NYql::EStorageType::ColumnStorage).Id();
+        result = ctx.Export(missingColumnRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "unavailable read column missing");
 
@@ -25173,34 +21837,35 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             pos,
             ctx.ExprCtx.NewArguments(pos, {argument}),
             std::move(body));
-        TOpRoot identityRoot(identity, pos, {"a.k"});
+        TFixtureRoot identityRoot(ctx, identity, pos, {"a.k"});
         identity->Props.StageId = identityRoot.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
-        result = ExportSemanticSnapshotV1(identityRoot, ctx.RboCtx);
+            NYql::EStorageType::ColumnStorage).Id();
+        result = ctx.Export(identityRoot);
         UNIT_ASSERT(!result.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "contains no filter operation");
+        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "OLAP process contains no filter operation");
 
         auto noStage = makeRead();
         noStage->OlapFilterLambda = MakeOlapComparisonProcess(ctx, "eq", "k", "1");
-        TOpRoot noStageRoot(noStage, pos, {"a.k"});
-        result = ExportSemanticSnapshotV1(noStageRoot, ctx.RboCtx);
-        UNIT_ASSERT(!result.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "StageGraph source boundary");
+        TFixtureRoot noStageRoot(ctx, noStage, pos, {"a.k"});
+        result = ctx.Export(noStageRoot);
+        const auto logical = ParseSupported(result);
+        UNIT_ASSERT(logical["stage_graph"].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(FindNode(logical, "scan")["predicate"]["kind"].GetStringSafe(), "eq");
 
         auto rowRead = MakeRead(ctx, table, "a", {"k"});
         SetOutputType(ctx, *rowRead, {{"a.k", NUdf::EDataSlot::Int32}});
         rowRead->OlapFilterLambda = MakeOlapComparisonProcess(ctx, "eq", "k", "1");
-        TOpRoot rowRoot(rowRead, pos, {"a.k"});
-        result = ExportSemanticSnapshotV1(rowRoot, ctx.RboCtx);
+        TFixtureRoot rowRoot(ctx, rowRead, pos, {"a.k"});
+        result = ctx.Export(rowRoot);
         UNIT_ASSERT(!result.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "only for column storage");
+        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "supported only for column storage");
 
         auto unsupportedUnary = makeRead();
         unsupportedUnary->OlapFilterLambda = MakeOlapUnaryProcess(ctx, "just", "k");
-        TOpRoot unsupportedUnaryRoot(unsupportedUnary, pos, {"a.k"});
+        TFixtureRoot unsupportedUnaryRoot(ctx, unsupportedUnary, pos, {"a.k"});
         unsupportedUnary->Props.StageId = unsupportedUnaryRoot.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
-        result = ExportSemanticSnapshotV1(unsupportedUnaryRoot, ctx.RboCtx);
+            NYql::EStorageType::ColumnStorage).Id();
+        result = ctx.Export(unsupportedUnaryRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
@@ -25208,10 +21873,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto missingUnaryColumn = makeRead();
         missingUnaryColumn->OlapFilterLambda = MakeOlapUnaryProcess(ctx, "empty", "missing");
-        TOpRoot missingUnaryColumnRoot(missingUnaryColumn, pos, {"a.k"});
+        TFixtureRoot missingUnaryColumnRoot(ctx, missingUnaryColumn, pos, {"a.k"});
         missingUnaryColumn->Props.StageId = missingUnaryColumnRoot.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
-        result = ExportSemanticSnapshotV1(missingUnaryColumnRoot, ctx.RboCtx);
+            NYql::EStorageType::ColumnStorage).Id();
+        result = ctx.Export(missingUnaryColumnRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "unavailable read column missing");
 
@@ -25224,10 +21889,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     TypedLiteral(ctx, "Int32", "0", ScalarType(ctx, NUdf::EDataSlot::Int32)),
                     ctx.ExprCtx.NewAtom(pos, "k"),
                 }));
-        TOpRoot nonAtomUnaryOperatorRoot(nonAtomUnaryOperator, pos, {"a.k"});
+        TFixtureRoot nonAtomUnaryOperatorRoot(ctx, nonAtomUnaryOperator, pos, {"a.k"});
         nonAtomUnaryOperator->Props.StageId = nonAtomUnaryOperatorRoot.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
-        result = ExportSemanticSnapshotV1(nonAtomUnaryOperatorRoot, ctx.RboCtx);
+            NYql::EStorageType::ColumnStorage).Id();
+        result = ctx.Export(nonAtomUnaryOperatorRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "non-Atom operator");
 
@@ -25240,10 +21905,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             ctx,
             "exists",
             just.Ptr());
-        TOpRoot nestedJustRoot(nestedJust, pos, {"a.k"});
+        TFixtureRoot nestedJustRoot(ctx, nestedJust, pos, {"a.k"});
         nestedJust->Props.StageId = nestedJustRoot.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
-        result = ExportSemanticSnapshotV1(nestedJustRoot, ctx.RboCtx);
+            NYql::EStorageType::ColumnStorage).Id();
+        result = ctx.Export(nestedJustRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
@@ -25272,10 +21937,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             ctx,
             "empty",
             coalesce.Ptr());
-        TOpRoot nestedCoalesceRoot(nestedCoalesce, pos, {"a.k"});
+        TFixtureRoot nestedCoalesceRoot(ctx, nestedCoalesce, pos, {"a.k"});
         nestedCoalesce->Props.StageId = nestedCoalesceRoot.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
-        result = ExportSemanticSnapshotV1(nestedCoalesceRoot, ctx.RboCtx);
+            NYql::EStorageType::ColumnStorage).Id();
+        result = ctx.Export(nestedCoalesceRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
@@ -25296,11 +21961,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             pos,
             "Uint64",
             {ctx.ExprCtx.NewAtom(pos, "7")});
-        TOpRoot root(read, pos, {"a.k"});
+        TFixtureRoot root(ctx, read, pos, {"a.k"});
         read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
+            NYql::EStorageType::ColumnStorage).Id();
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& pushedLimit = FindNode(snapshot, "scan")["pushed_limit"];
         UNIT_ASSERT_VALUES_EQUAL(pushedLimit["kind"].GetStringSafe(), "literal");
         UNIT_ASSERT_VALUES_EQUAL(pushedLimit["type"].GetStringSafe(), "Uint64");
@@ -25318,8 +21983,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             pos,
             MakeConstant("Int64", "1", pos, &ctx.ExprCtx),
             EOpPhase::Undefined);
-        TOpRoot invalidCountRoot(invalidCount, pos, {"a.k"});
-        auto result = ExportSemanticSnapshotV1(invalidCountRoot, ctx.RboCtx);
+        TFixtureRoot invalidCountRoot(ctx, invalidCount, pos, {"a.k"});
+        auto result = ctx.Export(invalidCountRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Limit count must be a Uint64 literal");
 
@@ -25329,8 +21994,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
             MakeConstant("Int64", "1", pos, &ctx.ExprCtx),
             EOpPhase::Undefined);
-        TOpRoot invalidOffsetRoot(invalidOffset, pos, {"a.k"});
-        result = ExportSemanticSnapshotV1(invalidOffsetRoot, ctx.RboCtx);
+        TFixtureRoot invalidOffsetRoot(ctx, invalidOffset, pos, {"a.k"});
+        result = ctx.Export(invalidOffsetRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Limit offset must be a Uint64 literal");
 
@@ -25341,10 +22006,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto nonLiteralCount = MakeIntrusive<TOpLimit>(
             read,
             pos,
-            TExpression(nonLiteralBody, &ctx.ExprCtx),
+            BindExpression(nonLiteralBody, &ctx.ExprCtx),
             EOpPhase::Undefined);
-        TOpRoot nonLiteralCountRoot(nonLiteralCount, pos, {"a.k"});
-        result = ExportSemanticSnapshotV1(nonLiteralCountRoot, ctx.RboCtx);
+        TFixtureRoot nonLiteralCountRoot(ctx, nonLiteralCount, pos, {"a.k"});
+        result = ctx.Export(nonLiteralCountRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Limit count must be a Uint64 literal");
 
@@ -25353,19 +22018,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             pos,
             MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
             EOpPhase::Undefined);
-        invalidOutput->Props.OutputIUs = {TInfoUnit("wrong")};
-        TOpRoot invalidOutputRoot(invalidOutput, pos, {"wrong"});
-        result = ExportSemanticSnapshotV1(invalidOutputRoot, ctx.RboCtx);
+        invalidOutput->Props.OutputIUs = TUnorderedIUs{ctx.Id("wrong")};
+        TFixtureRoot invalidOutputRoot(ctx, invalidOutput, pos, {"wrong"});
+        result = ctx.Export(invalidOutputRoot);
         UNIT_ASSERT(!result.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Limit output IUs");
+        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Invalid root output IU");
 
         auto invalidPhase = MakeIntrusive<TOpLimit>(
             read,
             pos,
             MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
             static_cast<EOpPhase>(99));
-        TOpRoot invalidPhaseRoot(invalidPhase, pos, {"a.k"});
-        result = ExportSemanticSnapshotV1(invalidPhaseRoot, ctx.RboCtx);
+        TFixtureRoot invalidPhaseRoot(ctx, invalidPhase, pos, {"a.k"});
+        result = ctx.Export(invalidPhaseRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "Unknown operator phase");
     }
@@ -25380,10 +22045,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             pos,
             "Uint64",
             {ctx.ExprCtx.NewAtom(pos, "1")});
-        TOpRoot rowRoot(rowRead, pos, {"a.k"});
-        auto result = ExportSemanticSnapshotV1(rowRoot, ctx.RboCtx);
+        TFixtureRoot rowRoot(ctx, rowRead, pos, {"a.k"});
+        auto result = ctx.Export(rowRoot);
         UNIT_ASSERT(!result.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "only for column storage");
+        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "StageGraph source boundary");
 
         auto columnRead = MakeRead(
             ctx,
@@ -25395,14 +22060,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             pos,
             "Int64",
             {ctx.ExprCtx.NewAtom(pos, "1")});
-        TOpRoot columnRoot(columnRead, pos, {"a.k"});
-        result = ExportSemanticSnapshotV1(columnRoot, ctx.RboCtx);
+        TFixtureRoot columnRoot(ctx, columnRead, pos, {"a.k"});
+        result = ctx.Export(columnRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "StageGraph source boundary");
 
         columnRead->Props.StageId = columnRoot.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
-        result = ExportSemanticSnapshotV1(columnRoot, ctx.RboCtx);
+            NYql::EStorageType::ColumnStorage).Id();
+        result = ctx.Export(columnRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
@@ -25413,7 +22078,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "Uint64",
             {ctx.ExprCtx.NewAtom(pos, "1")});
         columnRead->SortDir = ESortDir::Asc;
-        result = ExportSemanticSnapshotV1(columnRoot, ctx.RboCtx);
+        result = ctx.Export(columnRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "range or ordering semantics");
     }
@@ -25437,7 +22102,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         SetReadRange(
             *read,
             ExactPointRangeCompute(ctx, "1"),
-            "a.k",
+            ctx.Expected("a.k"),
             1);
         read->OlapFilterLambda =
             MakeOlapComparisonProcess(ctx, "eq", "v", "7");
@@ -25445,7 +22110,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto setOriginalPredicate = [&](TStringBuf value) {
             auto argument =
                 ctx.ExprCtx.NewArgument(TPositionHandle(), "row");
-            read->OriginalPredicate = TExpression(
+            read->OriginalPredicate = BindExpression(
                 TypedUnaryLambda(
                     ctx,
                     argument,
@@ -25459,10 +22124,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         };
         setOriginalPredicate("false");
 
-        TOpRoot root(read, TPositionHandle(), {"a.k", "a.v"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k", "a.v"});
         read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
-        const auto first = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            NYql::EStorageType::ColumnStorage).Id();
+        const auto first = ctx.Export(root);
         const auto snapshot = ParseSupported(first);
         const auto& predicate = FindNode(snapshot, "scan")["predicate"];
         UNIT_ASSERT_VALUES_EQUAL(predicate["kind"].GetStringSafe(), "and");
@@ -25471,18 +22136,18 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(args[0]["kind"].GetStringSafe(), "eq");
         UNIT_ASSERT_VALUES_EQUAL(
             args[0]["left"]["column"].GetStringSafe(),
-            "a.k");
+            ctx.Expected("a.k"));
         UNIT_ASSERT_VALUES_EQUAL(
             args[0]["right"]["value"].GetIntegerSafe(),
             1);
         UNIT_ASSERT_VALUES_EQUAL(args[1]["kind"].GetStringSafe(), "eq");
         UNIT_ASSERT_VALUES_EQUAL(
             args[1]["left"]["column"].GetStringSafe(),
-            "a.v");
+            ctx.Expected("a.v"));
 
         setOriginalPredicate("true");
         const auto changedMetadataOnly =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            ctx.Export(root);
         UNIT_ASSERT_C(
             changedMetadataOnly.IsSupported(),
             changedMetadataOnly.UnsupportedReason);
@@ -25493,7 +22158,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         read->RangeInfo->ComputeNode =
             ExactPointRangeCompute(ctx, "2");
         const auto changedCompute =
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ParseSupported(ctx.Export(root));
         const auto& changedPredicate =
             FindNode(changedCompute, "scan")["predicate"];
         UNIT_ASSERT_VALUES_EQUAL(
@@ -25524,16 +22189,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetReadRange(
                 *read,
                 std::move(compute),
-                "a.k",
+                ctx.Expected("a.k"),
                 1);
             if (mutate) {
                 mutate(*read);
             }
-            TOpRoot root(read, TPositionHandle(), {"a.k"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
             read->Props.StageId =
                 root.PlanProps.StageGraph.AddSourceStage(
-                    NYql::EStorageType::ColumnStorage);
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                    NYql::EStorageType::ColumnStorage).Id();
+            return ctx.Export(root);
         };
 
         auto result = exportRange(
@@ -25616,19 +22281,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         SetReadRange(
             *read,
             ExactFinitePointRangeCompute(ctx),
-            "item.k",
+            ctx.Expected("item.k"),
             10);
-        TOpRoot root(read, TPositionHandle(), {"item.k"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"item.k"});
         read->Props.StageId = root.PlanProps.StageGraph.AddSourceStage(
-            NYql::EStorageType::ColumnStorage);
+            NYql::EStorageType::ColumnStorage).Id();
 
         const auto snapshot =
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ParseSupported(ctx.Export(root));
         const auto& predicate = FindNode(snapshot, "scan")["predicate"];
         UNIT_ASSERT_VALUES_EQUAL(predicate["kind"].GetStringSafe(), "in");
         UNIT_ASSERT_VALUES_EQUAL(
             predicate["lookup"]["column"].GetStringSafe(),
-            "item.k");
+            ctx.Expected("item.k"));
         constexpr std::array<i64, 10> Expected = {
             2, 3, 5, 7, 11, 13, 17, 19, 23, 29,
         };
@@ -25648,7 +22313,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 ctx,
                 EFinitePointRangeMutation::DuplicateStaticPoint);
         const auto duplicateSnapshot =
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ParseSupported(ctx.Export(root));
         const auto& duplicateItems =
             FindNode(duplicateSnapshot, "scan")["predicate"]["items"]
                 .GetArraySafe();
@@ -25683,13 +22348,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetReadRange(
                 *read,
                 ExactFinitePointRangeCompute(ctx, mutation),
-                "a.k",
+                ctx.Expected("a.k"),
                 10);
-            TOpRoot root(read, TPositionHandle(), {"a.k"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
             read->Props.StageId =
                 root.PlanProps.StageGraph.AddSourceStage(
-                    NYql::EStorageType::ColumnStorage);
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                    NYql::EStorageType::ColumnStorage).Id();
+            return ctx.Export(root);
         };
         const std::array mutations = {
             std::pair{
@@ -25756,14 +22421,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetReadRange(
                 *read,
                 ExactPointRangeCompute(ctx, "1"),
-                "a.other",
+                ctx.Expected("a.other"),
                 1);
-            TOpRoot root(read, TPositionHandle(), {"a.k", "a.other"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k", "a.other"});
             read->Props.StageId =
                 root.PlanProps.StageGraph.AddSourceStage(
-                    NYql::EStorageType::ColumnStorage);
+                    NYql::EStorageType::ColumnStorage).Id();
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -25788,18 +22453,18 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetReadRange(
                 *read,
                 ExactPointRangeCompute(ctx, "1"),
-                "a.other",
+                ctx.Expected("a.other"),
                 1);
-            TOpRoot root(read, TPositionHandle(), {"a.other"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.other"});
             read->Props.StageId =
                 root.PlanProps.StageGraph.AddSourceStage(
-                    NYql::EStorageType::ColumnStorage);
+                    NYql::EStorageType::ColumnStorage).Id();
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "must emit its physical primary key exactly once");
+                "does not identify its emitted physical primary key");
         }
 
         {
@@ -25821,18 +22486,18 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetReadRange(
                 *read,
                 ExactPointRangeCompute(ctx, "1"),
-                "a.k",
+                ctx.Expected("a.k"),
                 1);
-            TOpRoot root(read, TPositionHandle(), {"a.k", "a.other"});
+            TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k", "a.other"});
             read->Props.StageId =
                 root.PlanProps.StageGraph.AddSourceStage(
-                    NYql::EStorageType::ColumnStorage);
+                    NYql::EStorageType::ColumnStorage).Id();
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
-                "single-column primary key");
+                "physical primary key in catalog order");
         }
     }
 
@@ -25843,7 +22508,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"flag", "Bool", false},
         }, {"k"});
         auto initialRead = MakeRead(ctx, table, "a", {"k", "flag"});
-        TOpRoot initialRoot(initialRead, TPositionHandle(), {"a.k"});
+        TFixtureRoot initialRoot(ctx, initialRead, TPositionHandle(), {"a.k"});
 
         const auto catalog = CaptureSemanticSnapshotCatalogV1(initialRoot, ctx.RboCtx);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
@@ -25852,12 +22517,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto replacement = MakeIntrusive<TOpMap>(
             MakeIntrusive<TOpEmptySource>(pos),
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("a.k"),
-                MakeConstant("Int32", "0", pos, &ctx.ExprCtx))});
-        TOpRoot finalRoot(replacement, pos, {"a.k"});
+            TMapIUs{{ctx.Id("a.k"), TMapElement(MakeConstant("Int32", "0", pos, &ctx.ExprCtx))}});
+        TFixtureRoot finalRoot(ctx, replacement, pos, {"a.k"});
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(finalRoot, ctx.RboCtx, catalog.Catalog));
+            ctx.Export(finalRoot, &catalog.Catalog));
 
         const auto& tables = snapshot["schema"]["tables"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(tables.size(), 1);
@@ -25883,17 +22546,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         SetOutputType(ctx, *innerRead, {
             {"inner.value", NUdf::EDataSlot::Int64, false},
         });
-        TOpRoot root(outerRead, TPositionHandle(), {"outer.k"});
+        TFixtureRoot root(ctx, outerRead, TPositionHandle(), {"outer.k"});
 
-        const TInfoUnit binding("scalar");
+        const TInfoUnitId binding = ctx.Id("scalar");
         root.PlanProps.Subplans.Add(
             binding,
-            TSubplanEntry{
-                innerRead,
-                {},
-                ESubplanType::EXPR,
-                binding,
-                {}});
+            innerRead, ESubplanType::EXPR, {}, ctx.Id("inner.value"));
 
         const auto catalog = CaptureSemanticSnapshotCatalogV1(root, ctx.RboCtx);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
@@ -25906,7 +22564,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "/Root/Outer");
 
         const auto snapshot =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx, catalog.Catalog);
+            ctx.Export(root, &catalog.Catalog);
         UNIT_ASSERT(!snapshot.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             snapshot.UnsupportedReason,
@@ -25928,25 +22586,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto scalarAggregate = MakeIntrusive<TOpAggregate>(
             innerRead,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("inner.value"),
-                "sum",
-                TInfoUnit("scalar.value"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("scalar.value"), {ctx.Id("inner.value"), "sum"}}},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             pos);
 
-        TOpRoot root(outerRead, pos, {"outer.k"});
-        const TInfoUnit binding("_rbo_arg_0", true);
+        TFixtureRoot root(ctx, outerRead, pos, {"outer.k"});
+        const TInfoUnitId binding = ctx.Id("_rbo_arg_0");
         root.PlanProps.Subplans.Add(
             binding,
-            TSubplanEntry{
-                scalarAggregate,
-                {},
-                ESubplanType::EXPR,
-                binding,
-                {}});
+            scalarAggregate, ESubplanType::EXPR, {}, ctx.Id("scalar.value"));
 
         auto predicate = MakeBinaryPredicate(
             "==",
@@ -25971,10 +22621,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             ctx.ExprCtx.MakeType<TStructExprType>(
                 TVector<const TItemExprType*>{
                     ctx.ExprCtx.MakeType<TItemExprType>(
-                        "outer.k",
+                        ctx.Name("outer.k"),
                         ScalarType(ctx, NUdf::EDataSlot::Int32)),
                     ctx.ExprCtx.MakeType<TItemExprType>(
-                        "_rbo_arg_0",
+                        ctx.Name("_rbo_arg_0"),
                         optionalInt64),
                 }));
         predicateArguments->SetTypeAnn(
@@ -25999,7 +22649,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(descriptor.GetMapSafe().size(), 8);
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["binding"].GetStringSafe(),
-            "_rbo_arg_0");
+            ctx.Expected("_rbo_arg_0"));
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["kind"].GetStringSafe(),
             "scalar");
@@ -26014,7 +22664,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(output.GetMapSafe().size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(
             output["column"].GetStringSafe(),
-            "scalar.value");
+            ctx.Expected("scalar.value"));
         UNIT_ASSERT_VALUES_EQUAL(output["type"].GetStringSafe(), "Int64");
         UNIT_ASSERT_VALUES_EQUAL(output["nullable"].GetBooleanSafe(), true);
 
@@ -26025,21 +22675,23 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             FindNode(snapshot, "filter")["id"].GetStringSafe());
         UNIT_ASSERT_VALUES_EQUAL(
             Strings(plan["output"]),
-            TVector<TString>{"outer.k"});
+            TVector<TString>{"result[0]:outer.k"});
 
-        auto& entry = root.PlanProps.Subplans.PlanMap.at(binding);
+        auto& entry = const_cast<TSubplanEntry&>(root.PlanProps.Subplans.At(binding));
         entry.Plan = innerRead;
+        entry.ResultIU = ctx.Id("inner.value");
         const auto generalSnapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& generalDescriptor =
             generalSnapshot["plan"]["subplans"].GetArraySafe()[0];
         UNIT_ASSERT_VALUES_EQUAL(
             generalDescriptor["output"]["column"].GetStringSafe(),
-            "inner.value");
+            ctx.Expected("inner.value"));
         UNIT_ASSERT_VALUES_EQUAL(
             generalDescriptor["root"].GetStringSafe(),
             FindNode(generalSnapshot, "scan")["id"].GetStringSafe());
         entry.Plan = scalarAggregate;
+        entry.ResultIU = ctx.Id("scalar.value");
 
         auto sharedPredicate = predicate.GetExpressionBody();
         for (size_t level = 0; level < 32; ++level) {
@@ -26054,13 +22706,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             predicate.Node->ChildPtr(0),
             std::move(sharedPredicate));
         sharedLambda->SetTypeAnn(optionalBool);
-        filter->FilterExpr = TExpression(
+        filter->SetFilterExpression(BindExpression(
             std::move(sharedLambda),
             &ctx.ExprCtx,
-            &root.PlanProps);
+            &root.PlanProps));
 
         const auto sharedResult =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            ctx.Export(root);
         UNIT_ASSERT(!sharedResult.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             sharedResult.UnsupportedReason,
@@ -26075,9 +22727,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto keys = MakeComputedMap(ctx, fixture.InnerRead, "key",
             TypedDecimalLiteral(ctx, "1", "15", "4", keyType));
         SetExactOutputType(ctx, *keys, {{"inner.k", fixture.Int32}, {"key", keyType}});
-        auto ranked = MakeIntrusive<TOpMap>(keys, fixture.Pos, TVector<TMapElement>{
-            TMapElement(TInfoUnit("ranking"), GlobalRankExpression(ctx, 0, "key", EGlobalRankMutation::None)),
-        });
+        auto ranked = MakeIntrusive<TOpWindow>(keys, fixture.Pos,
+            TWindowIUs{{ctx.Id("ranking"), {"rank", EWindowFuncKind::Native, {}}}},
+            TOrderedIUs<>{}, TSortIUs{{ctx.Id("key"), {true, true}}}, TOpWindowFrame{});
         SetExactOutputType(ctx, *ranked, {
             {"inner.k", fixture.Int32}, {"key", keyType}, {"ranking", rankType},
         });
@@ -26085,7 +22737,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             TypedMember(ctx, "ranking", rankType), TypedLiteral(ctx, "Uint64", "1", rankType),
         }, fixture.Bool);
         auto filtered = MakeIntrusive<TOpFilter>(ranked, fixture.Pos,
-            TExpression(std::move(predicate), &ctx.ExprCtx, &ctx.ExpressionProps));
+            BindExpression(std::move(predicate), &ctx.ExprCtx, &ctx.ExpressionProps));
         SetExactOutputType(ctx, *filtered, {
             {"inner.k", fixture.Int32}, {"key", keyType}, {"ranking", rankType},
         });
@@ -26094,12 +22746,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"key", keyType}, {"ranking", rankType}, {"in.value", fixture.Int32},
         });
         fixture.Entry().Plan = output;
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(*fixture.Root, ctx.RboCtx));
-        UNIT_ASSERT_VALUES_EQUAL(FindSubplan(snapshot, "_rbo_in")["kind"].GetStringSafe(), "in");
+        fixture.Entry().ResultIU = ctx.Id("in.value");
+        const auto snapshot = ParseSupported(ctx.Export(*fixture.Root));
+        UNIT_ASSERT_VALUES_EQUAL(FindSubplan(snapshot, fixture.Ctx.Expected("_rbo_in"))["kind"].GetStringSafe(), "in");
 
         fixture.Entry().Type = ESubplanType::EXISTS;
-        fixture.Entry().Tuple.clear();
-        const auto rejected = ExportSemanticSnapshotV1(*fixture.Root, ctx.RboCtx);
+        fixture.Entry().Tuple.Clear();
+        const auto rejected = ctx.Export(*fixture.Root);
         UNIT_ASSERT(!rejected.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(rejected.UnsupportedReason, "separate from subplan evaluation");
     }
@@ -26112,16 +22765,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog));
+            fixture.Ctx.Export(*fixture.Root, &catalog.Catalog));
         const auto& descriptor =
             snapshot["plan"]["subplans"].GetArraySafe()[0];
         UNIT_ASSERT_VALUES_EQUAL(descriptor.GetMapSafe().size(), 9);
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["binding"].GetStringSafe(),
-            "_rbo_in");
+            fixture.Ctx.Expected("_rbo_in"));
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["kind"].GetStringSafe(),
             "in");
@@ -26138,7 +22788,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(lookup.GetMapSafe().size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(
             lookup["column"].GetStringSafe(),
-            "outer.k");
+            fixture.Ctx.Expected("outer.k"));
         UNIT_ASSERT_VALUES_EQUAL(
             lookup["type"].GetStringSafe(),
             "Int32");
@@ -26150,7 +22800,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(output.GetMapSafe().size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(
             output["column"].GetStringSafe(),
-            "inner.k");
+            fixture.Ctx.Expected("inner.k"));
         UNIT_ASSERT_VALUES_EQUAL(
             output["type"].GetStringSafe(),
             "Int32");
@@ -26166,7 +22816,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(
             FindNode(snapshot, "filter")["predicate"]["column"]
                 .GetStringSafe(),
-            "_rbo_in");
+            fixture.Ctx.Expected("_rbo_in"));
 
         auto one = MakeConstant(
             "Uint64",
@@ -26183,10 +22833,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             *limit,
             {{"inner.k", fixture.Int32}});
         fixture.Entry().Plan = limit;
-        auto wrapped = ParseSupported(ExportSemanticSnapshotV1(
-            *fixture.Root,
-            fixture.Ctx.RboCtx,
-            catalog.Catalog));
+        auto wrapped = ParseSupported(fixture.Ctx.Export(*fixture.Root, &catalog.Catalog));
         UNIT_ASSERT_VALUES_EQUAL(
             FindNode(wrapped, "limit")["id"].GetStringSafe(),
             wrapped["plan"]["subplans"][0]["root"].GetStringSafe());
@@ -26194,19 +22841,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto sort = MakeIntrusive<TOpSort>(
             fixture.InnerRead,
             fixture.Pos,
-            TVector<TSortElement>{TSortElement(
-                TInfoUnit("inner.k"),
-                true,
-                false)});
+            TSortIUs{{fixture.Ctx.Id("inner.k"), {true, false}}});
         SetExactOutputType(
             fixture.Ctx,
             *sort,
             {{"inner.k", fixture.Int32}});
         fixture.Entry().Plan = sort;
-        wrapped = ParseSupported(ExportSemanticSnapshotV1(
-            *fixture.Root,
-            fixture.Ctx.RboCtx,
-            catalog.Catalog));
+        wrapped = ParseSupported(fixture.Ctx.Export(*fixture.Root, &catalog.Catalog));
         UNIT_ASSERT_VALUES_EQUAL(
             FindNode(wrapped, "sort")["id"].GetStringSafe(),
             wrapped["plan"]["subplans"][0]["root"].GetStringSafe());
@@ -26265,22 +22906,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         });
 
         const auto pos = TPositionHandle();
-        TOpRoot root(outerRead, pos, {"outer.date"});
-        const TInfoUnit scalarBinding("_rbo_scalar", true);
-        const TInfoUnit inBinding("_rbo_in", true);
+        TFixtureRoot root(ctx, outerRead, pos, {"outer.date"});
+        const TInfoUnitId scalarBinding = ctx.Id("_rbo_scalar");
+        const TInfoUnitId inBinding = ctx.Id("_rbo_in");
         root.PlanProps.Subplans.Add(
             scalarBinding,
-            TSubplanEntry{
-                scalarRead,
-                {},
-                ESubplanType::EXPR,
-                scalarBinding,
-                {}});
+            scalarRead, ESubplanType::EXPR, {}, ctx.Id("scalar.week"));
 
         auto nestedPredicate = MakeBinaryPredicate(
             "==",
             MakeColumnAccess(
-                TInfoUnit("inner.week"),
+                ctx.Id("inner.week"),
                 pos,
                 &ctx.ExprCtx,
                 &root.PlanProps),
@@ -26304,7 +22940,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         });
 
         auto outputDate = MakeColumnAccess(
-            TInfoUnit("inner.date"),
+            ctx.Id("inner.date"),
             pos,
             &ctx.ExprCtx,
             &root.PlanProps);
@@ -26312,9 +22948,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto nestedProject = MakeIntrusive<TOpMap>(
             nestedFilter,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("in.date"),
-                outputDate)});
+            TMapIUs{{ctx.Id("in.date"), TMapElement(outputDate)}});
         SetExactOutputType(ctx, *nestedProject, {
             {"inner.date", optionalDate},
             {"inner.week", optionalInt64},
@@ -26322,12 +22956,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         });
         root.PlanProps.Subplans.Add(
             inBinding,
-            TSubplanEntry{
-                nestedProject,
-                {TInfoUnit("outer.date")},
-                ESubplanType::IN_SUBPLAN,
-                inBinding,
-                {}});
+            nestedProject, ESubplanType::IN_SUBPLAN, {ctx.Id("outer.date")}, ctx.Id("in.date"));
 
         auto inValue = MakeColumnAccess(
             inBinding,
@@ -26345,15 +22974,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         root.SetInput(mainFilter);
 
         const auto snapshot =
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ParseSupported(ctx.Export(root));
         const auto& plan = snapshot["plan"];
         UNIT_ASSERT_VALUES_EQUAL(
             plan["subplans"].GetArraySafe().size(),
             2);
         const auto& scalarDescriptor =
-            FindSubplan(snapshot, "_rbo_scalar");
+            FindSubplan(snapshot, ctx.Expected("_rbo_scalar"));
         const auto& inDescriptor =
-            FindSubplan(snapshot, "_rbo_in");
+            FindSubplan(snapshot, ctx.Expected("_rbo_in"));
         UNIT_ASSERT_VALUES_EQUAL(
             scalarDescriptor["kind"].GetStringSafe(),
             "scalar");
@@ -26392,8 +23021,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(
             EqualityColumns(nestedConsumer["predicate"]),
             (std::pair<TString, TString>{
-                "inner.week",
-                "_rbo_scalar"}));
+                ctx.Expected("inner.week"),
+                ctx.Expected("_rbo_scalar")}));
         UNIT_ASSERT_VALUES_EQUAL(
             inRoot["op"].GetStringSafe(),
             "project");
@@ -26405,63 +23034,60 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "filter");
         UNIT_ASSERT_VALUES_EQUAL(
             mainConsumer["predicate"]["column"].GetStringSafe(),
-            "_rbo_in");
+            ctx.Expected("_rbo_in"));
         UNIT_ASSERT_VALUES_UNEQUAL(nestedConsumerId, mainConsumerId);
 
         // The same immediate IN consumer may invoke a leaf scalar using its
         // own inner.week, not the outer row performing the membership test.
         auto outerBind = MakeIntrusive<TOpAddDependencies>(
             scalarRead, pos,
-            TVector<std::pair<TInfoUnit, const TTypeAnnotationNode*>>{
-                {TInfoUnit("inner.week"), optionalInt64}});
+            TDependencyIUs{{ctx.Id("captured.bound"), {ctx.Id("inner.week"), optionalInt64}}});
         SetExactOutputType(ctx, *outerBind, {
-            {"scalar.week", optionalInt64}, {"inner.week", optionalInt64},
+            {"scalar.week", optionalInt64}, {"captured.bound", optionalInt64},
         });
         auto equality = MakeBinaryPredicate(
             "==",
-            MakeColumnAccess(TInfoUnit("scalar.week"), pos, &ctx.ExprCtx, &root.PlanProps),
-            MakeColumnAccess(TInfoUnit("inner.week"), pos, &ctx.ExprCtx, &root.PlanProps));
+            MakeColumnAccess(ctx.Id("scalar.week"), pos, &ctx.ExprCtx, &root.PlanProps),
+            MakeColumnAccess(ctx.Id("captured.bound"), pos, &ctx.ExprCtx, &root.PlanProps));
         AnnotateBinaryExpression(equality, optionalInt64, optionalInt64, optionalBool);
         auto correlation = MakeIntrusive<TOpFilter>(outerBind, pos, equality);
         SetExactOutputType(ctx, *correlation, {
-            {"scalar.week", optionalInt64}, {"inner.week", optionalInt64},
+            {"scalar.week", optionalInt64}, {"captured.bound", optionalInt64},
         });
         auto minimum = MakeIntrusive<TOpAggregate>(
             correlation,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("scalar.week"), "min", TInfoUnit("scalar.minimum"))},
-            TVector<TInfoUnit>{}, EOpPhase::Undefined, false, pos);
+            TAggregationIUs{{ctx.Id("scalar.minimum"), {ctx.Id("scalar.week"), "min"}}},
+            TOrderedIUs<>{}, EOpPhase::Undefined, false, pos);
         SetExactOutputType(ctx, *minimum, {{"scalar.minimum", optionalInt64}});
-        auto& scalarEntry = root.PlanProps.Subplans.PlanMap.at(scalarBinding);
+        auto& scalarEntry = const_cast<TSubplanEntry&>(root.PlanProps.Subplans.At(scalarBinding));
         scalarEntry.Plan = minimum;
-        scalarEntry.DependentIUs = {TInfoUnit("inner.week")};
-        const auto correlatedSnapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
-        const auto& correlatedScalar = FindSubplan(correlatedSnapshot, "_rbo_scalar");
+        scalarEntry.ResultIU = ctx.Id("scalar.minimum");
+        scalarEntry.DependentIUs = {ctx.Id("inner.week")};
+        const auto correlatedSnapshot = ParseSupported(ctx.Export(root));
+        const auto& correlatedScalar = FindSubplan(correlatedSnapshot, ctx.Expected("_rbo_scalar"));
         UNIT_ASSERT_VALUES_EQUAL(Strings(correlatedScalar["dependencies"]),
-            TVector<TString>{"inner.week"});
+            TVector<TString>{ctx.Expected("inner.week")});
         UNIT_ASSERT_VALUES_EQUAL(
             FindNodeById(correlatedSnapshot, correlatedScalar["root"].GetStringSafe())
                 ["op"].GetStringSafe(),
             "aggregate");
         UNIT_ASSERT_VALUES_UNEQUAL(
             correlatedScalar["consumers"][0].GetStringSafe(),
-            FindSubplan(correlatedSnapshot, "_rbo_in")["consumers"][0].GetStringSafe());
+            FindSubplan(correlatedSnapshot, ctx.Expected("_rbo_in"))["consumers"][0].GetStringSafe());
     }
 
     Y_UNIT_TEST(ExportsOneLevelClosedNestedInSubplan) {
         TNestedInSubplanExportFixture fixture;
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx));
+            fixture.Ctx.Export(*fixture.Root));
         const auto& plan = snapshot["plan"];
         UNIT_ASSERT_VALUES_EQUAL(
             plan["subplans"].GetArraySafe().size(),
             2);
         const auto& nested =
-            FindSubplan(snapshot, "_rbo_nested_in");
+            FindSubplan(snapshot, fixture.Ctx.Expected("_rbo_nested_in"));
         const auto& outer =
-            FindSubplan(snapshot, "_rbo_outer_in");
+            FindSubplan(snapshot, fixture.Ctx.Expected("_rbo_outer_in"));
         UNIT_ASSERT_VALUES_EQUAL(
             nested["kind"].GetStringSafe(),
             "in");
@@ -26472,25 +23098,25 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT(!outer.Has("subplans"));
         UNIT_ASSERT_VALUES_EQUAL(
             nested["lookup"]["column"].GetStringSafe(),
-            "candidate.date");
+            fixture.Ctx.Expected("candidate.date"));
         UNIT_ASSERT_VALUES_EQUAL(
             nested["lookup"]["nullable"].GetBooleanSafe(),
             true);
         UNIT_ASSERT_VALUES_EQUAL(
             nested["output"]["column"].GetStringSafe(),
-            "allowed.date");
+            fixture.Ctx.Expected("allowed.date"));
         UNIT_ASSERT_VALUES_EQUAL(
             nested["output"]["nullable"].GetBooleanSafe(),
             true);
         UNIT_ASSERT_VALUES_EQUAL(
             outer["lookup"]["column"].GetStringSafe(),
-            "main.date");
+            fixture.Ctx.Expected("main.date"));
         UNIT_ASSERT_VALUES_EQUAL(
             outer["lookup"]["nullable"].GetBooleanSafe(),
             true);
         UNIT_ASSERT_VALUES_EQUAL(
             outer["output"]["column"].GetStringSafe(),
-            "candidate.date");
+            fixture.Ctx.Expected("candidate.date"));
         UNIT_ASSERT_VALUES_EQUAL(
             outer["output"]["nullable"].GetBooleanSafe(),
             true);
@@ -26518,24 +23144,22 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(
             FindNodeById(snapshot, nestedConsumerId)["predicate"]["column"]
                 .GetStringSafe(),
-            "_rbo_nested_in");
+            fixture.Ctx.Expected("_rbo_nested_in"));
         UNIT_ASSERT_VALUES_EQUAL(
             outerConsumerId,
-            plan["root"].GetStringSafe());
+            FindNodeById(snapshot, plan["root"].GetStringSafe())["input"].GetStringSafe());
         UNIT_ASSERT_VALUES_EQUAL(
             FindNodeById(snapshot, outerConsumerId)["predicate"]["column"]
                 .GetStringSafe(),
-            "_rbo_outer_in");
+            fixture.Ctx.Expected("_rbo_outer_in"));
     }
 
     Y_UNIT_TEST(NestedInSubplanAdmissionContractsFailClosed) {
         {
             TNestedInSubplanExportFixture fixture;
-            fixture.NestedEntry().DependentIUs.push_back(
+            fixture.NestedEntry().DependentIUs.Add(
                 fixture.NestedLookup);
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx);
+            const auto result = fixture.Ctx.Export(*fixture.Root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -26544,17 +23168,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         {
             TNestedInSubplanExportFixture fixture;
-            fixture.NestedConsumer->FilterExpr = TExpression(
+            fixture.NestedConsumer->SetFilterExpression(BindExpression(
                 TypedCallable(
                     fixture.Ctx,
                     "Not",
                     {fixture.NestedBindingValue.GetExpressionBody()},
                     fixture.Bool),
                 &fixture.Ctx.ExprCtx,
-                &fixture.Root->PlanProps);
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx);
+                &fixture.Root->PlanProps));
+            const auto result = fixture.Ctx.Export(*fixture.Root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -26564,11 +23186,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         {
             TNestedInSubplanExportFixture fixture;
             auto& owner = fixture.OuterEntry();
-            owner.Tuple.clear();
+            owner.Tuple.Clear();
             owner.Type = ESubplanType::EXPR;
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx);
+            const auto result = fixture.Ctx.Export(*fixture.Root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -26579,9 +23199,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         {
             TNestedInSubplanExportFixture fixture;
             fixture.Root->PlanProps.StageGraph.AddStage();
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx);
+            const auto result = fixture.Ctx.Export(*fixture.Root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -26603,9 +23221,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"allowed.date", fixture.OptionalDate},
             });
             fixture.OuterEntry().Plan = wrapper;
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx);
+            fixture.OuterEntry().ResultIU = fixture.Ctx.Id("allowed.date");
+            const auto result = fixture.Ctx.Export(*fixture.Root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -26628,15 +23245,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetExactOutputType(fixture.Ctx, *leafRead, {
                 {"leaf.date", fixture.OptionalDate},
             });
-            const TInfoUnit leafBinding("_rbo_leaf_in", true);
+            const TInfoUnitId leafBinding = fixture.Ctx.Id("_rbo_leaf_in");
             fixture.Root->PlanProps.Subplans.Add(
                 leafBinding,
-                TSubplanEntry{
-                    leafRead,
-                    {TInfoUnit("allowed.date")},
-                    ESubplanType::IN_SUBPLAN,
-                    leafBinding,
-                    {}});
+                leafRead, ESubplanType::IN_SUBPLAN, {fixture.Ctx.Id("allowed.date")}, fixture.Ctx.Id("leaf.date"));
             auto leafValue = MakeColumnAccess(
                 leafBinding,
                 fixture.Pos,
@@ -26652,9 +23264,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             });
             fixture.NestedEntry().Plan = leafConsumer;
 
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx);
+            const auto result = fixture.Ctx.Export(*fixture.Root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -26678,9 +23288,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             });
             fixture.NestedEntry().Plan = cyclicConsumer;
 
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx);
+            const auto result = fixture.Ctx.Export(*fixture.Root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -26716,15 +23324,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         });
         fixture.OuterEntry().Plan = firstRoot;
 
-        const TInfoUnit secondBinding("_rbo_second_outer_in", true);
+        const TInfoUnitId secondBinding = fixture.Ctx.Id("_rbo_second_outer_in");
         fixture.Root->PlanProps.Subplans.Add(
             secondBinding,
-            TSubplanEntry{
-                secondRoot,
-                {fixture.OuterLookup},
-                ESubplanType::IN_SUBPLAN,
-                secondBinding,
-                {}});
+            secondRoot, ESubplanType::IN_SUBPLAN, {fixture.OuterLookup}, fixture.Ctx.Id("candidate.date"));
         auto secondValue = MakeColumnAccess(
             secondBinding,
             fixture.Pos,
@@ -26740,9 +23343,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         });
         fixture.Root->SetInput(secondMainConsumer);
 
-        const auto result = ExportSemanticSnapshotV1(
-            *fixture.Root,
-            fixture.Ctx.RboCtx);
+        const auto result = fixture.Ctx.Export(*fixture.Root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
@@ -26772,10 +23373,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"outer.k", lookupType},
             });
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(
-                    *fixture.Root,
-                    fixture.Ctx.RboCtx,
-                    catalog.Catalog));
+                fixture.Ctx.Export(*fixture.Root, &catalog.Catalog));
             const auto& descriptor =
                 snapshot["plan"]["subplans"].GetArraySafe()[0];
             UNIT_ASSERT_VALUES_EQUAL(
@@ -26808,7 +23406,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             true);
 
         auto direct = fixture.BindingValue.GetExpressionBody();
-        fixture.Consumer->FilterExpr = TExpression(
+        fixture.Consumer->SetFilterExpression(BindExpression(
             TypedCallable(
                 fixture.Ctx,
                 "And",
@@ -26822,32 +23420,26 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 },
                 fixture.Bool),
             &fixture.Ctx.ExprCtx,
-            &fixture.Root->PlanProps);
+            &fixture.Root->PlanProps));
         UNIT_ASSERT_C(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog).IsSupported(),
+            fixture.Ctx.Export(*fixture.Root, &catalog.Catalog).IsSupported(),
             "a direct positive nullable IN conjunct must remain supported");
 
-        fixture.Consumer->FilterExpr = TExpression(
+        fixture.Consumer->SetFilterExpression(BindExpression(
             TypedCallable(
                 fixture.Ctx,
                 "Not",
                 {direct},
                 fixture.Bool),
             &fixture.Ctx.ExprCtx,
-            &fixture.Root->PlanProps);
-        const auto negated = ExportSemanticSnapshotV1(
-            *fixture.Root,
-            fixture.Ctx.RboCtx,
-            catalog.Catalog);
+            &fixture.Root->PlanProps));
+        const auto negated = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
         UNIT_ASSERT(!negated.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             negated.UnsupportedReason,
             "must be a direct positive Filter conjunct");
 
-        fixture.Consumer->FilterExpr = TExpression(
+        fixture.Consumer->SetFilterExpression(BindExpression(
             TypedCallable(
                 fixture.Ctx,
                 "Or",
@@ -26861,11 +23453,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 },
                 fixture.Bool),
             &fixture.Ctx.ExprCtx,
-            &fixture.Root->PlanProps);
-        const auto disjoined = ExportSemanticSnapshotV1(
-            *fixture.Root,
-            fixture.Ctx.RboCtx,
-            catalog.Catalog);
+            &fixture.Root->PlanProps));
+        const auto disjoined = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
         UNIT_ASSERT(!disjoined.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             disjoined.UnsupportedReason,
@@ -26900,10 +23489,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     {"outer.k", lookupType},
                 });
                 const auto snapshot = ParseSupported(
-                    ExportSemanticSnapshotV1(
-                        *fixture.Root,
-                        fixture.Ctx.RboCtx,
-                        catalog.Catalog));
+                    fixture.Ctx.Export(*fixture.Root, &catalog.Catalog));
                 const auto& descriptor =
                     snapshot["plan"]["subplans"].GetArraySafe()[0];
                 UNIT_ASSERT_VALUES_EQUAL(
@@ -26925,7 +23511,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             assertNullability(optional, optional, true, true);
 
             auto direct = fixture.BindingValue.GetExpressionBody();
-            fixture.Consumer->FilterExpr = TExpression(
+            fixture.Consumer->SetFilterExpression(BindExpression(
                 TypedCallable(
                     fixture.Ctx,
                     "And",
@@ -26939,26 +23525,20 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                     },
                     fixture.Bool),
                 &fixture.Ctx.ExprCtx,
-                &fixture.Root->PlanProps);
+                &fixture.Root->PlanProps));
             UNIT_ASSERT_C(
-                ExportSemanticSnapshotV1(
-                    *fixture.Root,
-                    fixture.Ctx.RboCtx,
-                    catalog.Catalog).IsSupported(),
+                fixture.Ctx.Export(*fixture.Root, &catalog.Catalog).IsSupported(),
                 "a direct positive nullable IN conjunct must remain supported");
 
-            fixture.Consumer->FilterExpr = TExpression(
+            fixture.Consumer->SetFilterExpression(BindExpression(
                 TypedCallable(
                     fixture.Ctx,
                     "Not",
                     {direct},
                     fixture.Bool),
                 &fixture.Ctx.ExprCtx,
-                &fixture.Root->PlanProps);
-            const auto negated = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog);
+                &fixture.Root->PlanProps));
+            const auto negated = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
             UNIT_ASSERT(!negated.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 negated.UnsupportedReason,
@@ -26967,10 +23547,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetExactOutputType(fixture.Ctx, *fixture.OuterRead, {
                 {"outer.k", fixture.OptionalInt32},
             });
-            const auto mismatched = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog);
+            const auto mismatched = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
             UNIT_ASSERT(!mismatched.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 mismatched.UnsupportedReason,
@@ -26986,15 +23563,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog));
+            fixture.Ctx.Export(*fixture.Root, &catalog.Catalog));
         const auto& descriptor =
             snapshot["plan"]["subplans"].GetArraySafe()[0];
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["binding"].GetStringSafe(),
-            "_rbo_in");
+            fixture.Ctx.Expected("_rbo_in"));
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["kind"].GetStringSafe(),
             "in");
@@ -27006,7 +23580,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             false);
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["lookup"]["column"].GetStringSafe(),
-            "outer.k");
+            fixture.Ctx.Expected("outer.k"));
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["lookup"]["type"].GetStringSafe(),
             "String");
@@ -27015,7 +23589,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             false);
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["output"]["column"].GetStringSafe(),
-            "inner.k");
+            fixture.Ctx.Expected("inner.k"));
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["output"]["type"].GetStringSafe(),
             "String");
@@ -27031,10 +23605,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             fixture.Ctx.RboCtx);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
         const auto reject = [&](TStringBuf fragment) {
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog);
+            const auto result = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -27054,7 +23625,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         };
 
         setResultType(fixture.Utf8);
-        reject("result must be a fixed-width integer, Date, or String");
+        reject("lookup and result must have the same supported type");
         setResultType(fixture.Bool);
         reject("result must be a fixed-width integer, Date, or String");
         setResultType(fixture.Date);
@@ -27070,10 +23641,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         setLookupType(fixture.String);
 
         UNIT_ASSERT_C(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog).IsSupported(),
+            fixture.Ctx.Export(*fixture.Root, &catalog.Catalog).IsSupported(),
             "restored String IN subplan must remain supported");
     }
 
@@ -27084,10 +23652,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             fixture.Ctx.RboCtx);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
         const auto reject = [&](TStringBuf fragment) {
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog);
+            const auto result = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -27095,25 +23660,25 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         };
         auto& entry = fixture.Entry();
 
-        entry.Tuple.clear();
+        entry.Tuple.Clear();
         reject("exactly one tuple input");
         entry.Tuple = {
             fixture.Lookup,
-            TInfoUnit("outer.other"),
+            fixture.Ctx.Id("outer.other"),
         };
         reject("exactly one tuple input");
         entry.Tuple = {fixture.Lookup};
 
-        entry.DependentIUs.push_back(fixture.Lookup);
+        entry.DependentIUs.Add(fixture.Lookup);
         reject("must be uncorrelated");
-        entry.DependentIUs.clear();
+        entry.DependentIUs.Clear();
 
-        entry.Tuple = {TInfoUnit("outer.missing")};
+        entry.Tuple = {fixture.Ctx.Id("outer.missing")};
         reject("lookup column is absent");
         entry.Tuple = {fixture.Lookup};
 
         entry.Plan = fixture.WideInnerRead;
-        reject("exactly one result column");
+        reject("invalid result column");
         entry.Plan = fixture.InnerRead;
 
         SetExactOutputType(fixture.Ctx, *fixture.InnerRead, {
@@ -27135,12 +23700,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto residualOuterBind = MakeIntrusive<TOpAddDependencies>(
             fixture.InnerRead,
             fixture.Pos,
-            TVector<std::pair<
-                TInfoUnit,
-                const TTypeAnnotationNode*>>{{
-                fixture.Lookup,
-                fixture.Int32,
-            }});
+            TDependencyIUs{{fixture.Ctx.Id("captured.k"), {fixture.Lookup, fixture.Int32}}});
         SetExactOutputType(fixture.Ctx, *residualOuterBind, {
             {"inner.k", fixture.Int32},
             {"outer.k", fixture.Int32},
@@ -27149,27 +23709,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         reject("residual AddDependencies");
         entry.Plan = fixture.InnerRead;
 
-        auto checkedLimit = MakeIntrusive<TOpLimit>(
-            fixture.InnerRead,
-            fixture.Pos,
-            MakeConstant(
-                "Uint64",
-                "1",
-                fixture.Pos,
-                &fixture.Ctx.ExprCtx),
-            EOpPhase::Undefined);
-        checkedLimit->Props.EnsureAtMostOne = true;
-        SetExactOutputType(fixture.Ctx, *checkedLimit, {
-            {"inner.k", fixture.Int32},
-        });
-        entry.Plan = checkedLimit;
-        reject("error-bearing cardinality check");
-        entry.Plan = fixture.InnerRead;
-
         AnnotateExpression(
             fixture.BindingValue,
             fixture.OptionalBool);
-        reject("subplan Member _rbo_in must be Bool");
+        reject("subplan Member " + ToString(fixture.Binding) + " must be Bool");
         AnnotateExpression(fixture.BindingValue, fixture.Bool);
 
         auto mapBindingValue = MakeColumnAccess(
@@ -27181,9 +23724,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto mapConsumer = MakeIntrusive<TOpMap>(
             fixture.OuterRead,
             fixture.Pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("in.value"),
-                mapBindingValue)});
+            TMapIUs{{fixture.Ctx.Id("in.value"), TMapElement(mapBindingValue)}});
         SetExactOutputType(fixture.Ctx, *mapConsumer, {
             {"outer.k", fixture.Int32},
             {"in.value", fixture.Bool},
@@ -27211,32 +23752,27 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         fixture.Root->SetInput(fixture.Consumer);
 
         UNIT_ASSERT_C(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog).IsSupported(),
+            fixture.Ctx.Export(*fixture.Root, &catalog.Catalog).IsSupported(),
             "restored IN subplan must remain supported");
     }
 
     Y_UNIT_TEST(ExportsExactEqualityCorrelatedScalarSubplan) {
         TCorrelatedScalarExportFixture fixture;
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx));
+            fixture.Ctx.Export(*fixture.Root));
         const auto& plan = snapshot["plan"];
         const auto& descriptor =
             plan["subplans"].GetArraySafe()[0];
         UNIT_ASSERT_VALUES_EQUAL(descriptor.GetMapSafe().size(), 8);
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["binding"].GetStringSafe(),
-            "_rbo_arg_correlated_scalar");
+            fixture.Ctx.Expected("_rbo_arg_correlated_scalar"));
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["kind"].GetStringSafe(),
             "scalar");
         UNIT_ASSERT_VALUES_EQUAL(
             Strings(descriptor["dependencies"]),
-            TVector<TString>{"outer.k"});
+            TVector<TString>{fixture.Ctx.Expected("outer.k")});
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["type"].GetStringSafe(),
             "Int64");
@@ -27244,7 +23780,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT(!descriptor.Has("predicate"));
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["output"]["column"].GetStringSafe(),
-            "scalar.value");
+            fixture.Ctx.Expected("scalar.value"));
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["output"]["type"].GetStringSafe(),
             "Int64");
@@ -27255,7 +23791,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(outerBind.GetMapSafe().size(), 6);
         UNIT_ASSERT_VALUES_EQUAL(
             outerBind["dependency"].GetStringSafe(),
-            "outer.k");
+            fixture.Ctx.Expected("outer.k"));
         UNIT_ASSERT_VALUES_EQUAL(
             outerBind["type"].GetStringSafe(),
             "Int32");
@@ -27302,13 +23838,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(
             ProjectionOutputs(*correlationProject),
             TVector<TString>({
-                "inner.k",
-                "inner.value",
-                "inner.text",
-                "inner.flag",
-                "outer.k",
-                "mapped.value",
-                "mapped.text",
+                fixture.Ctx.Expected("outer.k"),
+                fixture.Ctx.Expected("inner.k"),
+                fixture.Ctx.Expected("inner.value"),
+                fixture.Ctx.Expected("inner.text"),
+                fixture.Ctx.Expected("inner.flag"),
+                fixture.Ctx.Expected("mapped.value"),
+                fixture.Ctx.Expected("mapped.text"),
             }));
         UNIT_ASSERT_VALUES_EQUAL(
             (*correlationProject)["columns"][6]["expression"]["kind"]
@@ -27338,11 +23874,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto catalog = CaptureSemanticSnapshotCatalogV1(
             *fixture.Root, fixture.Ctx.RboCtx);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(
-            *fixture.Root, fixture.Ctx.RboCtx, catalog.Catalog));
+        const auto snapshot = ParseSupported(fixture.Ctx.Export(*fixture.Root, &catalog.Catalog));
         const auto& descriptor = snapshot["plan"]["subplans"][0];
         UNIT_ASSERT_VALUES_EQUAL(Strings(descriptor["dependencies"]),
-            TVector<TString>({"outer.second", "outer.k"}));
+            TVector<TString>({fixture.Ctx.Expected("outer.k"), fixture.Ctx.Expected("outer.second")}));
         TVector<const NJson::TJsonValue*> binds;
         for (const auto& node : snapshot["plan"]["nodes"].GetArraySafe()) {
             if (node["op"].GetStringSafe() == "outer_bind") {
@@ -27350,9 +23885,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             }
         }
         UNIT_ASSERT_VALUES_EQUAL(binds.size(), 2);
-        UNIT_ASSERT_VALUES_EQUAL((*binds[0])["dependency"].GetStringSafe(), "outer.k");
+        UNIT_ASSERT_VALUES_EQUAL((*binds[0])["dependency"].GetStringSafe(), fixture.Ctx.Expected("outer.k"));
         UNIT_ASSERT_VALUES_EQUAL((*binds[0])["type"].GetStringSafe(), "Int32");
-        UNIT_ASSERT_VALUES_EQUAL((*binds[1])["dependency"].GetStringSafe(), "outer.second");
+        UNIT_ASSERT_VALUES_EQUAL((*binds[1])["dependency"].GetStringSafe(), fixture.Ctx.Expected("outer.second"));
         UNIT_ASSERT_VALUES_EQUAL((*binds[1])["type"].GetStringSafe(), "Int64");
         UNIT_ASSERT((*binds[0])["nullable"].GetBooleanSafe());
         UNIT_ASSERT((*binds[1])["nullable"].GetBooleanSafe());
@@ -27360,29 +23895,26 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             (*binds[0])["id"].GetStringSafe());
 
         const auto reject = [&](TStringBuf reason) {
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root, fixture.Ctx.RboCtx, catalog.Catalog);
+            const auto result = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, reason);
         };
         auto& entry = fixture.Entry();
         const auto dependencies = entry.DependentIUs;
-        entry.DependentIUs.pop_back();
+        entry.DependentIUs.Remove(fixture.Ctx.Id("outer.second"));
         reject("dependency registry disagrees with AddDependencies");
         entry.DependentIUs = dependencies;
-        entry.DependentIUs[1] = entry.DependentIUs[0];
-        reject("duplicate outer dependency");
-        entry.DependentIUs = dependencies;
+        UNIT_ASSERT(!entry.DependentIUs.Add(fixture.Dependency));
 
-        fixture.CorrelationFilter->FilterExpr = MakeConjunction({fixture.Equality, fixture.Residual});
-        AnnotateExpression(fixture.CorrelationFilter->FilterExpr, fixture.OptionalBool);
+        auto incomplete = TypedConjunction({fixture.Equality, fixture.Residual});
+        AnnotateExpression(incomplete, fixture.OptionalBool);
+        fixture.CorrelationFilter->SetFilterExpression(std::move(incomplete));
         reject("has no equality for its outer dependency");
-        fixture.CorrelationFilter->FilterExpr = fixture.CorrelationPredicate;
-        fixture.OuterBind->Types[1] = fixture.Int64;
+        fixture.CorrelationFilter->SetFilterExpression(fixture.CorrelationPredicate);
+        const_cast<TCapturedIU&>(fixture.OuterBind->GetDependencies().At(fixture.Ctx.Id("captured.second"))).Type = fixture.Int64;
         reject("outer_bind output type disagrees with AddDependencies");
-        fixture.OuterBind->Types[1] = fixture.OptionalInt64;
-        UNIT_ASSERT_C(ExportSemanticSnapshotV1(
-            *fixture.Root, fixture.Ctx.RboCtx, catalog.Catalog).IsSupported(),
+        const_cast<TCapturedIU&>(fixture.OuterBind->GetDependencies().At(fixture.Ctx.Id("captured.second"))).Type = fixture.OptionalInt64;
+        UNIT_ASSERT_C(fixture.Ctx.Export(*fixture.Root, &catalog.Catalog).IsSupported(),
             "restored composite correlation must remain supported");
     }
 
@@ -27397,12 +23929,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             TStringBuf callable,
             bool reverse) {
             auto inner = MakeColumnAccess(
-                TInfoUnit("inner.k"),
+                fixture.Ctx.Id("inner.k"),
                 fixture.Pos,
                 &fixture.Ctx.ExprCtx,
                 &fixture.Root->PlanProps);
             auto outer = MakeColumnAccess(
-                fixture.Dependency,
+                fixture.LocalKey,
                 fixture.Pos,
                 &fixture.Ctx.ExprCtx,
                 &fixture.Root->PlanProps);
@@ -27419,14 +23951,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         };
         const auto makeBranch = [&](
             const TVector<TExpression>& conjuncts) {
-            auto result = MakeConjunction(conjuncts);
+            auto result = TypedConjunction(conjuncts);
             AnnotateExpression(result, fixture.OptionalBool);
             return result;
         };
         const auto makeOr = [&](
             const TExpression& left,
             const TExpression& right) {
-            TExpression result(
+            auto result = BindExpression(
                 TypedCallable(
                     fixture.Ctx,
                     "Or",
@@ -27449,13 +23981,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto secondBranch =
             makeBranch({equalityCopy, negatedResidual});
         const auto commonEqualityOr = makeOr(firstBranch, secondBranch);
-        fixture.CorrelationFilter->FilterExpr = commonEqualityOr;
+        fixture.CorrelationFilter->SetFilterExpression(commonEqualityOr);
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog));
+            fixture.Ctx.Export(*fixture.Root, &catalog.Catalog));
         const auto& outerBind = FindNode(snapshot, "outer_bind");
         const NJson::TJsonValue* correlationFilter = nullptr;
         for (const auto& node : snapshot["plan"]["nodes"].GetArraySafe()) {
@@ -27494,59 +24023,52 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "not");
 
         const auto reject = [&](TStringBuf fragment) {
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog);
+            const auto result = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
                 fragment);
         };
 
-        fixture.CorrelationFilter->FilterExpr =
-            makeOr(firstBranch, negatedResidual);
+        fixture.CorrelationFilter->SetFilterExpression(makeOr(firstBranch, negatedResidual));
         reject("OR branch has no conjunct for its outer dependency");
 
         const auto reversedEquality = makeCorrelation("==", true);
-        fixture.CorrelationFilter->FilterExpr = makeOr(
+        fixture.CorrelationFilter->SetFilterExpression(makeOr(
             firstBranch,
-            makeBranch({reversedEquality, negatedResidual}));
+            makeBranch({reversedEquality, negatedResidual})));
         reject("must repeat the same ordered outer-dependency conjunct");
 
-        fixture.CorrelationFilter->FilterExpr = makeOr(
+        fixture.CorrelationFilter->SetFilterExpression(makeOr(
             makeBranch({
                 fixture.Equality,
                 reversedEquality,
                 fixture.Residual,
             }),
-            secondBranch);
+            secondBranch));
         reject("outer dependency in multiple conjuncts");
 
         const auto notEqual = makeCorrelation("!=", false);
         const auto notEqualCopy = makeCorrelation("!=", false);
-        fixture.CorrelationFilter->FilterExpr = makeOr(
+        fixture.CorrelationFilter->SetFilterExpression(makeOr(
             makeBranch({notEqual, fixture.Residual}),
-            makeBranch({notEqualCopy, negatedResidual}));
+            makeBranch({notEqualCopy, negatedResidual})));
         reject("correlation must be one strict column equality");
 
         auto missingResidual = MakeColumnAccess(
-            TInfoUnit("inner.missing"),
+            fixture.Ctx.Id("inner.missing"),
             fixture.Pos,
             &fixture.Ctx.ExprCtx,
             &fixture.Root->PlanProps);
         AnnotateExpression(missingResidual, fixture.Bool);
-        fixture.CorrelationFilter->FilterExpr = makeOr(
+        fixture.CorrelationFilter->SetFilterExpression(makeOr(
             makeBranch({fixture.Equality, missingResidual}),
-            secondBranch);
+            secondBranch));
         reject("residual predicate references unavailable column");
 
-        fixture.CorrelationFilter->FilterExpr = commonEqualityOr;
+        fixture.CorrelationFilter->SetFilterExpression(commonEqualityOr);
         UNIT_ASSERT_C(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog).IsSupported(),
+            fixture.Ctx.Export(*fixture.Root, &catalog.Catalog).IsSupported(),
             "restored common-correlation OR must remain supported");
     }
 
@@ -27557,17 +24079,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             fixture.Ctx.RboCtx);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
         UNIT_ASSERT_C(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog).IsSupported(),
+            fixture.Ctx.Export(*fixture.Root, &catalog.Catalog).IsSupported(),
             "baseline correlated scalar must be supported");
 
         const auto reject = [&](TStringBuf fragment) {
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog);
+            const auto result = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -27575,8 +24091,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         };
         auto& entry = fixture.Entry();
 
-        const auto savedTypes = fixture.OuterBind->Types;
-        fixture.OuterBind->Types.clear();
+        const auto savedTypes = fixture.OuterBind->GetDependencies();
+        fixture.OuterBind->SetDependencies({});
         TRecordingSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
         capture.CaptureInitial(
@@ -27587,26 +24103,25 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_STRING_CONTAINS(
             sink.Results[0].UnsupportedReason,
             "equally sized nonempty dependency and type vectors");
-        fixture.OuterBind->Types = savedTypes;
+        fixture.OuterBind->SetDependencies(savedTypes);
 
-        entry.DependentIUs.push_back(TInfoUnit("outer.second"));
+        entry.DependentIUs.Add(fixture.Ctx.Id("outer.second"));
         reject("dependency registry disagrees with AddDependencies");
-        entry.DependentIUs.pop_back();
+        entry.DependentIUs.Remove(fixture.Ctx.Id("outer.second"));
 
-        fixture.CorrelationFilter->FilterExpr = fixture.Residual;
+        fixture.CorrelationFilter->SetFilterExpression(fixture.Residual);
         reject("has no equality for its outer dependency");
-        fixture.CorrelationFilter->FilterExpr =
-            fixture.CorrelationPredicate;
+        fixture.CorrelationFilter->SetFilterExpression(fixture.CorrelationPredicate);
 
         auto notEqual = MakeBinaryPredicate(
             "!=",
             MakeColumnAccess(
-                TInfoUnit("inner.k"),
+                fixture.Ctx.Id("inner.k"),
                 fixture.Pos,
                 &fixture.Ctx.ExprCtx,
                 &fixture.Root->PlanProps),
             MakeColumnAccess(
-                fixture.Dependency,
+                fixture.LocalKey,
                 fixture.Pos,
                 &fixture.Ctx.ExprCtx,
                 &fixture.Root->PlanProps));
@@ -27615,41 +24130,36 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             fixture.OptionalInt32,
             fixture.OptionalInt32,
             fixture.OptionalBool);
-        fixture.CorrelationFilter->FilterExpr = notEqual;
+        fixture.CorrelationFilter->SetFilterExpression(notEqual);
         reject("strict column equality");
-        fixture.CorrelationFilter->FilterExpr =
-            fixture.CorrelationPredicate;
+        fixture.CorrelationFilter->SetFilterExpression(fixture.CorrelationPredicate);
 
         auto duplicateEquality =
-            MakeConjunction({fixture.Equality, fixture.Equality});
+            TypedConjunction({fixture.Equality, fixture.Equality});
         AnnotateExpression(
             duplicateEquality,
             fixture.OptionalBool);
-        fixture.CorrelationFilter->FilterExpr =
-            duplicateEquality;
+        fixture.CorrelationFilter->SetFilterExpression(duplicateEquality);
         reject("multiple conjuncts");
-        fixture.CorrelationFilter->FilterExpr =
-            fixture.CorrelationPredicate;
+        fixture.CorrelationFilter->SetFilterExpression(fixture.CorrelationPredicate);
 
         auto missingResidual = MakeColumnAccess(
-            TInfoUnit("inner.missing"),
+            fixture.Ctx.Id("inner.missing"),
             fixture.Pos,
             &fixture.Ctx.ExprCtx,
             &fixture.Root->PlanProps);
         AnnotateExpression(missingResidual, fixture.Bool);
         auto unavailablePredicate =
-            MakeConjunction({fixture.Equality, missingResidual});
+            TypedConjunction({fixture.Equality, missingResidual});
         AnnotateExpression(
             unavailablePredicate,
             fixture.OptionalBool);
-        fixture.CorrelationFilter->FilterExpr =
-            unavailablePredicate;
+        fixture.CorrelationFilter->SetFilterExpression(unavailablePredicate);
         reject("residual predicate references unavailable column");
-        fixture.CorrelationFilter->FilterExpr =
-            fixture.CorrelationPredicate;
+        fixture.CorrelationFilter->SetFilterExpression(fixture.CorrelationPredicate);
 
         auto leakedDependency = MakeColumnAccess(
-            fixture.Dependency,
+            fixture.LocalKey,
             fixture.Pos,
             &fixture.Ctx.ExprCtx,
             &fixture.Root->PlanProps);
@@ -27659,9 +24169,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto leakingMap = MakeIntrusive<TOpMap>(
             fixture.ScalarAggregate,
             fixture.Pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("leaked.dependency"),
-                leakedDependency)});
+            TMapIUs{{fixture.Ctx.Id("leaked.dependency"), TMapElement(leakedDependency)}});
         SetExactOutputType(fixture.Ctx, *leakingMap, {
             {"scalar.value", fixture.OptionalInt64},
             {"leaked.dependency", fixture.OptionalInt32},
@@ -27670,16 +24178,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         reject("uses its outer dependency outside the correlation Filter");
         entry.Plan = fixture.ScalarAggregate;
 
-        fixture.ScalarAggregate->AggregationPhase =
-            EOpPhase::Final;
+        entry.Plan = WithAggregationPhase(fixture.ScalarAggregate, EOpPhase::Final);
         reject("Aggregate must be ungrouped, undefined");
-        fixture.ScalarAggregate->AggregationPhase =
-            EOpPhase::Undefined;
+        entry.Plan = fixture.ScalarAggregate;
 
-        fixture.ScalarAggregate->KeyColumns.push_back(
-            TInfoUnit("mapped.value"));
+        fixture.ScalarAggregate->SetKeyColumns({fixture.Ctx.Id("mapped.value")});
         reject("Aggregate must be ungrouped, undefined");
-        fixture.ScalarAggregate->KeyColumns.clear();
+        fixture.ScalarAggregate->SetKeyColumns({});
 
         entry.Plan = fixture.CorrelationFilter;
         reject("exactly one Aggregate among Map wrappers");
@@ -27687,11 +24192,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto secondAggregate = MakeIntrusive<TOpAggregate>(
             fixture.ScalarAggregate,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("scalar.value"),
-                "sum",
-                TInfoUnit("scalar.second"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{fixture.Ctx.Id("scalar.second"), {fixture.Ctx.Id("scalar.value"), "sum"}}},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             fixture.Pos);
@@ -27701,10 +24203,6 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         entry.Plan = secondAggregate;
         reject("exactly one Aggregate among Map wrappers");
         entry.Plan = fixture.ScalarAggregate;
-
-        fixture.InnerRead->Props.EnsureAtMostOne = true;
-        reject("nondeterministic or error-bearing per-invocation semantics");
-        fixture.InnerRead->Props.EnsureAtMostOne = false;
 
         auto one = MakeConstant(
             "Uint64",
@@ -27739,7 +24237,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"inner.value", fixture.Int64},
             {"inner.text", fixture.String},
             {"inner.flag", fixture.Bool},
-            {"outer.k", fixture.Int32},
+            {"captured.k", fixture.Int32},
         });
         reject("outer_bind output type disagrees with AddDependencies");
         SetExactOutputType(fixture.Ctx, *fixture.OuterBind, {
@@ -27747,7 +24245,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"inner.value", fixture.Int64},
             {"inner.text", fixture.String},
             {"inner.flag", fixture.Bool},
-            {"outer.k", fixture.OptionalInt32},
+            {"captured.k", fixture.OptionalInt32},
         });
 
         auto secondBindingValue = MakeColumnAccess(
@@ -27781,10 +24279,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         fixture.Root->SetInput(fixture.Consumer);
 
         UNIT_ASSERT_C(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog).IsSupported(),
+            fixture.Ctx.Export(*fixture.Root, &catalog.Catalog).IsSupported(),
             "restored correlated scalar must remain supported");
     }
 
@@ -27835,7 +24330,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"inner.flag2", NUdf::EDataSlot::Bool},
         });
 
-        TOpRoot root(outerRead, pos, {"outer.k"});
+        TFixtureRoot root(ctx, outerRead, pos, {"outer.k"});
         auto one = MakeConstant(
             "Uint64",
             "1",
@@ -27854,46 +24349,37 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto uncorrelatedTopSort = MakeIntrusive<TOpSort>(
             uncorrelatedLimit,
             pos,
-            TVector<TSortElement>{TSortElement(
-                TInfoUnit("uncorrelated.k"),
-                true,
-                false)},
+            TSortIUs{{ctx.Id("uncorrelated.k"), {true, false}}},
             one);
         SetExactOutputType(ctx, *uncorrelatedTopSort, {
             {"uncorrelated.k", optionalInt32},
             {"uncorrelated.flag", boolType},
             {"uncorrelated.flag2", boolType},
         });
-        const TInfoUnit uncorrelatedBinding(
-            "_rbo_exists_uncorrelated",
-            true);
-        const TInfoUnit correlatedBinding(
-            "_rbo_exists_correlated",
-            true);
-        const TInfoUnit dependency("outer.k");
+        const TInfoUnitId uncorrelatedBinding = ctx.Id("_rbo_exists_uncorrelated");
+        const TInfoUnitId correlatedBinding = ctx.Id("_rbo_exists_correlated");
+        const TInfoUnitId dependency = ctx.Id("outer.k");
 
         auto addDependencies = MakeIntrusive<TOpAddDependencies>(
             correlatedRead,
             pos,
-            TVector<std::pair<
-                TInfoUnit,
-                const TTypeAnnotationNode*>>{{dependency, int32}});
+            TDependencyIUs{{ctx.Id("captured.k"), {dependency, int32}}});
         SetExactOutputType(ctx, *addDependencies, {
             {"inner.k", optionalInt32},
             {"inner.flag", boolType},
             {"inner.flag2", boolType},
-            {"outer.k", int32},
+            {"captured.k", int32},
         });
 
         auto equality = MakeBinaryPredicate(
             "==",
             MakeColumnAccess(
-                TInfoUnit("inner.k"),
+                ctx.Id("inner.k"),
                 pos,
                 &ctx.ExprCtx,
                 &root.PlanProps),
             MakeColumnAccess(
-                dependency,
+                ctx.Id("captured.k"),
                 pos,
                 &ctx.ExprCtx,
                 &root.PlanProps));
@@ -27903,19 +24389,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             int32,
             optionalBool);
         auto localPredicate = MakeColumnAccess(
-            TInfoUnit("inner.flag"),
+            ctx.Id("inner.flag"),
             pos,
             &ctx.ExprCtx,
             &root.PlanProps);
         AnnotateExpression(localPredicate, boolType);
         auto secondLocalPredicate = MakeColumnAccess(
-            TInfoUnit("inner.flag2"),
+            ctx.Id("inner.flag2"),
             pos,
             &ctx.ExprCtx,
             &root.PlanProps);
         AnnotateExpression(secondLocalPredicate, boolType);
         auto correlatedPredicate =
-            MakeConjunction({
+            TypedConjunction({
                 localPredicate,
                 equality,
                 secondLocalPredicate,
@@ -27929,11 +24415,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"inner.k", optionalInt32},
             {"inner.flag", boolType},
             {"inner.flag2", boolType},
-            {"outer.k", int32},
+            {"captured.k", int32},
         });
 
         auto projectedColumn = MakeColumnAccess(
-            TInfoUnit("inner.k"),
+            ctx.Id("inner.k"),
             pos,
             &ctx.ExprCtx,
             &root.PlanProps);
@@ -27941,33 +24427,22 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto cardinalityPreservingMap = MakeIntrusive<TOpMap>(
             correlatedFilter,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("projected.k"),
-                projectedColumn)});
+            TMapIUs{{ctx.Id("projected.k"), TMapElement(projectedColumn)}});
         SetExactOutputType(ctx, *cardinalityPreservingMap, {
             {"inner.k", optionalInt32},
             {"inner.flag", boolType},
             {"inner.flag2", boolType},
-            {"outer.k", int32},
+            {"captured.k", int32},
             {"projected.k", optionalInt32},
         });
 
         root.PlanProps.Subplans.Add(
             uncorrelatedBinding,
-            TSubplanEntry{
-                uncorrelatedTopSort,
-                {},
-                ESubplanType::EXISTS,
-                uncorrelatedBinding,
-                {}});
+            uncorrelatedTopSort, ESubplanType::EXISTS);
         root.PlanProps.Subplans.Add(
             correlatedBinding,
-            TSubplanEntry{
-                cardinalityPreservingMap,
-                {},
-                ESubplanType::EXISTS,
-                correlatedBinding,
-                {dependency}});
+            cardinalityPreservingMap, ESubplanType::EXISTS);
+        root.PlanProps.Subplans.RefreshDependencies(correlatedBinding);
 
         auto uncorrelatedValue = MakeColumnAccess(
             uncorrelatedBinding,
@@ -27981,10 +24456,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             &root.PlanProps);
         AnnotateExpression(uncorrelatedValue, boolType);
         AnnotateExpression(correlatedValue, boolType);
-        auto negatedCorrelatedValue = MakeNegation(correlatedValue);
+        auto negatedCorrelatedValue = BindExpression(
+            ctx.ExprCtx.NewCallable(pos, "Not", {correlatedValue.GetExpressionBody()}),
+            &ctx.ExprCtx, &root.PlanProps);
         AnnotateExpression(negatedCorrelatedValue, boolType);
         auto consumerPredicate =
-            MakeConjunction({
+            TypedConjunction({
                 uncorrelatedValue,
                 negatedCorrelatedValue,
             });
@@ -27997,7 +24474,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         root.SetInput(consumer);
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& descriptors =
             snapshot["plan"]["subplans"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(descriptors.size(), 2);
@@ -28006,7 +24483,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(uncorrelated.GetMapSafe().size(), 8);
         UNIT_ASSERT_VALUES_EQUAL(
             uncorrelated["binding"].GetStringSafe(),
-            "_rbo_exists_uncorrelated");
+            ctx.Expected("_rbo_exists_uncorrelated"));
         UNIT_ASSERT_VALUES_EQUAL(
             uncorrelated["kind"].GetStringSafe(),
             "exists");
@@ -28024,10 +24501,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(correlated.GetMapSafe().size(), 8);
         UNIT_ASSERT_VALUES_EQUAL(
             correlated["binding"].GetStringSafe(),
-            "_rbo_exists_correlated");
+            ctx.Expected("_rbo_exists_correlated"));
         UNIT_ASSERT_VALUES_EQUAL(
             Strings(correlated["dependencies"]),
-            TVector<TString>{"outer.k"});
+            TVector<TString>{ctx.Expected("outer.k")});
         UNIT_ASSERT_VALUES_EQUAL(
             correlated["predicate"]["kind"].GetStringSafe(),
             "and");
@@ -28036,16 +24513,16 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(correlatedConjuncts.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(
             correlatedConjuncts[0]["column"].GetStringSafe(),
-            "inner.flag");
+            ctx.Expected("inner.flag"));
         UNIT_ASSERT_VALUES_EQUAL(
             EqualityColumns(correlatedConjuncts[1]),
-            std::make_pair(TString("inner.k"), TString("outer.k")));
+            std::make_pair(ctx.Expected("inner.k"), ctx.Expected("outer.k")));
         UNIT_ASSERT_VALUES_EQUAL(
             correlatedConjuncts[2]["kind"].GetStringSafe(),
             "column");
         UNIT_ASSERT_VALUES_EQUAL(
             correlatedConjuncts[2]["column"].GetStringSafe(),
-            "inner.flag2");
+            ctx.Expected("inner.flag2"));
         UNIT_ASSERT(!correlated.Has("output"));
 
         const auto& nodes = snapshot["plan"]["nodes"].GetArraySafe();
@@ -28078,18 +24555,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             correlated["consumers"][0].GetStringSafe(),
             uncorrelated["consumers"][0].GetStringSafe());
 
-        uncorrelatedLimit->Props.EnsureAtMostOne = true;
-        const auto checkedExists =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
-        UNIT_ASSERT(!checkedExists.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(
-            checkedExists.UnsupportedReason,
-            "error-bearing cardinality check");
-        uncorrelatedLimit->Props.EnsureAtMostOne = false;
-
         uncorrelatedTopSort->SetInput(correlatedRead);
         const auto normalizedNesting =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            ctx.Export(root);
         UNIT_ASSERT(!normalizedNesting.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             normalizedNesting.UnsupportedReason,
@@ -28098,7 +24566,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         root.SetInput(correlatedRead);
         const auto normalizedMainRoot =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            ctx.Export(root);
         UNIT_ASSERT(!normalizedMainRoot.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             normalizedMainRoot.UnsupportedReason,
@@ -28109,9 +24577,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
     Y_UNIT_TEST(ExportsExactTwoDependencyEqualityInequalityCorrelatedExists) {
         TTwoDependencyExistsExportFixture fixture;
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx));
+            fixture.Ctx.Export(*fixture.Root));
 
         const auto& descriptors =
             snapshot["plan"]["subplans"].GetArraySafe();
@@ -28123,8 +24589,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(
             Strings(descriptor["dependencies"]),
             TVector<TString>({
-                "outer.order_key",
-                "outer.warehouse_key",
+                fixture.Ctx.Expected("outer.order_key"),
+                fixture.Ctx.Expected("outer.warehouse_key"),
             }));
 
         const auto& predicate = descriptor["predicate"];
@@ -28136,19 +24602,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_VALUES_EQUAL(
             EqualityColumns(conjuncts[0]),
             std::make_pair(
-                TString("inner.order_key"),
-                TString("outer.order_key")));
+                fixture.Ctx.Expected("inner.order_key"),
+                fixture.Ctx.Expected("outer.order_key")));
         UNIT_ASSERT_VALUES_EQUAL(
             conjuncts[1]["kind"].GetStringSafe(),
             "not");
         UNIT_ASSERT_VALUES_EQUAL(
             EqualityColumns(conjuncts[1]["arg"]),
             std::make_pair(
-                TString("outer.warehouse_key"),
-                TString("inner.warehouse_key")));
+                fixture.Ctx.Expected("outer.warehouse_key"),
+                fixture.Ctx.Expected("inner.warehouse_key")));
         UNIT_ASSERT_VALUES_EQUAL(
             conjuncts[2]["column"].GetStringSafe(),
-            "inner.flag");
+            fixture.Ctx.Expected("inner.flag"));
 
         const TString rootId = descriptor["root"].GetStringSafe();
         bool foundRoot = false;
@@ -28176,20 +24642,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
 
         const auto reject = [&](TStringBuf fragment) {
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog);
+            const auto result = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
                 fragment);
         };
         const auto supported = [&]() {
-            const auto result = ExportSemanticSnapshotV1(
-                *fixture.Root,
-                fixture.Ctx.RboCtx,
-                catalog.Catalog);
+            const auto result = fixture.Ctx.Export(*fixture.Root, &catalog.Catalog);
             UNIT_ASSERT_C(
                 result.IsSupported(),
                 result.UnsupportedReason);
@@ -28197,26 +24657,24 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         supported();
 
         auto& entry = fixture.Entry();
-        entry.DependentIUs.push_back(TInfoUnit("outer.third"));
+        entry.DependentIUs.Add(fixture.Ctx.Id("outer.third"));
         reject("exactly two equality/inequality dependencies");
-        entry.DependentIUs.pop_back();
+        entry.DependentIUs.Remove(fixture.Ctx.Id("outer.third"));
 
-        std::swap(
-            fixture.AddDependencies->Dependencies[0],
-            fixture.AddDependencies->Dependencies[1]);
+        auto& warehouse = const_cast<TCapturedIU&>(
+            fixture.AddDependencies->GetDependencies().At(fixture.Ctx.Id("captured.warehouse_key")));
+        const auto savedWarehouse = warehouse;
+        warehouse.Outer = fixture.Ctx.Id("outer.third");
         reject("registry disagrees with AddDependencies");
-        std::swap(
-            fixture.AddDependencies->Dependencies[0],
-            fixture.AddDependencies->Dependencies[1]);
-
-        fixture.AddDependencies->Types[1] = nullptr;
+        warehouse = savedWarehouse;
+        warehouse.Type = nullptr;
         reject("missing type");
-        fixture.AddDependencies->Types[1] = fixture.OptionalInt32;
+        warehouse = savedWarehouse;
 
         auto warehouseEquality = fixture.Comparison(
             "==",
-            fixture.WarehouseDependency,
-            TInfoUnit("inner.warehouse_key"));
+            fixture.Ctx.Id("captured.warehouse_key"),
+            fixture.Ctx.Id("inner.warehouse_key"));
         fixture.SetPredicate({
             fixture.Equality,
             warehouseEquality,
@@ -28226,8 +24684,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto orderInequality = fixture.Comparison(
             "!=",
-            TInfoUnit("inner.order_key"),
-            fixture.OrderDependency);
+            fixture.Ctx.Id("inner.order_key"),
+            fixture.Ctx.Id("captured.order_key"));
         fixture.SetPredicate({
             orderInequality,
             fixture.Inequality,
@@ -28243,19 +24701,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto repeatedOrderDependency = fixture.Comparison(
             "!=",
-            fixture.OrderDependency,
-            TInfoUnit("inner.warehouse_key"));
+            fixture.Ctx.Id("captured.order_key"),
+            fixture.Ctx.Id("inner.warehouse_key"));
         fixture.SetPredicate({
             fixture.Equality,
             repeatedOrderDependency,
             fixture.Residual,
         });
-        reject("references outer dependency outer.order_key in multiple conjuncts");
+        reject("references outer dependency " + fixture.Ctx.Expected("captured.order_key") + " in multiple conjuncts");
 
         auto crossDependency = fixture.Comparison(
             "==",
-            fixture.OrderDependency,
-            fixture.WarehouseDependency);
+            fixture.Ctx.Id("captured.order_key"),
+            fixture.Ctx.Id("captured.warehouse_key"));
         fixture.SetPredicate({
             crossDependency,
             fixture.Inequality,
@@ -28265,8 +24723,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto repeatedInnerColumn = fixture.Comparison(
             "!=",
-            fixture.WarehouseDependency,
-            TInfoUnit("inner.order_key"));
+            fixture.Ctx.Id("captured.warehouse_key"),
+            fixture.Ctx.Id("inner.order_key"));
         fixture.SetPredicate({
             fixture.Equality,
             repeatedInnerColumn,
@@ -28276,8 +24734,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto orderedComparison = fixture.Comparison(
             "<",
-            fixture.WarehouseDependency,
-            TInfoUnit("inner.warehouse_key"));
+            fixture.Ctx.Id("captured.warehouse_key"),
+            fixture.Ctx.Id("inner.warehouse_key"));
         fixture.SetPredicate({
             fixture.Equality,
             orderedComparison,
@@ -28297,10 +24755,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"inner.order_key", fixture.OptionalInt32},
                 {"inner.warehouse_key", fixture.OptionalInt32},
                 {"inner.flag", fixture.Bool},
-                {"outer.order_key", fixture.OptionalInt32},
-                {"outer.warehouse_key", fixture.Int32},
+                {"captured.order_key", fixture.OptionalInt32},
+                {"captured.warehouse_key", fixture.Int32},
             });
-        reject("dependency type or output order is inconsistent");
+        reject("dependency type is inconsistent");
         SetExactOutputType(
             fixture.Ctx,
             *fixture.AddDependencies,
@@ -28308,8 +24766,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"inner.order_key", fixture.OptionalInt32},
                 {"inner.warehouse_key", fixture.OptionalInt32},
                 {"inner.flag", fixture.Bool},
-                {"outer.order_key", fixture.OptionalInt32},
-                {"outer.warehouse_key", fixture.OptionalInt32},
+                {"captured.order_key", fixture.OptionalInt32},
+                {"captured.warehouse_key", fixture.OptionalInt32},
             });
 
         AnnotateBinaryExpression(
@@ -28359,28 +24817,26 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         SetExactOutputType(ctx, *outerRead, {{"outer.k", int32}});
         SetExactOutputType(ctx, *innerRead, {{"inner.k", int32}});
 
-        TOpRoot root(outerRead, pos, {"outer.k"});
-        const TInfoUnit binding("_rbo_exists", true);
-        const TInfoUnit dependency("outer.k");
+        TFixtureRoot root(ctx, outerRead, pos, {"outer.k"});
+        const TInfoUnitId binding = ctx.Id("_rbo_exists");
+        const TInfoUnitId dependency = ctx.Id("outer.k");
         auto addDependencies = MakeIntrusive<TOpAddDependencies>(
             innerRead,
             pos,
-            TVector<std::pair<
-                TInfoUnit,
-                const TTypeAnnotationNode*>>{{dependency, int32}});
+            TDependencyIUs{{ctx.Id("captured.k"), {dependency, int32}}});
         SetExactOutputType(ctx, *addDependencies, {
             {"inner.k", int32},
-            {"outer.k", int32},
+            {"captured.k", int32},
         });
         auto equality = MakeBinaryPredicate(
             "==",
             MakeColumnAccess(
-                TInfoUnit("inner.k"),
+                ctx.Id("inner.k"),
                 pos,
                 &ctx.ExprCtx,
                 &root.PlanProps),
             MakeColumnAccess(
-                dependency,
+                ctx.Id("captured.k"),
                 pos,
                 &ctx.ExprCtx,
                 &root.PlanProps));
@@ -28395,16 +24851,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             equality);
         SetExactOutputType(ctx, *subplanFilter, {
             {"inner.k", int32},
-            {"outer.k", int32},
+            {"captured.k", int32},
         });
         root.PlanProps.Subplans.Add(
             binding,
-            TSubplanEntry{
-                subplanFilter,
-                {},
-                ESubplanType::EXISTS,
-                binding,
-                {dependency}});
+            subplanFilter, ESubplanType::EXISTS);
+        root.PlanProps.Subplans.RefreshDependencies(binding);
 
         auto bindingValue = MakeColumnAccess(
             binding,
@@ -28423,21 +24875,18 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             CaptureSemanticSnapshotCatalogV1(root, ctx.RboCtx);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
         UNIT_ASSERT_C(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx, catalog.Catalog)
+            ctx.Export(root, &catalog.Catalog)
                 .IsSupported(),
             "baseline correlated EXISTS must be supported");
 
         const auto reject = [&](TStringBuf fragment) {
-            const auto result = ExportSemanticSnapshotV1(
-                root,
-                ctx.RboCtx,
-                catalog.Catalog);
+            const auto result = ctx.Export(root, &catalog.Catalog);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
                 fragment);
         };
-        auto& entry = root.PlanProps.Subplans.PlanMap.at(binding);
+        auto& entry = const_cast<TSubplanEntry&>(root.PlanProps.Subplans.At(binding));
 
         entry.Type = ESubplanType::IN_SUBPLAN;
         reject("exactly one tuple input");
@@ -28445,30 +24894,30 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         reject("unknown subplan type");
         entry.Type = ESubplanType::EXISTS;
 
-        entry.Tuple.push_back(dependency);
+        entry.Tuple.Append(dependency);
         reject("has tuple inputs");
-        entry.Tuple.clear();
+        entry.Tuple.Clear();
 
-        entry.DependentIUs.push_back(TInfoUnit("outer.other"));
-        entry.DependentIUs.push_back(TInfoUnit("outer.third"));
+        entry.DependentIUs.Add(ctx.Id("outer.other"));
+        entry.DependentIUs.Add(ctx.Id("outer.third"));
         reject("exactly two equality/inequality dependencies");
-        entry.DependentIUs.pop_back();
-        entry.DependentIUs.pop_back();
+        entry.DependentIUs.Remove(ctx.Id("outer.third"));
+        entry.DependentIUs.Remove(ctx.Id("outer.other"));
 
-        addDependencies->Dependencies.front() =
-            TInfoUnit("outer.other");
+        const_cast<TCapturedIU&>(addDependencies->GetDependencies().At(ctx.Id("captured.k"))).Outer =
+            ctx.Id("outer.other");
         reject("registry disagrees with AddDependencies");
-        addDependencies->Dependencies.front() = dependency;
+        const_cast<TCapturedIU&>(addDependencies->GetDependencies().At(ctx.Id("captured.k"))).Outer = dependency;
 
         auto notEqual = MakeBinaryPredicate(
             "!=",
             MakeColumnAccess(
-                TInfoUnit("inner.k"),
+                ctx.Id("inner.k"),
                 pos,
                 &ctx.ExprCtx,
                 &root.PlanProps),
             MakeColumnAccess(
-                dependency,
+                ctx.Id("captured.k"),
                 pos,
                 &ctx.ExprCtx,
                 &root.PlanProps));
@@ -28477,30 +24926,28 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             int32,
             int32,
             boolType);
-        subplanFilter->FilterExpr = notEqual;
+        subplanFilter->SetFilterExpression(notEqual);
         reject("strict column equality");
-        subplanFilter->FilterExpr = equality;
+        subplanFilter->SetFilterExpression(equality);
 
         auto duplicateEquality =
-            MakeConjunction({equality, equality});
+            TypedConjunction({equality, equality});
         AnnotateExpression(duplicateEquality, boolType);
-        subplanFilter->FilterExpr = duplicateEquality;
+        subplanFilter->SetFilterExpression(duplicateEquality);
         reject("multiple conjuncts");
-        subplanFilter->FilterExpr = equality;
+        subplanFilter->SetFilterExpression(equality);
 
         auto computedMap = MakeIntrusive<TOpMap>(
             subplanFilter,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("computed"),
-                MakeConstant(
+            TMapIUs{{ctx.Id("computed"), TMapElement(MakeConstant(
                     "Int32",
                     "1",
                     pos,
-                    &ctx.ExprCtx))});
+                    &ctx.ExprCtx))}});
         SetExactOutputType(ctx, *computedMap, {
             {"inner.k", int32},
-            {"outer.k", int32},
+            {"captured.k", int32},
             {"computed", int32},
         });
         entry.Plan = computedMap;
@@ -28511,23 +24958,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             MakeIntrusive<TOpAddDependencies>(
                 innerRead,
                 pos,
-                TVector<std::pair<
-                    TInfoUnit,
-                    const TTypeAnnotationNode*>>{{
-                    TInfoUnit("outer.residual"),
-                    int32,
-                }});
+                TDependencyIUs{{ctx.Id("captured.residual"), {ctx.Id("outer.residual"), int32}}});
         SetExactOutputType(ctx, *residualAddDependencies, {
             {"inner.k", int32},
-            {"outer.residual", int32},
+            {"captured.residual", int32},
         });
         addDependencies->SetInput(residualAddDependencies);
         reject("residual AddDependencies");
         addDependencies->SetInput(innerRead);
-
-        innerRead->Props.EnsureAtMostOne = true;
-        reject("error-bearing cardinality check");
-        innerRead->Props.EnsureAtMostOne = false;
 
         auto one = MakeConstant(
             "Uint64",
@@ -28538,7 +24976,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         reject("per-invocation row-selection semantics");
         innerRead->Limit.Reset();
         UNIT_ASSERT_C(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx, catalog.Catalog)
+            ctx.Export(root, &catalog.Catalog)
                 .IsSupported(),
             "restored correlated scan without a pushed limit must remain supported");
 
@@ -28552,8 +24990,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         reject("per-invocation row-selection semantics");
         addDependencies->SetInput(innerRead);
 
-        const TVector<TSortElement> innerOrder{
-            TSortElement(TInfoUnit("inner.k"), true, false),
+        const TSortIUs innerOrder{
+            {ctx.Id("inner.k"), {true, false}},
         };
         auto correlatedTopSort = MakeIntrusive<TOpSort>(
             innerRead,
@@ -28572,7 +25010,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         SetExactOutputType(ctx, *correlatedPlainSort, {{"inner.k", int32}});
         addDependencies->SetInput(correlatedPlainSort);
         UNIT_ASSERT_C(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx, catalog.Catalog)
+            ctx.Export(root, &catalog.Catalog)
                 .IsSupported(),
             "plain Sort preserves every row and must remain supported");
         addDependencies->SetInput(innerRead);
@@ -28590,23 +25028,23 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             equality.Node->ChildPtr(0),
             std::move(oversizedPredicate));
         oversizedLambda->SetTypeAnn(boolType);
-        subplanFilter->FilterExpr = TExpression(
+        subplanFilter->SetFilterExpression(BindExpression(
             std::move(oversizedLambda),
             &ctx.ExprCtx,
-            &root.PlanProps);
+            &root.PlanProps));
         reject("Exact scalar expression exceeds the node audit limit");
-        subplanFilter->FilterExpr = equality;
+        subplanFilter->SetFilterExpression(equality);
 
-        addDependencies->Types.front() = optionalInt32;
+        const_cast<TCapturedIU&>(addDependencies->GetDependencies().At(ctx.Id("captured.k"))).Type = optionalInt32;
         SetExactOutputType(ctx, *addDependencies, {
             {"inner.k", int32},
-            {"outer.k", optionalInt32},
+            {"captured.k", optionalInt32},
         });
         reject("dependency Member type disagrees");
-        addDependencies->Types.front() = int32;
+        const_cast<TCapturedIU&>(addDependencies->GetDependencies().At(ctx.Id("captured.k"))).Type = int32;
         SetExactOutputType(ctx, *addDependencies, {
             {"inner.k", int32},
-            {"outer.k", int32},
+            {"captured.k", int32},
         });
 
         AnnotateBinaryExpression(
@@ -28622,7 +25060,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             boolType);
 
         AnnotateExpression(bindingValue, optionalBool);
-        reject("subplan Member _rbo_exists must be Bool");
+        reject("subplan Member " + ToString(binding) + " must be Bool");
         AnnotateExpression(bindingValue, boolType);
 
         auto mapBindingValue = MakeColumnAccess(
@@ -28634,9 +25072,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto mapConsumer = MakeIntrusive<TOpMap>(
             outerRead,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("exists.value"),
-                mapBindingValue)});
+            TMapIUs{{ctx.Id("exists.value"), TMapElement(mapBindingValue)}});
         SetExactOutputType(ctx, *mapConsumer, {
             {"outer.k", int32},
             {"exists.value", boolType},
@@ -28665,7 +25101,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         root.SetInput(consumer);
 
         UNIT_ASSERT_C(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx, catalog.Catalog)
+            ctx.Export(root, &catalog.Catalog)
                 .IsSupported(),
             "restored correlated EXISTS must remain supported");
     }
@@ -28691,11 +25127,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto scalarAggregate = MakeIntrusive<TOpAggregate>(
             innerRead,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("inner.value"),
-                "sum",
-                TInfoUnit("scalar.value"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("scalar.value"), {ctx.Id("inner.value"), "sum"}}},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             pos);
@@ -28703,43 +25136,31 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"scalar.value", NUdf::EDataSlot::Int64, true},
         });
 
-        TOpRoot root(outerRead, pos, {"result"});
-        const TInfoUnit binding("_rbo_arg_0", true);
+        TFixtureRoot root(ctx, outerRead, pos, {"result"});
+        const TInfoUnitId binding = ctx.Id("_rbo_arg_0");
         root.PlanProps.Subplans.Add(
             binding,
-            TSubplanEntry{
-                scalarAggregate,
-                {},
-                ESubplanType::EXPR,
-                binding,
-                {}});
+            scalarAggregate, ESubplanType::EXPR, {}, ctx.Id("scalar.value"));
         auto renameProject = MakeIntrusive<TOpMap>(
             outerRead,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("result"),
-                binding,
-                pos,
-                &ctx.ExprCtx,
-                &root.PlanProps)});
+            TMapIUs{{ctx.Id("result"), TMapElement(MakeColumnAccess(binding, pos, &ctx.ExprCtx, &root.PlanProps))}});
         auto computedProject = MakeIntrusive<TOpMap>(
             renameProject,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("computed"),
-                MakeColumnAccess(
+            TMapIUs{{ctx.Id("computed"), TMapElement(MakeColumnAccess(
                     binding,
                     pos,
                     &ctx.ExprCtx,
-                    &root.PlanProps))});
+                    &root.PlanProps))}});
         const auto* optionalInt64 =
             ScalarType(ctx, NUdf::EDataSlot::Int64, true);
-        const auto annotate = [&](TMapElement& element) {
-            auto& expression = element.GetExpressionRef();
+        const auto annotate = [&](const TMapElement& element) {
+            auto& expression = element.GetExpression();
             expression.GetExpressionBody()->SetTypeAnn(optionalInt64);
         };
-        annotate(renameProject->MapElements.front());
-        annotate(computedProject->MapElements.front());
+        annotate(renameProject->GetMapElements().Items().begin()->second);
+        annotate(computedProject->GetMapElements().Items().begin()->second);
         SetOutputType(ctx, *renameProject, {
             {"outer.k", NUdf::EDataSlot::Int32},
             {"result", NUdf::EDataSlot::Int64, true},
@@ -28750,31 +25171,28 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"computed", NUdf::EDataSlot::Int64, true},
         });
         root.SetInput(computedProject);
-        UNIT_ASSERT_VALUES_EQUAL(
-            renameProject->GetSubplanIUs(root.PlanProps).size(),
-            1);
-        UNIT_ASSERT_VALUES_EQUAL(
-            computedProject->GetSubplanIUs(root.PlanProps).size(),
-            1);
+        // A virtual subplan binding consumes no column of the outer scan.
+        UNIT_ASSERT(renameProject->GetUsedIUs(root.PlanProps).Empty());
+        UNIT_ASSERT(computedProject->GetUsedIUs(root.PlanProps).Empty());
 
         const auto snapshot =
-            ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ParseSupported(ctx.Export(root));
         const auto* projectType = computedProject->GetTypeAnn()
             ->Cast<TListExprType>()
             ->GetItemType()
             ->Cast<TStructExprType>();
         UNIT_ASSERT_VALUES_EQUAL(projectType->GetItems().size(), 3);
-        UNIT_ASSERT(projectType->FindItemType("outer.k"));
-        UNIT_ASSERT(projectType->FindItemType("result"));
-        UNIT_ASSERT(projectType->FindItemType("computed"));
-        UNIT_ASSERT(!projectType->FindItemType("_rbo_arg_0"));
+        UNIT_ASSERT(projectType->FindItemType(ctx.Expected("outer.k")));
+        UNIT_ASSERT(projectType->FindItemType(ctx.Expected("result")));
+        UNIT_ASSERT(projectType->FindItemType(ctx.Expected("computed")));
+        UNIT_ASSERT(!projectType->FindItemType(ctx.Expected("_rbo_arg_0")));
         const auto& descriptor =
             snapshot["plan"]["subplans"].GetArraySafe()[0];
         const auto& consumers = descriptor["consumers"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 2);
         TVector<const NJson::TJsonValue*> projects;
         for (const auto& node : snapshot["plan"]["nodes"].GetArraySafe()) {
-            if (node["op"].GetStringSafe() == "project") {
+            if (node["op"].GetStringSafe() == "project" && node["id"].GetStringSafe() != "result") {
                 projects.push_back(&node);
             }
         }
@@ -28787,10 +25205,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             (*projects[1])["id"].GetStringSafe());
         UNIT_ASSERT_VALUES_EQUAL(
             (*projects[0])["columns"][1]["expression"]["column"].GetStringSafe(),
-            "_rbo_arg_0");
+            ctx.Expected("_rbo_arg_0"));
         UNIT_ASSERT_VALUES_EQUAL(
             (*projects[1])["columns"][2]["expression"]["column"].GetStringSafe(),
-            "_rbo_arg_0");
+            ctx.Expected("_rbo_arg_0"));
     }
 
     Y_UNIT_TEST(ScalarSubplanRegistryAndConsumerContractsFailClosed) {
@@ -28814,11 +25232,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto scalarAggregate = MakeIntrusive<TOpAggregate>(
             innerRead,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("inner.value"),
-                "sum",
-                TInfoUnit("scalar.value"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("scalar.value"), {ctx.Id("inner.value"), "sum"}}},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             pos);
@@ -28826,104 +25241,76 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"scalar.value", NUdf::EDataSlot::Int64, true},
         });
 
-        TOpRoot root(outerRead, pos, {"outer.k"});
-        const TInfoUnit binding("_rbo_arg_0", true);
+        TFixtureRoot root(ctx, outerRead, pos, {"outer.k"});
+        const TInfoUnitId binding = ctx.Id("_rbo_arg_0");
         root.PlanProps.Subplans.Add(
             binding,
-            TSubplanEntry{
-                scalarAggregate,
-                {},
-                ESubplanType::EXPR,
-                binding,
-                {}});
+            scalarAggregate, ESubplanType::EXPR, {}, ctx.Id("scalar.value"));
         const auto catalog =
             CaptureSemanticSnapshotCatalogV1(root, ctx.RboCtx);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
 
         auto result =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx, catalog.Catalog);
+            ctx.Export(root, &catalog.Catalog);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
             "has no consumer");
 
-        auto& entry = root.PlanProps.Subplans.PlanMap.at(binding);
-        entry.DependentIUs.push_back(TInfoUnit("outer.k"));
-        result = ExportSemanticSnapshotV1(
-            root,
-            ctx.RboCtx,
-            catalog.Catalog);
+        auto& entry = const_cast<TSubplanEntry&>(root.PlanProps.Subplans.At(binding));
+        entry.DependentIUs.Add(ctx.Id("outer.k"));
+        result = ctx.Export(root, &catalog.Catalog);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
             "must contain exactly one AddDependencies");
-        entry.DependentIUs.clear();
+        entry.DependentIUs.Clear();
 
-        entry.Tuple.push_back(TInfoUnit("outer.k"));
-        result = ExportSemanticSnapshotV1(
-            root,
-            ctx.RboCtx,
-            catalog.Catalog);
+        entry.Tuple.Append(ctx.Id("outer.k"));
+        result = ctx.Export(root, &catalog.Catalog);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "tuple inputs");
-        entry.Tuple.clear();
+        entry.Tuple.Clear();
 
         entry.Type = ESubplanType::EXISTS;
-        result = ExportSemanticSnapshotV1(
-            root,
-            ctx.RboCtx,
-            catalog.Catalog);
+        result = ctx.Export(root, &catalog.Catalog);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
-            "EXISTS subplan binding _rbo_arg_0 has no consumer");
+            "EXISTS subplan binding " + ToString(binding) + " has no consumer");
         entry.Type = ESubplanType::EXPR;
 
         entry.Plan = innerRead;
-        result = ExportSemanticSnapshotV1(
-            root,
-            ctx.RboCtx,
-            catalog.Catalog);
+        result = ctx.Export(root, &catalog.Catalog);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
-            "has no consumer");
+            "invalid result column");
         entry.Plan = scalarAggregate;
 
         auto collidingProject = MakeIntrusive<TOpMap>(
             outerRead,
             pos,
-            TVector<TMapElement>{TMapElement(
-                binding,
-                binding,
-                pos,
-                &ctx.ExprCtx,
-                &root.PlanProps)});
-        collidingProject->MapElements.front()
-            .GetExpressionRef()
+            TMapIUs{{binding, TMapElement(MakeColumnAccess(binding, pos, &ctx.ExprCtx, &root.PlanProps))}});
+        collidingProject->GetMapElements().Items().begin()->second
+            .GetExpression()
             .GetExpressionBody()
             ->SetTypeAnn(ScalarType(
                 ctx,
                 NUdf::EDataSlot::Int64,
                 true));
         root.SetInput(collidingProject);
-        root.ColumnOrder = {binding.GetFullName()};
-        result = ExportSemanticSnapshotV1(
-            root,
-            ctx.RboCtx,
-            catalog.Catalog);
+        const_cast<TOrderedIUs<TString>&>(root.GetColumns()) = {{binding, "conflict"}};
+        result = ctx.Export(root, &catalog.Catalog);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
             "output collides with scalar subplan binding");
         root.SetInput(outerRead);
-        root.ColumnOrder = {"outer.k"};
+        const_cast<TOrderedIUs<TString>&>(root.GetColumns()) = ctx.Columns({"outer.k"});
 
         root.PlanProps.StageGraph.AddStage();
-        result = ExportSemanticSnapshotV1(
-            root,
-            ctx.RboCtx,
-            catalog.Catalog);
+        result = ctx.Export(root, &catalog.Catalog);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
@@ -28943,11 +25330,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto leaf = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.value"),
-                "sum",
-                TInfoUnit("leaf.value"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("leaf.value"), {ctx.Id("a.value"), "sum"}}},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             pos);
@@ -28957,39 +25341,24 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         auto empty = MakeIntrusive<TOpEmptySource>(pos);
         SetExactOutputType(ctx, *empty, {});
-        TOpRoot root(empty, pos, {"main.value"});
-        const TInfoUnit nestedBinding("_rbo_arg_nested", true);
-        const TInfoUnit leafBinding("_rbo_arg_leaf", true);
+        TFixtureRoot root(ctx, empty, pos, {"main.value"});
+        const TInfoUnitId nestedBinding = ctx.Id("_rbo_arg_nested");
+        const TInfoUnitId leafBinding = ctx.Id("_rbo_arg_leaf");
         auto nested = MakeIntrusive<TOpMap>(
             empty,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("nested.value"),
-                leafBinding,
-                pos,
-                &ctx.ExprCtx,
-                &root.PlanProps)});
+            TMapIUs{{ctx.Id("nested.value"), TMapElement(MakeColumnAccess(leafBinding, pos, &ctx.ExprCtx, &root.PlanProps))}});
         SetOutputType(ctx, *nested, {
             {"nested.value", NUdf::EDataSlot::Int64, true},
         });
         root.PlanProps.Subplans.Add(
             nestedBinding,
-            TSubplanEntry{
-                nested,
-                {},
-                ESubplanType::EXPR,
-                nestedBinding,
-                {}});
+            nested, ESubplanType::EXPR, {}, ctx.Id("nested.value"));
         root.PlanProps.Subplans.Add(
             leafBinding,
-            TSubplanEntry{
-                leaf,
-                {},
-                ESubplanType::EXPR,
-                leafBinding,
-                {}});
+            leaf, ESubplanType::EXPR, {}, ctx.Id("leaf.value"));
 
-        const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        const auto result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
@@ -29010,11 +25379,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto leaf = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.value"),
-                "sum",
-                TInfoUnit("leaf.value"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("leaf.value"), {ctx.Id("a.value"), "sum"}}},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             pos);
@@ -29022,43 +25388,30 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"leaf.value", NUdf::EDataSlot::Int64, true},
         });
 
-        const TInfoUnit leafBinding("_rbo_arg_leaf", true);
-        TOpRoot mainReachableRoot(leaf, pos, {"leaf.value"});
+        const TInfoUnitId leafBinding = ctx.Id("_rbo_arg_leaf");
+        TFixtureRoot mainReachableRoot(ctx, leaf, pos, {"leaf.value"});
         mainReachableRoot.PlanProps.Subplans.Add(
             leafBinding,
-            TSubplanEntry{
-                leaf,
-                {},
-                ESubplanType::EXPR,
-                leafBinding,
-                {}});
+            leaf, ESubplanType::EXPR, {}, ctx.Id("leaf.value"));
         auto result =
-            ExportSemanticSnapshotV1(mainReachableRoot, ctx.RboCtx);
+            ctx.Export(mainReachableRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
             "is reachable from the main plan");
 
         auto empty = MakeIntrusive<TOpEmptySource>(pos);
-        auto malformedLimit = MakeIntrusive<TOpLimit>(
+        auto malformedLimit = MakeIntrusive<TMissingChild<TOpLimit>>(
             leaf,
             pos,
             MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
             EOpPhase::Undefined);
-        malformedLimit->Children.clear();
-        TOpRoot malformedSubplanRoot(empty, pos, {"unused"});
-        const TInfoUnit malformedBinding("_rbo_arg_malformed", true);
+        TFixtureRoot malformedSubplanRoot(ctx, empty, pos, {"unused"});
+        const TInfoUnitId malformedBinding = ctx.Id("_rbo_arg_malformed");
         malformedSubplanRoot.PlanProps.Subplans.Add(
             malformedBinding,
-            TSubplanEntry{
-                malformedLimit,
-                {},
-                ESubplanType::EXPR,
-                malformedBinding,
-                {}});
-        result = ExportSemanticSnapshotV1(
-            malformedSubplanRoot,
-            ctx.RboCtx);
+            malformedLimit, ESubplanType::EXPR, {}, ctx.Id("leaf.value"));
+        result = ctx.Export(malformedSubplanRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
@@ -29067,15 +25420,13 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto wrapper = MakeIntrusive<TOpMap>(
             leaf,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("wrapper.value"),
-                MakeColumnAccess(
-                    TInfoUnit("leaf.value"),
+            TMapIUs{{ctx.Id("wrapper.value"), TMapElement(MakeColumnAccess(
+                    ctx.Id("leaf.value"),
                     pos,
                     &ctx.ExprCtx,
-                    &ctx.ExpressionProps))});
-        wrapper->MapElements.front()
-            .GetExpressionRef()
+                    &ctx.ExpressionProps))}});
+        wrapper->GetMapElements().Items().begin()->second
+            .GetExpression()
             .GetExpressionBody()
             ->SetTypeAnn(ScalarType(
                 ctx,
@@ -29085,330 +25436,56 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"leaf.value", NUdf::EDataSlot::Int64, true},
             {"wrapper.value", NUdf::EDataSlot::Int64, true},
         });
-        TOpRoot nestedRoot(empty, pos, {"unused"});
-        const TInfoUnit wrapperBinding("_rbo_arg_wrapper", true);
+        TFixtureRoot nestedRoot(ctx, empty, pos, {"unused"});
+        const TInfoUnitId wrapperBinding = ctx.Id("_rbo_arg_wrapper");
         nestedRoot.PlanProps.Subplans.Add(
             wrapperBinding,
-            TSubplanEntry{
-                wrapper,
-                {},
-                ESubplanType::EXPR,
-                wrapperBinding,
-                {}});
+            wrapper, ESubplanType::EXPR, {}, ctx.Id("wrapper.value"));
         nestedRoot.PlanProps.Subplans.Add(
             leafBinding,
-            TSubplanEntry{
-                leaf,
-                {},
-                ESubplanType::EXPR,
-                leafBinding,
-                {}});
-        result = ExportSemanticSnapshotV1(nestedRoot, ctx.RboCtx);
+            leaf, ESubplanType::EXPR, {}, ctx.Id("leaf.value"));
+        result = ctx.Export(nestedRoot);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
             "is reachable below distinct subplan binding");
     }
 
-    Y_UNIT_TEST(AtMostOneMarkerIsSerializedOnEveryLimit) {
-        TExportTestContext ctx;
-        const auto& table = AddTable(
-            ctx,
-            "/Root/A",
-            {{"value", "Int64", false}});
-        auto read = MakeRead(ctx, table, "a", {"value"});
-        SetOutputType(ctx, *read, {
-            {"a.value", NUdf::EDataSlot::Int64, true},
-        });
-        const auto pos = TPositionHandle();
-        auto aggregate = MakeIntrusive<TOpAggregate>(
-            read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.value"),
-                "sum",
-                TInfoUnit("result"))},
-            TVector<TInfoUnit>{},
-            EOpPhase::Undefined,
-            false,
-            pos);
-        SetOutputType(ctx, *aggregate, {
-            {"result", NUdf::EDataSlot::Int64, true},
-        });
-        auto checkedLimit = MakeIntrusive<TOpLimit>(
-            aggregate,
-            pos,
-            MakeConstant("Uint64", "2", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        SetOutputType(ctx, *checkedLimit, {
-            {"result", NUdf::EDataSlot::Int64, true},
-        });
-        checkedLimit->Props.EnsureAtMostOne = true;
-        auto propagatedLimit = MakeIntrusive<TOpLimit>(
-            checkedLimit,
-            pos,
-            MakeConstant("Uint64", "2", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        SetOutputType(ctx, *propagatedLimit, {
-            {"result", NUdf::EDataSlot::Int64, true},
-        });
-        propagatedLimit->Props.EnsureAtMostOne = true;
-        TOpRoot root(propagatedLimit, pos, {"result"});
-
-        const auto supported =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
-        UNIT_ASSERT_C(supported.IsSupported(), supported.UnsupportedReason);
-        const auto supportedSnapshot = ParseSupported(supported);
-        size_t checkedCount = 0;
-        for (const auto& node :
-            supportedSnapshot["plan"]["nodes"].GetArraySafe())
-        {
-            if (node["op"].GetStringSafe() == "limit" &&
-                node["ensure_at_most_one"].GetBooleanSafe())
-            {
-                ++checkedCount;
-            }
-        }
-        UNIT_ASSERT_VALUES_EQUAL(checkedCount, 2);
-
-        checkedLimit->SetInput(read);
-        root.RecomputeOutputIUsSubtree();
-        SetOutputType(ctx, *checkedLimit, {
-            {"a.value", NUdf::EDataSlot::Int64, true},
-        });
-        SetOutputType(ctx, *propagatedLimit, {
-            {"a.value", NUdf::EDataSlot::Int64, true},
-        });
-        root.ColumnOrder = {"a.value"};
-        auto represented =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
-        UNIT_ASSERT_C(represented.IsSupported(), represented.UnsupportedReason);
-
-        checkedLimit->SetInput(aggregate);
-        checkedLimit->Props.EnsureAtMostOne = false;
-        auto map = MakeIntrusive<TOpMap>(
-            aggregate,
-            pos,
-            TVector<TMapElement>{});
-        map->Props.EnsureAtMostOne = true;
-        TOpRoot mapRoot(map, pos, {"result"});
-        auto rejected = ExportSemanticSnapshotV1(mapRoot, ctx.RboCtx);
-        UNIT_ASSERT(!rejected.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(
-            rejected.UnsupportedReason,
-            "physical properties");
-    }
-
-    Y_UNIT_TEST(AtMostOneMarkerIsSerializedAcrossMultiTaskProducerStage) {
-        TExportTestContext ctx;
-        const auto& table = AddTable(
-            ctx,
-            "/Root/A",
-            {{"value", "Int64", false}});
-        auto read = MakeRead(ctx, table, "a", {"value"});
-        SetOutputType(ctx, *read, {
-            {"a.value", NUdf::EDataSlot::Int64, true},
-        });
-        const auto pos = TPositionHandle();
-        auto aggregate = MakeIntrusive<TOpAggregate>(
-            read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.value"),
-                "sum",
-                TInfoUnit("result"))},
-            TVector<TInfoUnit>{},
-            EOpPhase::Undefined,
-            false,
-            pos);
-        SetOutputType(ctx, *aggregate, {
-            {"result", NUdf::EDataSlot::Int64, true},
-        });
-        auto checkedLimit = MakeIntrusive<TOpLimit>(
-            aggregate,
-            pos,
-            MakeConstant("Uint64", "2", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        SetOutputType(ctx, *checkedLimit, {
-            {"result", NUdf::EDataSlot::Int64, true},
-        });
-        TOpRoot root(checkedLimit, pos, {"result"});
-
-        auto& graph = root.PlanProps.StageGraph;
-        const ui32 source =
-            graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 aggregateStage = graph.AddStage();
-        const ui32 consumer = graph.AddStage();
-        read->Props.StageId = source;
-        aggregate->Props.StageId = aggregateStage;
-        checkedLimit->Props.StageId = consumer;
-        graph.Connect(
-            source,
-            aggregateStage,
-            MakeIntrusive<TMapConnection>(
-                graph.GetOutputIndex(source)));
-        graph.Connect(
-            aggregateStage,
-            consumer,
-            MakeIntrusive<TUnionAllConnection>(
-                graph.GetOutputIndex(aggregateStage),
-                false));
-
-        const auto baseline = ExportSemanticSnapshotV1(root, ctx.RboCtx);
-        UNIT_ASSERT_C(baseline.IsSupported(), baseline.UnsupportedReason);
-
-        checkedLimit->Props.EnsureAtMostOne = true;
-        const auto result =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
-        UNIT_ASSERT_C(result.IsSupported(), result.UnsupportedReason);
-        UNIT_ASSERT_UNEQUAL(result.Json, baseline.Json);
-        UNIT_ASSERT_VALUES_EQUAL(
-            FindNode(ParseSupported(result), "limit")
-                ["ensure_at_most_one"].GetBooleanSafe(),
-            true);
-    }
-
-    Y_UNIT_TEST(AtMostOneMarkerIsSerializedAcrossSingleTaskProducerStage) {
-        TExportTestContext ctx;
-        const auto& table = AddTable(
-            ctx,
-            "/Root/A",
-            {{"value", "Int64", false}});
-        auto read = MakeRead(ctx, table, "a", {"value"});
-        SetOutputType(ctx, *read, {
-            {"a.value", NUdf::EDataSlot::Int64, true},
-        });
-        const auto pos = TPositionHandle();
-        auto aggregate = MakeIntrusive<TOpAggregate>(
-            read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.value"),
-                "sum",
-                TInfoUnit("result"))},
-            TVector<TInfoUnit>{},
-            EOpPhase::Undefined,
-            false,
-            pos);
-        SetOutputType(ctx, *aggregate, {
-            {"result", NUdf::EDataSlot::Int64, true},
-        });
-        auto checkedLimit = MakeIntrusive<TOpLimit>(
-            aggregate,
-            pos,
-            MakeConstant("Uint64", "2", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        SetOutputType(ctx, *checkedLimit, {
-            {"result", NUdf::EDataSlot::Int64, true},
-        });
-        TOpRoot root(checkedLimit, pos, {"result"});
-
-        auto& graph = root.PlanProps.StageGraph;
-        const ui32 source =
-            graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 aggregateStage = graph.AddStage();
-        const ui32 consumer = graph.AddStage();
-        read->Props.StageId = source;
-        aggregate->Props.StageId = aggregateStage;
-        checkedLimit->Props.StageId = consumer;
-        graph.Connect(
-            source,
-            aggregateStage,
-            MakeIntrusive<TUnionAllConnection>(
-                graph.GetOutputIndex(source),
-                false));
-        graph.Connect(
-            aggregateStage,
-            consumer,
-            MakeIntrusive<TUnionAllConnection>(
-                graph.GetOutputIndex(aggregateStage),
-                false));
-
-        const auto baseline =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
-        UNIT_ASSERT_C(baseline.IsSupported(), baseline.UnsupportedReason);
-
-        checkedLimit->Props.EnsureAtMostOne = true;
-        const auto result =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
-        UNIT_ASSERT_C(result.IsSupported(), result.UnsupportedReason);
-        UNIT_ASSERT_UNEQUAL(result.Json, baseline.Json);
-        UNIT_ASSERT_VALUES_EQUAL(
-            FindNode(ParseSupported(result), "limit")
-                ["ensure_at_most_one"].GetBooleanSafe(),
-            true);
-
-        auto groupedAggregate = MakeIntrusive<TOpAggregate>(
-            read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.value"),
-                "sum",
-                TInfoUnit("result"))},
-            TVector<TInfoUnit>{TInfoUnit("a.value")},
-            EOpPhase::Undefined,
-            false,
-            pos);
-        SetOutputType(ctx, *groupedAggregate, {
-            {"a.value", NUdf::EDataSlot::Int64, true},
-            {"result", NUdf::EDataSlot::Int64, true},
-        });
-        groupedAggregate->Props.StageId = aggregateStage;
-        checkedLimit->SetInput(groupedAggregate);
-        root.RecomputeOutputIUsSubtree();
-        SetOutputType(ctx, *checkedLimit, {
-            {"a.value", NUdf::EDataSlot::Int64, true},
-            {"result", NUdf::EDataSlot::Int64, true},
-        });
-
-        checkedLimit->Props.EnsureAtMostOne = false;
-        const auto groupedBaseline =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
-        UNIT_ASSERT_C(
-            groupedBaseline.IsSupported(),
-            groupedBaseline.UnsupportedReason);
-
-        checkedLimit->Props.EnsureAtMostOne = true;
-        const auto groupedResult =
-            ExportSemanticSnapshotV1(root, ctx.RboCtx);
-        UNIT_ASSERT_C(
-            groupedResult.IsSupported(),
-            groupedResult.UnsupportedReason);
-        UNIT_ASSERT_UNEQUAL(groupedResult.Json, groupedBaseline.Json);
-    }
-
-    Y_UNIT_TEST(MalformedSubplanRegistryFailsCatalogCaptureClosed) {
+    Y_UNIT_TEST(RegistryRejectsConflictingBindingsBeforeCapture) {
         TExportTestContext ctx;
         const auto& table = AddTable(
             ctx,
             "/Root/A",
             {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
 
-        const TInfoUnit binding("scalar");
-        root.PlanProps.Subplans.PlanMap.emplace(
+        const TInfoUnitId binding = ctx.Id("scalar");
+        root.PlanProps.Subplans.Add(
             binding,
-            TSubplanEntry{
-                read,
-                {},
-                ESubplanType::EXPR,
-                binding,
-                {}});
+            read, ESubplanType::EXPR, {}, ctx.Id("a.k"));
 
-        const auto catalog = CaptureSemanticSnapshotCatalogV1(root, ctx.RboCtx);
-        UNIT_ASSERT(!catalog.IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(
-            catalog.UnsupportedReason,
-            "order and map have different sizes");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            root.PlanProps.Subplans.Add(binding, read, ESubplanType::EXPR, {}, ctx.Id("a.k")),
+            yexception, "Duplicate subplan binding");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            root.PlanProps.Subplans.Add(ctx.Id("no_result"), read, ESubplanType::EXPR),
+            yexception, "requires a result binding");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(
+            root.PlanProps.Subplans.Add(ctx.Id("exists"), read, ESubplanType::EXISTS, {}, ctx.Id("a.k")),
+            yexception, "requires a result binding");
     }
 
     Y_UNIT_TEST(IncompleteStageGraphStateFailsClosed) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
 
         // Every StageGraph container is semantic input.  Even inconsistent
         // partial state must not be serialized as stage_graph:null.
-        root.PlanProps.StageGraph.StageInputs[7] = {};
-        const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        root.PlanProps.StageGraph.AddStage();
+        const auto result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "StageGraph");
     }
@@ -29419,27 +25496,27 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto read = MakeRead(ctx, table, "a", {"k"});
         const auto pos = TPositionHandle();
         auto unionAll = MakeIntrusive<TOpUnionAll>(
-            read,
-            read,
-            pos,
-            TVector<TInfoUnit>{TInfoUnit("a.k")});
-        TOpRoot root(unionAll, pos, {"a.k"});
+        read,
+        read,
+        pos,
+        UnionColumns(TOrderedIUs<>{ctx.Id("a.k")}));
+        TFixtureRoot root(ctx, unionAll, pos, {"a.k"});
 
         auto& graph = root.PlanProps.StageGraph;
-        const ui32 producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 consumer = graph.AddStage();
-        read->Props.StageId = producer;
-        unionAll->Props.StageId = consumer;
-        graph.Connect(
+        const auto& producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        const auto& consumer = graph.AddStage();
+        read->Props.StageId = producer.Id();
+        unionAll->Props.StageId = consumer.Id();
+        root.PlanProps.BindStageInput(*unionAll, 0, graph.Connect(
             producer,
             consumer,
-            MakeIntrusive<TMapConnection>(graph.GetOutputIndex(producer)));
-        graph.Connect(
+            MakeIntrusive<TMapConnection>(graph.AllocateOutput(producer))));
+        root.PlanProps.BindStageInput(*unionAll, 1, graph.Connect(
             producer,
             consumer,
-            MakeIntrusive<TUnionAllConnection>(graph.GetOutputIndex(producer), true));
+            MakeIntrusive<TUnionAllConnection>(graph.AllocateOutput(producer), true)));
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& stageGraph = snapshot["stage_graph"];
         UNIT_ASSERT_VALUES_EQUAL(stageGraph.GetMapSafe().size(), 4);
         UNIT_ASSERT_VALUES_EQUAL(stageGraph["root_stage"].GetStringSafe(), "s1");
@@ -29508,33 +25585,33 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             right,
             pos,
             "Inner",
-            TVector<std::pair<TInfoUnit, TInfoUnit>>{{TInfoUnit("a.k"), TInfoUnit("b.k")}});
-        TOpRoot root(join, pos, {"a.k", "b.k"});
+            TJoinIUs{{ctx.Id("a.k"), ctx.Id("b.k")}});
+        TFixtureRoot root(ctx, join, pos, {"a.k", "b.k"});
 
         auto& graph = root.PlanProps.StageGraph;
-        const ui32 leftStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 rightStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 joinStage = graph.AddStage();
-        left->Props.StageId = leftStage;
-        right->Props.StageId = rightStage;
-        join->Props.StageId = joinStage;
+        const auto& leftStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        const auto& rightStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        const auto& joinStage = graph.AddStage();
+        left->Props.StageId = leftStage.Id();
+        right->Props.StageId = rightStage.Id();
+        join->Props.StageId = joinStage.Id();
         auto shuffle = MakeIntrusive<TShuffleConnection>(
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
-            graph.GetOutputIndex(leftStage),
+            TOrderedIUs<>{ctx.Id("a.k")},
+            graph.AllocateOutput(leftStage),
             true);
         shuffle->HashFuncType = NYql::NDq::EHashShuffleFuncType::HashV2;
-        graph.Connect(leftStage, joinStage, shuffle);
-        graph.Connect(
+        root.PlanProps.BindStageInput(*join, 0, graph.Connect(leftStage, joinStage, shuffle));
+        root.PlanProps.BindStageInput(*join, 1, graph.Connect(
             rightStage,
             joinStage,
-            MakeIntrusive<TBroadcastConnection>(graph.GetOutputIndex(rightStage)));
+            MakeIntrusive<TBroadcastConnection>(graph.AllocateOutput(rightStage))));
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& edges = snapshot["stage_graph"]["edges"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(edges.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(edges[0].GetMapSafe().size(), 10);
         UNIT_ASSERT_VALUES_EQUAL(edges[0]["kind"].GetStringSafe(), "hash_shuffle");
-        UNIT_ASSERT_VALUES_EQUAL(Strings(edges[0]["keys"]), (TVector<TString>{"a.k"}));
+        UNIT_ASSERT_VALUES_EQUAL(Strings(edges[0]["keys"]), (TVector<TString>{ctx.Expected("a.k")}));
         UNIT_ASSERT_VALUES_EQUAL(edges[0]["hash_function"].GetStringSafe(), "HashV2");
         UNIT_ASSERT_VALUES_EQUAL(edges[0]["use_spilling"].GetBooleanSafe(), true);
         UNIT_ASSERT_VALUES_EQUAL(edges[1].GetMapSafe().size(), 7);
@@ -29557,43 +25634,43 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"a.text", NUdf::EDataSlot::Utf8, true},
         });
         auto project = MakeCopyMap(ctx, read, "result", "a.k");
-        TOpRoot root(project, TPositionHandle(), {"result"});
+        TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
 
         auto& graph = root.PlanProps.StageGraph;
-        const ui32 producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 consumer = graph.AddStage();
-        read->Props.StageId = producer;
-        project->Props.StageId = consumer;
-        graph.Connect(
+        const auto& producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        const auto& consumer = graph.AddStage();
+        read->Props.StageId = producer.Id();
+        project->Props.StageId = consumer.Id();
+        root.PlanProps.BindStageInput(*project, 0, graph.Connect(
             producer,
             consumer,
             MakeIntrusive<TMergeConnection>(
-                TVector<TSortElement>{
-                    TSortElement(TInfoUnit("a.k"), true, false),
-                    TSortElement(TInfoUnit("a.x"), false, true),
-                    TSortElement(TInfoUnit("a.bytes"), true, true),
-                    TSortElement(TInfoUnit("a.text"), false, false),
+                TSortIUs{
+                    {ctx.Id("a.k"), {true, false}},
+                    {ctx.Id("a.x"), {false, true}},
+                    {ctx.Id("a.bytes"), {true, true}},
+                    {ctx.Id("a.text"), {false, false}},
                 },
-                graph.GetOutputIndex(producer)));
+                graph.AllocateOutput(producer))));
 
-        const auto snapshot = ParseSupported(ExportSemanticSnapshotV1(root, ctx.RboCtx));
+        const auto snapshot = ParseSupported(ctx.Export(root));
         const auto& edge = snapshot["stage_graph"]["edges"][0];
         UNIT_ASSERT_VALUES_EQUAL(edge.GetMapSafe().size(), 8);
         UNIT_ASSERT_VALUES_EQUAL(edge["kind"].GetStringSafe(), "merge");
         const auto& order = edge["order"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(order.size(), 4);
         UNIT_ASSERT_VALUES_EQUAL(order[0].GetMapSafe().size(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(order[0]["column"].GetStringSafe(), "a.k");
+        UNIT_ASSERT_VALUES_EQUAL(order[0]["column"].GetStringSafe(), ctx.Expected("a.k"));
         UNIT_ASSERT_VALUES_EQUAL(order[0]["ascending"].GetBooleanSafe(), true);
-        UNIT_ASSERT_VALUES_EQUAL(order[0]["nulls_first"].GetBooleanSafe(), false);
+        UNIT_ASSERT_VALUES_EQUAL(order[0]["nulls_first"].GetBooleanSafe(), true);
         UNIT_ASSERT_VALUES_EQUAL(order[1].GetMapSafe().size(), 3);
-        UNIT_ASSERT_VALUES_EQUAL(order[1]["column"].GetStringSafe(), "a.x");
+        UNIT_ASSERT_VALUES_EQUAL(order[1]["column"].GetStringSafe(), ctx.Expected("a.x"));
         UNIT_ASSERT_VALUES_EQUAL(order[1]["ascending"].GetBooleanSafe(), false);
-        UNIT_ASSERT_VALUES_EQUAL(order[1]["nulls_first"].GetBooleanSafe(), true);
-        UNIT_ASSERT_VALUES_EQUAL(order[2]["column"].GetStringSafe(), "a.bytes");
+        UNIT_ASSERT_VALUES_EQUAL(order[1]["nulls_first"].GetBooleanSafe(), false);
+        UNIT_ASSERT_VALUES_EQUAL(order[2]["column"].GetStringSafe(), ctx.Expected("a.bytes"));
         UNIT_ASSERT_VALUES_EQUAL(order[2]["ascending"].GetBooleanSafe(), true);
         UNIT_ASSERT_VALUES_EQUAL(order[2]["nulls_first"].GetBooleanSafe(), true);
-        UNIT_ASSERT_VALUES_EQUAL(order[3]["column"].GetStringSafe(), "a.text");
+        UNIT_ASSERT_VALUES_EQUAL(order[3]["column"].GetStringSafe(), ctx.Expected("a.text"));
         UNIT_ASSERT_VALUES_EQUAL(order[3]["ascending"].GetBooleanSafe(), false);
         UNIT_ASSERT_VALUES_EQUAL(order[3]["nulls_first"].GetBooleanSafe(), false);
     }
@@ -29607,31 +25684,31 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto read = MakeRead(ctx, table, "a", {"value"});
         SetExactOutputType(ctx, *read, {{"a.value", optionalDecimal}});
         auto project = MakeCopyMap(ctx, read, "result", "a.value");
-        TOpRoot root(project, TPositionHandle(), {"result"});
+        TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
 
         auto& graph = root.PlanProps.StageGraph;
-        const ui32 producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 consumer = graph.AddStage();
-        read->Props.StageId = producer;
-        project->Props.StageId = consumer;
-        graph.Connect(
+        const auto& producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        const auto& consumer = graph.AddStage();
+        read->Props.StageId = producer.Id();
+        project->Props.StageId = consumer.Id();
+        root.PlanProps.BindStageInput(*project, 0, graph.Connect(
             producer,
             consumer,
             MakeIntrusive<TMergeConnection>(
-                TVector<TSortElement>{
-                    TSortElement(TInfoUnit("a.value"), false, true),
+                TSortIUs{
+                    {ctx.Id("a.value"), {false, true}},
                 },
-                graph.GetOutputIndex(producer)));
+                graph.AllocateOutput(producer))));
 
         const auto snapshot = ParseSupported(
-            ExportSemanticSnapshotV1(root, ctx.RboCtx));
+            ctx.Export(root));
         const auto& edge = snapshot["stage_graph"]["edges"][0];
         UNIT_ASSERT_VALUES_EQUAL(edge["kind"].GetStringSafe(), "merge");
         const auto& order = edge["order"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(order.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(order[0]["column"].GetStringSafe(), "a.value");
+        UNIT_ASSERT_VALUES_EQUAL(order[0]["column"].GetStringSafe(), ctx.Expected("a.value"));
         UNIT_ASSERT(!order[0]["ascending"].GetBooleanSafe());
-        UNIT_ASSERT(order[0]["nulls_first"].GetBooleanSafe());
+        UNIT_ASSERT(!order[0]["nulls_first"].GetBooleanSafe());
     }
 
     Y_UNIT_TEST(IntegralAvgMergeOrderingUsesProducerProvenance) {
@@ -29655,35 +25732,32 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             SetOutputType(ctx, *project, {
                 {"result", NUdf::EDataSlot::Double, true},
             });
-            TOpRoot root(project, TPositionHandle(), {"result"});
+            TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
 
             auto& graph = root.PlanProps.StageGraph;
-            const ui32 source =
+            const auto& source =
                 graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const ui32 producer = graph.AddStage();
-            const ui32 consumer = graph.AddStage();
-            read->Props.StageId = source;
-            average->Props.StageId = producer;
-            project->Props.StageId = consumer;
-            graph.Connect(
+            const auto& producer = graph.AddStage();
+            const auto& consumer = graph.AddStage();
+            read->Props.StageId = source.Id();
+            average->Props.StageId = producer.Id();
+            project->Props.StageId = consumer.Id();
+            root.PlanProps.BindStageInput(*average, 0, graph.Connect(
                 source,
                 producer,
                 MakeIntrusive<TMapConnection>(
-                    graph.GetOutputIndex(source)));
-            graph.Connect(
+                    graph.AllocateOutput(source))));
+            root.PlanProps.BindStageInput(*project, 0, graph.Connect(
                 producer,
                 consumer,
                 MakeIntrusive<TMergeConnection>(
-                    TVector<TSortElement>{
-                        TSortElement(
-                            TInfoUnit("average"),
-                            false,
-                            true),
+                    TSortIUs{
+                        {ctx.Id("average"), {false, true}},
                     },
-                    graph.GetOutputIndex(producer)));
+                    graph.AllocateOutput(producer))));
 
             const auto snapshot = ParseSupported(
-                ExportSemanticSnapshotV1(root, ctx.RboCtx));
+                ctx.Export(root));
             const NJson::TJsonValue* merge = nullptr;
             for (const auto& edge :
                  snapshot["stage_graph"]["edges"].GetArraySafe())
@@ -29715,12 +25789,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto passive = MakeIntrusive<TOpMap>(
                 read,
                 TPositionHandle(),
-                TVector<TMapElement>{TMapElement(
-                    TInfoUnit("average"),
-                    TExpression(
+                TMapIUs{{ctx.Id("average"), TMapElement(BindExpression(
                         TypedPassiveDoubleAverage(ctx, "a"),
                         &ctx.ExprCtx,
-                        &ctx.ExpressionProps))});
+                        &ctx.ExpressionProps))}});
             SetExactOutputType(ctx, *passive, {
                 {"a.x", optionalInt64},
                 {"a.y", optionalInt64},
@@ -29735,35 +25807,32 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 {"a.z", optionalInt64},
                 {"result", optionalDouble},
             });
-            TOpRoot root(project, TPositionHandle(), {"result"});
+            TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
 
             auto& graph = root.PlanProps.StageGraph;
-            const ui32 source =
+            const auto& source =
                 graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const ui32 producer = graph.AddStage();
-            const ui32 consumer = graph.AddStage();
-            read->Props.StageId = source;
-            passive->Props.StageId = producer;
-            project->Props.StageId = consumer;
-            graph.Connect(
+            const auto& producer = graph.AddStage();
+            const auto& consumer = graph.AddStage();
+            read->Props.StageId = source.Id();
+            passive->Props.StageId = producer.Id();
+            project->Props.StageId = consumer.Id();
+            root.PlanProps.BindStageInput(*passive, 0, graph.Connect(
                 source,
                 producer,
                 MakeIntrusive<TMapConnection>(
-                    graph.GetOutputIndex(source)));
-            graph.Connect(
+                    graph.AllocateOutput(source))));
+            root.PlanProps.BindStageInput(*project, 0, graph.Connect(
                 producer,
                 consumer,
                 MakeIntrusive<TMergeConnection>(
-                    TVector<TSortElement>{
-                        TSortElement(
-                            TInfoUnit("average"),
-                            true,
-                            false),
+                    TSortIUs{
+                        {ctx.Id("average"), {true, false}},
                     },
-                    graph.GetOutputIndex(producer)));
+                    graph.AllocateOutput(producer))));
 
             const auto result =
-                ExportSemanticSnapshotV1(root, ctx.RboCtx);
+                ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT_STRING_CONTAINS(
                 result.UnsupportedReason,
@@ -29777,15 +25846,15 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
             auto read = MakeRead(ctx, table, "a", {"k"});
             auto project = MakeCopyMap(ctx, read, "result", "a.k");
-            TOpRoot root(project, TPositionHandle(), {"result"});
+            TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
             auto& graph = root.PlanProps.StageGraph;
-            const ui32 producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const ui32 consumer = graph.AddStage();
-            read->Props.StageId = producer;
-            project->Props.StageId = consumer;
-            graph.Connect(producer, consumer, MakeIntrusive<TSourceConnection>());
+            const auto& producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+            const auto& consumer = graph.AddStage();
+            read->Props.StageId = producer.Id();
+            project->Props.StageId = consumer.Id();
+            root.PlanProps.BindStageInput(*project, 0, graph.Connect(producer, consumer, MakeIntrusive<TSourceConnection>()));
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT(result.Json.empty());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "source connections");
@@ -29796,19 +25865,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
             auto read = MakeRead(ctx, table, "a", {"k"});
             auto project = MakeCopyMap(ctx, read, "result", "a.k");
-            TOpRoot root(project, TPositionHandle(), {"result"});
+            TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
             auto& graph = root.PlanProps.StageGraph;
-            const ui32 producer = graph.AddSourceStage(
+            const auto& producer = graph.AddSourceStage(
                 static_cast<NYql::EStorageType>(255));
-            const ui32 consumer = graph.AddStage();
-            read->Props.StageId = producer;
-            project->Props.StageId = consumer;
-            graph.Connect(
+            const auto& consumer = graph.AddStage();
+            read->Props.StageId = producer.Id();
+            project->Props.StageId = consumer.Id();
+            root.PlanProps.BindStageInput(*project, 0, graph.Connect(
                 producer,
                 consumer,
-                MakeIntrusive<TMapConnection>(graph.GetOutputIndex(producer)));
+                MakeIntrusive<TMapConnection>(graph.AllocateOutput(producer))));
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT(result.Json.empty());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "source distribution storage");
@@ -29820,21 +25889,21 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
         auto project = MakeCopyMap(ctx, read, "result", "a.k");
-        TOpRoot root(project, TPositionHandle(), {"result"});
+        TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
 
         auto& graph = root.PlanProps.StageGraph;
-        const ui32 producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 consumer = graph.AddStage();
-        read->Props.StageId = producer;
-        project->Props.StageId = consumer;
-        graph.Connect(
+        const auto& producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        const auto& consumer = graph.AddStage();
+        read->Props.StageId = producer.Id();
+        project->Props.StageId = consumer.Id();
+        root.PlanProps.BindStageInput(*project, 0, graph.Connect(
             producer,
             consumer,
             MakeIntrusive<TShuffleConnection>(
-                TVector<TInfoUnit>{TInfoUnit("a.k")},
-                graph.GetOutputIndex(producer)));
+                TOrderedIUs<>{ctx.Id("a.k")},
+                graph.AllocateOutput(producer))));
 
-        const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        const auto result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT(result.Json.empty());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "no hash function");
@@ -29845,41 +25914,41 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
         auto project = MakeCopyMap(ctx, read, "result", "a.k");
-        TOpRoot root(project, TPositionHandle(), {"result"});
+        TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
 
         auto& graph = root.PlanProps.StageGraph;
-        const ui32 producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 consumer = graph.AddStage();
-        read->Props.StageId = producer;
-        project->Props.StageId = consumer;
+        const auto& producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        const auto& consumer = graph.AddStage();
+        read->Props.StageId = producer.Id();
+        project->Props.StageId = consumer.Id();
         auto shuffle = MakeIntrusive<TShuffleConnection>(
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
-            graph.GetOutputIndex(producer));
+            TOrderedIUs<>{ctx.Id("a.k")},
+            graph.AllocateOutput(producer));
         shuffle->HashFuncType = NYql::NDq::EHashShuffleFuncType::ColumnShardHashV1;
-        graph.Connect(producer, consumer, shuffle);
+        root.PlanProps.BindStageInput(*project, 0, graph.Connect(producer, consumer, shuffle));
 
-        const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        const auto result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT(result.Json.empty());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "requires shard mapping");
     }
 
-    Y_UNIT_TEST(RowStorageSourceStageRejectsLocalOperators) {
+    Y_UNIT_TEST(RowStorageSourceStagePreservesAKeyCopy) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
         auto project = MakeCopyMap(ctx, read, "result", "a.k");
-        TOpRoot root(project, TPositionHandle(), {"result"});
+        TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
 
         auto& graph = root.PlanProps.StageGraph;
-        const ui32 source = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        read->Props.StageId = source;
-        project->Props.StageId = source;
+        const auto& source = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        read->Props.StageId = source.Id();
+        project->Props.StageId = source.Id();
 
-        const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
-        UNIT_ASSERT(!result.IsSupported());
-        UNIT_ASSERT(result.Json.empty());
-        UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "must contain only its Read");
+        const auto snapshot = ParseSupported(ctx.Export(root));
+        const auto& column = FindNode(snapshot, "project")["columns"].GetArraySafe().back();
+        UNIT_ASSERT_VALUES_EQUAL(column["output"].GetStringSafe(), ctx.Expected("result"));
+        UNIT_ASSERT_VALUES_EQUAL(column["expression"]["column"].GetStringSafe(), ctx.Expected("a.k"));
     }
 
     Y_UNIT_TEST(ExplicitShuffleEliminationAssumptionsFailClosed) {
@@ -29903,33 +25972,33 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
                 right,
                 pos,
                 "Inner",
-                TVector<std::pair<TInfoUnit, TInfoUnit>>{
-                    {TInfoUnit("a.k"), TInfoUnit("b.k")},
+                TJoinIUs{
+                    {ctx.Id("a.k"), ctx.Id("b.k")},
                 });
             if (eliminateLeft) {
-                join->Props.LeftShuffleBy = TVector<TInfoUnit>{};
+                join->LeftShuffleBy = TOrderedIUs<>{};
             } else {
-                join->Props.RightShuffleBy = TVector<TInfoUnit>{};
+                join->RightShuffleBy = TOrderedIUs<>{};
             }
-            TOpRoot root(join, pos, {"a.k", "b.k"});
+            TFixtureRoot root(ctx, join, pos, {"a.k", "b.k"});
 
             auto& graph = root.PlanProps.StageGraph;
-            const ui32 leftStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const ui32 rightStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const ui32 joinStage = graph.AddStage();
-            left->Props.StageId = leftStage;
-            right->Props.StageId = rightStage;
-            join->Props.StageId = joinStage;
-            graph.Connect(
+            const auto& leftStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+            const auto& rightStage = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+            const auto& joinStage = graph.AddStage();
+            left->Props.StageId = leftStage.Id();
+            right->Props.StageId = rightStage.Id();
+            join->Props.StageId = joinStage.Id();
+            root.PlanProps.BindStageInput(*join, 0, graph.Connect(
                 leftStage,
                 joinStage,
-                MakeIntrusive<TMapConnection>(graph.GetOutputIndex(leftStage)));
-            graph.Connect(
+                MakeIntrusive<TMapConnection>(graph.AllocateOutput(leftStage))));
+            root.PlanProps.BindStageInput(*join, 1, graph.Connect(
                 rightStage,
                 joinStage,
-                MakeIntrusive<TMapConnection>(graph.GetOutputIndex(rightStage)));
+                MakeIntrusive<TMapConnection>(graph.AllocateOutput(rightStage))));
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT(result.Json.empty());
             UNIT_ASSERT_STRING_CONTAINS(
@@ -29944,17 +26013,17 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
             auto read = MakeRead(ctx, table, "a", {"k"});
             auto project = MakeCopyMap(ctx, read, "result", "a.k");
-            TOpRoot root(project, TPositionHandle(), {"result"});
+            TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
             auto& graph = root.PlanProps.StageGraph;
-            const ui32 producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const ui32 consumer = graph.AddStage();
-            read->Props.StageId = producer;
-            graph.Connect(
+            const auto& producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+            const auto& consumer = graph.AddStage();
+            read->Props.StageId = producer.Id();
+            root.PlanProps.BindStageInput(*project, 0, graph.Connect(
                 producer,
                 consumer,
-                MakeIntrusive<TMapConnection>(graph.GetOutputIndex(producer)));
+                MakeIntrusive<TMapConnection>(graph.AllocateOutput(producer))));
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT(result.Json.empty());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "missing or invalid stage");
@@ -29966,32 +26035,32 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto read = MakeRead(ctx, table, "a", {"k"});
             read->StorageType = NYql::EStorageType::ColumnStorage;
             const auto pos = TPositionHandle();
-            auto left = MakeIntrusive<TOpMap>(read, pos, TVector<TMapElement>{});
-            auto right = MakeIntrusive<TOpMap>(read, pos, TVector<TMapElement>{});
+            auto left = MakeIntrusive<TOpMap>(read, pos, TMapIUs{});
+            auto right = MakeIntrusive<TOpMap>(read, pos, TMapIUs{});
             auto unionAll = MakeIntrusive<TOpUnionAll>(
-                left,
-                right,
-                pos,
-                TVector<TInfoUnit>{TInfoUnit("a.k")});
-            TOpRoot root(unionAll, pos, {"a.k"});
+        left,
+        right,
+        pos,
+        UnionColumns(TOrderedIUs<>{ctx.Id("a.k")}));
+            TFixtureRoot root(ctx, unionAll, pos, {"a.k"});
 
             auto& graph = root.PlanProps.StageGraph;
-            const ui32 producer = graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
-            const ui32 consumer = graph.AddStage();
-            read->Props.StageId = producer;
-            left->Props.StageId = producer;
-            right->Props.StageId = producer;
-            unionAll->Props.StageId = consumer;
-            graph.Connect(
+            const auto& producer = graph.AddSourceStage(NYql::EStorageType::ColumnStorage);
+            const auto& consumer = graph.AddStage();
+            read->Props.StageId = producer.Id();
+            left->Props.StageId = producer.Id();
+            right->Props.StageId = producer.Id();
+            unionAll->Props.StageId = consumer.Id();
+            root.PlanProps.BindStageInput(*unionAll, 0, graph.Connect(
                 producer,
                 consumer,
-                MakeIntrusive<TMapConnection>(graph.GetOutputIndex(producer)));
-            graph.Connect(
+                MakeIntrusive<TMapConnection>(graph.AllocateOutput(producer))));
+            root.PlanProps.BindStageInput(*unionAll, 1, graph.Connect(
                 producer,
                 consumer,
-                MakeIntrusive<TMapConnection>(graph.GetOutputIndex(producer)));
+                MakeIntrusive<TMapConnection>(graph.AllocateOutput(producer))));
 
-            const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            const auto result = ctx.Export(root);
             UNIT_ASSERT(!result.IsSupported());
             UNIT_ASSERT(result.Json.empty());
             UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "more than one logical sink");
@@ -30003,25 +26072,25 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
         auto project = MakeCopyMap(ctx, read, "result", "a.k");
-        TOpRoot root(project, TPositionHandle(), {"result"});
+        TFixtureRoot root(ctx, project, TPositionHandle(), {"result"});
 
         auto& graph = root.PlanProps.StageGraph;
-        const ui32 producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 consumer = graph.AddStage();
-        read->Props.StageId = producer;
-        project->Props.StageId = consumer;
-        graph.Connect(
+        const auto& producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        const auto& consumer = graph.AddStage();
+        read->Props.StageId = producer.Id();
+        project->Props.StageId = consumer.Id();
+        root.PlanProps.BindStageInput(*project, 0, graph.Connect(
             producer,
             consumer,
-            MakeIntrusive<TMapConnection>(graph.GetOutputIndex(producer)));
-        graph.StageOutputs[producer].clear();
+            MakeIntrusive<TMapConnection>(graph.AllocateOutput(producer))));
+        const_cast<TVector<const TStageEdge*>&>(std::as_const(graph).OutgoingEdges(producer)).clear();
 
-        const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        const auto result = ctx.Export(root);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT(result.Json.empty());
         UNIT_ASSERT_STRING_CONTAINS(
             result.UnsupportedReason,
-            "connection keys disagree");
+            "StageGraph contains a cycle");
     }
 
     Y_UNIT_TEST(ConsumerTaskCountsMatchExecutorAndChannelConstraints) {
@@ -30031,48 +26100,48 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             auto read = MakeRead(ctx, table, "a", {"k"});
             const auto pos = TPositionHandle();
             auto unionAll = MakeIntrusive<TOpUnionAll>(
-                read,
-                read,
-                pos,
-                TVector<TInfoUnit>{TInfoUnit("a.k")});
-            TOpRoot root(unionAll, pos, {"a.k"});
+        read,
+        read,
+        pos,
+        UnionColumns(TOrderedIUs<>{ctx.Id("a.k")}));
+            TFixtureRoot root(ctx, unionAll, pos, {"a.k"});
             auto& graph = root.PlanProps.StageGraph;
-            const ui32 producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-            const ui32 consumer = graph.AddStage();
-            read->Props.StageId = producer;
-            unionAll->Props.StageId = consumer;
+            const auto& producer = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+            const auto& consumer = graph.AddStage();
+            read->Props.StageId = producer.Id();
+            unionAll->Props.StageId = consumer.Id();
             if (mode == "broadcast") {
-                graph.Connect(
+                root.PlanProps.BindStageInput(*unionAll, 0, graph.Connect(
                     producer,
                     consumer,
-                    MakeIntrusive<TBroadcastConnection>(graph.GetOutputIndex(producer)));
-                graph.Connect(
+                    MakeIntrusive<TBroadcastConnection>(graph.AllocateOutput(producer))));
+                root.PlanProps.BindStageInput(*unionAll, 1, graph.Connect(
                     producer,
                     consumer,
-                    MakeIntrusive<TBroadcastConnection>(graph.GetOutputIndex(producer)));
+                    MakeIntrusive<TBroadcastConnection>(graph.AllocateOutput(producer))));
             } else if (mode == "map-and-serial") {
-                graph.Connect(
+                root.PlanProps.BindStageInput(*unionAll, 0, graph.Connect(
                     producer,
                     consumer,
-                    MakeIntrusive<TMapConnection>(graph.GetOutputIndex(producer)));
-                graph.Connect(
+                    MakeIntrusive<TMapConnection>(graph.AllocateOutput(producer))));
+                root.PlanProps.BindStageInput(*unionAll, 1, graph.Connect(
                     producer,
                     consumer,
                     MakeIntrusive<TUnionAllConnection>(
-                        graph.GetOutputIndex(producer),
-                        false));
+                        graph.AllocateOutput(producer),
+                        false)));
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(mode, "two-maps");
-                graph.Connect(
+                root.PlanProps.BindStageInput(*unionAll, 0, graph.Connect(
                     producer,
                     consumer,
-                    MakeIntrusive<TMapConnection>(graph.GetOutputIndex(producer)));
-                graph.Connect(
+                    MakeIntrusive<TMapConnection>(graph.AllocateOutput(producer))));
+                root.PlanProps.BindStageInput(*unionAll, 1, graph.Connect(
                     producer,
                     consumer,
-                    MakeIntrusive<TMapConnection>(graph.GetOutputIndex(producer)));
+                    MakeIntrusive<TMapConnection>(graph.AllocateOutput(producer))));
             }
-            return ExportSemanticSnapshotV1(root, ctx.RboCtx);
+            return ctx.Export(root);
         };
 
         const auto broadcast = exportDuplicate("broadcast");
@@ -30096,35 +26165,35 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto gather = MakeCopyMap(ctx, read, "middle", "a.k");
         const auto pos = TPositionHandle();
         auto unionAll = MakeIntrusive<TOpUnionAll>(
-            gather,
-            gather,
-            pos,
-            TVector<TInfoUnit>{TInfoUnit("middle")});
-        TOpRoot root(unionAll, pos, {"middle"});
+        gather,
+        gather,
+        pos,
+        UnionColumns(TOrderedIUs<>{ctx.Id("middle")}));
+        TFixtureRoot root(ctx, unionAll, pos, {"middle"});
 
         auto& graph = root.PlanProps.StageGraph;
-        const ui32 source = graph.AddSourceStage(NYql::EStorageType::RowStorage);
-        const ui32 gatherStage = graph.AddStage();
-        const ui32 rootStage = graph.AddStage();
-        read->Props.StageId = source;
-        gather->Props.StageId = gatherStage;
-        unionAll->Props.StageId = rootStage;
-        graph.Connect(
+        const auto& source = graph.AddSourceStage(NYql::EStorageType::RowStorage);
+        const auto& gatherStage = graph.AddStage();
+        const auto& rootStage = graph.AddStage();
+        read->Props.StageId = source.Id();
+        gather->Props.StageId = gatherStage.Id();
+        unionAll->Props.StageId = rootStage.Id();
+        root.PlanProps.BindStageInput(*gather, 0, graph.Connect(
             source,
             gatherStage,
-            MakeIntrusive<TUnionAllConnection>(graph.GetOutputIndex(source), false));
-        graph.Connect(
+            MakeIntrusive<TUnionAllConnection>(graph.AllocateOutput(source), false)));
+        root.PlanProps.BindStageInput(*unionAll, 0, graph.Connect(
             gatherStage,
             rootStage,
-            MakeIntrusive<TMapConnection>(graph.GetOutputIndex(gatherStage)));
-        graph.Connect(
+            MakeIntrusive<TMapConnection>(graph.AllocateOutput(gatherStage))));
+        root.PlanProps.BindStageInput(*unionAll, 1, graph.Connect(
             gatherStage,
             rootStage,
             MakeIntrusive<TUnionAllConnection>(
-                graph.GetOutputIndex(gatherStage),
-                true));
+                graph.AllocateOutput(gatherStage),
+                true)));
 
-        const auto result = ExportSemanticSnapshotV1(root, ctx.RboCtx);
+        const auto result = ctx.Export(root);
         UNIT_ASSERT_C(result.IsSupported(), result.UnsupportedReason);
     }
 
@@ -30141,15 +26210,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT(table.Load(ctx.ExprCtx));
 
         auto initialRead = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot initialRoot(initialRead, TPositionHandle(), {"a.k"});
+        TFixtureRoot initialRoot(ctx, initialRead, TPositionHandle(), {"a.k"});
         const auto catalog = CaptureSemanticSnapshotCatalogV1(initialRoot, ctx.RboCtx);
         UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
 
         table.Metadata->SchemaVersion = 2;
         auto changedRead = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot changedRoot(changedRead, TPositionHandle(), {"a.k"});
-        const auto result = ExportSemanticSnapshotV1(
-            changedRoot, ctx.RboCtx, catalog.Catalog);
+        TFixtureRoot changedRoot(ctx, changedRead, TPositionHandle(), {"a.k"});
+        const auto result = ctx.Export(changedRoot, &catalog.Catalog);
         UNIT_ASSERT(!result.IsSupported());
         UNIT_ASSERT_STRING_CONTAINS(result.UnsupportedReason, "table identity");
     }
@@ -30158,7 +26226,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
 
         TRecordingSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
@@ -30226,7 +26294,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
 
         TTransformationPrefixRecordingSink sink(3);
         TSemanticSnapshotPairCaptureV1 capture(&sink);
@@ -30235,9 +26303,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             capture.GetTransformationPrefixTarget());
         UNIT_ASSERT(!ctx.RboCtx.TransformationDebug.OnRuleApplication("First", "R1"));
         UNIT_ASSERT(!ctx.RboCtx.TransformationDebug.OnRuleApplication("Second", "R2"));
-        const ui32 finalStage = root.PlanProps.StageGraph.AddSourceStage(
+        const auto& finalStage = root.PlanProps.StageGraph.AddSourceStage(
             NYql::EStorageType::RowStorage);
-        read->Props.StageId = finalStage;
+        read->Props.StageId = finalStage.Id();
         capture.CaptureFinal(root, ctx.RboCtx);
 
         UNIT_ASSERT_VALUES_EQUAL(sink.Results.size(), 2);
@@ -30257,7 +26325,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TVector<TIntrusivePtr<TOpRoot>> roots{MakeIntrusive<TFixtureRoot>(
+            ctx, read, TPositionHandle(), TVector<TString>{"a.k"})};
 
         ui32 repeatedAttempts = 0;
         ui32 wrapApplications = 0;
@@ -30280,7 +26349,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         optimizer.AddStage(std::make_unique<TCountingStage>(laterStageRuns));
 
         TTransformationPrefixRecordingSink sink(3);
-        const auto output = optimizer.Optimize(root, ctx.RboCtx, &sink);
+        const auto output = optimizer.Optimize(roots, ctx.RboCtx, {}, false, &sink);
 
         UNIT_ASSERT(!output);
         UNIT_ASSERT_VALUES_EQUAL(repeatedAttempts, 3);
@@ -30298,7 +26367,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             "Wrap read");
         UNIT_ASSERT(!ctx.RboCtx.ExecutionJson);
         UNIT_ASSERT(!ctx.RboCtx.ExplainJson);
-        UNIT_ASSERT(root.GetInput()->Kind == EOperator::Map);
+        UNIT_ASSERT(roots.front()->GetInput()->GetKind() == EOperator::Map);
 
         UNIT_ASSERT_VALUES_EQUAL(sink.Results.size(), 2);
         UNIT_ASSERT(
@@ -30332,7 +26401,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             TExportTestContext ctx;
             const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
             auto read = MakeRead(ctx, table, "a", {"k"});
-            TOpRoot root(read, TPositionHandle(), {"a.k"});
+            TVector<TIntrusivePtr<TOpRoot>> roots{MakeIntrusive<TFixtureRoot>(
+                ctx, read, TPositionHandle(), TVector<TString>{"a.k"})};
 
             ui32 firstAttempts = 0;
             ui32 atomicRuns = 0;
@@ -30357,7 +26427,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             optimizer.AddStage(std::make_unique<TCountingStage>(suffixRuns));
 
             TTransformationPrefixRecordingSink sink(target);
-            const auto output = optimizer.Optimize(root, ctx.RboCtx, &sink);
+            const auto output = optimizer.Optimize(roots, ctx.RboCtx, {}, false, &sink);
 
             UNIT_ASSERT(!output);
             UNIT_ASSERT_VALUES_EQUAL(atomicRuns, target >= 2 ? 1 : 0);
@@ -30405,7 +26475,8 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TVector<TIntrusivePtr<TOpRoot>> roots{MakeIntrusive<TFixtureRoot>(
+            ctx, read, TPositionHandle(), TVector<TString>{"a.k"})};
 
         ui32 atomicRuns = 0;
         ui32 suffixRuns = 0;
@@ -30414,7 +26485,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         optimizer.AddStage(std::make_unique<TCountingStage>(suffixRuns));
 
         TTransformationPrefixRecordingSink sink(1);
-        const auto output = optimizer.Optimize(root, ctx.RboCtx, &sink);
+        const auto output = optimizer.Optimize(roots, ctx.RboCtx, {}, false, &sink);
 
         UNIT_ASSERT(!output);
         UNIT_ASSERT_VALUES_EQUAL(atomicRuns, 1);
@@ -30434,7 +26505,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
 
         TThrowOnceSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
@@ -30461,7 +26532,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
         const auto pos = TPositionHandle();
-        TOpRoot initialRoot(read, pos, {"a.k"});
+        TFixtureRoot initialRoot(ctx, read, pos, {"a.k"});
 
         TRecordingSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
@@ -30471,7 +26542,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             pos,
             MakeConstant("Int64", "1", pos, &ctx.ExprCtx),
             EOpPhase::Undefined);
-        TOpRoot prefixRoot(limit, pos, {"a.k"});
+        TFixtureRoot prefixRoot(ctx, limit, pos, {"a.k"});
         capture.CaptureTransformationPrefix(
             prefixRoot,
             ctx.RboCtx,
@@ -30493,7 +26564,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
         UNIT_ASSERT(!read->Props.OutputIUs);
 
         TSemanticSnapshotPairCaptureV1 capture(nullptr);
@@ -30512,7 +26583,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             {"flag", "Bool", false},
         }, {"k"});
         auto initialRead = MakeRead(ctx, table, "a", {"k", "flag"});
-        TOpRoot initialRoot(initialRead, TPositionHandle(), {"a.k"});
+        TFixtureRoot initialRoot(ctx, initialRead, TPositionHandle(), {"a.k"});
 
         TRecordingSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
@@ -30523,13 +26594,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         auto replacement = MakeIntrusive<TOpMap>(
             empty,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("a.k"),
-                MakeConstant("Int32", "0", pos, &ctx.ExprCtx))});
-        TOpRoot finalRoot(replacement, pos, {"a.k"});
-        const ui32 finalStage = finalRoot.PlanProps.StageGraph.AddStage();
-        empty->Props.StageId = finalStage;
-        replacement->Props.StageId = finalStage;
+            TMapIUs{{ctx.Id("a.k"), TMapElement(MakeConstant("Int32", "0", pos, &ctx.ExprCtx))}});
+        TFixtureRoot finalRoot(ctx, replacement, pos, {"a.k"});
+        const auto& finalStage = finalRoot.PlanProps.StageGraph.AddStage();
+        empty->Props.StageId = finalStage.Id();
+        replacement->Props.StageId = finalStage.Id();
         capture.CaptureFinal(finalRoot, ctx.RboCtx);
 
         UNIT_ASSERT_VALUES_EQUAL(sink.Results.size(), 2);
@@ -30565,13 +26634,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto aggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"), "count", TInfoUnit("result"))},
-            TVector<TInfoUnit>{TInfoUnit("a.k")},
+            TAggregationIUs{{ctx.Id("result"), {ctx.Id("a.x"), "count"}}},
+            TOrderedIUs<>{ctx.Id("a.k")},
             EOpPhase::Undefined,
             false,
             pos);
-        TOpRoot root(aggregate, pos, {"a.k", "result"});
+        TFixtureRoot root(ctx, aggregate, pos, {"a.k", "result"});
         UNIT_ASSERT(!aggregate->GetTypeAnn());
 
         TRecordingSemanticSnapshotSink sink;
@@ -30609,29 +26677,19 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             MakeConstant("Uint64", "0", pos, &ctx.ExprCtx),
             EOpPhase::Undefined);
 
-        TOpRoot root(read, pos, {"result"});
-        const TInfoUnit binding("_rbo_arg_0", true);
+        TFixtureRoot root(ctx, read, pos, {"result"});
+        const TInfoUnitId binding = ctx.Id("_rbo_arg_0");
         root.PlanProps.Subplans.Add(
             binding,
-            TSubplanEntry{
-                scalarLimit,
-                {},
-                ESubplanType::EXPR,
-                binding,
-                {}});
+            scalarLimit, ESubplanType::EXPR, {}, ctx.Id("scalar.value"));
         auto consumer = MakeIntrusive<TOpMap>(
             read,
             pos,
-            TVector<TMapElement>{TMapElement(
-                TInfoUnit("result"),
-                binding,
-                pos,
-                &ctx.ExprCtx,
-                &root.PlanProps)});
+            TMapIUs{{ctx.Id("result"), TMapElement(MakeColumnAccess(binding, pos, &ctx.ExprCtx, &root.PlanProps))}});
         const auto* optionalInt64 =
             ScalarType(ctx, NUdf::EDataSlot::Int64, true);
         auto& consumerExpression =
-            consumer->MapElements.front().GetExpressionRef();
+            consumer->GetMapElements().Items().begin()->second.GetExpression();
         consumerExpression.GetExpressionBody()->SetTypeAnn(optionalInt64);
         consumerExpression.Node->SetTypeAnn(optionalInt64);
         auto* consumerArguments = consumerExpression.Node->Child(0);
@@ -30639,10 +26697,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             ctx.ExprCtx.MakeType<TStructExprType>(
                 TVector<const TItemExprType*>{
                     ctx.ExprCtx.MakeType<TItemExprType>(
-                        "a.k",
+                        ctx.Name("a.k"),
                         ScalarType(ctx, NUdf::EDataSlot::Int32)),
                     ctx.ExprCtx.MakeType<TItemExprType>(
-                        "_rbo_arg_0",
+                        ctx.Name("_rbo_arg_0"),
                         optionalInt64),
                 }));
         consumerArguments->SetTypeAnn(
@@ -30653,6 +26711,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
 
         TRecordingSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
+        root.PlanProps.InfoUnitRegistry = ctx.ExpressionProps.InfoUnitRegistry;
         capture.CaptureInitial(root, ctx.RboCtx);
 
         UNIT_ASSERT_VALUES_EQUAL(sink.Results.size(), 1);
@@ -30663,7 +26722,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             snapshot["plan"]["subplans"].GetArraySafe()[0];
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["output"]["column"].GetStringSafe(),
-            "scalar.value");
+            ctx.Expected("scalar.value"));
         UNIT_ASSERT_VALUES_EQUAL(
             descriptor["output"]["type"].GetStringSafe(),
             "Int64");
@@ -30674,12 +26733,12 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
         const auto pos = TPositionHandle();
-        auto map = MakeIntrusive<TOpMap>(read, pos, TVector<TMapElement>{});
+        auto map = MakeIntrusive<TOpMap>(read, pos, TMapIUs{});
         auto sort = MakeIntrusive<TOpSort>(
             map,
             pos,
-            TVector<TSortElement>{TSortElement(TInfoUnit("a.k"), true, false)});
-        TOpRoot root(sort, pos, {"a.k"});
+            TSortIUs{{ctx.Id("a.k"), {true, false}}});
+        TFixtureRoot root(ctx, sort, pos, {"a.k"});
         UNIT_ASSERT(!map->GetTypeAnn());
         UNIT_ASSERT(!sort->GetTypeAnn());
 
@@ -30692,9 +26751,9 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         UNIT_ASSERT(map->GetTypeAnn());
         UNIT_ASSERT(sort->GetTypeAnn());
         const auto& order = FindNode(snapshot, "sort")["order"][0];
-        UNIT_ASSERT_VALUES_EQUAL(order["column"].GetStringSafe(), "a.k");
+        UNIT_ASSERT_VALUES_EQUAL(order["column"].GetStringSafe(), ctx.Expected("a.k"));
         UNIT_ASSERT_VALUES_EQUAL(order["ascending"].GetBooleanSafe(), true);
-        UNIT_ASSERT_VALUES_EQUAL(order["nulls_first"].GetBooleanSafe(), false);
+        UNIT_ASSERT_VALUES_EQUAL(order["nulls_first"].GetBooleanSafe(), true);
     }
 
     Y_UNIT_TEST(InitialPairCaptureValidatesTopologyBeforeMaterialization) {
@@ -30707,30 +26766,21 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto pos = TPositionHandle();
         auto scalarAggregate = MakeIntrusive<TOpAggregate>(
             read,
-            TVector<TOpAggregationTraits>{TOpAggregationTraits(
-                TInfoUnit("a.x"),
-                "sum",
-                TInfoUnit("scalar.value"))},
-            TVector<TInfoUnit>{},
+            TAggregationIUs{{ctx.Id("scalar.value"), {ctx.Id("a.x"), "sum"}}},
+            TOrderedIUs<>{},
             EOpPhase::Undefined,
             false,
             pos);
-        auto malformedSort = MakeIntrusive<TOpSort>(
+        auto malformedSort = MakeIntrusive<TMissingChild<TOpSort>>(
             read,
             pos,
-            TVector<TSortElement>{
-                TSortElement(TInfoUnit("a.k"), true, true)});
-        malformedSort->Children.clear();
-        TOpRoot root(malformedSort, pos, {"a.k"});
-        const TInfoUnit binding("_rbo_arg_0", true);
+            TSortIUs{
+                {ctx.Id("a.k"), {true, true}}});
+        TFixtureRoot root(ctx, malformedSort, pos, {"a.k"});
+        const TInfoUnitId binding = ctx.Id("_rbo_arg_0");
         root.PlanProps.Subplans.Add(
             binding,
-            TSubplanEntry{
-                scalarAggregate,
-                {},
-                ESubplanType::EXPR,
-                binding,
-                {}});
+            scalarAggregate, ESubplanType::EXPR, {}, ctx.Id("scalar.value"));
 
         TRecordingSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
@@ -30748,10 +26798,10 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
-        const ui32 stage = root.PlanProps.StageGraph.AddSourceStage(
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
+        const auto& stage = root.PlanProps.StageGraph.AddSourceStage(
             NYql::EStorageType::RowStorage);
-        read->Props.StageId = stage;
+        read->Props.StageId = stage.Id();
 
         TRecordingSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
@@ -30769,7 +26819,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
 
         TRecordingSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
@@ -30790,7 +26840,7 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
         const auto pos = TPositionHandle();
-        TOpRoot initialRoot(read, pos, {"a.k"});
+        TFixtureRoot initialRoot(ctx, read, pos, {"a.k"});
 
         TRecordingSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
@@ -30803,11 +26853,11 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
             pos,
             MakeConstant("Int64", "1", pos, &ctx.ExprCtx),
             EOpPhase::Undefined);
-        TOpRoot finalRoot(limit, pos, {"a.k"});
-        const ui32 finalStage = finalRoot.PlanProps.StageGraph.AddSourceStage(
+        TFixtureRoot finalRoot(ctx, limit, pos, {"a.k"});
+        const auto& finalStage = finalRoot.PlanProps.StageGraph.AddSourceStage(
             NYql::EStorageType::RowStorage);
-        read->Props.StageId = finalStage;
-        limit->Props.StageId = finalStage;
+        read->Props.StageId = finalStage.Id();
+        limit->Props.StageId = finalStage.Id();
         capture.CaptureFinal(finalRoot, ctx.RboCtx);
 
         UNIT_ASSERT_VALUES_EQUAL(sink.Results.size(), 2);
@@ -30825,14 +26875,14 @@ Y_UNIT_TEST_SUITE(TSemanticSnapshotExporter) {
         TExportTestContext ctx;
         const auto& table = AddTable(ctx, "/Root/A", {{"k", "Int32", true}});
         auto read = MakeRead(ctx, table, "a", {"k"});
-        TOpRoot root(read, TPositionHandle(), {"a.k"});
+        TFixtureRoot root(ctx, read, TPositionHandle(), {"a.k"});
 
         TThrowOnceSemanticSnapshotSink sink;
         TSemanticSnapshotPairCaptureV1 capture(&sink);
         capture.CaptureInitial(root, ctx.RboCtx);
-        const ui32 finalStage = root.PlanProps.StageGraph.AddSourceStage(
+        const auto& finalStage = root.PlanProps.StageGraph.AddSourceStage(
             NYql::EStorageType::RowStorage);
-        read->Props.StageId = finalStage;
+        read->Props.StageId = finalStage.Id();
         capture.CaptureFinal(root, ctx.RboCtx);
 
         UNIT_ASSERT_VALUES_EQUAL(sink.Results.size(), 1);

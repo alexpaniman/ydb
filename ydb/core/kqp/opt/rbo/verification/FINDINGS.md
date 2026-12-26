@@ -1726,8 +1726,9 @@ verifier check. The production `KqpRboYql` tests now live in separate
 [subquery](../../../ut/rbo/subqueries/kqp_rbo_yql_subqueries_ut.cpp) and
 [join](../../../ut/rbo/joins/kqp_rbo_yql_joins_ut.cpp) suites.
 The correlated-rule and stage-assignment fixtures named below predate
-the native API migration. The surviving older `cpp_ut` target also
-requires migration.
+the native API migration. The current [exporter tests](cpp_ut)
+use numeric column IDs and the [native fixtures](native_cpp_ut) cover
+the corresponding Window operators.
 
 | Historical cases | Focused regression or historical detector |
 |---|---|

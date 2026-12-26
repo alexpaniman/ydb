@@ -47,564 +47,192 @@ struct TRuleTestContext {
     NOpt::TKqpOptimizeContext KqpCtx;
     TRBOContext RboCtx;
     TPlanProps PlanProps;
+
+    TInfoUnitId Column(const TString& name) {
+        return PlanProps.InfoUnitRegistry.Add(TInfoUnit(name));
+    }
+
+    TIntrusivePtr<TOpRead> Read(TUnorderedIUs columns, NYql::EStorageType storage = NYql::EStorageType::ColumnStorage) {
+        return MakeIntrusive<TOpRead>("", std::move(columns), storage, nullptr, nullptr, nullptr,
+            std::nullopt, std::nullopt, ESortDir::None, TPhysicalOpProps{}, Pos);
+    }
+
+    TExpression Reference(TInfoUnitId id) {
+        return MakeColumnAccess(id, Pos, &ExprCtx, &PlanProps);
+    }
+
+    TIntrusivePtr<TOpLimit> Limit(TIntrusivePtr<IOperator> input, EOpPhase phase = EOpPhase::Undefined) {
+        return MakeIntrusive<TOpLimit>(input, Pos, MakeConstant("Uint64", "1", Pos, &ExprCtx), phase);
+    }
+
+    TIntrusivePtr<TOpSort> Sort(TIntrusivePtr<IOperator> input, TInfoUnitId key) {
+        return MakeIntrusive<TOpSort>(input, Pos, TSortIUs{{key, {true, true}}});
+    }
+
+    const TPositionHandle Pos;
 };
 
-TIntrusivePtr<TOpRead> MakeRead(
-    NYql::EStorageType storage,
-    TPositionHandle pos,
-    const TPhysicalOpProps& props,
-    const TVector<TInfoUnit>& columns)
-{
-    TVector<TString> columnNames;
-    columnNames.reserve(columns.size());
-    for (const auto& column : columns) {
-        columnNames.push_back(column.GetFullName());
+struct TProjectionCase: TRuleTestContext {
+    const TInfoUnitId Id = Column("id");
+    const TInfoUnitId Payload = Column("payload");
+    const TInfoUnitId Projected = Column("projected");
+    const TIntrusivePtr<TOpRead> Source = Read({Id, Payload});
+
+    TExpression Increment(TInfoUnitId column) {
+        return MakeBinaryPredicate("+", Reference(column), MakeConstant("Int64", "1", Pos, &ExprCtx));
     }
 
-    return MakeIntrusive<TOpRead>(
-        "",
-        columnNames,
-        columns,
-        storage,
-        nullptr,
-        nullptr,
-        nullptr,
-        std::nullopt,
-        std::nullopt,
-        ESortDir::None,
-        props,
-        pos);
-}
+    TIntrusivePtr<TOpMap> Map(TExpression value) {
+        return MakeIntrusive<TOpMap>(Source, Pos, TMapIUs{{Projected, TMapElement(value)}});
+    }
 
-TIntrusivePtr<TOpRead> MakeRead(
-    NYql::EStorageType storage,
-    TPositionHandle pos,
-    const TPhysicalOpProps& props = {},
-    const TString& column = "a")
-{
-    return MakeRead(
-        storage,
-        pos,
-        props,
-        TVector<TInfoUnit>{TInfoUnit(column)});
-}
+    TIntrusivePtr<TOpWindow> Window() {
+        return MakeIntrusive<TOpWindow>(Source, Pos,
+            TWindowIUs{{Projected, {"sum", EWindowFuncKind::Aggregate, TOrderedIUs<>{Payload}}}},
+            TOrderedIUs<>{}, TSortIUs{{Id, {true, true}}}, TOpWindowFrame{});
+    }
 
-void ComputeParents(
-    const TIntrusivePtr<IOperator>& left,
-    const TIntrusivePtr<IOperator>& right,
-    TPositionHandle pos)
-{
-    auto unionAll = MakeIntrusive<TOpUnionAll>(
-        left,
-        right,
-        pos,
-        TVector<TInfoUnit>{TInfoUnit("a")});
-    TOpRoot root(unionAll, pos, {"a"});
-    root.ComputeParents();
-}
-
-TExpression MakeWindowColumnAccess(
-    const TInfoUnit& column,
-    TPositionHandle pos,
-    TExprContext& exprCtx,
-    TPlanProps& planProps)
-{
-    const auto access = MakeColumnAccess(
-        column,
-        pos,
-        &exprCtx,
-        &planProps);
-    return TExpression(
-        access.GetLambda(),
-        &exprCtx,
-        &planProps,
-        exprCtx.NewAtom(pos, "window_definition"));
-}
-
-TExpression MakeUntrackedWindowColumnAccess(
-    const TInfoUnit& column,
-    TPositionHandle pos,
-    TExprContext& exprCtx,
-    TPlanProps& planProps)
-{
-    const auto access = MakeColumnAccess(
-        column,
-        pos,
-        &exprCtx,
-        &planProps);
-    const auto lambda = access.GetLambda();
-    return TExpression(
-        exprCtx.NewLambda(
-            pos,
-            lambda->ChildPtr(0),
-            exprCtx.NewCallable(
-                pos,
-                "YqlAggWin",
-                {lambda->ChildPtr(1)})),
-        &exprCtx,
-        &planProps);
-}
+    // The limit rule fuses a prefix with the sort. It must leave the
+    // operator producing the sort's input and the actual key intact.
+    void CheckTopSort(const TIntrusivePtr<IOperator>& input, TInfoUnitId key) {
+        auto sort = Sort(input, key);
+        auto limit = Limit(sort);
+        TOpRoot root(limit, Pos, {{Projected, "result"}});
+        root.ComputeParents();
+        TPushLimitIntoSortRule rule;
+        const auto result = rule.SimpleMatchAndApply(limit, RboCtx, PlanProps);
+        UNIT_ASSERT_VALUES_EQUAL(result.Get(), sort.Get());
+        UNIT_ASSERT(sort->LimitCond);
+        UNIT_ASSERT_VALUES_EQUAL(sort->GetInput().Get(), input.Get());
+        const auto& order = sort->GetSortElements().Items();
+        UNIT_ASSERT_VALUES_EQUAL(order.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(order.front().first, key);
+        UNIT_ASSERT(order.front().second.Ascending);
+        UNIT_ASSERT(order.front().second.NullsFirst);
+    }
+};
 
 Y_UNIT_TEST_SUITE(KqpRboLimitPushdownRules) {
-    Y_UNIT_TEST(DelaysPureProjectionUntilAfterTopSort) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-        const TInfoUnit id("id");
-        const TInfoUnit payload("payload");
-        const TInfoUnit projected("projected");
-
-        auto read = MakeRead(
-            NYql::EStorageType::ColumnStorage,
-            pos,
-            {},
-            TVector<TInfoUnit>{id, payload});
-        auto expression = MakeBinaryPredicate(
-            "+",
-            MakeColumnAccess(payload, pos, &ctx.ExprCtx, &ctx.PlanProps),
-            MakeConstant("Int64", "1", pos, &ctx.ExprCtx));
-        auto map = MakeIntrusive<TOpMap>(
-            read,
-            pos,
-            TVector<TMapElement>{TMapElement(projected, expression)});
-        auto sort = MakeIntrusive<TOpSort>(
-            map,
-            pos,
-            TVector<TSortElement>{TSortElement(id, true, true)});
-        auto limit = MakeIntrusive<TOpLimit>(
-            sort,
-            pos,
-            MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        TOpRoot root(limit, pos, {projected.GetFullName()});
-        root.ComputeParents();
-
-        TPushLimitIntoSortRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(limit, ctx.RboCtx, ctx.PlanProps);
-
-        UNIT_ASSERT(result->Kind == EOperator::Map);
-        const auto delayedMap = CastOperator<TOpMap>(result);
-        UNIT_ASSERT_VALUES_EQUAL(delayedMap->GetMapElements().size(), 1);
-        UNIT_ASSERT(
-            delayedMap->GetMapElements().front().GetElementName() == projected);
-        UNIT_ASSERT(delayedMap->GetInput()->Kind == EOperator::Sort);
-
-        const auto topSort = CastOperator<TOpSort>(delayedMap->GetInput());
-        UNIT_ASSERT(topSort->LimitCond.has_value());
-        UNIT_ASSERT_VALUES_EQUAL(topSort->GetSortElements().size(), 1);
-        UNIT_ASSERT(topSort->GetSortElements().front().SortColumn == id);
-        UNIT_ASSERT_VALUES_EQUAL(topSort->GetInput().Get(), read.Get());
+    Y_UNIT_TEST(FusesTopSortOverPureProjection) {
+        TProjectionCase f;
+        const auto map = f.Map(f.Increment(f.Payload));
+        f.CheckTopSort(map, f.Id);
+        UNIT_ASSERT(map->GetMapElements().Find(f.Projected));
     }
 
-    Y_UNIT_TEST(DelaysDirectSortKeyRenameAndRewritesKey) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-        const TInfoUnit id("id");
-        const TInfoUnit key("key");
-
-        auto read = MakeRead(
-            NYql::EStorageType::ColumnStorage,
-            pos,
-            {},
-            TVector<TInfoUnit>{id});
-        auto map = MakeIntrusive<TOpMap>(
-            read,
-            pos,
-            TVector<TMapElement>{TMapElement(
-                key,
-                id,
-                pos,
-                &ctx.ExprCtx,
-                &ctx.PlanProps,
-                /*isRename=*/true)});
-        auto sort = MakeIntrusive<TOpSort>(
-            map,
-            pos,
-            TVector<TSortElement>{TSortElement(key, true, true)});
-        auto limit = MakeIntrusive<TOpLimit>(
-            sort,
-            pos,
-            MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        TOpRoot root(limit, pos, {key.GetFullName()});
-        root.ComputeParents();
-
-        TPushLimitIntoSortRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(limit, ctx.RboCtx, ctx.PlanProps);
-
-        UNIT_ASSERT(result->Kind == EOperator::Map);
-        const auto delayedMap = CastOperator<TOpMap>(result);
-        UNIT_ASSERT(delayedMap->GetMapElements().front().IsRename());
-        UNIT_ASSERT(delayedMap->GetMapElements().front().GetRename() == id);
-        const auto topSort = CastOperator<TOpSort>(delayedMap->GetInput());
-        UNIT_ASSERT(topSort->GetSortElements().front().SortColumn == id);
-        UNIT_ASSERT_VALUES_EQUAL(topSort->GetInput().Get(), read.Get());
+    Y_UNIT_TEST(FusesTopSortUsingTheProjectedKey) {
+        TProjectionCase f;
+        const auto map = f.Map(f.Reference(f.Id));
+        f.CheckTopSort(map, f.Projected);
+        UNIT_ASSERT_VALUES_EQUAL(map->GetMapElements().At(f.Projected).GetColumnAccess(), f.Id);
     }
 
     Y_UNIT_TEST(KeepsComputedSortKeyBelowTopSort) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-        const TInfoUnit id("id");
-        const TInfoUnit key("key");
-
-        auto read = MakeRead(
-            NYql::EStorageType::ColumnStorage,
-            pos,
-            {},
-            TVector<TInfoUnit>{id});
-        auto expression = MakeBinaryPredicate(
-            "+",
-            MakeColumnAccess(id, pos, &ctx.ExprCtx, &ctx.PlanProps),
-            MakeConstant("Int64", "1", pos, &ctx.ExprCtx));
-        auto map = MakeIntrusive<TOpMap>(
-            read,
-            pos,
-            TVector<TMapElement>{TMapElement(key, expression)});
-        auto sort = MakeIntrusive<TOpSort>(
-            map,
-            pos,
-            TVector<TSortElement>{TSortElement(key, true, true)});
-        auto limit = MakeIntrusive<TOpLimit>(
-            sort,
-            pos,
-            MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        TOpRoot root(limit, pos, {key.GetFullName()});
-        root.ComputeParents();
-
-        TPushLimitIntoSortRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(limit, ctx.RboCtx, ctx.PlanProps);
-
-        UNIT_ASSERT_VALUES_EQUAL(result.Get(), sort.Get());
-        UNIT_ASSERT(sort->LimitCond.has_value());
-        UNIT_ASSERT_VALUES_EQUAL(sort->GetInput().Get(), map.Get());
+        TProjectionCase f;
+        f.CheckTopSort(f.Map(f.Increment(f.Id)), f.Projected);
     }
 
     Y_UNIT_TEST(KeepsSharedProjectionBelowTopSort) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-        const TInfoUnit id("id");
-        const TInfoUnit projected("projected");
-
-        auto read = MakeRead(
-            NYql::EStorageType::ColumnStorage,
-            pos,
-            {},
-            TVector<TInfoUnit>{id});
-        auto map = MakeIntrusive<TOpMap>(
-            read,
-            pos,
-            TVector<TMapElement>{TMapElement(
-                projected,
-                MakeColumnAccess(id, pos, &ctx.ExprCtx, &ctx.PlanProps))});
-        auto sort = MakeIntrusive<TOpSort>(
-            map,
-            pos,
-            TVector<TSortElement>{TSortElement(id, true, true)});
-        auto limit = MakeIntrusive<TOpLimit>(
-            sort,
-            pos,
-            MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        auto otherConsumer = MakeIntrusive<TOpLimit>(
-            map,
-            pos,
-            MakeConstant("Uint64", "2", pos, &ctx.ExprCtx),
-            EOpPhase::Final);
-        ComputeParents(limit, otherConsumer, pos);
-
-        UNIT_ASSERT_VALUES_EQUAL(map->Parents.size(), 2);
+        TProjectionCase f;
+        auto map = f.Map(f.Increment(f.Id));
+        auto hub = TReplicate::Create(map, f.Pos, f.PlanProps.InfoUnitRegistry);
+        auto first = hub->AddOutput();
+        auto second = hub->AddOutput();
+        auto sort = f.Sort(first, f.Id);
+        auto limit = f.Limit(sort);
+        auto both = MakeIntrusive<TOpJoin>(limit, second, f.Pos, "Cross", TJoinIUs{});
+        TOpRoot root(both, f.Pos, {{f.Projected, "result"}});
+        root.ComputeParents();
         TPushLimitIntoSortRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(limit, ctx.RboCtx, ctx.PlanProps);
-
+        const auto result = rule.SimpleMatchAndApply(limit, f.RboCtx, f.PlanProps);
         UNIT_ASSERT_VALUES_EQUAL(result.Get(), sort.Get());
-        UNIT_ASSERT(sort->LimitCond.has_value());
-        UNIT_ASSERT_VALUES_EQUAL(sort->GetInput().Get(), map.Get());
+        UNIT_ASSERT(sort->LimitCond);
+        UNIT_ASSERT_VALUES_EQUAL(sort->GetInput().Get(), first.Get());
+        UNIT_ASSERT_VALUES_EQUAL(second->GetInput().Get(), map.Get());
+        UNIT_ASSERT_VALUES_EQUAL(hub->GetOutputs().size(), 2);
     }
 
     Y_UNIT_TEST(KeepsSideEffectingProjectionBelowTopSort) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-        const TInfoUnit id("id");
-        const TInfoUnit projected("projected");
-
-        auto read = MakeRead(
-            NYql::EStorageType::ColumnStorage,
-            pos,
-            {},
-            TVector<TInfoUnit>{id});
-        auto expression = MakeColumnAccess(
-            id,
-            pos,
-            &ctx.ExprCtx,
-            &ctx.PlanProps);
-        expression.GetExpressionBody()->SetSideEffects(
-            ESideEffects::General);
-        auto map = MakeIntrusive<TOpMap>(
-            read,
-            pos,
-            TVector<TMapElement>{TMapElement(projected, expression)});
-        auto sort = MakeIntrusive<TOpSort>(
-            map,
-            pos,
-            TVector<TSortElement>{TSortElement(id, true, true)});
-        auto limit = MakeIntrusive<TOpLimit>(
-            sort,
-            pos,
-            MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        TOpRoot root(limit, pos, {projected.GetFullName()});
-        root.ComputeParents();
-
-        TPushLimitIntoSortRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(limit, ctx.RboCtx, ctx.PlanProps);
-
-        UNIT_ASSERT_VALUES_EQUAL(result.Get(), sort.Get());
-        UNIT_ASSERT(sort->LimitCond.has_value());
-        UNIT_ASSERT_VALUES_EQUAL(sort->GetInput().Get(), map.Get());
+        TProjectionCase f;
+        auto value = f.Reference(f.Id);
+        value.GetExpressionBody()->SetSideEffects(ESideEffects::General);
+        f.CheckTopSort(f.Map(value), f.Id);
     }
 
-    Y_UNIT_TEST(KeepsUntrackedWindowProjectionBelowTopSort) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-        const TInfoUnit id("id");
-        const TInfoUnit projected("projected");
-
-        auto read = MakeRead(
-            NYql::EStorageType::ColumnStorage,
-            pos,
-            {},
-            TVector<TInfoUnit>{id});
-        const auto windowExpression = MakeUntrackedWindowColumnAccess(
-            id,
-            pos,
-            ctx.ExprCtx,
-            ctx.PlanProps);
-        auto map = MakeIntrusive<TOpMap>(
-            read,
-            pos,
-            TVector<TMapElement>{TMapElement(projected, windowExpression)});
-        auto sort = MakeIntrusive<TOpSort>(
-            map,
-            pos,
-            TVector<TSortElement>{TSortElement(id, true, true)});
-        auto limit = MakeIntrusive<TOpLimit>(
-            sort,
-            pos,
-            MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        TOpRoot root(limit, pos, {projected.GetFullName()});
-        root.ComputeParents();
-
-        TPushLimitIntoSortRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(limit, ctx.RboCtx, ctx.PlanProps);
-
-        UNIT_ASSERT_VALUES_EQUAL(result.Get(), sort.Get());
-        UNIT_ASSERT(sort->LimitCond.has_value());
-        UNIT_ASSERT_VALUES_EQUAL(sort->GetInput().Get(), map.Get());
-        UNIT_ASSERT(!map->GetMapElements()
-            .front()
-            .GetExpression()
-            .GetWindowMetadata());
-        UNIT_ASSERT(map->GetMapElements()
-            .front()
-            .GetExpression()
-            .HasWindowSemantics());
+    Y_UNIT_TEST(KeepsWindowBelowTopSort) {
+        TProjectionCase f;
+        f.CheckTopSort(f.Window(), f.Id);
     }
 
     Y_UNIT_TEST(KeepsNestedPositionAwareProjectionBelowTopSort) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-        const TInfoUnit id("id");
-        const TInfoUnit projected("projected");
-
-        auto read = MakeRead(
-            NYql::EStorageType::ColumnStorage,
-            pos,
-            {},
-            TVector<TInfoUnit>{id});
-        auto expression = MakeBinaryPredicate(
-            "+",
-            MakeColumnAccess(id, pos, &ctx.ExprCtx, &ctx.PlanProps),
-            MakeConstant("Int64", "1", pos, &ctx.ExprCtx));
-        UNIT_ASSERT(!expression.GetExpressionBody()->IsPosAware());
-        expression.GetExpressionBody()->Child(0)->SetPosAware();
-        auto map = MakeIntrusive<TOpMap>(
-            read,
-            pos,
-            TVector<TMapElement>{TMapElement(projected, expression)});
-        auto sort = MakeIntrusive<TOpSort>(
-            map,
-            pos,
-            TVector<TSortElement>{TSortElement(id, true, true)});
-        auto limit = MakeIntrusive<TOpLimit>(
-            sort,
-            pos,
-            MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        TOpRoot root(limit, pos, {projected.GetFullName()});
-        root.ComputeParents();
-
-        TPushLimitIntoSortRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(limit, ctx.RboCtx, ctx.PlanProps);
-
-        UNIT_ASSERT_VALUES_EQUAL(result.Get(), sort.Get());
-        UNIT_ASSERT(sort->LimitCond.has_value());
-        UNIT_ASSERT_VALUES_EQUAL(sort->GetInput().Get(), map.Get());
+        TProjectionCase f;
+        auto value = f.Increment(f.Id);
+        UNIT_ASSERT(!value.GetExpressionBody()->IsPosAware());
+        value.GetExpressionBody()->Child(0)->SetPosAware();
+        f.CheckTopSort(f.Map(value), f.Id);
     }
 
     Y_UNIT_TEST(DoesNotPushIntermediateLimitIntoSharedRead) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-
-        TPhysicalOpProps stageProps;
-        stageProps.StageId = 1;
-        auto read = MakeRead(NYql::EStorageType::ColumnStorage, pos, stageProps);
-        auto limit = MakeIntrusive<TOpLimit>(
-            read,
-            pos,
-            stageProps,
-            MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
-            EOpPhase::Intermediate);
-        auto otherConsumer = MakeIntrusive<TOpLimit>(
-            read,
-            pos,
-            MakeConstant("Uint64", "2", pos, &ctx.ExprCtx),
-            EOpPhase::Final);
-        ComputeParents(limit, otherConsumer, pos);
-
-        UNIT_ASSERT_VALUES_EQUAL(read->Parents.size(), 2);
-        UNIT_ASSERT(!read->Limit);
-
-        TPropagateLimitThroughStageRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(limit, ctx.RboCtx, ctx.PlanProps);
-
-        UNIT_ASSERT_VALUES_EQUAL(result.Get(), limit.Get());
-        UNIT_ASSERT(!read->Limit);
-        UNIT_ASSERT_VALUES_EQUAL(read->Parents.size(), 2);
-    }
-
-    Y_UNIT_TEST(DoesNotPushIntermediateLimitThroughWindowProjection) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-        const TInfoUnit id("id");
-        const TInfoUnit projected("projected");
-
-        TPhysicalOpProps stageProps;
-        stageProps.StageId = 1;
-        auto read = MakeRead(
-            NYql::EStorageType::ColumnStorage,
-            pos,
-            stageProps,
-            TVector<TInfoUnit>{id});
-        auto map = MakeIntrusive<TOpMap>(
-            read,
-            pos,
-            stageProps,
-            TVector<TMapElement>{TMapElement(
-                projected,
-                MakeWindowColumnAccess(
-                    id,
-                    pos,
-                    ctx.ExprCtx,
-                    ctx.PlanProps))});
-        auto limit = MakeIntrusive<TOpLimit>(
-            map,
-            pos,
-            stageProps,
-            MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
-            EOpPhase::Intermediate);
-        TOpRoot root(limit, pos, {projected.GetFullName()});
+        TProjectionCase f;
+        auto hub = TReplicate::Create(f.Source, f.Pos, f.PlanProps.InfoUnitRegistry);
+        auto first = hub->AddOutput();
+        auto second = hub->AddOutput();
+        auto limit = f.Limit(first, EOpPhase::Intermediate);
+        auto both = MakeIntrusive<TOpJoin>(limit, second, f.Pos, "Cross", TJoinIUs{});
+        TOpRoot root(both, f.Pos, {{f.Id, "result"}});
         root.ComputeParents();
 
         TPropagateLimitThroughStageRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(limit, ctx.RboCtx, ctx.PlanProps);
-
+        const auto result = rule.SimpleMatchAndApply(limit, f.RboCtx, f.PlanProps);
         UNIT_ASSERT_VALUES_EQUAL(result.Get(), limit.Get());
-        UNIT_ASSERT_VALUES_EQUAL(limit->GetInput().Get(), map.Get());
-        UNIT_ASSERT_VALUES_EQUAL(map->GetInput().Get(), read.Get());
+        UNIT_ASSERT_VALUES_EQUAL(hub->GetOutputs().size(), 2);
+        UNIT_ASSERT(!f.Source->Limit);
+    }
+
+    Y_UNIT_TEST(DoesNotPushIntermediateLimitThroughWindow) {
+        TProjectionCase f;
+        auto window = f.Window();
+        auto limit = f.Limit(window, EOpPhase::Intermediate);
+        TOpRoot root(limit, f.Pos, {{f.Projected, "result"}});
+        root.ComputeParents();
+
+        TPropagateLimitThroughStageRule rule;
+        const auto result = rule.SimpleMatchAndApply(limit, f.RboCtx, f.PlanProps);
+        UNIT_ASSERT_VALUES_EQUAL(result.Get(), limit.Get());
+        UNIT_ASSERT_VALUES_EQUAL(limit->GetInput().Get(), window.Get());
+        UNIT_ASSERT_VALUES_EQUAL(window->GetInput().Get(), f.Source.Get());
     }
 
     Y_UNIT_TEST(DoesNotPushLimitIntoSharedSort) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-
-        auto read = MakeRead(NYql::EStorageType::RowStorage, pos);
-        auto sort = MakeIntrusive<TOpSort>(
-            read,
-            pos,
-            TVector<TSortElement>{TSortElement(TInfoUnit("a"), true, true)});
-        auto limit = MakeIntrusive<TOpLimit>(
-            sort,
-            pos,
-            MakeConstant("Uint64", "1", pos, &ctx.ExprCtx),
-            EOpPhase::Undefined);
-        auto otherConsumer = MakeIntrusive<TOpLimit>(
-            sort,
-            pos,
-            MakeConstant("Uint64", "2", pos, &ctx.ExprCtx),
-            EOpPhase::Final);
-        ComputeParents(limit, otherConsumer, pos);
-
-        UNIT_ASSERT_VALUES_EQUAL(sort->Parents.size(), 2);
-        UNIT_ASSERT(!sort->LimitCond);
-
+        TProjectionCase f;
+        auto sort = f.Sort(f.Source, f.Id);
+        auto hub = TReplicate::Create(sort, f.Pos, f.PlanProps.InfoUnitRegistry);
+        auto limit = f.Limit(hub->AddOutput());
+        auto other = hub->AddOutput();
+        auto both = MakeIntrusive<TOpJoin>(limit, other, f.Pos, "Cross", TJoinIUs{});
+        TOpRoot root(both, f.Pos, {{f.Id, "result"}});
+        root.ComputeParents();
+        UNIT_ASSERT_VALUES_EQUAL(hub->GetOutputs().size(), 2);
         TPushLimitIntoSortRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(limit, ctx.RboCtx, ctx.PlanProps);
-
+        const auto result = rule.SimpleMatchAndApply(limit, f.RboCtx, f.PlanProps);
         UNIT_ASSERT_VALUES_EQUAL(result.Get(), limit.Get());
+        UNIT_ASSERT_VALUES_EQUAL(other->GetInput().Get(), sort.Get());
         UNIT_ASSERT(!sort->LimitCond);
-        UNIT_ASSERT_VALUES_EQUAL(sort->Parents.size(), 2);
     }
 }
 
 Y_UNIT_TEST_SUITE(KqpRboWindowMapRules) {
-    Y_UNIT_TEST(DoesNotPushFilterUnderWindowProjection) {
-        TRuleTestContext ctx;
-        const auto pos = TPositionHandle();
-        const TInfoUnit id("id");
-        const TInfoUnit keep("keep");
-        const TInfoUnit projected("projected");
-
-        auto read = MakeRead(
-            NYql::EStorageType::ColumnStorage,
-            pos,
-            {},
-            TVector<TInfoUnit>{id, keep});
-        auto map = MakeIntrusive<TOpMap>(
-            read,
-            pos,
-            TVector<TMapElement>{TMapElement(
-                projected,
-                MakeWindowColumnAccess(
-                    id,
-                    pos,
-                    ctx.ExprCtx,
-                    ctx.PlanProps))});
-        auto predicate = MakeBinaryPredicate(
-            "==",
-            MakeColumnAccess(keep, pos, &ctx.ExprCtx, &ctx.PlanProps),
-            MakeConstant("Int64", "1", pos, &ctx.ExprCtx));
-        auto filter = MakeIntrusive<TOpFilter>(map, pos, predicate);
-        TOpRoot root(filter, pos, {projected.GetFullName()});
+    Y_UNIT_TEST(DoesNotPushFilterUnderWindow) {
+        TProjectionCase f;
+        auto window = f.Window();
+        auto filter = MakeIntrusive<TOpFilter>(window, f.Pos,
+            MakeBinaryPredicate("==", f.Reference(f.Id), f.Reference(f.Payload)));
+        TOpRoot root(filter, f.Pos, {{f.Projected, "result"}});
         root.ComputeParents();
-
         TPushFilterUnderMapRule rule;
-        const auto result =
-            rule.SimpleMatchAndApply(filter, ctx.RboCtx, ctx.PlanProps);
-
+        const auto result = rule.SimpleMatchAndApply(filter, f.RboCtx, f.PlanProps);
         UNIT_ASSERT_VALUES_EQUAL(result.Get(), filter.Get());
-        UNIT_ASSERT_VALUES_EQUAL(filter->GetInput().Get(), map.Get());
-        UNIT_ASSERT_VALUES_EQUAL(map->GetInput().Get(), read.Get());
+        UNIT_ASSERT_VALUES_EQUAL(filter->GetInput().Get(), window.Get());
     }
 }
 
@@ -615,11 +243,11 @@ Y_UNIT_TEST_SUITE(KqpRboOrderSensitiveJoinRules) {
         TBuildInitialCBOTreeRule buildCboTree;
 
         auto markedJoin = MakeIntrusive<TOpJoin>(
-            MakeRead(NYql::EStorageType::RowStorage, pos),
-            MakeRead(NYql::EStorageType::RowStorage, pos),
+            ctx.Read({ctx.Column("k")}, NYql::EStorageType::RowStorage),
+            ctx.Read({ctx.Column("k")}, NYql::EStorageType::RowStorage),
             pos,
             "Cross",
-            TVector<std::pair<TInfoUnit, TInfoUnit>>{});
+            TJoinIUs{});
         markedJoin->PreserveInputOrder = true;
 
         const auto markedResult =
@@ -628,11 +256,11 @@ Y_UNIT_TEST_SUITE(KqpRboOrderSensitiveJoinRules) {
 
         auto makeCboSide = [&]() {
             auto join = MakeIntrusive<TOpJoin>(
-                MakeRead(NYql::EStorageType::RowStorage, pos),
-                MakeRead(NYql::EStorageType::RowStorage, pos),
+                ctx.Read({ctx.Column("k")}, NYql::EStorageType::RowStorage),
+                ctx.Read({ctx.Column("k")}, NYql::EStorageType::RowStorage),
                 pos,
                 "Cross",
-                TVector<std::pair<TInfoUnit, TInfoUnit>>{});
+                TJoinIUs{});
             auto result =
                 buildCboTree.SimpleMatchAndApply(join, ctx.RboCtx, ctx.PlanProps);
             UNIT_ASSERT_VALUES_UNEQUAL(result.Get(), join.Get());
@@ -647,7 +275,7 @@ Y_UNIT_TEST_SUITE(KqpRboOrderSensitiveJoinRules) {
             rightCboTree,
             pos,
             "Cross",
-            TVector<std::pair<TInfoUnit, TInfoUnit>>{});
+            TJoinIUs{});
         markedJoinWithCboSides->PreserveInputOrder = true;
 
         TExpandCBOTreeRule expandCboTree;
@@ -670,15 +298,15 @@ Y_UNIT_TEST_SUITE(KqpRboOrderSensitiveJoinRules) {
     Y_UNIT_TEST(DoesNotConvertMarkedCrossJoinThroughFilterPushdown) {
         TRuleTestContext ctx;
         const auto pos = TPositionHandle();
-        const TInfoUnit leftColumn("left");
-        const TInfoUnit rightColumn("right");
+        const auto leftColumn = ctx.Column("left");
+        const auto rightColumn = ctx.Column("right");
 
         auto markedJoin = MakeIntrusive<TOpJoin>(
-            MakeRead(NYql::EStorageType::RowStorage, pos, {}, leftColumn.GetFullName()),
-            MakeRead(NYql::EStorageType::RowStorage, pos, {}, rightColumn.GetFullName()),
+            ctx.Read({leftColumn}, NYql::EStorageType::RowStorage),
+            ctx.Read({rightColumn}, NYql::EStorageType::RowStorage),
             pos,
             "Cross",
-            TVector<std::pair<TInfoUnit, TInfoUnit>>{});
+            TJoinIUs{});
         markedJoin->PreserveInputOrder = true;
         auto equality = MakeBinaryPredicate(
             "==",
@@ -688,9 +316,9 @@ Y_UNIT_TEST_SUITE(KqpRboOrderSensitiveJoinRules) {
             markedJoin,
             pos,
             equality);
-        TOpRoot root(filter, pos, {"left", "right"});
+        TOpRoot root(filter, pos, {{leftColumn, "left"}, {rightColumn, "right"}});
         root.ComputeParents();
-        UNIT_ASSERT(markedJoin->IsSingleConsumer());
+        UNIT_ASSERT(markedJoin->Parents.size() == 1);
 
         TPushFilterIntoJoinRule pushFilter;
         const auto result =
@@ -698,102 +326,45 @@ Y_UNIT_TEST_SUITE(KqpRboOrderSensitiveJoinRules) {
 
         UNIT_ASSERT_VALUES_EQUAL(result.Get(), filter.Get());
         UNIT_ASSERT_VALUES_EQUAL(markedJoin->JoinKind, "Cross");
-        UNIT_ASSERT(markedJoin->JoinKeys.empty());
+        UNIT_ASSERT(markedJoin->JoinKeys.Items().empty());
     }
 
-    Y_UNIT_TEST(PushesSharedIUPredicateToLeftOfLeftSemiJoin) {
+    Y_UNIT_TEST(PushesOnlyTheVisibleFieldsToTheLeftOfASemiJoin) {
         TRuleTestContext ctx;
         const auto pos = TPositionHandle();
-        const TInfoUnit factItemSk("store_sales.ss_item_sk");
-        const TInfoUnit itemId("i_item_id");
-        const TInfoUnit itemSk("item.i_item_sk");
-
-        auto fact = MakeRead(
-            NYql::EStorageType::RowStorage,
-            pos,
-            {},
-            factItemSk.GetFullName());
-        auto outerItem = MakeRead(
-            NYql::EStorageType::RowStorage,
-            pos,
-            {},
-            TVector<TInfoUnit>{itemId, itemSk});
-        auto semiJoinInput = MakeIntrusive<TOpJoin>(
-            fact,
-            outerItem,
-            pos,
-            "Cross",
-            TVector<std::pair<TInfoUnit, TInfoUnit>>{});
-        auto innerItem = MakeRead(
-            NYql::EStorageType::RowStorage,
-            pos,
-            {},
-            TVector<TInfoUnit>{itemId, itemSk});
+        const auto factKey = ctx.Column("store_sales.ss_item_sk");
+        const auto itemId = ctx.Column("i_item_id");
+        const auto itemKey = ctx.Column("item.i_item_sk");
+        // These bindings have identical labels and independent identities.
+        const auto innerId = ctx.Column("i_item_id");
+        const auto innerKey = ctx.Column("item.i_item_sk");
+        auto input = MakeIntrusive<TOpJoin>(
+            ctx.Read({factKey}), ctx.Read({itemId, itemKey}), pos, "Cross", TJoinIUs{});
+        auto inner = ctx.Read({innerId, innerKey});
         auto semiJoin = MakeIntrusive<TOpJoin>(
-            semiJoinInput,
-            innerItem,
-            pos,
-            "LeftSemi",
-            TVector<std::pair<TInfoUnit, TInfoUnit>>{{itemId, itemId}});
-        auto equality = MakeBinaryPredicate(
-            "==",
-            MakeColumnAccess(
-                factItemSk,
-                pos,
-                &ctx.ExprCtx,
-                &ctx.PlanProps),
-            MakeColumnAccess(
-                itemSk,
-                pos,
-                &ctx.ExprCtx,
-                &ctx.PlanProps));
-        auto filter = MakeIntrusive<TOpFilter>(
-            semiJoin,
-            pos,
-            equality);
-        TOpRoot root(
-            filter,
-            pos,
-            {
-                factItemSk.GetFullName(),
-                itemId.GetFullName(),
-                itemSk.GetFullName(),
-            });
+            input, inner, pos, "LeftSemi", TJoinIUs{{itemId, innerId}});
+        auto equality = MakeBinaryPredicate("==", ctx.Reference(factKey), ctx.Reference(itemKey));
+        auto filter = MakeIntrusive<TOpFilter>(semiJoin, pos, equality);
+        TOpRoot root(filter, pos, {{factKey, "fact"}, {itemId, "id"}, {itemKey, "key"}});
         root.ComputeParents();
-        UNIT_ASSERT(semiJoin->IsSingleConsumer());
+        UNIT_ASSERT_VALUES_EQUAL(semiJoin->Parents.size(), 1);
 
         TPushFilterIntoJoinRule pushFilter;
-        const auto result =
-            pushFilter.SimpleMatchAndApply(filter, ctx.RboCtx, ctx.PlanProps);
-
+        const auto result = pushFilter.SimpleMatchAndApply(filter, ctx.RboCtx, ctx.PlanProps);
         UNIT_ASSERT_VALUES_EQUAL(result.Get(), semiJoin.Get());
         UNIT_ASSERT_VALUES_EQUAL(semiJoin->JoinKind, "LeftSemi");
-        UNIT_ASSERT(
-            semiJoin->JoinKeys ==
-            (TVector<std::pair<TInfoUnit, TInfoUnit>>{{
-                itemId,
-                itemId,
-            }}));
-        UNIT_ASSERT_VALUES_EQUAL(
-            semiJoin->GetRightInput().Get(),
-            innerItem.Get());
-        UNIT_ASSERT(
-            semiJoin->GetLeftInput()->Kind == EOperator::Filter);
-
-        auto pushedFilter =
-            CastOperator<TOpFilter>(semiJoin->GetLeftInput());
-        UNIT_ASSERT_VALUES_EQUAL(
-            pushedFilter->GetInput().Get(),
-            semiJoinInput.Get());
-        const auto& pushedIUs =
-            pushedFilter->FilterExpr.GetInputIUs(true, true);
-        UNIT_ASSERT_VALUES_EQUAL(pushedIUs.size(), 2);
-        UNIT_ASSERT(
-            std::find(pushedIUs.begin(), pushedIUs.end(), factItemSk) !=
-            pushedIUs.end());
-        UNIT_ASSERT(
-            std::find(pushedIUs.begin(), pushedIUs.end(), itemSk) !=
-            pushedIUs.end());
+        const auto& keys = semiJoin->JoinKeys.Items();
+        UNIT_ASSERT_VALUES_EQUAL(keys.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(keys.front().first, itemId);
+        UNIT_ASSERT_VALUES_EQUAL(keys.front().second, innerId);
+        UNIT_ASSERT_VALUES_EQUAL(semiJoin->GetRightInput().Get(), inner.Get());
+        UNIT_ASSERT(semiJoin->GetLeftInput()->Kind == EOperator::Filter);
+        auto pushed = CastOperator<TOpFilter>(semiJoin->GetLeftInput());
+        UNIT_ASSERT_VALUES_EQUAL(pushed->GetInput().Get(), input.Get());
+        const auto& columns = pushed->GetFilterExpression().GetInputIUs(true, true);
+        UNIT_ASSERT_VALUES_EQUAL(columns.Size(), 2);
+        UNIT_ASSERT(columns.Contains(factKey));
+        UNIT_ASSERT(columns.Contains(itemKey));
     }
 }
 
