@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 
-from . import smt
+from . import smt, smt_render
 from .bounds import RowBound, as_table_bounds, bound_json, default_rows
 from .errors import RelationError, VerificationError
 from .ir import BINARY64_SEMANTIC_MODE
@@ -351,20 +351,23 @@ class Problem:
         branch: MismatchBranch,
         values: Iterable[smt.ModelValue] = (),
         timeout_ms: int | None = None,
+        *,
+        progress: smt_render.Progress | None = None,
     ) -> str:
         if not any(branch is candidate for candidate in self.obligations()):
             raise VerificationError("solver branch does not belong to this problem")
-        return self._render(branch.predicate, values, timeout_ms)
+        return self._render(branch.predicate, values, timeout_ms, progress)
 
-    def _render(self, predicate: smt.Term | None, values: Iterable[smt.ModelValue], timeout_ms: int | None) -> str:
+    def _render(self, predicate: smt.Term | None, values: Iterable[smt.ModelValue], timeout_ms: int | None,
+                progress: smt_render.Progress | None = None) -> str:
         try:
             # Requesting values may itself allocate the previously unused inputs.
             projection = tuple(values)
             if isinstance(self.witness, _LazyInputs) and self.witness.pending:
-                return self.script.preview(predicate, projection, timeout_ms)
+                return self.script.preview(predicate, projection, timeout_ms, progress=progress)
             if predicate is None:
                 return self.script.render(projection, timeout_ms)
-            return self.script.render_branch(predicate, projection, timeout_ms)
+            return self.script.render_branch(predicate, projection, timeout_ms, progress=progress)
         except smt.SmtError as error:
             raise VerificationError(str(error)) from error
 

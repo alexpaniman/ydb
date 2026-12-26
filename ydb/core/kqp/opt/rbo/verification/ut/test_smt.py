@@ -178,6 +178,28 @@ class SmtTest(unittest.TestCase):
         self.assertFalse(cache.entries)
         self.assertEqual(cache.bytes, 0)
 
+    def test_interruption_inside_nested_quantifiers_keeps_only_complete_cache_entries(self):
+        script = smt.Script()
+        x = script.fresh_constant("x", smt.INT)
+        first = smt.lt(x, smt.ONE)
+        second = smt.lt(x, smt.ZERO)
+        predicate = smt.or_(smt.forall((x,), first), smt.exists((x,), second))
+        script.assert_obligation(predicate)
+        cache = script._scope_render_cache
+
+        def stop_after_first():
+            if cache.entries:
+                raise TimeoutError("second body")
+
+        with (mock.patch.object(smt, "_MIN_SCOPE_CACHE_DAG_NODES", 0),
+              mock.patch.object(smt_render, "_CHECK_INTERVAL", 1)):
+            with self.assertRaisesRegex(TimeoutError, "second body"):
+                script.render_branch(predicate, progress=smt_render.Progress(stop_after_first))
+            self.assertIsNone(script._rendered_body)
+            self.assertEqual(list(cache.entries), [id(first)])
+            self.assertIn(f"(assert {predicate.render()})", script.render())
+            self.assertEqual(len(cache.entries), 2)
+
     def test_scope_cache_caps_bytes_and_entries_without_changing_rendered_terms(self):
         roots = [_structurally_repeated_successor_comparison(name)
                  for name in ("rbo_let_0", "rbo_let_1", "rbo_let_2")]

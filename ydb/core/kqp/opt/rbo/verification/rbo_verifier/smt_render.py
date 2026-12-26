@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import sys
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Iterable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, Iterable
 
 if TYPE_CHECKING:
     from .smt import Term
@@ -20,6 +21,26 @@ _MAX_STRUCTURAL_CSE_SCOPE_NODES = 16_384
 # Quantifier bodies are closed rendering scopes, reusable across obligations.
 _MAX_RENDERED_SCOPE_BYTES = 128 * 1024 * 1024
 _MAX_RENDERED_SCOPE_ENTRIES = 4096
+_CHECK_INTERVAL = 8192
+
+
+@dataclass(slots=True)
+class Progress:
+    """One cancellation check shared by all scopes of a solver request.
+
+    Walks of a large graph report in chunks. Many small quantified bodies
+    can also be expensive, even when each one fits in the scope cache.
+    The callback can stop rendering. It never picks terms or bindings.
+    """
+
+    check: Callable[[], None]
+    work: int = 0
+
+    def advance(self, nodes: int) -> None:
+        self.work += nodes
+        if self.work >= _CHECK_INTERVAL:
+            self.check()
+            self.work = 0
 
 
 class ScopeCache:
@@ -33,7 +54,7 @@ class ScopeCache:
         cached = self.entries.get(id(root))
         return cached[2] if cached is not None and cached[0] is root else None
 
-    def render(self, root: Term) -> str:
+    def render(self, root: Term, progress: Progress | None = None) -> str:
         identity = id(root)
         cached = self.entries.get(identity)
         if cached is not None and cached[0] is root:
@@ -42,7 +63,7 @@ class ScopeCache:
         # No containing-scope aliases are visible to the body renderer. Reserve
         # every source symbol/function used below this root before allocating
         # local lets, including names shadowed by nested quantifier binders.
-        context = RenderContext((), self)
+        context = RenderContext((), self, progress)
         context.reserve((root,))
         source_names = frozenset(context.reserved)
         rendered = render_scope(root, context)
@@ -65,8 +86,10 @@ class ScopeCache:
 class RenderContext:
     """Allocate hygienic aliases across all scopes in one rendered script."""
 
-    def __init__(self, reserved: Iterable[str], scope_cache: ScopeCache | None = None) -> None:
+    def __init__(self, reserved: Iterable[str], scope_cache: ScopeCache | None = None,
+                 progress: Progress | None = None) -> None:
         self.scope_cache = scope_cache
+        self.progress = progress
         self.reserved = set(reserved)
         self.next_alias = 0
 
@@ -80,6 +103,8 @@ class RenderContext:
             if identity in seen:
                 continue
             seen.add(identity)
+            if self.progress and len(seen) % _CHECK_INTERVAL == 0:
+                self.progress.check()
             cached_names = (self.scope_cache.source_names(term)
                             if self.scope_cache is not None else None)
             if cached_names is not None:
@@ -138,6 +163,8 @@ def render_scope(root: Term, context: RenderContext) -> str:
     identity_discovery = _bounded_identity_discovery(root)
     if identity_discovery is None:
         return _render_identity_scope(root, context)
+    if context.progress:
+        context.progress.advance(len(identity_discovery))
 
     # Give every exact structure a small scope-local identity.  Keys contain
     # only scalar metadata and already-computed child identities, so even deep
@@ -285,6 +312,8 @@ def _render_identity_scope(root: Term, context: RenderContext) -> str:
             seen[identity] = term
             continue
         seen[identity] = None
+        if context.progress and len(seen) % _CHECK_INTERVAL == 0:
+            context.progress.check()
         if term.operation in {"forall", "exists"}:
             continue
         pending.extend(reversed(term.arguments))
@@ -322,6 +351,8 @@ def _render_identity_scope(root: Term, context: RenderContext) -> str:
         if identity in shared:
             child_level += 1
         maximum_below[identity] = child_level
+        if context.progress and len(maximum_below) % _CHECK_INTERVAL == 0:
+            context.progress.check()
 
     by_level: dict[int, list[Term]] = {}
     for identity, term in shared.items():
@@ -369,9 +400,13 @@ def _render_term(
 
     pieces: list[str] = []
     pending: list[Term | str] = [root]
+    next_check = _CHECK_INTERVAL
     first = True
     while pending:
         item = pending.pop()
+        if context.progress and len(pieces) >= next_check:
+            context.progress.check()
+            next_check += _CHECK_INTERVAL
         if isinstance(item, str):
             pieces.append(item)
             continue
@@ -411,7 +446,7 @@ def _render_term(
                 f"({variable.render()} {variable.sort})"
                 for variable in variables
             )
-            rendered_body = (context.scope_cache.render(body) if context.scope_cache is not None
+            rendered_body = (context.scope_cache.render(body, context.progress) if context.scope_cache is not None
                              else render_scope(body, context))
             # Keep cached bodies as pieces until the final join; they may be large.
             pieces.extend((f"({item.operation} ({bindings}) ", rendered_body, ")"))

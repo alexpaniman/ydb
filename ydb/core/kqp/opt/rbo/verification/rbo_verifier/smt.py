@@ -112,10 +112,10 @@ class Term:
             return self.operation
         return f"({self.operation} {' '.join(argument.render() for argument in self.arguments)})"
 
-    def render_shared(self) -> str:
+    def render_shared(self, progress: smt_render.Progress | None = None) -> str:
         """Render this DAG once per quantifier scope with exact SMT ``let``s."""
 
-        context = smt_render.RenderContext(())
+        context = smt_render.RenderContext((), progress=progress)
         context.reserve((self,))
         return smt_render.render_scope(self, context)
 
@@ -210,13 +210,13 @@ class DefinitionDeclaration:
     body: Term
     hint: str
 
-    def render(self) -> str:
+    def render(self, progress: smt_render.Progress | None = None) -> str:
         names = tuple(
             parameter.atom
             for parameter in self.parameters
             if isinstance(parameter.atom, str)
         )
-        context = smt_render.RenderContext(names)
+        context = smt_render.RenderContext(names, progress=progress)
         context.reserve((self.body,))
         bindings = " ".join(
             f"({parameter.render()} {parameter.sort})"
@@ -1400,7 +1400,8 @@ class Script:
     def assertions(self) -> tuple[Term, ...]:
         return tuple(self._assertions)
 
-    def preview(self, branch: Term | None, values: tuple[ModelValue, ...], timeout_ms: int | None) -> str:
+    def preview(self, branch: Term | None, values: tuple[ModelValue, ...], timeout_ms: int | None,
+                *, progress: smt_render.Progress | None = None) -> str:
         """Render a transcript without fixing string ranks for future input slots.
 
         A discharged comparison can be exported before any tables exist.
@@ -1413,7 +1414,7 @@ class Script:
         draft._scope_render_cache = smt_render.ScopeCache()
         if branch is None:
             return draft.render(values, timeout_ms)
-        return draft.render_branch(branch, values, timeout_ms)
+        return draft.render_branch(branch, values, timeout_ms, progress=progress)
 
     def render(
         self,
@@ -1428,6 +1429,8 @@ class Script:
         branch: Term,
         values: Iterable[ModelValue] = (),
         timeout_ms: int | None = None,
+        *,
+        progress: smt_render.Progress | None = None,
     ) -> str:
         """Render one exact branch in place of the marked proof obligation."""
 
@@ -1435,7 +1438,7 @@ class Script:
         if self._obligation_index is None:
             raise SmtError("SMT script has no marked proof obligation")
         self._check_render_timeout(timeout_ms)
-        return self._render(values, branch, timeout_ms)
+        return self._render(values, branch, timeout_ms, progress)
 
     @staticmethod
     def _check_render_timeout(timeout_ms: int | None) -> None:
@@ -1449,6 +1452,7 @@ class Script:
         values: Iterable[ModelValue],
         branch: Term | None,
         timeout_ms: int | None,
+        progress: smt_render.Progress | None = None,
     ) -> str:
         self.seal_string_order()
         requested = tuple(values)
@@ -1457,7 +1461,7 @@ class Script:
         if effective_timeout is not None:
             lines.append(f"(set-option :timeout {effective_timeout})")
         lines.extend(["(set-option :produce-models true)", "(set-logic ALL)"])
-        body = self._render_body(branch)
+        body = self._render_body(branch, progress)
         suffix = ""
         if requested:
             names = []
@@ -1472,12 +1476,12 @@ class Script:
                     names.append(term.render())
                 else:
                     raise SmtError("only named constants may be requested")
-            suffix = "".join(f"(define-fun {name} () Bool {predicate.render_shared()})\n"
+            suffix = "".join(f"(define-fun {name} () Bool {predicate.render_shared(progress)})\n"
                              for name, predicate in definitions.items())
             suffix += f"(get-value ({' '.join(names)}))\n"
         return "".join(("\n".join(lines), "\n", body, suffix))
 
-    def _render_body(self, branch: Term | None) -> str:
+    def _render_body(self, branch: Term | None, progress: smt_render.Progress | None) -> str:
         # Declarations/assertions are append-only and their terms are immutable.
         # Default rendering and explicitly selecting the marked obligation
         # have exactly the same assertion list. Keep that effective predicate
@@ -1494,7 +1498,7 @@ class Script:
         del cached  # release the previous large body before rendering another
         scope_cache = self._scope_render_cache if self._scope_render_cache.entries else None
         context = smt_render.RenderContext(
-            (declaration.name for declaration in self._declarations), scope_cache,
+            (declaration.name for declaration in self._declarations), scope_cache, progress,
         )
         ordinary_assertions = list(self._ordinary_assertions)
         if branch is not None:
@@ -1507,7 +1511,8 @@ class Script:
             # avoid cache overhead. Counting piggybacks on the
             # required name-hygiene traversal.
             context.scope_cache = self._scope_render_cache
-        lines = [declaration.render() for declaration in self._declarations]
+        lines = [decl.render(progress) if isinstance(decl, DefinitionDeclaration) else decl.render()
+                 for decl in self._declarations]
         lines.extend(f"(assert {smt_render.render_scope(assertion, context)})"
                      for assertion in ordered_assertions)
         lines.append("(check-sat)\n")

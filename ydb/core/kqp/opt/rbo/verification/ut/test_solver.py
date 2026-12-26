@@ -926,11 +926,56 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertEqual(result.phase, 'soundness')
         run.assert_called_once()
 
+    def test_large_obligation_stops_before_emitting_the_formula_or_starting_z3(self):
+        script = smt.Script()
+        predicate = smt.and_(*(script.fresh_constant("p", smt.BOOL) for _ in range(32)))
+        problem = one_query(script, predicate)
+        budget = smt_process.SolverBudget(1.0)
+        with (mock.patch.object(smt_render, "_CHECK_INTERVAL", 8),
+              mock.patch.object(smt_process.time, "monotonic", side_effect=[0, 2]),
+              mock.patch.object(smt_render, "render_scope", side_effect=AssertionError("finished graph walk")),
+              mock.patch.object(smt_process, "run_solver", side_effect=AssertionError("solver started"))):
+            answer = smt_process.query_obligation(problem, "z3", (), budget, problem.semantic_mismatch)
+        self.assertEqual(answer.status, "unknown")
+        self.assertIn("deadline expired while rendering", answer.reason)
+        self.assertIsNone(script._rendered_body)
+        # A later export has no solver deadline. The script remains usable.
+        self.assertIn(predicate.render(), problem.formula())
+
+    def test_timing_out_while_rendering_model_flags_retains_only_the_exact_sat_answer(self):
+        script = smt.Script()
+        terms = tuple(script.fresh_constant("p", smt.BOOL) for _ in range(32))
+        problem = one_query(script)
+        now = [0]
+        original = smt.Term.render_shared
+
+        def late(flag, progress):
+            now[0] = 2
+            return original(flag, progress)
+
+        sat = subprocess.CompletedProcess(["z3"], 0, "sat\n", "")
+        with (mock.patch.object(smt_render, "_CHECK_INTERVAL", 8),
+              mock.patch.object(smt_process.time, "monotonic", side_effect=lambda: now[0]),
+              mock.patch.object(smt.Term, "render_shared", new=late),
+              mock.patch.object(smt_process, "run_solver", return_value=sat) as run):
+            answer = smt_process.query_obligation(
+                problem, "z3", terms, smt_process.SolverBudget(1), problem.semantic_mismatch,
+                witness_errors=(smt.and_(*terms), smt.FALSE),
+            )
+        run.assert_called_once()
+        self.assertEqual(answer.status, "unknown")
+        self.assertIs(answer.evidence, smt_process.QueryPhase.SAT_WITHOUT_MODEL)
+        self.assertFalse(answer.values)
+        self.assertIn("deadline expired while rendering its model query", answer.reason)
+        verdict = solver._verdict(problem, answer, fixed_input=False)
+        self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+        self.assertIsNone(verdict.witness)
+
     def test_render_time_reduces_the_solver_process_deadline(self):
         now = [100.0]
         problem = one_query(smt.Script())
 
-        def render(branch, projection, timeout_ms):
+        def render(branch, projection, timeout_ms, *, progress):
             self.assertIs(branch, problem.semantic_mismatch)
             self.assertFalse(projection)
             now[0] = 100.75
@@ -954,7 +999,7 @@ class SolverProtocolTest(unittest.TestCase):
         requested = (script.fresh_constant("present", smt.BOOL),)
         problem = one_query(script)
 
-        def render(branch, projection, timeout_ms):
+        def render(branch, projection, timeout_ms, *, progress):
             self.assertIs(branch, problem.semantic_mismatch)
             now[0] = 100.8 if projection else 100.1
             return '(check-sat)'

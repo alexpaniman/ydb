@@ -14,7 +14,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterable, Literal, Mapping, TypeAlias
 
-from . import smt
+from . import smt, smt_render
 from .errors import SolverError
 from .list_parameters import ListWitnessError
 from .methods import Method, ReportMethod, WitnessMethod
@@ -147,10 +147,15 @@ def _execute(
         raise ProcessDeadlineExceeded(f"global solver deadline expired before {stage}")
     if check_limit_ms is not None:
         timeout_ms = check_limit_ms if timeout_ms is None else min(timeout_ms, check_limit_ms)
-    formula = problem.branch_formula(branch, projection, timeout_ms)
-    if budget.remaining_ms() == 0:
-        stage = "its model query" if projection else "the satisfiability check"
-        raise ProcessDeadlineExceeded(f"global solver deadline expired while rendering {stage}")
+
+    def check_time():
+        if budget.remaining_ms() == 0:
+            stage = "its model query" if projection else "the satisfiability check"
+            raise ProcessDeadlineExceeded(f"global solver deadline expired while rendering {stage}")
+
+    progress = smt_render.Progress(check_time) if budget.deadline is not None else None
+    formula = problem.branch_formula(branch, projection, timeout_ms, progress=progress)
+    check_time()
     try:
         # Only the first check may have a shorter limit. Once SAT is established,
         # allow all remaining time to extract a complete model.
