@@ -17,6 +17,7 @@
 
 #include <util/folder/tempdir.h>
 #include <util/stream/file.h>
+#include <util/string/subst.h>
 #include <util/system/shellcommand.h>
 
 #include <mutex>
@@ -75,6 +76,7 @@ TIntrusivePtr<IKqpGateway> MakeGateway(Tests::TServer& server) {
         server.GetRuntime()->GetAnyNodeActorSystem(),
         TIntrusivePtr<NYql::TKikimrConfiguration>(),
         false);
+    loader->EnableColumnShardLayoutCapture();
     return CreateKikimrIcGateway(
         TestCluster,
         NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY,
@@ -180,6 +182,91 @@ const NJson::TJsonValue& PlanNode(
     return *match;
 }
 
+// Snapshots use plan-local IU numbers. Resolve physical names only via
+// actual scan bindings and direct aliases, never by assuming a label or ID.
+TString SourceColumn(const NJson::TJsonValue& snapshot, const TString& id) {
+    THashMap<TString, TString> names;
+    for (const auto& node : snapshot["plan"]["nodes"].GetArraySafe()) {
+        const auto& op = node["op"].GetStringSafe();
+        if (op == "scan") {
+            for (const auto* key : {"columns", "predicate_columns"}) {
+                if (node[key].IsArray()) {
+                    for (const auto& col : node[key].GetArraySafe()) {
+                        names[col["output"].GetStringSafe()] = col["source"].GetStringSafe();
+                    }
+                }
+            }
+        } else if (op == "project") {
+            const auto prior = names;
+            for (const auto& col : node["columns"].GetArraySafe()) {
+                const auto& expr = col["expression"];
+                const auto output = col["output"].GetStringSafe();
+                names.erase(output);
+                if (expr["kind"].GetStringSafe() == "column") {
+                    if (const auto* source = prior.FindPtr(expr["column"].GetStringSafe())) {
+                        names.emplace(output, *source);
+                    }
+                }
+            }
+        }
+    }
+    UNIT_ASSERT_C(names.contains(id), id << " has no direct storage binding");
+    return names.at(id);
+}
+
+// Main implements a whole-partition window as a grouped aggregate
+// joined back with NULL-equal partition keys. Check both phases and
+// their actual dataflow without relying on generated column labels.
+void AssertPartitionAggregate(const NJson::TJsonValue& plan, TStringBuf function, const TVector<TString>& partition) {
+    const NJson::TJsonValue* result = nullptr;
+    for (const auto* group : PlanNodes(plan, "aggregate")) {
+        const auto& keys = (*group)["keys"].GetArraySafe();
+        if ((*group)["phase"].GetStringSafe() == "final" && keys.size() == partition.size() &&
+            (*group)["aggregates"][0]["function"].GetStringSafe() == function)
+        {
+            UNIT_ASSERT(!result);
+            result = group;
+        }
+    }
+    UNIT_ASSERT(result);
+    const auto& partial = PlanNode(plan, (*result)["input"].GetStringSafe());
+    UNIT_ASSERT_VALUES_EQUAL(partial["op"].GetStringSafe(), "aggregate");
+    UNIT_ASSERT_VALUES_EQUAL(partial["phase"].GetStringSafe(), "intermediate");
+    UNIT_ASSERT_VALUES_EQUAL(partial["keys"], (*result)["keys"]);
+    UNIT_ASSERT_VALUES_EQUAL(partial["aggregates"][0]["function"].GetStringSafe(), function);
+    const auto& trait = (*result)["aggregates"][0];
+    UNIT_ASSERT_VALUES_EQUAL(trait["input"], partial["aggregates"][0]["output"]);
+    UNIT_ASSERT_VALUES_EQUAL(trait["type"].GetStringSafe(), "Decimal(35,2)");
+    UNIT_ASSERT(trait["nullable"].GetBooleanSafe());
+    THashSet<TString> grouping;
+    for (size_t i = 0; i < partition.size(); ++i) {
+        const auto& id = (*result)["keys"][i].GetStringSafe();
+        UNIT_ASSERT_VALUES_EQUAL(SourceColumn(plan, id), partition[i]);
+        UNIT_ASSERT(grouping.insert(id).second);
+    }
+    size_t matches = 0;
+    for (const auto* join : PlanNodes(plan, "join")) {
+        if ((*join)["right"] != (*result)["id"]) {
+            continue;
+        }
+        ++matches;
+        UNIT_ASSERT_VALUES_EQUAL((*join)["kind"].GetStringSafe(), "inner");
+        for (const auto& key : (*join)["keys"].GetArraySafe()) {
+            UNIT_ASSERT(key["equal_nulls"].GetBooleanSafe());
+            const auto& right = key["right"].GetStringSafe();
+            UNIT_ASSERT(grouping.erase(right));
+            UNIT_ASSERT_VALUES_EQUAL(SourceColumn(plan, key["left"].GetStringSafe()), SourceColumn(plan, right));
+        }
+    }
+    UNIT_ASSERT_VALUES_EQUAL(matches, 1);
+    UNIT_ASSERT(grouping.empty());
+    bool shuffled = false;
+    for (const auto& edge : plan["stage_graph"]["edges"].GetArraySafe()) {
+        shuffled |= edge["kind"].GetStringSafe() == "hash_shuffle" && edge["keys"] == (*result)["keys"];
+    }
+    UNIT_ASSERT(shuffled);
+}
+
 void CollectConjuncts(
     const NJson::TJsonValue& expression,
     TVector<const NJson::TJsonValue*>& conjuncts)
@@ -256,7 +343,7 @@ void AssertSort(
     const auto& order = sort["order"].GetArraySafe();
     UNIT_ASSERT_VALUES_EQUAL(order.size(), 2);
     UNIT_ASSERT_VALUES_EQUAL(order[0]["ascending"].GetBooleanSafe(), false);
-    UNIT_ASSERT_VALUES_EQUAL(order[0]["nulls_first"].GetBooleanSafe(), true);
+    UNIT_ASSERT_VALUES_EQUAL(order[0]["nulls_first"].GetBooleanSafe(), false);
     UNIT_ASSERT_VALUES_EQUAL(order[1]["ascending"].GetBooleanSafe(), true);
     UNIT_ASSERT_VALUES_EQUAL(order[1]["nulls_first"].GetBooleanSafe(), true);
     if (!hasLimit) {
@@ -465,6 +552,7 @@ NJson::TJsonValue BuildVerificationProblem(
         command.GetError() << command.GetOutput());
 
     NJson::TJsonValue verdict;
+    UNIT_ASSERT_C(!command.GetOutput().empty(), command.GetError());
     UNIT_ASSERT_C(
         NJson::ReadJsonTree(command.GetOutput(), &verdict, true),
         command.GetOutput());
@@ -718,34 +806,17 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             initialLimit["id"].GetStringSafe());
 
         const auto& finalScan = OnlyPlanNode(final, "scan");
-        UNIT_ASSERT(finalScan["pushed_limit"].IsNull());
-        const auto finalLimits = PlanNodes(final, "limit");
-        UNIT_ASSERT_VALUES_EQUAL(finalLimits.size(), 2);
-        const NJson::TJsonValue* intermediateLimit = nullptr;
-        const NJson::TJsonValue* finalLimit = nullptr;
-        for (const auto* limit : finalLimits) {
-            const auto phase = (*limit)["phase"].GetStringSafe();
-            if (phase == "intermediate") {
-                intermediateLimit = limit;
-            } else if (phase == "final") {
-                finalLimit = limit;
-            }
-        }
-        UNIT_ASSERT(intermediateLimit);
-        UNIT_ASSERT(finalLimit);
-        AssertLimit(*intermediateLimit, "intermediate");
-        AssertLimit(*finalLimit, "final");
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*intermediateLimit)["input"].GetStringSafe(),
-            finalScan["id"].GetStringSafe());
-        UNIT_ASSERT_VALUES_EQUAL(
-            (*finalLimit)["input"].GetStringSafe(),
-            (*intermediateLimit)["id"].GetStringSafe());
+        UNIT_ASSERT_VALUES_EQUAL(finalScan["storage"].GetStringSafe(), "row");
+        const auto& prefix = finalScan["pushed_limit"];
+        UNIT_ASSERT_VALUES_EQUAL(prefix["kind"].GetStringSafe(), "literal");
+        UNIT_ASSERT_VALUES_EQUAL(prefix["type"].GetStringSafe(), "Uint64");
+        UNIT_ASSERT_VALUES_EQUAL(prefix["value"].GetUIntegerSafe(), 1);
+        const auto& finalLimit = OnlyPlanNode(final, "limit");
+        AssertLimit(finalLimit, "final");
+        UNIT_ASSERT_VALUES_EQUAL(finalLimit["input"].GetStringSafe(), finalScan["id"].GetStringSafe());
         const auto& finalProject = PlanNode(final, final["plan"]["root"].GetStringSafe());
         UNIT_ASSERT_VALUES_EQUAL(finalProject["op"].GetStringSafe(), "project");
-        UNIT_ASSERT_VALUES_EQUAL(
-            finalProject["input"].GetStringSafe(),
-            (*finalLimit)["id"].GetStringSafe());
+        UNIT_ASSERT_VALUES_EQUAL(finalProject["input"].GetStringSafe(), finalLimit["id"].GetStringSafe());
 
         const auto& stages = final["stage_graph"]["stages"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(stages.size(), 2);
@@ -845,21 +916,13 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                 );
             )";
             const auto pair = VerifyRealHostSnapshotPair(kikimr, query);
-            for (const auto* snapshot : {&pair.Initial, &pair.Final}) {
-                TVector<const NJson::TJsonValue*> windows;
-                CollectExpressions(*snapshot, function == "SUM" ? "window_sum" : "window_avg", windows);
-                UNIT_ASSERT_VALUES_EQUAL(windows.size(), 1);
-                UNIT_ASSERT_VALUES_EQUAL((*windows.front())["type"].GetStringSafe(), "Decimal(35,2)");
-                UNIT_ASSERT((*windows.front())["nullable"].GetBooleanSafe());
-            }
+            TVector<const NJson::TJsonValue*> windows;
+            CollectExpressions(pair.Initial, function == "SUM" ? "window_sum" : "window_avg", windows);
+            UNIT_ASSERT_VALUES_EQUAL(windows.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL((*windows.front())["type"].GetStringSafe(), "Decimal(35,2)");
+            UNIT_ASSERT((*windows.front())["nullable"].GetBooleanSafe());
+            AssertPartitionAggregate(pair.Final, function == "SUM" ? "sum" : "avg", {"Bucket"});
         }
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-        auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
-        IKqpHost::TPrepareSettings settings;
-        settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
         const TString query = R"(--!syntax_v1
             SELECT SUM(Total) OVER (
                 PARTITION BY Bucket ORDER BY Id ROWS UNBOUNDED PRECEDING
@@ -869,14 +932,19 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                 FROM `/Root/RboNativeWindow` GROUP BY Bucket, Id
             );
         )";
-        const auto prepared = kikimr.GetTestServer().GetRuntime()->RunCall([host, query, settings] {
-            return host->SyncPrepareDataQuery(query, settings);
-        });
-        UNIT_ASSERT_C(prepared.Success(), prepared.Issues().ToString());
-        const auto results = sink->Extract();
-        UNIT_ASSERT_VALUES_EQUAL(results.size(), 2);
-        UNIT_ASSERT(!results[0].IsSupported());
-        UNIT_ASSERT_STRING_CONTAINS(results[0].UnsupportedReason, "Native Window");
+        const auto pair = VerifyRealHostSnapshotPair(kikimr, query);
+        for (const auto* snapshot : {&pair.Initial, &pair.Final}) {
+            TVector<const NJson::TJsonValue*> running;
+            CollectExpressions(*snapshot, "window_rows_sum", running);
+            UNIT_ASSERT_VALUES_EQUAL(running.size(), 1);
+            const auto& expression = *running.front();
+            UNIT_ASSERT_VALUES_EQUAL(expression["frame"].GetStringSafe(), "rows_unbounded_preceding_current_row");
+            UNIT_ASSERT_VALUES_EQUAL(expression["type"].GetStringSafe(), "Decimal(35,2)");
+            UNIT_ASSERT(expression["nullable"].GetBooleanSafe());
+            UNIT_ASSERT_VALUES_EQUAL(expression["partition_by"].GetArraySafe().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(expression["order_by"].GetArraySafe().size(), 1);
+            UNIT_ASSERT(expression["order_by"][0]["ascending"].GetBooleanSafe());
+        }
     }
 
     Y_UNIT_TEST(RealHostVerifiesMapCopyingOneSourceToTwoOutputs) {
@@ -1054,7 +1122,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         const auto& subplan = subplans[0];
         UNIT_ASSERT_VALUES_EQUAL(subplan["kind"].GetStringSafe(), "in");
         UNIT_ASSERT_VALUES_EQUAL(subplan["type"].GetStringSafe(), "Bool");
-        UNIT_ASSERT(!subplan["nullable"].GetBooleanSafe());
+        UNIT_ASSERT(subplan["nullable"].GetBooleanSafe());
         UNIT_ASSERT_VALUES_EQUAL(
             subplan["lookup"]["type"].GetStringSafe(),
             "Int64");
@@ -1090,7 +1158,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         const auto& subplan = subplans[0];
         UNIT_ASSERT_VALUES_EQUAL(subplan["kind"].GetStringSafe(), "in");
         UNIT_ASSERT_VALUES_EQUAL(subplan["type"].GetStringSafe(), "Bool");
-        UNIT_ASSERT(!subplan["nullable"].GetBooleanSafe());
+        UNIT_ASSERT(subplan["nullable"].GetBooleanSafe());
         UNIT_ASSERT_VALUES_EQUAL(
             subplan["lookup"]["type"].GetStringSafe(),
             "Date");
@@ -1585,7 +1653,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateExistsColumnTables(kikimr);
 
-        const auto pair = VerifyRealHostSnapshotPair(kikimr, R"(--!syntax_v1
+        TString query = R"(--!syntax_v1
             SELECT outer_row.Id
             FROM `/Root/RboExistsOuter` AS outer_row
             WHERE outer_row.Payload == (
@@ -1597,7 +1665,18 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                 FROM `/Root/RboExistsInner` AS inner_row
                 WHERE inner_row.MatchKey == outer_row.MatchKey
             );
-        )");
+        )";
+        // MatchKey is nullable and not unique. Two matching rows are
+        // possible, and this semantic snapshot has no block-join demand
+        // evidence for the checked build. Keep the exclusion observable.
+        const auto unchecked = CaptureRealHostSnapshotPair(kikimr, query);
+        UNIT_ASSERT_VALUES_EQUAL(unchecked.Verdict["status"].GetStringSafe(), "UNKNOWN");
+        UNIT_ASSERT_VALUES_EQUAL(unchecked.Verdict["in_domain_proof_method"].GetStringSafe(), "smt");
+        UNIT_ASSERT_STRING_CONTAINS(unchecked.Verdict["reason"].GetStringSafe(), "scalar subquery cardinality guard");
+
+        // Fixing the complete primary key discharges the guard independently.
+        UNIT_ASSERT_VALUES_EQUAL(SubstGlobal(query, "scalar_row.MatchKey == 0", "scalar_row.Id == 0"), 1);
+        const auto pair = VerifyRealHostSnapshotPair(kikimr, query);
 
         const auto& subplans = pair.Initial["plan"]["subplans"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(subplans.size(), 2);
@@ -1742,11 +1821,15 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                     comparisons);
                 UNIT_ASSERT_VALUES_EQUAL(equalities.size(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(comparisons.size(), 2);
-                UNIT_ASSERT_VALUES_EQUAL(
-                    PlanNode(
-                        pair.Initial,
-                        subplan["root"].GetStringSafe())["op"].GetStringSafe(),
-                    "scan");
+                const auto& project = PlanNode(pair.Initial, subplan["root"].GetStringSafe());
+                UNIT_ASSERT_VALUES_EQUAL(project["op"].GetStringSafe(), "project");
+                for (const auto& column : project["columns"].GetArraySafe()) {
+                    const auto& expression = column["expression"];
+                    UNIT_ASSERT_VALUES_EQUAL(expression["kind"].GetStringSafe(), "column");
+                    UNIT_ASSERT_VALUES_EQUAL(expression["column"].GetStringSafe(), column["output"].GetStringSafe());
+                }
+                const auto& scan = PlanNode(pair.Initial, project["input"].GetStringSafe());
+                UNIT_ASSERT_VALUES_EQUAL(scan["op"].GetStringSafe(), "scan");
             }
             UNIT_ASSERT_VALUES_EQUAL(bindings.size(), 3);
             UNIT_ASSERT_VALUES_EQUAL(roots.size(), 3);
@@ -1912,7 +1995,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         const auto& initialLimit = OnlyPlanNode(initial, "limit");
         AssertLimit(initialLimit, "undefined");
         const auto initialProjects = PlanNodes(initial, "project");
-        UNIT_ASSERT_VALUES_EQUAL(initialProjects.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(initialProjects.size(), 3);
         const NJson::TJsonValue* orderedProject = nullptr;
         for (const auto* project : initialProjects) {
             if ((*project)["input"].GetStringSafe() ==
@@ -1931,19 +2014,24 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
 
         const auto& finalSort = OnlyPlanNode(final, "sort");
         AssertSort(finalSort, "intermediate", true);
-        const auto& finalProject = OnlyPlanNode(final, "project");
-        UNIT_ASSERT_VALUES_EQUAL(
-            finalProject["input"].GetStringSafe(),
-            finalSort["id"].GetStringSafe());
-        UNIT_ASSERT_VALUES_EQUAL(finalProject["ordered"].GetBooleanSafe(), false);
+        // A final result projection now fixes the public output names
+        // independently of the ordered copy immediately after the merge.
+        UNIT_ASSERT_VALUES_EQUAL(PlanNodes(final, "project").size(), 2);
         const auto& finalLimit = OnlyPlanNode(final, "limit");
         AssertLimit(finalLimit, "final");
-        UNIT_ASSERT_VALUES_EQUAL(
-            finalLimit["input"].GetStringSafe(),
-            finalProject["id"].GetStringSafe());
-        UNIT_ASSERT_VALUES_EQUAL(
-            final["plan"]["root"].GetStringSafe(),
-            finalLimit["id"].GetStringSafe());
+        const auto& finalProject = PlanNode(final, finalLimit["input"].GetStringSafe());
+        UNIT_ASSERT_VALUES_EQUAL(finalProject["op"].GetStringSafe(), "project");
+        UNIT_ASSERT(finalProject["ordered"].GetBooleanSafe());
+        UNIT_ASSERT_VALUES_EQUAL(finalProject["input"].GetStringSafe(), finalSort["id"].GetStringSafe());
+        for (const auto* snapshot : {&initial, &final}) {
+            const auto& terminal = PlanNode(*snapshot, (*snapshot)["plan"]["root"].GetStringSafe());
+            UNIT_ASSERT_VALUES_EQUAL(terminal["op"].GetStringSafe(), "project");
+            UNIT_ASSERT(terminal["ordered"].GetBooleanSafe());
+            UNIT_ASSERT_VALUES_EQUAL(terminal["input"].GetStringSafe(), OnlyPlanNode(*snapshot, "limit")["id"].GetStringSafe());
+            const auto& order = OnlyPlanNode(*snapshot, "sort")["order"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(SourceColumn(*snapshot, order[0]["column"].GetStringSafe()), "A");
+            UNIT_ASSERT_VALUES_EQUAL(SourceColumn(*snapshot, order[1]["column"].GetStringSafe()), "B");
+        }
 
         const auto& edges = final["stage_graph"]["edges"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL(edges.size(), 1);
@@ -2627,7 +2715,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         const auto initial = ParseSnapshot(results[0]);
         const auto final = ParseSnapshot(results[1]);
 
-        const auto assertDecimalPredicate = [](const NJson::TJsonValue& predicate) {
+        const auto assertDecimalPredicate = [](const NJson::TJsonValue& snapshot, const NJson::TJsonValue& predicate) {
             TVector<const NJson::TJsonValue*> comparisons;
             CollectConjuncts(predicate, comparisons);
             UNIT_ASSERT_VALUES_EQUAL(comparisons.size(), 2);
@@ -2640,8 +2728,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                     (*comparison)["left"]["kind"].GetStringSafe(),
                     "column");
                 UNIT_ASSERT_VALUES_EQUAL(
-                    (*comparison)["left"]["column"].GetStringSafe(),
-                    "/Root/RboDecimal.D");
+                    SourceColumn(snapshot, (*comparison)["left"]["column"].GetStringSafe()), "D");
                 const auto& literal = (*comparison)["right"];
                 UNIT_ASSERT_VALUES_EQUAL(literal["kind"].GetStringSafe(), "literal");
                 UNIT_ASSERT_VALUES_EQUAL(
@@ -2660,11 +2747,11 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
 
         const auto& initialScan = OnlyPlanNode(initial, "scan");
         UNIT_ASSERT(initialScan["predicate"].IsNull());
-        assertDecimalPredicate(OnlyPlanNode(initial, "filter")["predicate"]);
+        assertDecimalPredicate(initial, OnlyPlanNode(initial, "filter")["predicate"]);
 
         const auto finalFilters = PlanNodes(final, "filter");
         UNIT_ASSERT_VALUES_EQUAL(finalFilters.size(), 1);
-        assertDecimalPredicate((*finalFilters.front())["predicate"]);
+        assertDecimalPredicate(final, (*finalFilters.front())["predicate"]);
         UNIT_ASSERT(OnlyPlanNode(final, "scan")["predicate"].IsNull());
 
         const auto verdict = BuildVerificationProblem(results[0], results[1]);
@@ -2885,11 +2972,11 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                 UNIT_ASSERT_VALUES_EQUAL(
                     argument["kind"].GetStringSafe(),
                     "column");
-                sources.insert(argument["column"].GetStringSafe());
+                sources.insert(SourceColumn(snapshot, argument["column"].GetStringSafe()));
             }
             const THashSet<TString> expectedSources = {
-                "/Root/RboExistsInner.Payload",
-                "/Root/RboExistsInner.Amount",
+                "Payload",
+                "Amount",
             };
             UNIT_ASSERT_VALUES_EQUAL(sources, expectedSources);
             const THashSet<TString> expectedAuditedSourceTypes = {
@@ -2978,7 +3065,9 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
 
         const auto initialAggregates = PlanNodes(initial, "aggregate");
         UNIT_ASSERT_VALUES_EQUAL(initialAggregates.size(), 1);
-        assertSum(*initialAggregates.front(), "undefined", "/Root/RboDecimal.D");
+        const auto initialInput = (*initialAggregates.front())["aggregates"][0]["input"].GetStringSafe();
+        UNIT_ASSERT_VALUES_EQUAL(SourceColumn(initial, initialInput), "D");
+        assertSum(*initialAggregates.front(), "undefined", initialInput);
 
         const auto finalAggregates = PlanNodes(final, "aggregate");
         UNIT_ASSERT_VALUES_EQUAL(finalAggregates.size(), 2);
@@ -2994,7 +3083,9 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         }
         UNIT_ASSERT(intermediate);
         UNIT_ASSERT(finalAggregate);
-        assertSum(*intermediate, "intermediate", "/Root/RboDecimal.D");
+        const auto partialInput = (*intermediate)["aggregates"][0]["input"].GetStringSafe();
+        UNIT_ASSERT_VALUES_EQUAL(SourceColumn(final, partialInput), "D");
+        assertSum(*intermediate, "intermediate", partialInput);
         const TString partialOutput =
             (*intermediate)["aggregates"][0]["output"].GetStringSafe();
         assertSum(*finalAggregate, "final", partialOutput);
@@ -3046,7 +3137,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             const auto& order = sort["order"].GetArraySafe();
             UNIT_ASSERT_VALUES_EQUAL(order.size(), 1);
             UNIT_ASSERT(!order[0]["ascending"].GetBooleanSafe());
-            UNIT_ASSERT(order[0]["nulls_first"].GetBooleanSafe());
+            UNIT_ASSERT(!order[0]["nulls_first"].GetBooleanSafe());
         };
         const auto& initialSort = OnlyPlanNode(initial, "sort");
         const auto& finalSort = OnlyPlanNode(final, "sort");
@@ -3200,7 +3291,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                 auto limit = NJson::TJsonValue(NJson::JSON_MAP);
                 limit["kind"] = "literal";
                 limit["type"] = "Uint64";
-                limit["value"] = ui64(0);
+                // Zero disables the ColumnShard cap. One cuts two co-located rows.
+                limit["value"] = ui64(1);
                 node["pushed_limit"] = std::move(limit);
             }
         }
@@ -3379,9 +3471,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         UNIT_ASSERT_VALUES_EQUAL(initialExists.size(), 1);
         const TString initialPresenceColumn =
             (*initialExists.front())["arg"]["column"].GetStringSafe();
-        UNIT_ASSERT(
-            initialPresenceColumn == "Payload" ||
-            initialPresenceColumn.EndsWith(".Payload"));
+        UNIT_ASSERT_VALUES_EQUAL(SourceColumn(initial, initialPresenceColumn), "Payload");
 
         const auto& finalScan = OnlyPlanNode(final, "scan");
         UNIT_ASSERT(!finalScan["predicate"].IsNull());
@@ -3400,12 +3490,12 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                 const auto& exists = conjunct["arg"];
                 UNIT_ASSERT_VALUES_EQUAL(exists["kind"].GetStringSafe(), "exists");
                 UNIT_ASSERT_VALUES_EQUAL(exists["arg"]["kind"].GetStringSafe(), "column");
-                UNIT_ASSERT_VALUES_EQUAL(exists["arg"]["column"].GetStringSafe(), "Payload");
+                UNIT_ASSERT_VALUES_EQUAL(SourceColumn(final, exists["arg"]["column"].GetStringSafe()), "Payload");
                 UNIT_ASSERT(kinds.insert("empty").second);
                 UNIT_ASSERT(columns.insert("Payload").second);
                 continue;
             }
-            const TString column = conjunct["left"]["column"].GetStringSafe();
+            const TString column = SourceColumn(final, conjunct["left"]["column"].GetStringSafe());
             kinds.insert(kind);
             columns.insert(column);
             UNIT_ASSERT_VALUES_EQUAL(
@@ -3933,7 +4023,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         const auto initial = ParseSnapshot(results[0]);
         const auto final = ParseSnapshot(results[1]);
 
-        auto assertPresencePredicate = [](const NJson::TJsonValue& predicate) {
+        auto assertPresencePredicate = [](const NJson::TJsonValue& snapshot, const NJson::TJsonValue& predicate) {
             UNIT_ASSERT_VALUES_EQUAL(predicate["kind"].GetStringSafe(), "or");
             const auto& alternatives = predicate["args"].GetArraySafe();
             UNIT_ASSERT_VALUES_EQUAL(alternatives.size(), 2);
@@ -3951,10 +4041,10 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                 UNIT_ASSERT_VALUES_EQUAL((*presence)["kind"].GetStringSafe(), "exists");
                 const TString column = (*presence)["arg"]["column"].GetStringSafe();
                 if (negated) {
-                    UNIT_ASSERT(column == "A" || column.EndsWith(".A"));
+                    UNIT_ASSERT_VALUES_EQUAL(SourceColumn(snapshot, column), "A");
                     UNIT_ASSERT(columns.insert("empty:A").second);
                 } else {
-                    UNIT_ASSERT(column == "B" || column.EndsWith(".B"));
+                    UNIT_ASSERT_VALUES_EQUAL(SourceColumn(snapshot, column), "B");
                     UNIT_ASSERT(columns.insert("exists:B").second);
                 }
             }
@@ -3965,10 +4055,10 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
 
         const auto& initialScan = OnlyPlanNode(initial, "scan");
         UNIT_ASSERT(initialScan["predicate"].IsNull());
-        assertPresencePredicate(OnlyPlanNode(initial, "filter")["predicate"]);
+        assertPresencePredicate(initial, OnlyPlanNode(initial, "filter")["predicate"]);
 
         UNIT_ASSERT(PlanNodes(final, "filter").empty());
-        assertPresencePredicate(OnlyPlanNode(final, "scan")["predicate"]);
+        assertPresencePredicate(final, OnlyPlanNode(final, "scan")["predicate"]);
 
         const auto verdict = BuildVerificationProblem(results[0], results[1]);
         UNIT_ASSERT_VALUES_EQUAL(
@@ -4000,8 +4090,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         ] {
             return host->SyncPrepareDataQuery(query, settings);
         });
-        UNIT_ASSERT(!prepared.Success());
-        UNIT_ASSERT(!prepared.Issues().ToString().empty());
+        UNIT_ASSERT_C(prepared.Success(), prepared.Issues().ToString());
 
         const auto results = sink->Extract();
         UNIT_ASSERT_VALUES_EQUAL_C(
@@ -4065,20 +4154,19 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                         !expression["nullable"].GetBooleanSafe());
                 }
                 if (localRanks) {
-                    UNIT_ASSERT_VALUES_EQUAL(localRanks, 2);
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        executionOrder,
-                        THashSet<ui64>({0, 1}));
-                    rankProjects.push_back(
-                        (*project)["id"].GetStringSafe());
+                    UNIT_ASSERT_VALUES_EQUAL(localRanks, 1);
+                    UNIT_ASSERT_VALUES_EQUAL(executionOrder, THashSet<ui64>({0}));
+                    const auto& id = (*project)["id"].GetStringSafe();
+                    UNIT_ASSERT(names.contains(TString("native_rank_") + id));
+                    rankProjects.push_back(id);
                 }
             }
             UNIT_ASSERT_VALUES_EQUAL(rankCount, 6);
-            UNIT_ASSERT_VALUES_EQUAL(rankProjects.size(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(rankProjects.size(), 6);
             UNIT_ASSERT_VALUES_EQUAL(names.size(), 6);
-            for (ui32 ordinal = 0; ordinal < 6; ++ordinal) {
-                UNIT_ASSERT(names.contains(TStringBuilder()
-                    << "_yql_anonymous_window" << ordinal));
+            // Three independent branches each contain two ranks in series.
+            for (size_t i = 0; i < rankProjects.size(); i += 2) {
+                UNIT_ASSERT_VALUES_EQUAL(PlanNode(snapshot, rankProjects[i + 1])["input"].GetStringSafe(), rankProjects[i]);
             }
 
             TVector<const NJson::TJsonValue*> casts;
@@ -4162,10 +4250,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         ] {
             return host->SyncPrepareDataQuery(query, settings);
         });
-        UNIT_ASSERT(!prepared.Success());
-
         const TString issues = prepared.Issues().ToString();
-        UNIT_ASSERT(!issues.empty());
+        UNIT_ASSERT_C(prepared.Success(), issues);
         UNIT_ASSERT_C(!issues.Contains("Member not found: x.item_sk"), issues);
         UNIT_ASSERT_C(!issues.Contains("Member not found: x.d_date"), issues);
 
@@ -4176,204 +4262,80 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         const auto initial = ParseSnapshot(results[0]);
         const auto final = ParseSnapshot(results[1]);
 
-        const auto assertWindows = [](
-            const NJson::TJsonValue& snapshot,
-            TStringBuf sumPhase)
-        {
+        const auto assertWindows = [](const NJson::TJsonValue& snapshot, TStringBuf sumPhase) {
             TVector<std::pair<TString, TString>> windowProjects;
             THashSet<TString> names;
-            size_t sumProjects = 0;
-            size_t maxProjects = 0;
-            size_t sumLeaves = 0;
-            size_t maxLeaves = 0;
-            for (const auto* project : PlanNodes(snapshot, "project")) {
+            size_t sums = 0, maxima = 0;
+            TString maxPartition, maxOrder;
+            for (const auto* project : PlanNodes(snapshot, "logical_window")) {
                 TVector<const NJson::TJsonValue*> windows;
-                for (const auto& column :
-                     (*project)["columns"].GetArraySafe())
-                {
-                    const auto& expression = column["expression"];
-                    if (!expression["kind"].IsString()) {
-                        continue;
+                CollectExpressions(*project, "window_rows_sum", windows);
+                CollectExpressions(*project, "window_rows_max", windows);
+                UNIT_ASSERT_VALUES_EQUAL(windows.size(), 1);
+                const auto& expr = *windows.front();
+                const auto& id = (*project)["id"].GetStringSafe();
+                UNIT_ASSERT_VALUES_EQUAL(expr.GetMapSafe().size(), 9);
+                UNIT_ASSERT_VALUES_EQUAL(expr["window_name"].GetStringSafe(), id);
+                UNIT_ASSERT(names.insert(id).second);
+                UNIT_ASSERT_VALUES_EQUAL(expr["execution_order"].GetUIntegerSafe(), 0);
+                UNIT_ASSERT_VALUES_EQUAL(expr["frame"].GetStringSafe(), "rows_unbounded_preceding_current_row");
+                UNIT_ASSERT_VALUES_EQUAL(expr["type"].GetStringSafe(), "Decimal(35,2)");
+                UNIT_ASSERT(expr["nullable"].GetBooleanSafe());
+                UNIT_ASSERT_VALUES_EQUAL(expr["partition_by"].GetArraySafe().size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(expr["order_by"].GetArraySafe().size(), 1);
+                const auto& partition = expr["partition_by"][0].GetStringSafe();
+                const auto& order = expr["order_by"][0];
+                UNIT_ASSERT(order["ascending"].GetBooleanSafe());
+                UNIT_ASSERT(order["nulls_first"].GetBooleanSafe());
+                const auto& key = order["column"].GetStringSafe();
+                const auto& value = expr["input"].GetStringSafe();
+                UNIT_ASSERT(!partition.empty() && !key.empty() && !value.empty());
+                windowProjects.emplace_back(id, partition);
+                if (expr["kind"].GetStringSafe() == "window_rows_max") {
+                    if (maxima++) {
+                        UNIT_ASSERT_VALUES_EQUAL(partition, maxPartition);
+                        UNIT_ASSERT_VALUES_EQUAL(key, maxOrder);
                     }
-                    const TString kind =
-                        expression["kind"].GetStringSafe();
-                    if (kind == "window_rows_sum" ||
-                        kind == "window_rows_max")
-                    {
-                        windows.push_back(&expression);
-                    }
-                }
-                if (windows.empty()) {
+                    maxPartition = partition;
+                    maxOrder = key;
                     continue;
                 }
 
-                const bool sumProject =
-                    windows.size() == 1 &&
-                    (*windows.front())["kind"].GetStringSafe() ==
-                        "window_rows_sum";
-                const bool maxProject =
-                    windows.size() == 2 &&
-                    (*windows[0])["kind"].GetStringSafe() ==
-                        "window_rows_max" &&
-                    (*windows[1])["kind"].GetStringSafe() ==
-                        "window_rows_max";
-                UNIT_ASSERT(sumProject || maxProject);
-                sumProjects += sumProject;
-                maxProjects += maxProject;
-
-                TString partition;
-                THashSet<ui64> localExecutionOrder;
-                for (const auto* expression : windows) {
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        expression->GetMapSafe().size(),
-                        9);
-                    UNIT_ASSERT(!(*expression)["input"]
-                        .GetStringSafe().empty());
-                    const auto& partitionBy =
-                        (*expression)["partition_by"].GetArraySafe();
-                    UNIT_ASSERT_VALUES_EQUAL(partitionBy.size(), 1);
-                    UNIT_ASSERT(partitionBy[0].IsString());
-                    if (partition.empty()) {
-                        partition = partitionBy[0].GetStringSafe();
-                    } else {
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            partitionBy[0].GetStringSafe(),
-                            partition);
+                ++sums;
+                const auto& input = PlanNode(snapshot, (*project)["input"].GetStringSafe());
+                const bool renamed = input["op"].GetStringSafe() == "project";
+                const auto& group = renamed ? PlanNode(snapshot, input["input"].GetStringSafe()) : input;
+                auto resolve = [&](const TString& field) -> TString {
+                    if (!renamed) {
+                        return field;
                     }
-                    const auto& order =
-                        (*expression)["order_by"].GetArraySafe();
-                    UNIT_ASSERT_VALUES_EQUAL(order.size(), 1);
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        order[0].GetMapSafe().size(),
-                        3);
-                    UNIT_ASSERT(!order[0]["column"]
-                        .GetStringSafe().empty());
-                    UNIT_ASSERT(order[0]["ascending"]
-                        .GetBooleanSafe());
-                    UNIT_ASSERT(order[0]["nulls_first"]
-                        .GetBooleanSafe());
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        (*expression)["frame"].GetStringSafe(),
-                        "rows_unbounded_preceding_current_row");
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        (*expression)["type"].GetStringSafe(),
-                        "Decimal(35,2)");
-                    UNIT_ASSERT((*expression)["nullable"]
-                        .GetBooleanSafe());
-
-                    const TString name =
-                        (*expression)["window_name"].GetStringSafe();
-                    UNIT_ASSERT(names.insert(name).second);
-                    const ui64 executionOrder =
-                        (*expression)["execution_order"]
-                            .GetUIntegerSafe();
-                    UNIT_ASSERT(localExecutionOrder.insert(
-                        executionOrder).second);
-                    if (name == "_yql_anonymous_window0" ||
-                        name == "_yql_anonymous_window1")
-                    {
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            (*expression)["kind"].GetStringSafe(),
-                            "window_rows_sum");
-                        UNIT_ASSERT_VALUES_EQUAL(executionOrder, 0);
-                        ++sumLeaves;
-                    } else if (name ==
-                            "_yql_anonymous_window2")
-                    {
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            (*expression)["kind"].GetStringSafe(),
-                            "window_rows_max");
-                        UNIT_ASSERT_VALUES_EQUAL(executionOrder, 0);
-                        ++maxLeaves;
-                    } else {
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            name,
-                            "_yql_anonymous_window3");
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            (*expression)["kind"].GetStringSafe(),
-                            "window_rows_max");
-                        UNIT_ASSERT_VALUES_EQUAL(executionOrder, 1);
-                        ++maxLeaves;
+                    for (const auto& col : input["columns"].GetArraySafe()) {
+                        if (col["output"].GetStringSafe() == field) {
+                            UNIT_ASSERT_VALUES_EQUAL(col["expression"]["kind"].GetStringSafe(), "column");
+                            return col["expression"]["column"].GetStringSafe();
+                        }
                     }
+                    UNIT_FAIL("Missing sum window input " << field);
+                    return {};
+                };
+                UNIT_ASSERT_VALUES_EQUAL(group["op"].GetStringSafe(), "aggregate");
+                UNIT_ASSERT_VALUES_EQUAL(group["phase"].GetStringSafe(), sumPhase);
+                UNIT_ASSERT_VALUES_EQUAL(group["keys"].GetArraySafe().size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(group["keys"][0].GetStringSafe(), resolve(partition));
+                UNIT_ASSERT_VALUES_EQUAL(group["keys"][1].GetStringSafe(), resolve(key));
+                UNIT_ASSERT_VALUES_EQUAL(group["aggregates"][0]["function"].GetStringSafe(), "sum");
+                UNIT_ASSERT_VALUES_EQUAL(group["aggregates"][0]["output"].GetStringSafe(), resolve(value));
+                if (sumPhase == "final") {
+                    const auto& partial = PlanNode(snapshot, group["input"].GetStringSafe());
+                    UNIT_ASSERT_VALUES_EQUAL(partial["op"].GetStringSafe(), "aggregate");
+                    UNIT_ASSERT_VALUES_EQUAL(partial["phase"].GetStringSafe(), "intermediate");
+                    UNIT_ASSERT_VALUES_EQUAL(partial["keys"], group["keys"]);
+                    UNIT_ASSERT_VALUES_EQUAL(partial["aggregates"][0]["output"], group["aggregates"][0]["input"]);
                 }
-
-                if (sumProject) {
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        localExecutionOrder,
-                        THashSet<ui64>({0}));
-                    const auto& aggregate = PlanNode(
-                        snapshot,
-                        (*project)["input"].GetStringSafe());
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["op"].GetStringSafe(),
-                        "aggregate");
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["phase"].GetStringSafe(),
-                        sumPhase);
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["keys"].GetArraySafe().size(),
-                        2);
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["keys"][0].GetStringSafe(),
-                        partition);
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["keys"][1].GetStringSafe(),
-                        (*windows.front())["order_by"][0]["column"]
-                            .GetStringSafe());
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["aggregates"]
-                            .GetArraySafe().size(),
-                        1);
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["aggregates"][0]["function"]
-                            .GetStringSafe(),
-                        "sum");
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        aggregate["aggregates"][0]["output"]
-                            .GetStringSafe(),
-                        (*windows.front())["input"]
-                            .GetStringSafe());
-                    if (sumPhase == "final") {
-                        const auto& intermediate = PlanNode(
-                            snapshot,
-                            aggregate["input"].GetStringSafe());
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            intermediate["op"].GetStringSafe(),
-                            "aggregate");
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            intermediate["phase"].GetStringSafe(),
-                            "intermediate");
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            intermediate["keys"].GetArraySafe().size(),
-                            2);
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            intermediate["keys"][0].GetStringSafe(),
-                            partition);
-                        UNIT_ASSERT_VALUES_EQUAL(
-                            intermediate["keys"][1].GetStringSafe(),
-                            (*windows.front())["order_by"][0]["column"]
-                                .GetStringSafe());
-                    }
-                } else {
-                    UNIT_ASSERT_VALUES_EQUAL(
-                        localExecutionOrder,
-                        THashSet<ui64>({0, 1}));
-                }
-                windowProjects.emplace_back(
-                    (*project)["id"].GetStringSafe(),
-                    std::move(partition));
             }
-
-            UNIT_ASSERT_VALUES_EQUAL(windowProjects.size(), 3);
-            UNIT_ASSERT_VALUES_EQUAL(sumProjects, 2);
-            UNIT_ASSERT_VALUES_EQUAL(maxProjects, 1);
-            UNIT_ASSERT_VALUES_EQUAL(sumLeaves, 2);
-            UNIT_ASSERT_VALUES_EQUAL(maxLeaves, 2);
-            UNIT_ASSERT_VALUES_EQUAL(names.size(), 4);
-            for (ui32 ordinal = 0; ordinal < 4; ++ordinal) {
-                UNIT_ASSERT(names.contains(TStringBuilder()
-                    << "_yql_anonymous_window" << ordinal));
-            }
+            UNIT_ASSERT_VALUES_EQUAL(sums, 2);
+            UNIT_ASSERT_VALUES_EQUAL(maxima, 2);
+            UNIT_ASSERT_VALUES_EQUAL(windowProjects.size(), 4);
             return windowProjects;
         };
 
@@ -4426,7 +4388,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             }
             UNIT_ASSERT_VALUES_EQUAL(inputs, 1);
         }
-        UNIT_ASSERT_VALUES_EQUAL(windowShuffles, 3);
+        UNIT_ASSERT_VALUES_EQUAL(windowShuffles, 4);
     }
 
     Y_UNIT_TEST(RealHostCapturesExactTpcdsWholePartitionWindowAvgs) {
@@ -4435,22 +4397,19 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
 
         struct TCase {
             ui32 Query;
-            TVector<TString> InitialPartitionBy;
-            TVector<TString> FinalPartitionBy;
+            TVector<TString> PartitionBy;
             TVector<size_t> AggregateKeyIndices;
             TString PartitionType;
         };
         const TCase cases[] = {
             {
                 53,
-                {"/Root/test/ds/item.i_manufact_id"},
                 {"i_manufact_id"},
                 {0},
                 "Int64",
             },
             {
                 63,
-                {"/Root/test/ds/item.i_manager_id"},
                 {"i_manager_id"},
                 {0},
                 "Int64",
@@ -4458,19 +4417,13 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             {
                 89,
                 {
-                    "/Root/test/ds/item.i_category",
-                    "/Root/test/ds/item.i_brand",
-                    "/Root/test/ds/store.s_store_name",
-                    "/Root/test/ds/store.s_company_name",
-                },
-                {
                     "i_category",
                     "i_brand",
                     "s_store_name",
                     "s_company_name",
                 },
                 {0, 2, 3, 4},
-                "String",
+                "Utf8",
             },
         };
 
@@ -4495,10 +4448,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                 ] {
                     return host->SyncPrepareDataQuery(query, settings);
                 });
-            UNIT_ASSERT(!prepared.Success());
-            UNIT_ASSERT_STRING_CONTAINS(
-                prepared.Issues().ToString(),
-                "YqlAggWin");
+            UNIT_ASSERT_C(prepared.Success(), prepared.Issues().ToString());
 
             const auto results = sink->Extract();
             UNIT_ASSERT_VALUES_EQUAL_C(results.size(), 2, test.Query);
@@ -4530,7 +4480,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                      ++index)
                 {
                     UNIT_ASSERT_VALUES_EQUAL(
-                        window["partition_by"][index].GetStringSafe(),
+                        SourceColumn(snapshot, window["partition_by"][index].GetStringSafe()),
                         expectedPartitionBy[index]);
                 }
                 UNIT_ASSERT_VALUES_EQUAL(
@@ -4549,8 +4499,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                          ++index)
                     {
                         UNIT_ASSERT_VALUES_EQUAL(
-                            keys[test.AggregateKeyIndices[index]]
-                                .GetStringSafe(),
+                            SourceColumn(snapshot, keys[test.AggregateKeyIndices[index]].GetStringSafe()),
                             expectedPartitionBy[index]);
                     }
                 }
@@ -4565,10 +4514,14 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                     (*absoluteValues.front())["arg"]["kind"].GetStringSafe(),
                     "sub");
             };
-            assertWindow(initial, test.InitialPartitionBy);
-            assertWindow(final, test.FinalPartitionBy);
+            assertWindow(initial, test.PartitionBy);
+            AssertPartitionAggregate(final, "avg", test.PartitionBy);
+            TVector<const NJson::TJsonValue*> absoluteValues;
+            CollectExpressions(final, "decimal_abs", absoluteValues);
+            UNIT_ASSERT_VALUES_EQUAL(absoluteValues.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL((*absoluteValues.front())["arg"]["kind"].GetStringSafe(), "sub");
 
-            for (const auto& partition : test.FinalPartitionBy) {
+            for (const auto& partition : test.PartitionBy) {
                 size_t matchingColumns = 0;
                 for (const auto& table :
                      initial["schema"]["tables"].GetArraySafe())
@@ -4591,29 +4544,6 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                     1,
                     partition);
             }
-
-            bool sawWindowShuffle = false;
-            for (const auto& edge :
-                 final["stage_graph"]["edges"].GetArraySafe())
-            {
-                if (edge["kind"].GetStringSafe() != "hash_shuffle" ||
-                    edge["keys"].GetArraySafe().size() !=
-                        test.FinalPartitionBy.size())
-                {
-                    continue;
-                }
-                bool matches = true;
-                for (size_t index = 0;
-                     index < test.FinalPartitionBy.size();
-                     ++index)
-                {
-                    matches = matches &&
-                        edge["keys"][index].GetStringSafe() ==
-                            test.FinalPartitionBy[index];
-                }
-                sawWindowShuffle = sawWindowShuffle || matches;
-            }
-            UNIT_ASSERT_C(sawWindowShuffle, test.Query);
         }
     }
 
@@ -4674,34 +4604,34 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             const auto& predicate = UnwrapFilterTruth(*wrappedPredicate);
             UNIT_ASSERT_VALUES_EQUAL(predicate["left"]["kind"].GetStringSafe(), "column");
             UNIT_ASSERT_VALUES_EQUAL(predicate["right"]["kind"].GetStringSafe(), "literal");
-            const TString column = predicate["left"]["column"].GetStringSafe();
+            const TString column = SourceColumn(final, predicate["left"]["column"].GetStringSafe());
             UNIT_ASSERT(pushedColumns.insert(column).second);
             const TString kind = predicate["kind"].GetStringSafe();
             const auto& literal = predicate["right"];
-            if (column == "time_dim.t_hour") {
+            if (column == "t_hour") {
                 UNIT_ASSERT_VALUES_EQUAL(kind, "eq");
                 UNIT_ASSERT_VALUES_EQUAL(literal["type"].GetStringSafe(), "Int32");
                 UNIT_ASSERT_VALUES_EQUAL(literal["value"].GetIntegerSafe(), 8);
-            } else if (column == "time_dim.t_minute") {
+            } else if (column == "t_minute") {
                 UNIT_ASSERT_VALUES_EQUAL(kind, "gte");
                 UNIT_ASSERT_VALUES_EQUAL(literal["type"].GetStringSafe(), "Int32");
                 UNIT_ASSERT_VALUES_EQUAL(literal["value"].GetIntegerSafe(), 30);
-            } else if (column == "household_demographics.hd_dep_count") {
+            } else if (column == "hd_dep_count") {
                 UNIT_ASSERT_VALUES_EQUAL(kind, "eq");
                 UNIT_ASSERT_VALUES_EQUAL(literal["type"].GetStringSafe(), "Int32");
                 UNIT_ASSERT_VALUES_EQUAL(literal["value"].GetIntegerSafe(), 5);
             } else {
-                UNIT_ASSERT_VALUES_EQUAL(column, "store.s_store_name");
+                UNIT_ASSERT_VALUES_EQUAL(column, "s_store_name");
                 UNIT_ASSERT_VALUES_EQUAL(kind, "eq");
                 UNIT_ASSERT_VALUES_EQUAL(literal["type"].GetStringSafe(), "String");
                 UNIT_ASSERT_VALUES_EQUAL(literal["value"].GetStringSafe(), "ese");
             }
         }
         UNIT_ASSERT_VALUES_EQUAL(pushedColumns, THashSet<TString>({
-            "time_dim.t_hour",
-            "time_dim.t_minute",
-            "household_demographics.hd_dep_count",
-            "store.s_store_name",
+            "t_hour",
+            "t_minute",
+            "hd_dep_count",
+            "s_store_name",
         }));
 
         bool sawDate = false;
@@ -4732,7 +4662,10 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         for (const auto& edge : final["stage_graph"]["edges"].GetArraySafe()) {
             ++edgeKinds[edge["kind"].GetStringSafe()];
         }
-        UNIT_ASSERT_VALUES_EQUAL(edgeKinds["map"], 3);
+        // Two column reads are fused into the consuming stages. Count
+        // only the explicit connections in the exported physical graph.
+        UNIT_ASSERT_VALUES_EQUAL(edgeKinds.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(edgeKinds["map"], 1);
         UNIT_ASSERT_VALUES_EQUAL(edgeKinds["broadcast"], 3);
         UNIT_ASSERT_VALUES_EQUAL(edgeKinds["union_all"], 1);
         UNIT_ASSERT_VALUES_EQUAL(edgeKinds["merge"], 1);

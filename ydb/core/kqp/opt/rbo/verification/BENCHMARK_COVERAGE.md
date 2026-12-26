@@ -1,6 +1,6 @@
 # Current TPCH/TPC-DS coverage runbook
 
-Formula construction measures reach, not equivalence. Preparation success,
+Formula construction measures which queries can reach the solver. Preparation success,
 exact capture, verifier entry, formula construction, and bounded proof are
 different facts. [coverage_policy.json](benchmark_ut/coverage_policy.json) is
 the authoritative checked-in floor; the table below is generated from it, not
@@ -9,9 +9,9 @@ a newly measured corpus run.
 <!-- coverage-policy:start -->
 | Suite | Corpus | Prepare | Exact pair | Explicit entry | Formula | Proof |
 |---|---:|---:|---:|---:|---:|---:|
-| TPCH_YQL | 22 | 22 | 22 | 3 | 22 | 16 |
-| TPCDS_YQL | 99 | 98 | 99 | 8 | 99 | 34 |
-| Total | 121 | 120 | 121 | 11 | 121 | 50 |
+| TPCH_YQL | 22 | 22 | 22 | 3 | 22 | 22 |
+| TPCDS_YQL | 99 | 99 | 99 | 8 | 99 | 93 |
+| Total | 121 | 121 | 121 | 11 | 121 | 115 |
 <!-- coverage-policy:end -->
 
 The exact-pair floor is the union of supplemental pair, verifier-entry, and
@@ -22,7 +22,20 @@ The explicit entry column is not the total number of formula/proof queries
 that necessarily pass through the verifier.
 
 Render the replacement table with `python3 benchmark_ut/render_policy.py` from
-this directory; use `--check` to check this document without writing it.
+this directory. Use `--check` to check this document without writing it.
+
+The dashboard constructs the full two-row SMT formula for every query
+with `--emit-smt`. The proof run checks each required result with the normal
+native endpoint driver, which can also certify physical operators directly.
+Reports include the method and the native capture used for replay. To force
+the separate formula-and-solver experiment, set `RBO_COVERAGE_USE_SOLVER=1`.
+A shared producer that needs channel spilling gets a second preparation in
+`generic-spilling` mode. The report retains the original error and the mode
+used. An explicitly requested query mode disables this retry.
+
+The proof floor excludes TPC-DS Q6, Q14 and Q54 (scalar error witnesses),
+Q17 (integral AVG rounding), and Q49 and Q51 (open proofs). All six
+queries remain in the formula and preparation checks.
 
 ## Current offline results
 

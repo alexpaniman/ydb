@@ -76,6 +76,7 @@ struct TCoverageRunConfig {
     TMaybe<TString> Solver;
     ui64 TimeoutMs = DefaultTimeoutMs;
     TString QueryMode = "data";
+    bool AllowSpillingRetry = true;
 };
 
 bool RetainRunEvidence(ECoverageMode mode) {
@@ -94,6 +95,10 @@ TCoveragePolicy LoadCoveragePolicy() {
 
 class TRecordingSink final : public IRBOSemanticSnapshotSink {
 public:
+    bool CaptureNativeStructure() const override {
+        return true;
+    }
+
     void OnSemanticSnapshot(TRBOSemanticSnapshotBoundaryResultV1 result) override {
         std::lock_guard guard(Mutex);
         Results.push_back(std::move(result));
@@ -198,6 +203,7 @@ TIntrusivePtr<IKqpGateway> MakeGateway(Tests::TServer& server) {
         server.GetRuntime()->GetAnyNodeActorSystem(),
         TIntrusivePtr<NYql::TKikimrConfiguration>(),
         false);
+    loader->EnableColumnShardLayoutCapture();
     return CreateKikimrIcGateway(
         TestCluster,
         NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY,
@@ -223,6 +229,7 @@ NYql::TKikimrConfiguration::TPtr MakeConfiguration() {
         TestCluster,
         TVector<NKikimrKqp::TKqpSetting>{},
         true);
+    config->_KqpTablePathPrefix = "/Root";
     config->SetEnableNewRBO(true);
     config->SetEnableFallbackToYqlOptimizer(false);
     config->SetEnableFallbackOnRowTables(false);
@@ -319,7 +326,7 @@ TMaybe<TString> CoverageSolver() {
 
 ui64 TimeoutMs() {
     const auto value = TryGetEnv("RBO_COVERAGE_TIMEOUT_MS");
-    if (!value) {
+    if (!value || value->empty()) {
         return DefaultTimeoutMs;
     }
     ui64 result = 0;
@@ -396,7 +403,11 @@ TCoverageRunConfig ResolveCoverageRun(
         return result;
     }
 
-    result.QueryMode = GetEnv("RBO_COVERAGE_QUERY_MODE", "data");
+    const auto requestedMode = TryGetEnv("RBO_COVERAGE_QUERY_MODE");
+    if (requestedMode && !requestedMode->empty()) {
+        result.QueryMode = *requestedMode;
+        result.AllowSpillingRetry = false;
+    }
     if (result.QueryMode != "data" && result.QueryMode != "generic" && result.QueryMode != "generic-spilling") {
         ythrow yexception() << "RBO_COVERAGE_QUERY_MODE must be data, generic, or generic-spilling";
     }
@@ -828,6 +839,38 @@ TOutcome ClassifyVerifierProcess(
     return outcome;
 }
 
+// Match the prefix capture reader's buffered result contract. Each
+// archive is named relative to its manifest so the saved case replays
+// without access to this test runner or any YDB process.
+TString WriteNativeCapture(const TVector<TSnapshotPair>& bundle, const TFsPath& dir) {
+    Y_ENSURE(HasCompleteResultSlotMapping(bundle), "invalid native result mapping");
+    NJson::TJsonValue manifest(NJson::JSON_MAP);
+    manifest["requested_boundary"] = "Final";
+    manifest["preparation_succeeded"] = true;
+    manifest["boundaries"] = NJson::TJsonValue(NJson::JSON_ARRAY);
+    size_t index = 0;
+    for (const auto& [initial, final] : bundle) {
+        for (const auto* snapshot : {initial, final}) {
+            Y_ENSURE(snapshot->NativeStructureError.empty() && !snapshot->NativeStructureJson.empty(),
+                "missing native structure: " << snapshot->NativeStructureError);
+            const TString name = TStringBuilder() << "native-structure-" << index++ << ".json";
+            TFileOutput((dir / name).GetPath()).Write(snapshot->NativeStructureJson);
+            NJson::TJsonValue boundary(NJson::JSON_MAP);
+            boundary["boundary"] = snapshot == initial ? "Initial" : "Final";
+            boundary["root_count"] = snapshot->RootCount;
+            boundary["root_ordinal"] = snapshot->RootOrdinal;
+            boundary["result_count"] = snapshot->ResultCount;
+            boundary["result_ordinal"] = *snapshot->ResultOrdinal;
+            boundary["native_structure"] = name;
+            boundary["native_structure_error"] = "";
+            manifest["boundaries"].AppendValue(std::move(boundary));
+        }
+    }
+    const auto text = NJson::WriteJson(manifest, true, true);
+    TFileOutput((dir / "attempt.json").GetPath()).Write(text);
+    return text;
+}
+
 TOutcome RunVerifier(
     TStringBuf suiteSlug,
     ui32 queryId,
@@ -838,13 +881,18 @@ TOutcome RunVerifier(
     ui64 timeoutMs,
     const TMaybe<TString>& solver,
     bool preserveArtifacts,
-    const TVector<TSnapshotPair>& bundle = {})
+    const TVector<TSnapshotPair>& bundle = {},
+    TMaybe<ECoverageMode> nativeMode = {})
 {
     TTempDir tempDir;
     const auto formulaPath = tempDir.Path() / "problem.smt2";
     TVerifierProcess process;
     process.Arguments = {BinaryPath("ydb/core/kqp/opt/rbo/verification/bin/kqp_rbo_verify")};
-    if (bundle.empty()) {
+    if (nativeMode) {
+        WriteNativeCapture(bundle, tempDir.Path());
+        process.Arguments.insert(process.Arguments.end(), {
+            "--native-endpoint", "--capture", (tempDir.Path() / "attempt.json").GetPath()});
+    } else if (bundle.empty()) {
         const auto initialPath = tempDir.Path() / "initial.json";
         const auto finalPath = tempDir.Path() / "final.json";
         TFileOutput(initialPath.GetPath()).Write(initial.Json);
@@ -865,8 +913,14 @@ TOutcome RunVerifier(
         "--rows", ToString(RowBound),
         "--timeout-ms", ToString(timeoutMs),
         "--construction-timeout-ms", ToString(ConstructionTimeoutMs),
-        "--emit-smt", formulaPath.GetPath(),
     });
+    // The dashboard independently exercises full row-formula construction.
+    // Asking for that formula disables the verifier's physical certificates.
+    // The proof floor checks the normal CLI and retains the native inputs
+    // and verdict, including the method, for every required proof.
+    if (!nativeMode || *nativeMode != ECoverageMode::ProofFloor) {
+        process.Arguments.insert(process.Arguments.end(), {"--emit-smt", formulaPath.GetPath()});
+    }
     if (solver) {
         process.Arguments.push_back("--solver");
         process.Arguments.push_back(*solver);
@@ -887,9 +941,21 @@ TOutcome RunVerifier(
     process.ExitCode = command.GetExitCode();
     process.Stdout = command.GetOutput();
     process.Stderr = command.GetError();
-    return ClassifyVerifierProcess(
+    auto outcome = ClassifyVerifierProcess(
         suiteSlug, queryId, query, prepareMs, initial, final,
         process, formulaPath, preserveArtifacts, bundle);
+    if (nativeMode) {
+        outcome.Json["input_format"] = "native";
+        outcome.Json["formula_scope"] = "buffered_result_bundle";
+        if (preserveArtifacts || outcome.Json.Has("artifacts")) {
+            const TString name = TStringBuilder() << suiteSlug << "_q" << queryId << ".native";
+            const auto directory = GetOutputPath() / name;
+            directory.MkDirs();
+            const auto text = WriteNativeCapture(bundle, directory);
+            PreserveTextArtifact(outcome.Json["artifacts"], "native_capture", name + "/attempt.json", text);
+        }
+    }
+    return outcome;
 }
 
 TOutcome OptimizerFailure(
@@ -1045,9 +1111,10 @@ TOutcome ClassifyQuery(
     ui32 queryId,
     ui64 timeoutMs,
     const TMaybe<TString>& solver,
-    bool preserveArtifacts,
+    ECoverageMode mode,
     TStringBuf queryMode)
 {
+    const bool preserveArtifacts = RetainRunEvidence(mode);
     auto sink = std::make_shared<TRecordingSink>();
     auto configuration = MakeConfiguration();
     if (queryMode == "generic-spilling") {
@@ -1102,7 +1169,14 @@ TOutcome ClassifyQuery(
         }
     };
     try {
-        if (bundle.size() == 1) {
+        if (prepareSucceeded && completeResultMapping) {
+            outcome = RunVerifier(suite.Slug, queryId, query, prepareMs, *bundle.front().first,
+                *bundle.front().second, timeoutMs, solver, preserveArtifacts, bundle, mode);
+            outcome.Json["root_count"] = bundle.size();
+            outcome.Json["result_count"] = bundle.size();
+            outcome.Json["bundle_complete"] = true;
+            outcome.Json["result_slot_mapping_complete"] = true;
+        } else if (bundle.size() == 1) {
             outcome = ClassifyCapturedPair(
                 suite,
                 queryId,
@@ -1241,7 +1315,9 @@ void RunCoverage(const TSuite& suite, ECoverageRun run) {
         }
         fatal = fatal || outcome.Fatal;
         outcome.Json["suite"] = suite.Name;
-        outcome.Json["query_mode"] = queryMode;
+        if (!outcome.Json.Has("query_mode")) {
+            outcome.Json["query_mode"] = queryMode;
+        }
         outcome.Json["source"] = std::move(source);
         outcome.Json["timeout_ms"] = timeoutResolved
             ? NJson::TJsonValue(timeoutMs)
@@ -1287,8 +1363,20 @@ void RunCoverage(const TSuite& suite, ECoverageRun run) {
                     queryId,
                     timeoutMs,
                     solver,
-                    RetainRunEvidence(mode),
+                    mode,
                     queryMode);
+                // Shared producers need channel spilling. Keep an explicit
+                // mode pinned and retain the original failure in auto mode.
+                if (config.AllowSpillingRetry && outcome.Status == "OPTIMIZER_FAILURE" &&
+                    outcome.PrepareReason.Contains("Cannot execute shared ") &&
+                    outcome.PrepareReason.Contains("with channel spilling disabled"))
+                {
+                    auto retry = ClassifyQuery(kikimr, moduleResolver, suite, queryId,
+                        timeoutMs, solver, mode, "generic-spilling");
+                    retry.Json["data_prepare_error"] = outcome.PrepareReason;
+                    retry.Json["query_mode"] = "generic-spilling";
+                    outcome = std::move(retry);
+                }
             } catch (const std::exception& error) {
                 outcome = HarnessError(
                     queryId,
@@ -1468,8 +1556,11 @@ Y_UNIT_TEST_SUITE(TRBOBenchmarkCoverage) {
         };
         const auto tpchQueries = allQueries(22);
         const auto tpcdsFormulaQueries = allQueries(99);
-        auto tpcdsPrepareQueries = tpcdsFormulaQueries;
-        tpcdsPrepareQueries.erase(51);
+        auto tpcdsProofQueries = tpcdsFormulaQueries;
+        // Three scalar-error witnesses and three pending obligations.
+        for (const ui32 query : {6, 14, 54, 17, 49, 51}) {
+            tpcdsProofQueries.erase(query);
+        }
         UNIT_ASSERT_VALUES_EQUAL(policy.Suites.size(), 2);
         UNIT_ASSERT(
             policy.Suites.at(Tpch.Name).RequiredPrepareSuccessQueries ==
@@ -1483,16 +1574,13 @@ Y_UNIT_TEST_SUITE(TRBOBenchmarkCoverage) {
             policy.Suites.at(Tpch.Name).RequiredFormulaQueries ==
             tpchQueries);
         UNIT_ASSERT(
-            policy.Suites.at(Tpch.Name).RequiredVerifiedQueries ==
-            std::set<ui32>({
-                3, 4, 6, 7, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22,
-            }));
+            policy.Suites.at(Tpch.Name).RequiredVerifiedQueries == tpchQueries);
         UNIT_ASSERT_VALUES_EQUAL(
             SnapshotPairFloorQueries(policy.Suites.at(Tpch.Name)).size(),
             22);
         UNIT_ASSERT(
             policy.Suites.at(Tpcds.Name).RequiredPrepareSuccessQueries ==
-            tpcdsPrepareQueries);
+            tpcdsFormulaQueries);
         UNIT_ASSERT(
             policy.Suites.at(Tpcds.Name).RequiredSnapshotPairQueries.empty());
         UNIT_ASSERT(
@@ -1502,11 +1590,7 @@ Y_UNIT_TEST_SUITE(TRBOBenchmarkCoverage) {
             policy.Suites.at(Tpcds.Name).RequiredFormulaQueries ==
             tpcdsFormulaQueries);
         UNIT_ASSERT(
-            policy.Suites.at(Tpcds.Name).RequiredVerifiedQueries ==
-            std::set<ui32>({
-                3, 8, 9, 15, 16, 19, 21, 23, 28, 34, 38, 41, 42, 43, 46, 48, 50, 52,
-                55, 62, 68, 69, 73, 76, 79, 87, 88, 90, 93, 94, 95, 96, 97, 99,
-            }));
+            policy.Suites.at(Tpcds.Name).RequiredVerifiedQueries == tpcdsProofQueries);
         UNIT_ASSERT_VALUES_EQUAL(
             SnapshotPairFloorQueries(policy.Suites.at(Tpcds.Name)).size(),
             99);
@@ -1593,7 +1677,7 @@ Y_UNIT_TEST_SUITE(TRBOBenchmarkCoverage) {
             "a9cc8a8d51463f3e4e115a4bde9e6e592f39c19cc3d1880ba1aeadd20f8b4d27");
         UNIT_ASSERT_VALUES_EQUAL(
             artifacts["verifier_verdict_sha256"].GetStringSafe(),
-            "20e32d803d936b5149286a66dcde8f6841cff1ab1e2a3aad849fbe96334d199d");
+            "7ee46266c21539a7372ac6c161fdce09d2aa826878dd66771e550291ef356728");
         UNIT_ASSERT_VALUES_EQUAL(
             TFileInput((GetOutputPath() /
                 artifacts["initial_snapshot"].GetStringSafe()).GetPath()).ReadAll(),
@@ -1977,6 +2061,7 @@ Y_UNIT_TEST_SUITE(TRBOBenchmarkCoverage) {
             } else {
                 const auto config = ResolveCoverageRun(policy, Tpcds, ECoverageRun::Environment);
                 UNIT_ASSERT_VALUES_EQUAL(config.QueryMode, mode);
+                UNIT_ASSERT(!config.AllowSpillingRetry);
                 UNIT_ASSERT(config.Selected == std::set<ui32>{24});
             }
         }
