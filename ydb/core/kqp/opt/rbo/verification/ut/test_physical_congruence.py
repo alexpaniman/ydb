@@ -7,6 +7,7 @@ from unittest.mock import patch
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, guard_probe, physical_congruence, smt, stages, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import checked_filter_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import GuardKind, ScalarGuard
@@ -503,13 +504,19 @@ class EndpointCongruenceTest(unittest.TestCase):
                       (passthrough_stage_snapshot(), passthrough_stage_snapshot({"kind": "map"})))
         pairs = ((left, right), (left, repeated), plain)
         for cap, expected in ((2, [True, False, True]), (3, [False, False, True])):
-            rows = bundle.verify_group_bound(pairs, bound, cap)
+            rows = bundle.verify_inputs(pairs, bound, Condition.GROUP, group_limit=cap)
             self.assertEqual([r["proved"] for r in rows], expected)
             self.assertEqual([r["result_ordinal"] for r in rows], [0, 1, 2])
             self.assertEqual([len(r["initial_aggregates"]) for r in rows], [1, 1, 0])
         self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(left), ValidatedPlan(right), bound))
         with self.assertRaisesRegex(verify.VerificationError, "nonnegative integer"):
-            bundle.verify_group_bound(pairs, bound, -1)
+            bundle.verify_inputs(pairs, bound, Condition.GROUP, group_limit=-1)
+        with self.assertRaisesRegex(verify.VerificationError, "nonnegative integer"):
+            bundle.verify_inputs(pairs, bound, Condition.GROUP)
+        with self.assertRaisesRegex(verify.VerificationError, "only a group check"):
+            bundle.verify_inputs(pairs, bound, Condition.AVERAGE, group_limit=2)
+        with self.assertRaisesRegex(verify.VerificationError, "Initial plan"):
+            bundle.verify_inputs(pairs, bound, Condition.SCHEDULE)
 
     def test_integer_sample_deviation_two_contributors(self):
         for grouped in (False, True):
@@ -657,14 +664,14 @@ class EndpointCongruenceTest(unittest.TestCase):
             for lhs, rhs, expected in ((left, right, True), (lazy, eager, False)):
                 self.assertEqual(physical_congruence.scalar_guards_match_demanded_errors(
                     ValidatedPlan(lhs), ValidatedPlan(rhs), guards, 10**18), expected)
-            slots = bundle.verify_scalar_lookup_bound(((left, right), (lazy, eager)), 10**18)
+            slots = bundle.verify_inputs(((left, right), (lazy, eager)), 10**18, Condition.SCALAR)
             self.assertEqual(slots, [
                 {"result_ordinal": 0, "proved": True, "initial_scalar_lookups": []},
                 {"result_ordinal": 1, "proved": True,
                  "initial_scalar_lookups": [{"root": "values", "binding": "scalar", "column": "v"}]},
             ])
             for wrong in (nullable, different_join, replace(scalar_rows, predicate=Expr("exists", (col("v"),)))):
-                slot, = bundle.verify_scalar_lookup_bound(((lazy, substitute(eager, wrong)),), 10**18)
+                slot, = bundle.verify_inputs(((lazy, substitute(eager, wrong)),), 10**18, Condition.SCALAR)
                 self.assertFalse(slot["proved"])
                 self.assertIsNone(slot["initial_scalar_lookups"])
 
@@ -1471,7 +1478,7 @@ class EndpointCongruenceTest(unittest.TestCase):
                 pair = ValidatedPlan(before), ValidatedPlan(after)
                 self.assertTrue(physical_congruence.proves_endpoint(*pair, 2))
                 self.assertFalse(physical_congruence.proves_endpoint(*pair, 3))
-                report, = bundle.verify_average_inputs([(before, after)], 10**18)
+                report, = bundle.verify_inputs(((before, after),), 10**18, Condition.AVERAGE)
                 self.assertTrue(report["proved"])
                 self.assertTrue(report["initial_average_inputs"][0]["distinct"])
                 scan, group = before.plan.nodes

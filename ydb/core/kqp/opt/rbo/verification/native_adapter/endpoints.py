@@ -75,7 +75,7 @@ def check_input_condition(arguments, load_endpoint, command: Condition, load_log
     from functools import partial
     from rbo_verifier.bounds import bound_json
     from rbo_verifier.admission import union_catalog
-    from rbo_verifier.bundle import verify_average_inputs, verify_concat_inputs, verify_group_bound, verify_scalar_lookup_bound
+    from rbo_verifier.bundle import verify_inputs
     from rbo_verifier.deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
     from rbo_verifier.input_options import COLUMN_RESTRICTIONS, add_input_restrictions, requested_fields, resolve_input_bounds
     from rbo_verifier.stages import TASKS
@@ -193,16 +193,8 @@ def check_input_condition(arguments, load_endpoint, command: Condition, load_log
                 # Source checks consume the left plan of each pair. The
                 # observation anchor supplies no group or histogram facts.
                 slots = [{"result_ordinal": 0, "proved": proved, command.initial_field: inputs}]
-            elif command is Condition.AVERAGE:
-                slots = verify_average_inputs(pairs, bound)
-            elif command is Condition.MOMENT:
-                slots = verify_average_inputs(pairs, bound, include_deviation=True)
-            elif command is Condition.SCALAR:
-                slots = verify_scalar_lookup_bound(pairs, bound)
-            elif concat:
-                slots = verify_concat_inputs(pairs, bound)
             else:
-                slots = verify_group_bound(pairs, bound, options.max_group_rows)
+                slots = verify_inputs(pairs, bound, command, group_limit=options.max_group_rows if group_rows else None)
             if not schedules:
                 report["status"] = slot_status(slots, len(pairs), command)
             if not logical:

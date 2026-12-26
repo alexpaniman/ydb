@@ -8,7 +8,7 @@ from pathlib import Path
 
 from rbo_verifier.bounds import TableRowBounds, base_table_resolver, bound_json, resolve_table_bounds
 from rbo_verifier.admission import union_catalog
-from rbo_verifier.bundle import verify_average_inputs, verify_endpoint_congruence, verify_group_bound
+from rbo_verifier.bundle import verify_endpoint_congruence, verify_inputs
 from rbo_verifier.conditions import Condition, slot_status
 from rbo_verifier.deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from rbo_verifier.stages import TASKS
@@ -168,7 +168,8 @@ def _measure_groups(pairs, slots, tables, catalog, options, *, moments=False):
     if moments:
         from .moment_csv import check_moment_files
         measured = check_moment_files(exports, slots, pairs, catalog, bound, options.csv_delimiter,
-                                      options.source_query_timeout_ms, "initial_moment_inputs", options.source_text_null_marker,
+                                      options.source_query_timeout_ms, Condition.MOMENT.initial_field,
+                                      options.source_text_null_marker,
                                       only_group_tables=True)
     else:
         # The upper join retains only positive predicates. Deletion can only
@@ -190,7 +191,7 @@ def _check_bound(pairs, tables, catalog, options, record, bound, full, result, m
         return slots, "endpoint_congruence"
     if options.check_group_rows is not None:
         with construction_deadline(options.construction_timeout_ms):
-            conditional = verify_group_bound(pairs, bound, options.check_group_rows)
+            conditional = verify_inputs(pairs, bound, Condition.GROUP, group_limit=options.check_group_rows)
         if slot_status(conditional, len(pairs), Condition.GROUP) != "UNKNOWN":
             if "source_group_check" not in record:
                 try:
@@ -201,7 +202,7 @@ def _check_bound(pairs, tables, catalog, options, record, bound, full, result, m
                 return conditional, "source_group_rows"
     if options.check_moments:
         with construction_deadline(options.construction_timeout_ms):
-            conditional = verify_average_inputs(pairs, bound, include_deviation=True)
+            conditional = verify_inputs(pairs, bound, Condition.MOMENT)
         if slot_status(conditional, len(pairs), Condition.MOMENT) != "UNKNOWN":
             signature = json.dumps(conditional, sort_keys=True)
             if signature not in moment_cache:

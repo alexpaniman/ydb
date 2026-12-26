@@ -136,14 +136,15 @@ class SourceProfileTest(unittest.TestCase):
         options = ["--capture", "a", "--rows", "1", "--check-group-rows", "1", "--source-utf8-csv", "events", str(source)]
 
         def verify(change=False):
-            def bound(*_):
+            def bound(*_, group_limit):
+                self.assertEqual(group_limit, 1)
                 if change:
                     source.write_text("k,v,t\n3,7,a\n4,9,b\n")
                 return [group]
 
             with patch.object(source_profile, "load_capture", return_value=(pairs, {})), \
                     patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"result_ordinal": 0, "proved": False}]), \
-                    patch.object(source_profile, "verify_group_bound", side_effect=bound), \
+                    patch.object(source_profile, "verify_inputs", side_effect=bound), \
                     contextlib.redirect_stdout(io.StringIO()) as output:
                 source_profile.main(options, None)
             return json.loads(output.getvalue())["captures"][0]
@@ -192,7 +193,7 @@ class SourceProfileTest(unittest.TestCase):
         args = ["--capture", "a", "--rows", "3", "4", "10", "--check-moments", "--source-utf8-csv", "events", str(source)]
         with patch.object(source_profile, "load_capture", return_value=(pairs, {})), \
                 patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"result_ordinal": 0, "proved": False}]), \
-                patch.object(source_profile, "verify_average_inputs", return_value=slots), \
+                patch.object(source_profile, "verify_inputs", return_value=slots), \
                 patch.object(source_profile, "_measure_groups", wraps=source_profile._measure_groups) as measure, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(source_profile.main(args, None), 2)
@@ -209,7 +210,7 @@ class SourceProfileTest(unittest.TestCase):
         args = ["--capture", "a", "--rows", "3", "--check-moments", "--source-utf8-csv", "events", str(source)]
         with patch.object(source_profile, "load_capture", return_value=(pairs, {})), \
                 patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"result_ordinal": 0, "proved": False}]), \
-                patch.object(source_profile, "verify_average_inputs", return_value=slots), \
+                patch.object(source_profile, "verify_inputs", return_value=slots), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(source_profile.main(args, None), 0)
         subbag, = json.loads(out.getvalue())["captures"][0]["checks"]

@@ -17,6 +17,7 @@ from .admission import SnapshotPair, admit_bundle
 from .aggregate_inputs import aggregate_groups, moment_requirements
 from .analysis import AnalysisError, project_effects
 from .bounds import RowBound, cap_scalar_tables, table_rows, validate_group_limit
+from .conditions import Condition
 from .database import Database
 from .errors import RelationError, VerificationError
 from .evaluation import BoundaryObserver, Evaluation, shared_encoder
@@ -130,55 +131,47 @@ def verify_endpoint_congruence(pairs, row_bound):
             for index, (left, right) in enumerate(validated)]
 
 
-def verify_group_bound(pairs, row_bound, group_limit):
-    """Prove buffered endpoint equality conditional on the Initial group sizes."""
-    from .physical_congruence import proves_endpoint
-    validate_group_limit(group_limit)
-    validated = admit_bundle(pairs, row_bound).roots
+def verify_inputs(
+    pairs: tuple[SnapshotPair, ...], row_bound: RowBound, condition: Condition, *, group_limit: int | None = None,
+) -> list[dict]:
+    """Collect all Initial premises for a conditional physical comparison."""
+    from .physical_congruence import prove_concat_inputs, prove_scalar_lookup_bound, proves_endpoint
+
+    if not isinstance(condition, Condition) or not condition.accepts_capture:
+        raise VerificationError("a physical input check needs a condition on an Initial plan")
+    if condition is Condition.GROUP:
+        validate_group_limit(group_limit)
+    elif group_limit is not None:
+        raise VerificationError("only a group check can assume a group row limit")
+
+    def check(left, right):
+        if condition is Condition.GROUP:
+            proved = proves_endpoint(left, right, row_bound, initial_group_limit=group_limit)
+            return proved, aggregate_groups(left.snapshot)
+        if condition is Condition.SCALAR:
+            inputs = prove_scalar_lookup_bound(left, right, row_bound)
+            return inputs is not None, inputs
+        if condition is Condition.CONCAT:
+            inputs = prove_concat_inputs(left, right, row_bound)
+            return inputs is not None, inputs
+        if condition.moments:
+            # A slot which already agrees requires no histogram.
+            if proves_endpoint(left, right, row_bound):
+                return True, []
+            if left.snapshot.semantic_mode is None:
+                return False, []
+            deviation = condition is Condition.MOMENT
+            inputs = moment_requirements(left.snapshot, deviation)
+            proved = bool(inputs) and proves_endpoint(
+                left, right, row_bound, exact_avg_inputs=not deviation, exact_moment_inputs=deviation,
+            )
+            return proved, inputs
+        raise VerificationError("unsupported physical input condition")
+
     slots = []
-    for index, (left, right) in enumerate(validated):
-        groups = aggregate_groups(left.snapshot)
-        proved = proves_endpoint(left, right, row_bound, initial_group_limit=group_limit)
-        slots.append({"result_ordinal": index, "initial_aggregates": groups, "proved": proved})
-    return slots
-
-
-def verify_scalar_lookup_bound(pairs, row_bound):
-    """Prove every result slot on the intersection of its reported Initial lookup premises."""
-    from .physical_congruence import prove_scalar_lookup_bound
-    validated = admit_bundle(pairs, row_bound).roots
-    slots = []
-    for index, (left, right) in enumerate(validated):
-        lookups = prove_scalar_lookup_bound(left, right, row_bound)
-        slots.append({"result_ordinal": index, "proved": lookups is not None, "initial_scalar_lookups": lookups})
-    return slots
-
-
-def verify_average_inputs(pairs, row_bound, *, include_deviation=False):
-    """Prove endpoints on the reported Initial integral aggregate input groups."""
-    from .physical_congruence import proves_endpoint
-    validated = admit_bundle(pairs, row_bound).roots
-    slots = []
-    for index, (left, right) in enumerate(validated):
-        proved = proves_endpoint(left, right, row_bound)
-        inputs = []
-        if not proved and left.snapshot.semantic_mode is not None:
-            inputs = moment_requirements(left.snapshot, include_deviation)
-            proved = bool(inputs) and proves_endpoint(left, right, row_bound, exact_avg_inputs=not include_deviation,
-                                                      exact_moment_inputs=include_deviation)
-        label = "initial_moment_inputs" if include_deviation else "initial_average_inputs"
-        slots.append({"result_ordinal": index, "proved": proved, label: inputs})
-    return slots
-
-
-def verify_concat_inputs(pairs, row_bound):
-    """Check all buffered results on the intersection of their Initial byte-length premises."""
-    from .physical_congruence import prove_concat_inputs
-    validated = admit_bundle(pairs, row_bound).roots
-    slots = []
-    for index, (left, right) in enumerate(validated):
-        inputs = prove_concat_inputs(left, right, row_bound)
-        slots.append({"result_ordinal": index, "proved": inputs is not None, "initial_concat_inputs": inputs})
+    for index, (left, right) in enumerate(admit_bundle(pairs, row_bound).roots):
+        proved, inputs = check(left, right)
+        slots.append({"result_ordinal": index, "proved": proved, condition.initial_field: inputs})
     return slots
 
 

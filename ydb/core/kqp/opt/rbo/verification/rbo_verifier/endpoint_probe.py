@@ -179,10 +179,11 @@ def _restrictions(pairs, bound):
     moments = [m for snapshot in initial for m in moment_requirements(snapshot, include_deviation=True)]
     if moments:
         deviation = any(m["function"] == "stddev_samp" for m in moments)
-        slots = bundle.verify_average_inputs(pairs, bound, include_deviation=deviation)
+        check = Condition.MOMENT if deviation else Condition.AVERAGE
+        slots = bundle.verify_inputs(pairs, bound, check)
         reason = ("cannot rule out rounding changes in integral aggregate reductions" if deviation else
                   "cannot rule out order-dependent rounding of integral AVG")
-        report = conditional(reason, slots, Condition.MOMENT if deviation else Condition.AVERAGE)
+        report = conditional(reason, slots, check)
         if report:
             if len(initial) == 1:
                 for label, candidate in _moment_candidates(initial[0], moments, limits):
@@ -215,7 +216,7 @@ def _restrictions(pairs, bound):
             }
         report = conditional(
             "cannot rule out a scalar lookup returning multiple rows",
-            bundle.verify_scalar_lookup_bound(pairs, bound), Condition.SCALAR)
+            bundle.verify_inputs(pairs, bound, Condition.SCALAR), Condition.SCALAR)
         if report:
             return report
         if proof := restricted_lookup_proof(pairs, limits):
@@ -226,12 +227,12 @@ def _restrictions(pairs, bound):
 
     if any(c.expression.kind == "text_call" and c.expression.fingerprint == "Concat"
            for snapshot in initial for node in snapshot.plan.nodes if isinstance(node, Project) for c in node.columns):
-        slots = bundle.verify_concat_inputs(pairs, bound)
+        slots = bundle.verify_inputs(pairs, bound, Condition.CONCAT)
         report = conditional(
             "cannot rule out a Concat result exceeding the byte limit",
             slots, Condition.CONCAT)
         if report:
-            terms = (term for slot in slots for term in slot["initial_concat_inputs"])
+            terms = (term for slot in slots for term in slot[Condition.CONCAT.initial_field])
             if proof := prove(conditional_proofs.concat_limits(terms, limits)):
                 report["restricted_proofs"] = {"max_text_bytes": proof}
             return report

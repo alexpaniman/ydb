@@ -315,7 +315,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         args = ["verify-avg-inputs", "--capture", "attempt.json"]
         pairs = ((self.after, self.after),) * 2
         with patch("native_adapter.endpoints.load_capture", return_value=(pairs, {})), \
-                patch("rbo_verifier.bundle.verify_average_inputs") as check:
+                patch("rbo_verifier.bundle.verify_inputs") as check:
             for slots in ([], [first], [first, first], [last, first], [first, last, last],
                           [first, {**last, "proved": "no"}], [first, {**last, "result_ordinal": True}],
                           [first, {"result_ordinal": 1, "proved": True}],
@@ -335,7 +335,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                      {"node": "g", "input": "j", "keys": ["k"], "argument": "v", "type": "Int64"}]}]
         pairs = ((self.after, self.after),) * len(slots)
         with patch("native_adapter.endpoints.load_capture", return_value=(pairs, {})), \
-                patch("rbo_verifier.bundle.verify_average_inputs", return_value=slots), \
+                patch("rbo_verifier.bundle.verify_inputs", return_value=slots), \
                 tempfile.TemporaryDirectory() as work:
             args = ["verify-avg-inputs", "--capture", "attempt.json", "--rows", "100"]
             missing = self.check(*args, status="UNKNOWN")
