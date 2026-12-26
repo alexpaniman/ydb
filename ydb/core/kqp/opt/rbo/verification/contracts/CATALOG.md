@@ -149,36 +149,60 @@ Type identity matters even when two payloads have the same SMT sort.
 
 ## Canonical expression kinds
 
-116 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/expression_types.py](../rbo_verifier/expression_types.py) and [rbo_verifier/scalar.py](../rbo_verifier/scalar.py).
+116 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/operations.py](../rbo_verifier/operations.py).
 
-| Group | Arity | Result | Kinds |
-| --- | --- | --- | --- |
-| `References` | 0 | inferred | bound, column |
-| `Values` | 0 | declared | literal, null, parameter, void |
-| `Boolean folds` | 1..1023 | inferred | and, or |
-| `Boolean tests` | 1 | inferred | exists, not |
-| `Comparisons` | 2 | inferred | eq, gt, gte, lt, lte |
-| `Static membership` | 2..513 | inferred | in |
-| `List membership` | 1 | declared | in_parameter |
-| `Branches` | 3 | declared | if, if_present |
-| `Arithmetic` | 2 | declared | add, div, mul, rem, sub |
-| `Absolute values` | 1 | declared | decimal_abs, integer_abs |
-| `Extrema` | 2 | declared | greatest, least |
-| `Bit operations` | 2 | declared | bit_and, bit_or, bit_xor, rotate_left, rotate_right, shift_left, shift_right |
-| `Bit complement` | 1 | declared | bit_not |
-| `Conversions` | 1 | declared | cast_decimal, cast_double, cast_integral, decimal_to_int, double_to_int, utf8_bytes, widen_integral, wrap_integral |
-| `Stable serialization` | 1 | declared | stable_pickle |
-| `Double operations` | 1 | declared | abs_double, ceil_double, floor_double, is_finite_double, is_inf_double, is_nan_double, negate_double, sqrt_double, trunc_double |
-| `Double rounding` | 2 | declared | round_double |
-| `Time operations` | 1 | declared | int_to_utc, interval_from_days, interval_from_hours, interval_from_microseconds, interval_from_milliseconds, interval_from_minutes, interval_from_seconds, temporal_to_int, timestamp_from_microseconds, timestamp_from_milliseconds, timestamp_from_seconds, to_date, to_date32, to_datetime, to_datetime64, to_days, to_hours, to_interval, to_interval64, to_microseconds, to_milliseconds, to_minutes, to_seconds, to_timestamp, to_timestamp64, utc_day, utc_hour, utc_iso_week, utc_microsecond, utc_millisecond, utc_minute, utc_month, utc_ordinal, utc_second, utc_start_day, utc_start_month, utc_start_quarter, utc_start_week, utc_start_year, utc_week, utc_weekday, utc_year |
-| `Text calls` | 1..3 | declared | text_call |
-| `Partition windows` | 0 | declared | window_avg, window_count, window_max, window_min, window_sum |
-| `Framed windows` | 0 | declared | window_frame_avg, window_frame_count, window_frame_max, window_frame_min, window_frame_sum |
-| `Running windows` | 0 | declared | window_rows_max, window_rows_sum |
-| `Ranking` | 0 | declared | window_dense_rank, window_rank, window_row_number |
-| `Opaque function` | 0..1023 | declared | opaque |
-| `Passive Double` | 3 | declared | opaque_double |
-| `Checked concatenation` | 1..2 | declared | checked_concat |
+| Group | Rule | Arity | Result | Kinds |
+| --- | --- | --- | --- | --- |
+| `References` | input | 0 | inferred | bound, column |
+| `Values` | input | 0 | declared | literal, null, parameter, void |
+| `Boolean folds` | logic | 1..1023 | inferred | and, or |
+| `Boolean tests` | logic | 1 | inferred | exists, not |
+| `Comparisons` | comparison | 2 | inferred | eq, gt, gte, lt, lte |
+| `Static membership` | membership | 2..513 | inferred | in |
+| `List membership` | membership | 1 | declared | in_parameter |
+| `Branches` | conditional | 3 | declared | if, if_present |
+| `Arithmetic` | arithmetic | 2 | declared | add, div, mul, rem, sub |
+| `Absolute values` | absolute | 1 | declared | decimal_abs, integer_abs |
+| `Extrema` | extremum | 2 | declared | greatest, least |
+| `Bit operations` | bitwise | 2 | declared | bit_and, bit_or, bit_xor, rotate_left, rotate_right, shift_left, shift_right |
+| `Bit complement` | bitwise | 1 | declared | bit_not |
+| `Conversions` | conversion | 1 | declared | cast_decimal, cast_integral, decimal_to_int, utf8_bytes, widen_integral, wrap_integral |
+| `Stable serialization` | pickle | 1 | declared | stable_pickle |
+| `Double conversions` | binary64 | 1 | declared | cast_double, double_to_int |
+| `Double operations` | binary64 | 1 | declared | abs_double, ceil_double, floor_double, is_finite_double, is_inf_double, is_nan_double, negate_double, sqrt_double, trunc_double |
+| `Double rounding` | binary64 | 2 | declared | round_double |
+| `Time operations` | temporal | 1 | declared | int_to_utc, interval_from_days, interval_from_hours, interval_from_microseconds, interval_from_milliseconds, interval_from_minutes, interval_from_seconds, temporal_to_int, timestamp_from_microseconds, timestamp_from_milliseconds, timestamp_from_seconds, to_date, to_date32, to_datetime, to_datetime64, to_days, to_hours, to_interval, to_interval64, to_microseconds, to_milliseconds, to_minutes, to_seconds, to_timestamp, to_timestamp64, utc_day, utc_hour, utc_iso_week, utc_microsecond, utc_millisecond, utc_minute, utc_month, utc_ordinal, utc_second, utc_start_day, utc_start_month, utc_start_quarter, utc_start_week, utc_start_year, utc_week, utc_weekday, utc_year |
+| `Text calls` | text | 1..3 | declared | text_call |
+| `Partition windows` | window | 0 | declared | window_avg, window_count, window_max, window_min, window_sum |
+| `Framed windows` | window | 0 | declared | window_frame_avg, window_frame_count, window_frame_max, window_frame_min, window_frame_sum |
+| `Running windows` | window | 0 | declared | window_rows_max, window_rows_sum |
+| `Ranking` | window | 0 | declared | window_dense_rank, window_rank, window_row_number |
+| `Opaque function` | opaque | 0..1023 | declared | opaque |
+| `Passive Double` | opaque | 3 | declared | opaque_double |
+| `Checked concatenation` | opaque | 1..2 | declared | checked_concat |
+
+## Scalar rules
+
+Each rule checks an expression before symbolic execution. A window value comes from the enclosing projection. See [rbo_verifier/expression_types.py](../rbo_verifier/expression_types.py) and [rbo_verifier/scalar.py](../rbo_verifier/scalar.py).
+
+| Rule | Type checker | SMT encoder |
+| --- | --- | --- |
+| `input` | `_Scope._check_input` | `Encoder._encode_input` |
+| `logic` | `_Scope._check_logic` | `Encoder._encode_logic` |
+| `comparison` | `_Scope._check_comparison` | `Encoder._encode_comparison` |
+| `membership` | `_Scope._check_membership` | `Encoder._encode_membership` |
+| `conditional` | `_Scope._check_conditional` | `Encoder._encode_conditional` |
+| `arithmetic` | `_Scope._check_arithmetic` | `Encoder._encode_arithmetic` |
+| `absolute` | `_Scope._check_absolute` | `Encoder._encode_absolute` |
+| `extremum` | `_Scope._check_extremum` | `Encoder._encode_extremum` |
+| `bitwise` | `_Scope._check_bitwise` | `Encoder._encode_bitwise` |
+| `conversion` | `_Scope._check_conversion` | `Encoder._encode_conversion` |
+| `pickle` | `_Scope._check_pickle` | `Encoder._encode_pickle` |
+| `binary64` | `_Scope._check_binary64` | `Encoder._encode_binary64` |
+| `temporal` | `_Scope._check_temporal` | `Encoder._encode_temporal` |
+| `text` | `_Scope._check_text` | `Encoder._encode_text` |
+| `window` | `_Scope._check_window` | `Encoder._encode_window` |
+| `opaque` | `_Scope._check_opaque` | `Encoder._encode_opaque` |
 
 ## Named text calls
 

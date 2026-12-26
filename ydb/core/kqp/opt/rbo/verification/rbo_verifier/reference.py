@@ -12,8 +12,10 @@ from dataclasses import dataclass, fields
 from typing import get_args
 
 from . import construction, decimal, ir, join, operations, types
+from .expression_types import TYPE_HANDLERS
 from .list_parameters import LIST_TYPES
 from .methods import Method, ReportMethod, WitnessMethod
+from .scalar import VALUE_HANDLERS
 from .stages import TASKS
 from .witness_policy import WitnessCheck
 
@@ -25,7 +27,7 @@ OVERVIEW = """Offline verifier reference
   --explain methods        Proof rules, solver checks, diagnostics and witness replay
   --explain witnesses      What a satisfying solver model can establish
   --explain types          Scalar representations and permitted uses
-  --explain expressions    Expression kinds, arities and named text operations
+  --explain expressions    Expression kinds, arities, type rules and SMT encoders
   --explain nodes          Plan nodes, subplans, joins, aggregates and stage connections
   --explain limits         Model restrictions and explicit construction budgets
 
@@ -78,6 +80,8 @@ class Table:
                 # The document lives under contracts/. Link every checker to its implementation.
                 items = list(row)
                 items[0] = f"`{row[0]}`"
+                if self.headers[0] == "Rule":
+                    items[1:] = [f"`{name}`" for name in row[1:]]
                 if "Source" in self.headers:
                     pos = self.headers.index("Source")
                     items[pos] = f"[{row[pos]}](../{row[pos]})"
@@ -160,9 +164,20 @@ def _expressions():
         "Canonical expression kinds",
         f"{len(operations.OPERATIONS)} kinds. Arity counts expression children. Window inputs are named columns. "
         "The type checker verifies operand overloads, scopes and nullability.",
-        ("Group", "Arity", "Result", "Kinds"),
-        tuple((s.group, s.arity, "declared" if s.declares_result else "inferred", _names(s.kinds))
+        ("Group", "Rule", "Arity", "Result", "Kinds"),
+        tuple((s.group, s.rule.name.lower(), s.arity, "declared" if s.declares_result else "inferred", _names(s.kinds))
               for s in operations.SIGNATURES),
+        sources=("operations",),
+    )
+
+    yield Table(
+        "Scalar rules",
+        "Each rule checks an expression before symbolic execution. A window value comes from the enclosing projection.",
+        ("Rule", "Type checker", "SMT encoder"),
+        tuple(dict.fromkeys(
+            (s.rule.name.lower(), TYPE_HANDLERS[kind].__qualname__, VALUE_HANDLERS[kind].__qualname__)
+            for kind, s in operations.OPERATIONS.items()
+        )),
         sources=("expression_types", "scalar"),
     )
     calls = operations.TEXT_ARITIES
@@ -376,6 +391,11 @@ def _operator_details(topic: str):
                 yield "\n".join(lines)
 
 
+def _expression_details(kind: str) -> str:
+    return (f"Type rule    rbo_verifier/expression_types.py  {TYPE_HANDLERS[kind].__qualname__}\n"
+            f"Value rule   rbo_verifier/scalar.py            {VALUE_HANDLERS[kind].__qualname__}")
+
+
 def describe(topic: str | None) -> str:
     if topic is None:
         return OVERVIEW
@@ -396,9 +416,10 @@ def describe(topic: str | None) -> str:
     if signature := operations.OPERATIONS.get(topic):
         result = "declared" if signature.declares_result else "inferred"
         return (f"{topic}\n{signature.group}, arity {signature.arity}, {result} result.\n"
-                "Check overloads and scopes in rbo_verifier/expression_types.py.")
+                f"{_expression_details(topic)}")
     if topic in operations.TEXT_ARITIES:
-        return f"{topic}\nNamed text_call with arity {operations.TEXT_ARITIES[topic]}."
+        return (f"{topic}\nNamed text_call with arity {operations.TEXT_ARITIES[topic]}.\n"
+                f"{_expression_details('text_call')}")
     if details := tuple(_operator_details(topic)):
         return "\n\n".join(details)
     raise ValueError(f"unrecognized topic or name {topic!r}. Available topics include {_names(TOPICS)}.")

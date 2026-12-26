@@ -26,6 +26,7 @@ or look up a name locally. These commands do not start a solver.
 python3 -m rbo_verifier --explain logical_bag_congruence
 python3 -m rbo_verifier --explain witnesses
 python3 -m rbo_verifier --explain 'Decimal(7,2)'
+python3 -m rbo_verifier --explain if_present
 python3 -m rbo_verifier --explain expressions
 ```
 
@@ -69,6 +70,25 @@ Python builders ----------------------+         |
 | Evaluate | [Shared evaluation](rbo_verifier/evaluation.py), [logical operators](rbo_verifier/relation.py), [stages](rbo_verifier/stages.py), [bundles](rbo_verifier/bundle.py) | Both plans read the same inputs. Preserve correlated choices within a plan, independent executions across plans and the effect of an error on all buffered results. |
 | Compare | [Families](rbo_verifier/family_comparison.py), [observation](rbo_verifier/observation.py), [outcomes](rbo_verifier/outcomes.py), [problem](rbo_verifier/problem.py) | Check missing executions, success versus error, multiplicity and any required ordering. Keep failures of model assumptions separate from query errors. |
 | Decide | [Solver](rbo_verifier/solver.py), [Z3 protocol](rbo_verifier/smt_process.py), [replay](rbo_verifier/replay.py), [witness decoding](rbo_verifier/witness.py) | Exclude unsupported executions first. Cover the whole difference for a proof. A witness needs only one real difference within the domain. |
+
+## Follow an expression through both checks
+
+The [grammar](rbo_verifier/operations.py) assigns each operation an arity,
+a result declaration policy and a rule. The [type checker](rbo_verifier/expression_types.py)
+and [encoder](rbo_verifier/scalar.py) each register one implementation per
+rule. Missing rules prevent registration. The [reference](contracts/CATALOG.md#scalar-rules)
+reads the actual function names from these tables.
+
+For example, consider `IfPresent(x, v -> v, 0)` for a nullable Int64 column.
+The [conditional rule](contracts/CATALOG.md#scalar-rules) checks that the
+first input is optional. It introduces a required Int64 binding for `v`
+only in the present branch. That branch and the missing branch must have
+the declared result type and nullability.
+
+The encoder follows the same scope change with symbolic values. It keeps
+the payload of `x` and clears its NULL flag for the bound value. The original
+flag selects the branch, so the hidden payload of a NULL input cannot
+affect the result. Row and window inputs stay in scope throughout.
 
 ## How a logical proof avoids allocating rows
 
@@ -179,9 +199,10 @@ outcomes or requires every enabled pair of schedules to agree.
   payload sort, valid values, stored and parameter roles, ordering, equality
   and NULL rules. Keep [encoding](rbo_verifier/scalar.py) and
   [decoding](rbo_verifier/witness.py) consistent at the boundaries.
-- **Expression** — Add a canonical shape to [operations.py](rbo_verifier/operations.py).
-  Justify the native lowering, then check its [overloads](rbo_verifier/expression_types.py),
-  error behavior and SMT interpretation. An unfamiliar function needs an
+- **Expression** — Register its shape and rule in [operations.py](rbo_verifier/operations.py).
+  Check both [type inference](rbo_verifier/expression_types.py) and
+  [symbolic evaluation](rbo_verifier/scalar.py). Justify the native lowering
+  and error behavior. An unfamiliar function needs an
   explicit contract for purity, totality and inputs before it can be abstracted.
 - **Operator or aggregate** — Check inputs, output schema and
   [aggregate states](rbo_verifier/aggregate_types.py). Define row behavior

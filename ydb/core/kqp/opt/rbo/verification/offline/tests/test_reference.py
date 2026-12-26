@@ -8,9 +8,11 @@ from typing import get_args
 from unittest.mock import patch
 
 from rbo_verifier import cli, construction, decimal, ir, operations, reference, types
+from rbo_verifier.expression_types import TYPE_HANDLERS
 from rbo_verifier.list_parameters import LIST_TYPES
 from rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from rbo_verifier.problem import ResultStatus
+from rbo_verifier.scalar import VALUE_HANDLERS
 from rbo_verifier.witness_policy import WitnessCheck
 
 
@@ -51,6 +53,16 @@ class ReferenceTest(unittest.TestCase):
             self.assertIn(node.__name__, nodes)
         for tag in ir.JOIN_KINDS | ir.AGGREGATE_FUNCTIONS | ir.STAGE_CONNECTION_KINDS:
             self.assertIn(tag, nodes)
+
+    def test_explanation_names_the_functions_that_handle_this_operation(self):
+        catalog = reference.markdown()
+        for name in (*operations.OPERATIONS, *operations.TEXT_ARITIES):
+            kind = name if name in operations.OPERATIONS else "text_call"
+            with self.subTest(name=name):
+                description = reference.describe(name)
+                for handler in (TYPE_HANDLERS[kind], VALUE_HANDLERS[kind]):
+                    self.assertIn(handler.__qualname__, description)
+                    self.assertIn(handler.__qualname__, catalog)
 
     def test_every_witness_requirement_and_replay_method_is_visible(self):
         text = reference.describe("witnesses")

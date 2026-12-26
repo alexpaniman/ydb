@@ -17,6 +17,9 @@ success from query error, compares successful unordered results as bags,
 preserves observable order, correlates choices created by shared DAG nodes, and
 allows independent choices where executions are independent. Root names,
 column order, types, and nullability are checked before the formula is built.
+The [expression rules](CATALOG.md#scalar-rules) assign the type checker and
+encoder for each operation. Explicit annotations on a Python expression
+must agree with the inferred result, including nullability.
 
 The Python plan builders bind the input domain, proof method, lifting
 argument, exact mismatch, model exclusions and witness inputs to one SMT

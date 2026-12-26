@@ -18,10 +18,13 @@ PYTHONPATH="$v" python3 -m rbo_verifier --explain
 PYTHONPATH="$v" python3 -m rbo_verifier --explain logical_keyed_scalar_congruence
 PYTHONPATH="$v" python3 -m rbo_verifier --explain witnesses
 PYTHONPATH="$v" python3 -m rbo_verifier --explain types
+PYTHONPATH="$v" python3 -m rbo_verifier --explain if_present
 PYTHONPATH="$v" python3 -m rbo_verifier --explain full
 PYTHONPATH="$v" python3 -m rbo_verifier --explain limits
 ```
 
+An expression lookup names the functions that check its type and encode
+its value. See [the IfPresent example](ARCHITECTURE.md#follow-an-expression-through-both-checks).
 Use `--explain nodes` to see which rows and columns each join kind emits,
 which aggregates require a state descriptor, and how stage connections
 route rows. Look up one operator with `--explain Project`, `--explain avg`
