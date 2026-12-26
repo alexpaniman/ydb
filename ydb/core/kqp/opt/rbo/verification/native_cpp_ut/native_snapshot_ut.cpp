@@ -552,6 +552,22 @@ NJson::TJsonValue Parse(const TSemanticSnapshotExportResult& exported) {
     return result;
 }
 
+// Only the catalog and the actual operators may establish uniqueness.
+// Capture exactly the same tree with and without a spurious optimizer key.
+// In particular an erroneous elimination must not bring its own premise.
+NJson::TJsonValue CaptureIgnoringDerivedKey(TOpRoot& root, TRBOContext& context, TInfoUnitId suspectKey,
+                                            const TSemanticSnapshotCatalogV1* catalog = nullptr) {
+    auto& metadata = root.GetInput()->Props.Metadata;
+    UNIT_ASSERT(metadata);
+    const auto capture = [&] { return Parse(ExportNativeStructureSnapshotV1(root, context, catalog)); };
+    const auto raw = capture();
+    metadata->KeyColumns = TOrderedIUs<>{};
+    UNIT_ASSERT(raw == capture());
+    metadata->KeyColumns = TOrderedIUs<>{suspectKey};
+    UNIT_ASSERT(raw == capture());
+    return raw;
+}
+
 TString Verify(const TString& before, const TString& after, bool diagnosticPrefix = false) {
     auto directory = TTempDir::NewTempDir(GetOutputPath().GetPath());
     directory.DoNotRemove();
@@ -4327,7 +4343,7 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         }
     }
 
-    Y_UNIT_TEST(NativeOuterJoinUniquenessDoesNotUseOnlyNullExtendedKeys) {
+    Y_UNIT_TEST(NativeOuterJoinDoesNotTrustUniquenessOfNullExtendedKeys) {
         for (const TString& kind : {TString("Inner"), TString("Left"), TString("Right"),
                                    TString("Full"), TString("Exclusion")}) {
             for (const bool joinsRightKey : {false, true}) {
@@ -4343,12 +4359,14 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
                 auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, kind,
                     TJoinIUs{{a, joinsRightKey ? b : payload}});
                 join->ComputeMetadata(f.RboCtx, f.Props);
-                const TOrderedIUs<> expected = kind == "Full" || kind == "Exclusion" ? TOrderedIUs<>{}
-                    : kind == "Right" ? TOrderedIUs<>{b}
-                    : joinsRightKey ? TOrderedIUs<>{a}
-                    : kind == "Left" ? TOrderedIUs<>{a, b} : TOrderedIUs<>{b};
-                UNIT_ASSERT_C(join->Props.Metadata->KeyColumns == expected,
-                    kind << " uses null-extended columns as its only unique key");
+                auto root = f.Root(join, {{a, "left"}, {b, "right"}});
+                const auto raw = CaptureIgnoringDerivedKey(*root, f.RboCtx, kind == "Left" ? b : a);
+                const auto& fields = raw["operators"][1]["fields"];
+                UNIT_ASSERT_VALUES_EQUAL(fields["join_kind"].GetStringSafe(), kind);
+                const auto& keys = fields["keys"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL(keys.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(keys[0]["left"].GetStringSafe(), ToString(a));
+                UNIT_ASSERT_VALUES_EQUAL(keys[0]["right"].GetStringSafe(), ToString(joinsRightKey ? b : payload));
             }
         }
     }
@@ -4400,12 +4418,25 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
             root.ComputeParents();
             const auto after = f.Export(root);
             Parse(after);
-            UNIT_ASSERT_VALUES_EQUAL_C(Verify(before.Json, after.Json, true), "VERIFIED_BOUNDED",
+            // The empty left arm of FULL produces one NULL key per
+            // unmatched right row. A null-safe probe can match two of them.
+            const auto expected = equalNulls && eliminated ? "COUNTEREXAMPLE" : "VERIFIED_BOUNDED";
+            UNIT_ASSERT_VALUES_EQUAL_C(Verify(before.Json, after.Json, true), expected,
                 "equalNulls=" << equalNulls << " eliminated=" << eliminated);
+
+            // Exercise the unsafe candidate even when the optimizer itself
+            // refuses the elimination.
+            root.MutableChild(0) = c;
+            root.RecomputeOutputIUsSubtree();
+            root.ComputeParents();
+            const auto dropped = f.Export(root);
+            Parse(dropped);
+            UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, dropped.Json, true),
+                equalNulls ? "COUNTEREXAMPLE" : "VERIFIED_BOUNDED");
         }
     }
 
-    Y_UNIT_TEST(NativeTableLookupRequiresTheCompletePrimaryKeyForUniqueness) {
+    Y_UNIT_TEST(NativeTableLookupKeepsTheCompleteCatalogKeyAfterProjection) {
         for (ui32 mask = 0; mask < 4; ++mask) {
             for (const bool joinMode : {false, true}) {
                 NTests::TIdTestContext f;
@@ -4436,14 +4467,27 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
                     ? MakeIntrusive<TOpTableLookup>(source, f.Pos, source->GetTable(), columns, keys, "Inner", std::nullopt)
                     : MakeIntrusive<TOpTableLookup>(source, f.Pos, source->GetTable(), columns, keys);
                 lookup->ComputeMetadata(f.RboCtx, f.Props);
-                const auto expected = !joinMode && mask == 3 ? TOrderedIUs<>{outputA, outputB} : TOrderedIUs<>{};
-                UNIT_ASSERT_C(lookup->Props.Metadata->KeyColumns == expected,
-                    "Lookup advertised a partial composite key as unique: mask=" << mask << " join=" << joinMode);
+                auto root = f.Root(lookup, {{payload, "payload"}});
+                const auto catalog = CaptureSemanticSnapshotCatalogV1(*root, f.RboCtx);
+                UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
+                const auto raw = CaptureIgnoringDerivedKey(*root, f.RboCtx, mask & 1 ? outputA : payload, &catalog.Catalog);
+                const auto& metadata = raw["catalog"]["tables"][0];
+                const auto& key = metadata["primary_key"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL(key.size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(key[0].GetStringSafe(), "a");
+                UNIT_ASSERT_VALUES_EQUAL(key[1].GetStringSafe(), "b");
+                const auto& unique = metadata["unique_keys"].GetArraySafe();
+                UNIT_ASSERT_VALUES_EQUAL(unique.size(), 1);
+                UNIT_ASSERT(unique[0]["columns"] == metadata["primary_key"]);
+                const auto& op = raw["operators"][1];
+                UNIT_ASSERT_VALUES_EQUAL(op["kind"].GetStringSafe(), joinMode ? "TableLookupJoin" : "TableLookup");
+                UNIT_ASSERT_VALUES_EQUAL(op["fields"]["keys"].GetArraySafe().size(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(op["fields"]["columns"].GetArraySafe().size(), columns.Size());
             }
         }
     }
 
-    Y_UNIT_TEST(NativeGroupedAggregateRetainsKnownGroupingUniqueness) {
+    Y_UNIT_TEST(NativeGroupedAggregateRetainsEveryGroupingColumnRegardlessOfKeyHints) {
         for (const bool knownInputKey : {true, false}) {
             NTests::TIdTestContext f;
             const auto key = f.Id("key"), value = f.Id("value"), total = f.Id("total");
@@ -4457,9 +4501,12 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
                 TAggregationIUs{{total, {value, "sum", false, false}}},
                 TOrderedIUs<>{key, value}, EOpPhase::Undefined, false, f.Pos);
             aggregate->ComputeMetadata(f.RboCtx, f.Props);
-            const auto expected = knownInputKey ? TOrderedIUs<>{key} : TOrderedIUs<>{key, value};
-            UNIT_ASSERT_C(aggregate->Props.Metadata->KeyColumns == expected,
-                "Grouped aggregate lost uniqueness when its input key was unknown");
+            auto root = f.Root(aggregate, {{total, "total"}});
+            const auto raw = CaptureIgnoringDerivedKey(*root, f.RboCtx, key);
+            const auto& keys = raw["operators"][1]["fields"]["keys"].GetArraySafe();
+            UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(keys[0].GetStringSafe(), ToString(key));
+            UNIT_ASSERT_VALUES_EQUAL(keys[1].GetStringSafe(), ToString(value));
         }
     }
 
@@ -4518,7 +4565,7 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         }
     }
 
-    Y_UNIT_TEST(NativePruningKeepsGroupingSetsAggregateTemplate) {
+    Y_UNIT_TEST(NativeCapturePreservesDuplicateGroupingSetsAndTheirActualTemplate) {
         for (const bool keepCount : {true, false}) {
             TFixture fixture;
             const auto pos = TPositionHandle();
@@ -4533,10 +4580,24 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
                 ? TOrderedIUs<TString>{{output, "count"}} : TOrderedIUs<TString>{});
             root.PlanProps.InfoUnitRegistry = fixture.Registry;
             TGlobalPruningStage("early pruning").RunStage(root, fixture.Rbo);
-            UNIT_ASSERT_C(grouping->GetInput()->Kind == EOperator::Aggregate,
-                "GroupingSets lost its Aggregate definition during pruning");
+            // Capture the input actually left by pruning. If the scalar
+            // aggregate was folded to EmptySource the adapter must reject
+            // the missing template instead of inventing an aggregate.
+            const auto raw = Parse(ExportNativeStructureSnapshotV1(root, fixture.Rbo));
+            const auto& group = raw["operators"][1];
+            const auto& input = raw["operators"][2];
+            UNIT_ASSERT_VALUES_EQUAL(group["kind"].GetStringSafe(), "GroupingSets");
+            UNIT_ASSERT_VALUES_EQUAL(group["fields"]["sets"].GetArraySafe().size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(group["children"][0].GetStringSafe(), input["id"].GetStringSafe());
             UNIT_ASSERT_VALUES_EQUAL(aggregate->GetAggregationTraits().Keys().Empty(), !keepCount);
-            UNIT_ASSERT_VALUES_EQUAL(grouping->GetGroupingSets().size(), 2);
+            if (grouping->GetInput()->Kind == EOperator::Aggregate) {
+                UNIT_ASSERT_VALUES_EQUAL(input["kind"].GetStringSafe(), "Aggregate");
+                UNIT_ASSERT_VALUES_EQUAL(input["fields"]["traits"].GetArraySafe().size(), keepCount ? 1 : 0);
+            } else {
+                UNIT_ASSERT(!keepCount);
+                UNIT_ASSERT(grouping->GetInput()->Kind == EOperator::EmptySource);
+                UNIT_ASSERT_VALUES_EQUAL(input["kind"].GetStringSafe(), "EmptySource");
+            }
         }
     }
 

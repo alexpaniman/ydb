@@ -3276,6 +3276,16 @@ class SolverTest(unittest.TestCase):
         group["fields"]["sets"].pop(0)
         self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
 
+    def test_grouping_sets_require_a_template_even_after_pruning_all_outputs(self):
+        f = Fixture()
+        f.raw["operators"] = f.raw["operators"][:1]
+        f.raw["operators"][0]["children"] = []
+        f.raw["operators"][0]["fields"]["columns"] = []
+        f.wrap("EmptySource", {}, {}, [{"role": "input", "root": None}])
+        f.wrap("GroupingSets", {}, {"sets": [[], []], "columns": [], "indicators": []})
+        with self.assertRaisesRegex(AdapterError, "GroupingSets requires an Aggregate template"):
+            lower(f.raw)
+
     def test_grouping_sets_keep_duplicate_empty_sets_without_measures(self):
         f = Fixture()
         f.raw["registry"].append({"id": "3", "alias_hex": "", "column_hex": hx("3")})
