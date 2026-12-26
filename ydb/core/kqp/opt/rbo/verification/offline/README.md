@@ -82,7 +82,12 @@ Read `counts_by_bound` for the totals at each bound. The `row_bounds`
 list keeps the first occurrence of each requested bound. Each case's
 `verdict.results` follows that order. A proof for a larger input cap
 can establish a smaller one (`implied_by_row_bound`). Conversely a
-concrete witness also refutes larger caps (`witness_row_bound`).
+concrete witness also refutes larger caps (`witness_row_bound`). Transfer
+requires the same admitted archives and compatible input restrictions.
+If a direct logical pair exceeds the row budget, the verifier can retry
+with two rows per table. The optional scalar search can also restrict
+individual tables (`witness_table_row_bounds`). The offline runner checks
+the reported rows against both the search caps and the requested bound.
 `--explicit-rows` constructs the row obligations independently at every
 bound. Use small bounds for that mode.
 

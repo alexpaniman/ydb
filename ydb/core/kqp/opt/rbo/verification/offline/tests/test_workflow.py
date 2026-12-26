@@ -452,6 +452,28 @@ time.sleep(5)
             with self.subTest(change=change), self.assertRaisesRegex(OfflineError, "witness search"):
                 decode(verdict | change)
 
+    def test_uniform_two_row_fallback_is_distinct_from_a_sparse_scalar_search(self):
+        hashes = {role: digest(self.before) for role in ("before", "after", "observation")}
+        case = {"scope": "native-pair", "inputs": {role: {"sha256": value} for role, value in hashes.items()}}
+        verdict = {"comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR", "native_structure_sha256": hashes,
+                   "row_bound": 10**18, "task_bound": 2, "observation_kind": "bag", "status": "COUNTEREXAMPLE",
+                   "witness_row_bound": 2, "witness": {"S": [{"x": 10}, {"x": 11}], "T": []}}
+        (self.root / "stderr.txt").write_text("")
+
+        def decode(result, *, sparse=False, explicit=False):
+            atomic_json(self.root / "stdout.txt", result)
+            return _decode_verdict(self.root, {"exit_code": 1, "stop_reason": None}, case,
+                                   Limits(rows=result["row_bound"]), search_scalar_witness=sparse, explicit_rows=explicit)
+
+        for sparse in False, True:
+            self.assertEqual(decode(verdict, sparse=sparse), verdict)
+        for change in ({"row_bound": 2}, {"witness_row_bound": 1}, {"witness_row_bound": 3},
+                       {"witness_table_row_bounds": None}, {"witness": {"S": [{}, {}, {}]}}, {"witness": {"T": [1]}}):
+            with self.subTest(change=change), self.assertRaisesRegex(OfflineError, "witness search"):
+                decode(verdict | change)
+        with self.assertRaisesRegex(OfflineError, "witness search"):
+            decode(verdict | {"explicit_rows": True}, explicit=True)
+
     def test_partial_proof_and_error_direction_cannot_change_the_verdict(self):
         hashes = {role: digest(self.before) for role in ("before", "after", "observation")}
         case = {"scope": "native-pair", "inputs": {role: {"sha256": value} for role, value in hashes.items()}}
@@ -463,6 +485,17 @@ time.sleep(5)
             atomic_json(self.root / "stdout.txt", common | fields)
             return _decode_verdict(self.root, {"exit_code": code, "stop_reason": None}, case, self.limits())
 
+        for code, result in ((0, {"status": "VERIFIED_BOUNDED", "witness": {}}),
+                             (0, {"status": "VERIFIED_BOUNDED", "parameters": {"x": 1}}),
+                             (1, {"status": "COUNTEREXAMPLE"}),
+                             (1, {"status": "COUNTEREXAMPLE", "witness": {}, "parameters": {"x": 1}, "parameter_types": {}}),
+                             (1, {"status": "COUNTEREXAMPLE", "witness": {"T": [{}, {}, {}]}})):
+            with self.subTest(result=result), self.assertRaisesRegex(OfflineError, "witness"):
+                decode(code, **result)
+        decode(1, status="COUNTEREXAMPLE", reason="SAT without a decoded model")
+        decode(1, status="COUNTEREXAMPLE", witness={}, parameters={"x": 1})
+        decode(1, status="COUNTEREXAMPLE", witness={}, parameters={"xs": []},
+               parameter_types={"xs": {"type": "List<Int32>", "nullable": False}})
         for method in ("smt", "logical_guarded_congruence"):
             fields = {"reason": "reachable guard", "in_domain_proof_method": method}
             self.assertEqual(decode(2, status="UNKNOWN", **fields)["in_domain_proof_method"], method)

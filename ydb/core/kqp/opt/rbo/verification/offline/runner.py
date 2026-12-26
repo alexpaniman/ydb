@@ -213,6 +213,47 @@ def _check_row_mode(verdict: dict, explicit_rows: bool) -> None:
         raise OfflineError("explicit rows require an SMT proof of the direct comparison")
 
 
+def _check_witness_rows(verdict, scope, rows, *, search_scalar_witness, explicit_rows):
+    """Validate the database against both the requested and the sampled domain."""
+    candidate = verdict.get("witness")
+    mismatch = verdict["status"] == "COUNTEREXAMPLE"
+    maximum, caps = rows, {}
+    if "witness_row_bound" in verdict or "witness_table_row_bounds" in verdict:
+        maximum = verdict.get("witness_row_bound")
+        if (scope != "native-pair" or not mismatch or explicit_rows or not isinstance(candidate, dict)
+                or type(maximum) is not int or not 0 <= maximum <= min(rows, 2)):
+            raise OfflineError("invalid witness search bounds or decoded rows")
+        if "witness_table_row_bounds" in verdict:
+            # The optional scalar search gives each base table its own cap.
+            caps = verdict["witness_table_row_bounds"]
+            if (not search_scalar_witness or not isinstance(caps, dict) or not caps
+                    or caps.keys() != candidate.keys()
+                    or any(type(n) is not int or not 0 <= n <= maximum for n in caps.values())):
+                raise OfflineError("invalid scalar witness search table bounds")
+        elif maximum != 2 or rows <= maximum:
+            # A direct pair that exceeds the row budget may instead compare
+            # the complete plans on at most two rows per table.
+            raise OfflineError("invalid uniform witness search bound")
+
+    if "witness" not in verdict:
+        if mismatch and (not isinstance(verdict.get("reason"), str) or not verdict["reason"].strip()):
+            raise OfflineError("a counterexample without a witness needs a reason")
+        if "parameters" in verdict or "parameter_types" in verdict:
+            raise OfflineError("witness parameters require a decoded input")
+        return
+    if (not mismatch or not isinstance(candidate, dict)
+            or any(not isinstance(table, list) or len(table) > caps.get(name, maximum)
+                   or any(not isinstance(row, dict) for row in table)
+                   for name, table in candidate.items())):
+        raise OfflineError("inconsistent witness search result or decoded rows")
+    if "parameters" in verdict or "parameter_types" in verdict:
+        values = verdict.get("parameters")
+        types = verdict.get("parameter_types", {})
+        if (not isinstance(values, dict) or not isinstance(types, dict)
+                or "parameter_types" in verdict and values.keys() != types.keys()):
+            raise OfflineError("inconsistent witness parameters and declarations")
+
+
 def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, *,
                     search_scalar_witness=False, explicit_rows=False) -> dict:
     if process["stop_reason"]:
@@ -224,7 +265,7 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
     source = directory / ("stdout.txt" if stdout else "stderr.txt")
     verdict = read_json(source, 1 << 20)
     status = verdict.get("status")
-    if status not in EXITS or process["exit_code"] != EXITS[status]:
+    if not isinstance(status, str) or status not in EXITS or process["exit_code"] != EXITS[status]:
         raise OfflineError("verifier status and exit code disagree")
     _check_row_mode(verdict, explicit_rows)
     bounded = status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE", "SCHEMA_MISMATCH", "UNKNOWN"}
@@ -248,16 +289,6 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
         raise OfflineError("invalid proof restricted to inputs outside model exclusions")
     if "table_row_bounds" in verdict:
         raise OfflineError("unexpected table_row_bounds in a uniform-bound run")
-    if "witness_row_bound" in verdict or "witness_table_row_bounds" in verdict:
-        n = verdict.get("witness_row_bound")
-        caps = verdict.get("witness_table_row_bounds")
-        rows = verdict.get("witness")
-        if (not search_scalar_witness or case["scope"] != "native-pair" or status != "COUNTEREXAMPLE"
-                or type(n) is not int or not 0 <= n <= min(limits.rows, 2)
-                or not isinstance(caps, dict) or not caps or not isinstance(rows, dict)
-                or rows.keys() != caps.keys() or any(type(cap) is not int or not 0 <= cap <= n
-                    or not isinstance(rows[name], list) or len(rows[name]) > cap for name, cap in caps.items())):
-            raise OfflineError("invalid scalar witness search bounds or decoded rows")
     for field in ("integer_ranges", "key_row_bounds", "max_text_bytes", "max_decimal_abs_sum", "functional_dependencies"):
         if field in verdict:
             raise OfflineError(f"unexpected {field} in an unrestricted column domain")
@@ -304,6 +335,8 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
             kinds.add("bag_and_sequence")
         if verdict.get("observation_kind") not in kinds:
             raise OfflineError("pair proof does not establish its observation kind")
+    _check_witness_rows(verdict, case["scope"], limits.rows, search_scalar_witness=search_scalar_witness,
+                        explicit_rows=explicit_rows)
     return verdict
 
 
