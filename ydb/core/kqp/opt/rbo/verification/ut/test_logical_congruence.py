@@ -25,7 +25,9 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     binary64_average_state,
     BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, ExistsSubplan, InSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, input_cardinality_bound, proven_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import (
+    equivalent, input_cardinality_bound, moment_summary, proven_observation,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.shared_subtrees import shared_subtree_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import INTEGER_TYPES
@@ -1298,6 +1300,16 @@ class LogicalCongruenceTest(unittest.TestCase):
                                       (10**6, "0..1000", None), (2**64, "-8..0", None)):
             with self.subTest(n=n, interval=interval):
                 self.assertEqual(proof((scan, group, keep), interval, n), expected)
+
+        # The complete path rejects every group, but the deviation can
+        # differ before that filter. A consumer of g alone must recheck it.
+        plan = Plan((scan, group, keep), keep.id, ("a",), ())
+        side = ValidatedPlan(Snapshot((table,), plan, semantic_mode=BINARY64_SEMANTIC_MODE))
+        limits = resolve_table_bounds(10**6, [], (table,), ["items.v=900..1000"])
+        self.assertEqual(moment_summary(side, group, limits).unstable, {"s"})
+        self.assertIsNone(input_cardinality_bound(side.snapshot, group.id, limits, side.schemas))
+        self.assertEqual(input_cardinality_bound(side.snapshot, scan.id, limits, side.schemas), 10**6)
+
         # A visible branch can observe the rounded aggregate even when
         # every row of the other branch is filtered out.
         union = UnionAll("both", (UnionInput(group.id, ("a",)), UnionInput(keep.id, ("a",))), ("a",), False)

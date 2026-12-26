@@ -13,7 +13,8 @@ from .ir import (
     Aggregate, Expr, Filter, Join, Project, Scan, SnapshotError, _closed_probe_input, _plan_descendants, _total_probe_expression,
 )
 from .keys import aggregate_unique_key, projected_key
-from .logical_congruence import _scheduled_trait, proven_observation
+from .logical_congruence import proven_observation
+from .logical_reductions import scheduled_trait
 from .projection_congruence import same_enclosure
 from .row_lifting import _pure_project
 from .subquery_congruence import distinct_lateral_form
@@ -34,7 +35,7 @@ def _reduction_input(snapshot):
     while isinstance(node, Project) and _pure_project(node, lambda e: e.kind == "column"):
         node = nodes[node.input]
     if (not isinstance(node, Aggregate) or node.phase != "undefined" or node.distinct_all
-            or not any(_scheduled_trait(t, snapshot.semantic_mode is None) for t in node.aggregates)):
+            or not any(scheduled_trait(t, snapshot.semantic_mode is None) for t in node.aggregates)):
         return None
     return node.input if any(isinstance(n, Join) and n.kind in _LOOKUPS for n in plan.nodes) else None
 

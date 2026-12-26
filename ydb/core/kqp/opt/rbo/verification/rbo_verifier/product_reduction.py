@@ -16,9 +16,8 @@ from .ir import (
     snapshot_expressions,
 )
 from .keys import direct_equalities, scan_unique_key
-from .logical_congruence import (
-    _scheduled_trait, input_cardinality_bound, joint_reduction_observation, proven_observation,
-)
+from .logical_congruence import input_cardinality_bound, joint_reduction_observation, proven_observation
+from .logical_reductions import scheduled_trait
 from .projection_congruence import same_enclosure
 from .row_lifting import _pure_project
 from .types import INTEGER_TYPES
@@ -48,7 +47,7 @@ def _reduction_sources(validated):
         group = nodes[key]
         pending.extend(reversed(plan_node_inputs(group)))
         if (not isinstance(group, Aggregate) or group.phase != "undefined" or group.distinct_all
-                or not any(_scheduled_trait(t, snapshot.semantic_mode is None) for t in group.aggregates)):
+                or not any(scheduled_trait(t, snapshot.semantic_mode is None) for t in group.aggregates)):
             continue
         node = nodes[group.input]
         while isinstance(node, Project):

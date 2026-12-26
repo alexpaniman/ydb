@@ -11,22 +11,17 @@ equality, including the complete scalar operation and its argument bindings.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Collection, Mapping
 
 from . import decimal
 from .aggregate_inputs import fold_argument_deduplication
-from .aggregate_stability import (
-    AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, decimal_reduction,
-    power_of_two_divisor, stable_aggregate, stable_decimal_sum,
-)
+from .aggregate_stability import common_rounded_integer, power_of_two_divisor, stable_decimal_sum
 from .bounds import (
     column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies, table_key_row_bounds,
     table_rows,
 )
-from .group_cardinality import coefficient_filter_rejects, companion_group_rows, singleton_numbered_group
-from .integral_average import group_profile, integral_average_input
-from .integral_variance import integral_deviation_input, stable_variance_domain
+from .group_cardinality import singleton_numbered_group
 from .ir import (
     Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan,
     Join, Limit, OuterBind, Project, Projection, ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, UnionAll,
@@ -35,6 +30,9 @@ from .ir import (
     has_bound_body, plan_node_inputs, snapshot_expressions,
 )
 from .logical_premises import InitialInputs, RecordedInputs
+from .logical_reductions import (
+    GroupKind, GroupReductions, MomentSummary, ReductionScope, ScheduledReductions, scheduled_trait,
+)
 from .logical_terms import (
     LogicalRows, LogicalTerms, OutsideAlgebra, ResultSignature, TRANSITIVE_TYPES, TRUE, UNFILTERED_TEXT,
     VOID_LITERAL,
@@ -303,47 +301,6 @@ def _correlated_scalar_body(snapshot, nodes, subplan, sites, intern, bound, sche
     return intern(("scalar body", result, subplan.output.type)), singleton
 
 
-@dataclass(frozen=True)
-class MomentSummary:
-    maximum: int
-    unstable: frozenset[str]
-    stable_with_multiple_groups: bool
-
-
-def _stable_with_multiple_groups(counts, source, keys, unstable):
-    """Only for a comparison that separately proves the single-group case."""
-    if not unstable:
-        return True
-    # At least one row belongs to another group. Use the complete input
-    # bound here. Subtracting from a per-key bound would be unsound.
-    remaining = max(0, counts.product_bound(source) - 1)
-    if all(stable_aggregate(t, remaining, facts) for t, facts in unstable.values()):
-        return True
-    # A singleton dimension or a filter can fix every key even when
-    # the number of copies of that key is otherwise unrestricted.
-    _, fixed = counts.joined_row_facts(source, (), infer_constants=True)
-    return keys <= fixed
-
-
-def _scheduled_trait(t, decimal_only):
-    if decimal_only:
-        return decimal_reduction(t)
-    return integral_average_input(t) or integral_deviation_input(t)
-
-
-@dataclass
-class _ScheduledReductions:
-    """Only these sites may use matched visits instead of order independence."""
-    sites: set[str]
-    decimal_only: bool
-    matches: dict[int, tuple[str, tuple]] = field(default_factory=dict)
-
-    def record(self, group, node_id, lanes):
-        if group in self.matches:
-            raise OutsideAlgebra
-        self.matches[group] = node_id, lanes
-
-
 @dataclass(frozen=True, slots=True)
 class _RewriteRules:
     """Optional normalizations. Trying a rule never establishes equality by itself."""
@@ -365,6 +322,13 @@ class _Question:
     group_columns: tuple[str, ...]
     summarize_moments: bool
     formal_bindings: Mapping[str, int] | None
+
+    def scope(self, node_id: str) -> ReductionScope:
+        if self.bound_root is None:
+            return ReductionScope.RESULT
+        if self.summarize_moments and node_id == self.bound_root:
+            return ReductionScope.SUMMARY
+        return ReductionScope.INPUT
 
 
 class _Algebra:
@@ -417,7 +381,6 @@ class _Algebra:
         self.counts = self.terms.counts
         self.text = self.terms.text
         self.union_layouts = {}
-        self.companion_bounds = {}
         self.deduplications = {}
         self.alias_chains = self._column_copies()
 
@@ -1105,20 +1068,6 @@ class _Algebra:
                 columns[sub.binding] = self.terms.exists(inner, matches | {key})
         return source, columns
 
-    def rejected_variance_group(self, group, source, intervals, count, group_constants):
-        ranges = {}
-        for trait in group.aggregates:
-            if (not trait.state or trait.state.kind != "binary64_variance_v1"
-                    or trait.state.source_type not in INTEGER_TYPES):
-                continue
-            field = source.columns[trait.input]
-            low, end = integer_bounds(trait.state.source_type)
-            lo, hi = self.terms.stored_integer_intervals.get(field, (low, end - 1))
-            start, stop = intervals.get(field, (low, end))
-            ranges[trait.input] = max(lo, start), min(hi, stop - 1)
-        constants = {name for name in ranges if source.columns[name] in group_constants}
-        return bool(ranges) and coefficient_filter_rejects(self.snapshot.plan, self.nodes, group, ranges, count, constants)
-
     def group_rows(self, node: Aggregate) -> LogicalRows | MomentSummary:
         if self.rules.fold_distinct and node.phase == "undefined":
             node = fold_argument_deduplication(node, self.nodes, catalog=self.catalog,
@@ -1157,160 +1106,18 @@ class _Algebra:
         if self.before_evaluation:
             source = replace(source, max_rows=self.counts.product_bound(source))
         keys = frozenset(source.columns[key] for key in node.keys)
-        rejected = None
-        scheduled = self.joint_reductions is not None and node.id in self.joint_reductions.sites
+        schedule = self.joint_reductions
+        if schedule is not None and node.id not in schedule.sites:
+            schedule = None
+        kind = GroupKind.ORDINARY
         if self.before_evaluation:
             assumptions = self.premises.group(self.snapshot, self.nodes, node, source, keys)
-            assumed_maximum = assumptions.maximum
-            intervals = {}
-            divisors = {}
-            if any(t.function in {"avg", "stddev_samp"} for t in node.aggregates):
-                intervals = self.counts.filtered_intervals(source.predicates)
-                for predicate in self.terms.predicate_divisors.keys() & source.predicates:
-                    field, scale = self.terms.predicate_divisors[predicate]
-                    divisors[field] = max(divisors.get(field, 1), scale)
-            group_maximum = None
-            group_constants = keys
-            # Only a request for facts about this exact group can keep
-            # going past an unstable lane. It cannot emit a bag signature.
-            unstable = {} if self.question.summarize_moments and node.id == self.question.bound_root else None
-            for t in node.aggregates:
-                value = source.columns[t.input]
-                if scheduled and _scheduled_trait(t, self.joint_reductions.decimal_only):
-                    if t.function == "avg" and decimal_reduction(t) and source.max_rows >= 1 << 64:
-                        if not keys or self.counts.joined_row_bound(source, keys) >= 1 << 64:
-                            raise OutsideAlgebra
-                    continue
-                if t.output in assumptions.exact_outputs:
-                    continue
-                magnitude = self.terms.integral_magnitudes.get(value)
-                divisor = max(self.terms.integral_divisors.get(value, 1), divisors.get(value, 1))
-                converted = self.terms.converted_constants.get(value)
-                # Scan sizes and half-open filter intervals both bound
-                # the number of consecutive integer positions spanned.
-                domain_size = self.counts.field_domain_sizes.get(value)
-                if value in intervals:
-                    low, high = intervals[value]
-                    domain_size = min(domain_size, high - low) if domain_size is not None else high - low
-                    selected = max(abs(low), abs(high - 1)) if low < high else 0
-                    magnitude = min(magnitude, selected) if magnitude is not None else selected
-                    if high == low + 1:
-                        divisor = max(divisor, power_of_two_divisor(low))
-                    if converted is None:
-                        converted = common_rounded_integer(low, high - 1)
-                units = aggregate_units(t, magnitude, divisor, converted)
-                constant = value in group_constants or value in self.conditions.literals or converted is not None
-                three_point_span = domain_size is not None and domain_size - 1 <= 2 * divisor
-                facts = AggregateFacts(
-                    finite_sum_bound=self.terms.finite_sum_bound(source, node.input, t.input), units=units,
-                    finite_input_bound=self.terms.finite_bound(source, node.input, t.input),
-                    constant_input=constant, three_point_span=three_point_span,
-                    finite_inputs=value in self.terms.finite_decimals,
-                    one_sided=(t.function in {"sum", "avg"} and decimal.is_type(t.output_type)
-                               and self.terms.one_sided_sum(value, source.predicates, keys)),
-                )
-                if stable_aggregate(t, source.max_rows, facts):
-                    continue
-                if keys or assumed_maximum is not None:
-                    if group_maximum is None:
-                        # The legacy integral AVG model has a separate
-                        # exact-domain check even for repeated large inputs.
-                        group_maximum, group_constants = self.counts.joined_row_facts(
-                            source, keys, infer_constants=self.snapshot.semantic_mode is not None)
-                        if assumed_maximum is not None:
-                            group_maximum = min(group_maximum, assumed_maximum)
-                    amount = facts.finite_input_bound
-                    if amount is not None:
-                        facts = replace(facts, finite_sum_bound=min(facts.finite_sum_bound, group_maximum * amount))
-                    # The first trait that needs a tighter bound can
-                    # discover a constant via a join or dependency.
-                    if value in group_constants:
-                        facts = replace(facts, constant_input=True)
-                    if stable_aggregate(t, group_maximum, facts):
-                        continue
-                maximum = source.max_rows if group_maximum is None else group_maximum
-                deviation = integral_deviation_input(t, allow_distinct=True)
-                if deviation and t.distinct:
-                    # The Welford kernel sees each surviving raw integer
-                    # once. Only its arithmetic uses the reduced count.
-                    # The group identity and signature retain DISTINCT.
-                    maximum = min(maximum, 1 if value in keys else self.counts.distinct_nonnull_bound(source, keys, value))
-                    if stable_aggregate(replace(t, distinct=False), maximum, facts):
-                        continue
-                if (maximum == 3 and deviation and not t.distinct
-                        and self.counts.distinct_nonnull_bound(source, keys, value) <= 2):
-                    facts = replace(facts, at_most_two_values=True)
-                    if stable_aggregate(t, maximum, facts):
-                        continue
-                if self.question.bound_root is not None and unstable is None:
-                    raise OutsideAlgebra
-                average = integral_average_input(t, allow_distinct=True)
-                if average and units is not None and converted is None:
-                    # DISTINCT keeps one occurrence of each source integer
-                    # before conversion. Different integers can still round
-                    # to the same Double and must contribute separately.
-                    per_value = 1 if t.distinct else self.counts.joined_row_bound(source, keys | {value}, nonnull=(value,))
-                    choices = self.terms.integer_choices(value, source.predicates)
-                    if choices is not None and self.snapshot.semantic_mode is not None:
-                        lo, end = integer_bounds(t.state.source_type)
-                        allowed = ((x, min(per_value, maximum)) for x in choices if lo <= x < end)
-                        if group_profile(t.state.source_type, allowed, subbag_row_limit=maximum)["admitted"]:
-                            continue
-                    if per_value < maximum:
-                        lo, hi = self.terms.stored_integer_intervals.get(value, (-units * divisor, units * divisor))
-                        start, stop = intervals.get(value, (lo, hi + 1))
-                        low = max(-units, (max(lo, start) + divisor - 1) // divisor)
-                        high = min(units, min(hi, stop - 1) // divisor)
-                        if bounded_average_sums(low, high, maximum, per_value):
-                            continue
-                # A projection can use all facts about this group's
-                # input, including a DISTINCT value bound. It cannot
-                # assume a particular HAVING or downstream join.
-                if unstable is not None and (average or deviation or decimal_reduction(t)):
-                    unstable[t.output] = (t, facts)
-                    continue
-                if (self.question.bound_root is not None or t.state is None or t.state.kind not in
-                        {"binary64_variance_v1", "integral_double_v1"}):
-                    raise OutsideAlgebra
-                if not t.unwrap and not t.distinct:
-                    if rejected is None:
-                        rejected = self.rejected_variance_group(node, source, intervals, maximum, group_constants)
-                    if rejected:
-                        continue
-                if node.id not in self.companion_bounds:
-                    companion = companion_group_rows(self.snapshot.plan, self.nodes, node, self.schemas)
-                    if companion is not None:
-                        reserve, shared = companion
-                        # Both distinct groups lie in this one slice of the
-                        # same input bag. The partner consumes its reserve here.
-                        capacity = self.counts.joined_row_bound(source, {source.columns[name] for name in shared})
-                        companion = max(0, capacity - reserve)
-                    self.companion_bounds[node.id] = companion
-                observable = self.companion_bounds[node.id]
-                if observable is not None and stable_aggregate(t, observable, facts):
-                    continue
-                if self.snapshot.semantic_mode is not None and deviation:
-                    lo, end = integer_bounds(t.state.source_type)
-                    start, stop = intervals.get(value, (lo, end))
-                    low, high = self.terms.stored_integer_intervals.get(value, (lo, end - 1))
-                    low, high = max(low, start), min(high, stop - 1)
-                    choices = self.terms.integer_choices(value, source.predicates)
-                    if choices is None and high - low < 8:
-                        choices = range(low, high + 1)
-                    if choices is not None and len(choices) <= 8:
-                        allowed = tuple(sorted(x for x in choices if low <= x <= high and x % divisor == 0))
-                        if observable is not None:
-                            maximum = min(maximum, observable)
-                        copies = 1 if t.distinct else self.counts.joined_row_bound(source, keys | {value}, nonnull=(value,))
-                        if stable_variance_domain(allowed, copies, maximum):
-                            continue
-                raise OutsideAlgebra
-            if unstable is not None:
-                maximum = self.counts.joined_row_bound(source, keys) if keys else source.max_rows
-                return MomentSummary(maximum, frozenset(unstable),
-                                     _stable_with_multiple_groups(self.counts, source, keys, unstable))
+            reductions = GroupReductions(self.snapshot, self.nodes, self.terms, node, source, keys)
+            kind = reductions.assess(self.question.scope(node.id), assumptions, schedule)
+            if isinstance(kind, MomentSummary):
+                return kind
         arguments = source.columns
-        if scheduled:
+        if schedule is not None:
             # All lanes see the same row at each visit. Keep the complete
             # unlifted input bag, with every field bound to the same
             # factor occurrences. Identical lanes share all state updates.
@@ -1328,7 +1135,7 @@ class _Algebra:
             lanes = tuple((replace(t, input="", output=""), field(t.input, arguments)) for t in node.aggregates)
             key_fields = tuple(field(k, source.columns) for k in node.keys)
             group = self.intern(("scheduled group", domain, key_fields, frozenset(lanes)))
-            self.joint_reductions.record(group, node.id, lanes)
+            schedule.record(group, node.id, lanes)
         else:
             # A comparison on grouping keys accepts or discards the entire
             # group, including its NULL members. A keyless aggregate always
@@ -1336,7 +1143,7 @@ class _Algebra:
             domain, moved = self.conditions.separate(source.bag(), keys.intersection(self.conditions.equality_types))
             # Only identify two uses of the relaxed aggregate when both
             # endpoint paths independently established that every group fails HAVING.
-            group = self.intern(("filtered group" if rejected else "group", domain, keys))
+            group = self.intern((kind.value, domain, keys))
 
         def group_key(name):
             value = source.columns[name]
@@ -1498,7 +1305,7 @@ def _reduction_scan(plan, decimal_only):
             return None
         node = nodes[node.input]
     if (not isinstance(node, Aggregate) or node.phase != "undefined" or node.distinct_all
-            or not any(_scheduled_trait(t, decimal_only) for t in node.aggregates)
+            or not any(scheduled_trait(t, decimal_only) for t in node.aggregates)
             or (decimal_only and any(t.distinct or t.unwrap for t in node.aggregates))):
         return None
     site = node.id
@@ -1532,7 +1339,7 @@ def _matching_scan_reductions(before, after, schemas, row_bound, intern, *, deci
         return False
 
     def signature(snapshot, schema, site):
-        sites = _ScheduledReductions({site}, decimal_only)
+        sites = ScheduledReductions({site}, decimal_only)
         result = _signature(snapshot, intern, before_evaluation=True, row_bound=row_bound,
                             schemas=schema, joint_reductions=sites)
         if len(sites.matches) != 1:
@@ -1562,7 +1369,7 @@ def _schedule_sites(plan, decimal_only):
     if plan.subplans or any(isinstance(n, Project) and n.logical_window for n in nodes.values()):
         return set()
     groups = [n for n in nodes.values() if isinstance(n, Aggregate)]
-    candidates = [n for n in groups if any(_scheduled_trait(t, decimal_only) for t in n.aggregates)]
+    candidates = [n for n in groups if any(scheduled_trait(t, decimal_only) for t in n.aggregates)]
     # Never transport one scheduled choice through another. Shared inner
     # groups may be copied only if each copy is independently stable.
     inner = set()
@@ -1604,7 +1411,7 @@ def joint_reduction_observation(left, right, row_bound):
         def intern(key):
             return identifiers.setdefault(key, len(identifiers))
 
-        schedules = [_ScheduledReductions(ids, decimal_only) for ids in sites]
+        schedules = [ScheduledReductions(ids, decimal_only) for ids in sites]
         try:
             first, second = (
                 _signature(side.snapshot, intern, before_evaluation=True, row_bound=row_bound,
