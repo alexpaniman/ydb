@@ -3,6 +3,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/__init__.py
     rbo_verifier/admission.py
     rbo_verifier/aggregate.py
+    rbo_verifier/aggregate_evaluation.py
     rbo_verifier/aggregate_inputs.py
     rbo_verifier/aggregate_stability.py
     rbo_verifier/aggregate_types.py
@@ -109,6 +110,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/verify.py
     rbo_verifier/window.py
     rbo_verifier/window_admission.py
+    rbo_verifier/window_evaluation.py
     rbo_verifier/window_proof.py
     rbo_verifier/witness.py
 )

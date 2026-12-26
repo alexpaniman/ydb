@@ -82,6 +82,13 @@ a bag or sequence of slots. An outcome adds an enabling condition, a query
 error and the choices made along one execution. A family collects the
 alternatives. A reused producer must make the same choice at each consumer.
 
+[Operator dispatch](rbo_verifier/relation.py) uses the evaluated inputs
+of each node. A [grouped reduction](rbo_verifier/aggregate_evaluation.py)
+chooses membership and visitation before applying the [aggregate
+kernels](rbo_verifier/aggregate.py). A [window](rbo_verifier/window_evaluation.py)
+keeps the input rows and attaches the computed values, legality predicate
+and schedule choices. Its internal sorting order stays private.
+
 [Order comparisons](rbo_verifier/ordering.py) underlie [sort and merge](rbo_verifier/sorting.py)
 and [slicing](rbo_verifier/limit.py). A tie may select different rows at
 a LIMIT. The [sorting network](rbo_verifier/sort_network_rows.py) moves

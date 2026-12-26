@@ -41,7 +41,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     parse_snapshot,
     stage_task_counts,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, bundle, cli, decimal, floating, ir
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, aggregate_evaluation, bundle, cli, decimal, floating, ir
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis as plan_analysis
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
@@ -6112,7 +6112,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                     wraps=decimal.combine_sum_states_with_headroom,
                 ) as combine,
             ):
-                result = evaluator._aggregate(
+                result = evaluator.aggregates.reduce(
                     evaluator.nodes["final"],
                     source,
                 )
@@ -6222,7 +6222,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                     wraps=decimal.combine_sum_states_with_headroom,
                 ) as combine,
             ):
-                result = evaluator._aggregate(
+                result = evaluator.aggregates.reduce(
                     evaluator.nodes["final"],
                     source,
                 )
@@ -6279,7 +6279,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
 
         final = evaluator.nodes["final"]
         half = finite(half_limit)
-        below = evaluator._aggregate(final, source(half, finite(half_limit - 1)))
+        below = evaluator.aggregates.reduce(final, source(half, finite(half_limit - 1)))
         self.assertEqual(
             below.rows[0].values["result"].decimal_finite_abs_bound,
             10**35 - 1,
@@ -6291,7 +6291,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
             (replace(half, has_pos_inf=smt.TRUE), replace(half, has_neg_inf=smt.TRUE), REFERENCE_DECIMAL_NAN),
         ):
             with self.subTest(expected=expected):
-                result = evaluator._aggregate(final, source(left, right))
+                result = evaluator.aggregates.reduce(final, source(left, right))
                 self.assertIsNone(result.rows[0].values["result"].decimal_sum_state)
                 self.assertEqual(self._symbolic_bag(result, {}), Counter({(expected,): 1}))
 
@@ -6300,7 +6300,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
             RelationError,
             "non-associative overflow is not modeled",
         ):
-            evaluator._aggregate(final, source(half, half, finite(-1)))
+            evaluator.aggregates.reduce(final, source(half, half, finite(-1)))
 
     def test_decimal_sum_state_avoids_redecoding_finalized_partial_scalars(self):
         snapshot = aggregate_stage_snapshot(
@@ -6338,7 +6338,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                 for value in values
             ),
         )
-        optimized = evaluator._aggregate(
+        optimized = evaluator.aggregates.reduce(
             evaluator.nodes["final"],
             source,
         )
@@ -6357,7 +6357,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                 for row in source.rows
             ),
         )
-        fallback = evaluator._aggregate(
+        fallback = evaluator.aggregates.reduce(
             evaluator.nodes["final"],
             fallback_source,
         )
@@ -6705,7 +6705,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
         )
 
         self.assertEqual(
-            relation_model._aggregate_key_classes(("k",), rows),
+            aggregate_evaluation.key_classes(("k",), rows),
             ((0, 1), (2,), (3,)),
         )
 
@@ -6730,7 +6730,7 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                         source.rows[2].values["u.k"].value,
                     )
                     self.assertEqual(
-                        relation_model._aggregate_key_classes(
+                        aggregate_evaluation.key_classes(
                             ("u.k",),
                             source.rows,
                         ),
@@ -6743,9 +6743,9 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                             pair_bound,
                         ),
                         mock.patch.object(
-                            evaluator,
-                            "_same_group",
-                            wraps=evaluator._same_group,
+                            evaluator.aggregates,
+                            "same_group",
+                            wraps=evaluator.aggregates.same_group,
                         ) as same_group,
                         mock.patch.object(
                             construction,
@@ -6850,21 +6850,21 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
                 ),
             ),
         )
-        classes = relation_model._aggregate_key_classes(("u.k",), source.rows)
+        classes = aggregate_evaluation.key_classes(("u.k",), source.rows)
         self.assertEqual(classes, ((0, 1), (2,)))
         with mock.patch.object(
-            evaluator,
-            "_same_group",
-            wraps=evaluator._same_group,
+            evaluator.aggregates,
+            "same_group",
+            wraps=evaluator.aggregates.same_group,
         ) as same_group:
-            directional = evaluator._grouped_aggregate_rows(
+            directional = evaluator.aggregates._grouped_aggregate_rows(
                 evaluator.nodes["aggregate"],
                 source,
             )
         self.assertEqual(len(directional), 3)
         self.assertEqual(same_group.call_count, 9)
 
-        result = evaluator._shared_grouped_aggregate_rows(
+        result = evaluator.aggregates._shared_grouped_aggregate_rows(
             evaluator.nodes["aggregate"],
             source,
             classes,
@@ -6949,9 +6949,9 @@ class AggregateConcreteDifferentialTest(unittest.TestCase):
         with (
             mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", 6),
             mock.patch.object(
-                evaluator,
-                "_same_group",
-                wraps=evaluator._same_group,
+                evaluator.aggregates,
+                "same_group",
+                wraps=evaluator.aggregates.same_group,
             ) as same_group,
         ):
             relation = evaluator.root().certain()

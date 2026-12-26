@@ -11,6 +11,7 @@ except ImportError:
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, decimal, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import construction, relation as relation_model
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.window_evaluation import WindowEvaluator
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     SnapshotError,
     parse_snapshot,
@@ -435,9 +436,8 @@ def _concrete_window_average(rows):
         ),
         tuple(relation_rows),
     )
-    evaluator = object.__new__(Evaluator)
-    evaluator.scalar = Encoder(smt.Script())
-    return evaluator._whole_partition_value(
+    evaluator = WindowEvaluator(Encoder(smt.Script()), "test")
+    return evaluator.whole_partition_value(
         expression,
         source,
         relation_rows[0],

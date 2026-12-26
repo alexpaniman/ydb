@@ -1161,7 +1161,7 @@ unchanged; the proof still must rule them out. Counterexample output includes a
 | [types.py](rbo_verifier/types.py), [operations](rbo_verifier/operations.py), [scalar.py](rbo_verifier/scalar.py), [decimal.py](rbo_verifier/decimal.py), [string_order.py](rbo_verifier/string_order.py) | Domains, NULLs, scalar semantics, closed opaque identities, and certified aggregate/value metadata. |
 | [stable_pickle.py](rbo_verifier/stable_pickle.py) | Reviewed scalar serialization equality; linear left-inverse axioms preserve NULL and value identity under every bounded choice. Byte contents and cross-type identity remain abstract. |
 | [floating.py](rbo_verifier/floating.py) | Explicit binary64 primitive identities, bit comparisons, and literal Welford state transitions; requires the sufficient-proof mode, not default language equality. |
-| [join.py](rbo_verifier/join.py), [relation.py](rbo_verifier/relation.py) | Operator semantics, baseline and optimized encodings, family composition and validation of execution choices. |
+| [join.py](rbo_verifier/join.py), [relation.py](rbo_verifier/relation.py), [rows.py](rbo_verifier/rows.py), [family_comparison.py](rbo_verifier/family_comparison.py) | Operator semantics, baseline and optimized encodings, family composition and validation of execution choices. |
 | [observation.py](rbo_verifier/observation.py), [comparison_proofs.py](rbo_verifier/comparison_proofs.py) | Bag, sequence and error equality for fixed executions, then solver obligations for the full outcome matrix. |
 | [aggregate.py](rbo_verifier/aggregate.py), [window.py](rbo_verifier/window.py) | Typed group reductions and task-local window values over admitted presences, values, and ordinals; grouping, routing, choices, and provenance stay with their callers. |
 | [value_transport.py](rbo_verifier/value_transport.py), [stages.py](rbo_verifier/stages.py) | Explicit scalar/physical-state/proof-hint transport, task execution, routing, locality, and occurrence/certificate propagation. |
@@ -2244,7 +2244,7 @@ Utf8; counterexamples involving unconstrained bytes require runtime replay.
 
 ### Unordered aggregate inputs
 
-The [row evaluator](rbo_verifier/relation.py) materializes one visit
+The [row evaluator](rbo_verifier/sorting.py) materializes one visit
 for reductions that share a row order. For an unordered input with two
 through four slots, a small sorting network moves present rows to the
 front. Each comparator may swap two present rows. The same choice moves
@@ -2270,7 +2270,7 @@ and to intermediate and final AVG in unstaged plans.
 Physical state transport requires a separate rule. Integer range bounds
 never apply to these payloads.
 
-The [row evaluator](rbo_verifier/relation.py) uses one visitation for
+The [row evaluator](rbo_verifier/aggregate_evaluation.py) uses one visitation for
 the ordinary reductions in a group operation. Each [average](rbo_verifier/aggregate.py)
 starts from the slots in its visit. A nonmember or NULL contributes
 an absent state. Combining an absent state with a present one copies
@@ -2350,7 +2350,7 @@ within its own sign half is NaN. A [solver check](ut/test_schedule_proofs.py)
 compares both tests against extracting the magnitude with a remainder
 for all 64-bit patterns.
 
-The [row evaluator](rbo_verifier/relation.py) emits one row per group.
+The [row evaluator](rbo_verifier/aggregate_evaluation.py) emits one row per group.
 NULLs form one class. The first matching slot establishes group presence.
 A separate choice selects the returned key from any present member.
 All Double fields in a composite key use the same choice. A choice
@@ -2833,7 +2833,7 @@ structural proof. The reference row encoding still treats binary64 arithmetic
 as shared uninterpreted primitives. At three inputs even the integers 0, 1
 and 3 can yield different rounded sample deviations.
 
-For a logical `STDDEV_SAMPLE(DISTINCT v)` the [row evaluator](rbo_verifier/relation.py)
+For a logical `STDDEV_SAMPLE(DISTINCT v)` the [row evaluator](rbo_verifier/aggregate_evaluation.py)
 selects the first present non-NULL occurrence of each integer in each
 group, before conversion to Double. This order matters. The distinct
 Int64 values 2⁵³ and 2⁵³+1 convert to the same Double. Together they
@@ -4174,7 +4174,7 @@ The [native adapter](native_adapter/relational.py) converts PRECEDING and
 FOLLOWING into signed offsets in sort direction. An unbounded end has
 no offset. [Admission](rbo_verifier/window_admission.py) requires a single
 partition, order and frame definition for the moving reductions of one
-unstaged logical Window. The [evaluator](rbo_verifier/relation.py) computes
+unstaged logical Window. The [evaluator](rbo_verifier/window_evaluation.py) computes
 one membership matrix for all those calls, then the
 [window kernel](rbo_verifier/window.py) applies the ordinary aggregate
 reductions to the selected rows. A frame that skips the current row can
@@ -4345,7 +4345,7 @@ the entire input to fit. ROW_NUMBER requires a partition or sort key.
 
 For a staged ROW_NUMBER the [physical builder](../physical_conversion/kqp_rbo_physical_window_builder.cpp)
 sorts by partition keys and then order keys, ignoring repeated keys.
-The [explicit evaluator](rbo_verifier/relation.py) numbers the rows
+The [explicit evaluator](rbo_verifier/window_evaluation.py) numbers the rows
 received by each task. A partition without ORDER BY admits every
 permutation of its peers. With neither kind of key the input visitation
 order would matter and the staged check declines. The
@@ -5238,7 +5238,7 @@ total expression, preserve its output name and compare all consumers.
 An error check on a nullable result cannot disappear in this step.
 
 For unstaged Double reductions, each intermediate arm can flush its
-group map between any two visited rows. The [row evaluator](rbo_verifier/relation.py)
+group map between any two visited rows. The [row evaluator](rbo_verifier/aggregate_evaluation.py)
 uses a common nondecreasing epoch number for all reductions in that arm.
 Each (key, epoch) produces one partial. The final visit can reorder all
 partials and skips the padding separately for each result.
@@ -5255,7 +5255,7 @@ binary64 loses the unit. Cancelling the large values first preserves it.
 
 In a mixed group the explicit model permutes complete states. A branch
 that does not produce an AVG carries a literal NULL in that position.
-Before permutation, the [row evaluator](rbo_verifier/relation.py)
+Before permutation, the [row evaluator](rbo_verifier/aggregate_evaluation.py)
 supplies inert fields matching the producer's Double or integer AVG state.
 The NULL flag travels with those fields and excludes them from the final
 reduction. A missing state on a possibly present value is an error.

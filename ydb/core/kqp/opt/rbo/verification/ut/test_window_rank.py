@@ -11,6 +11,7 @@ except ImportError:
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt, window
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import ordering, relation as relation_model
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.window_evaluation import WindowEvaluator
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr,
     SortOrder,
@@ -316,11 +317,9 @@ def _concrete_rank_values(keys):
         ),
         rows,
     )
-    evaluator = object.__new__(Evaluator)
     script = smt.Script()
-    evaluator.scalar = Encoder(script)
-    evaluator.choice_scope = "test"
-    ranked, values, enabled, choices = evaluator._window_rank_values(
+    evaluator = WindowEvaluator(Encoder(script), "test")
+    ranked, values, enabled, choices = evaluator.rank_values(
         project,
         source,
         ranks,
@@ -343,11 +342,9 @@ class WindowRankTest(unittest.TestCase):
                 "x": Value("Int64", smt.FALSE, smt.int_value(x)),
             }) for x in (3, 11, 7)),
         )
-        evaluator = object.__new__(Evaluator)
-        evaluator.scalar = Encoder(smt.Script())
-        evaluator.choice_scope = "shared"
+        evaluator = WindowEvaluator(Encoder(smt.Script()), "shared")
         for calls in ((number, total), (total, number)):
-            _, values, enabled, choices = evaluator._window_rank_values(project, source, calls, 0)
+            _, values, enabled, choices = evaluator.rank_values(project, source, calls, 0)
             self.assertEqual(len(choices), 2)
             observed = set()
             for order in ((0, 1), (1, 0)):
@@ -375,12 +372,10 @@ class WindowRankTest(unittest.TestCase):
         }) for row in data)
         # One absent higher-valued input cannot occupy a position.
         source = relation_model.Relation(schema, rows + (replace(rows[0], present=smt.FALSE),))
-        evaluator = object.__new__(Evaluator)
-        evaluator.scalar = Encoder(smt.Script())
-        evaluator.choice_scope = "number"
+        evaluator = WindowEvaluator(Encoder(smt.Script()), "number")
         for order in (expressions[0].order_by, ()):
             definitions = tuple(replace(e, order_by=order) for e in expressions)
-            ranked, values, enabled, choices = evaluator._window_rank_values(project, source, definitions, 0)
+            ranked, values, enabled, choices = evaluator.rank_values(project, source, definitions, 0)
             self.assertFalse(ranked.sequence)
             self.assertEqual(len(choices), len(data))
             self.assertTrue(all(v[definitions[0]] == v[definitions[1]] for v in values))
@@ -409,17 +404,17 @@ class WindowRankTest(unittest.TestCase):
         unkeyed = tuple(replace(e, partition_by=(), order_by=()) for e in expressions)
         positions = tuple(smt.int_value(i) for i in (4, 2, 3, 0, 1, 5))
         ordered = replace(source, sequence=True, ordinals=positions)
-        _, values, enabled, choices = evaluator._window_rank_values(project, ordered, unkeyed, 0)
+        _, values, enabled, choices = evaluator.rank_values(project, ordered, unkeyed, 0)
         self.assertEqual((enabled, choices), (smt.TRUE, ()))
         self.assertEqual([_ground(v[unkeyed[0]].value) for v in values[:5]], [5, 3, 4, 1, 2])
         with self.assertRaisesRegex(relation_model.RelationError, "input visitation order"):
-            evaluator._window_rank_values(project, source, unkeyed, 0)
+            evaluator.rank_values(project, source, unkeyed, 0)
 
         # Catalog uniqueness across the combined ordering and partition fields
         # removes tie choices even though different partitions can share a key.
         distinct = replace(source, rows=(rows[0], rows[2], rows[3], rows[4]),
                            null_safe_unique_key=frozenset({"id", "key_a", "key_b"}))
-        _, values, enabled, choices = evaluator._window_rank_values(project, distinct, expressions, 0)
+        _, values, enabled, choices = evaluator.rank_values(project, distinct, expressions, 0)
         self.assertEqual((enabled, choices), (smt.TRUE, ()))
         self.assertEqual([_ground(v[expressions[0]].value) for v in values], [1, 2, 1, 1])
 

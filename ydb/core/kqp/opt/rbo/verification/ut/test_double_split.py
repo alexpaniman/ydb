@@ -15,7 +15,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr, Filter, Project, Projection, SnapshotError, UniqueKey, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.reduction_projection import independent_projection
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Evaluator, Outcome, Relation, RelationFamily, Row
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_evaluation import AggregateEvaluator
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Outcome, Relation, RelationFamily, Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -94,7 +95,7 @@ class DoubleSplitTest(unittest.TestCase):
 
         def pad(value):
             relation = Relation((), (Row(smt.TRUE, {mean.input: value}),))
-            padded = Evaluator._pad_average_states(relation, (mean,))
+            padded = AggregateEvaluator.pad_average_states(relation, (mean,))
             return padded.rows[0].values[mean.input]
 
         empty = pad(_value(None))
@@ -328,7 +329,7 @@ class DoubleSplitTest(unittest.TestCase):
         rows = tuple(Row(smt.TRUE, {"k": Value("Int32", smt.FALSE, smt.ZERO), "v": _value(bits)})
                      for bits in (0, NEG_ZERO))
         source = RelationFamily((Outcome(smt.TRUE, Relation(plan.tables[0].columns, rows), smt.FALSE),))
-        outcome, = evaluator._floating_aggregate_family(group, source).outcomes
+        outcome, = evaluator.aggregates.floating_family(group, source).outcomes
         result, = outcome.relation.rows
         script = evaluator.scalar.script
         script.assert_term(outcome.enabled)

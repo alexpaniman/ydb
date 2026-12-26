@@ -8,13 +8,14 @@ import subprocess
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_evaluation import FloatingSchedule
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_reduction_schedules
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.double_reductions import match_double_groups
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, SnapshotError, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
-    Database, Evaluator, Outcome, Relation, RelationFamily, Row, _FloatingSchedule,
+    Database, Evaluator, Outcome, Relation, RelationFamily, Row,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -113,7 +114,7 @@ class DoubleDistinctTest(unittest.TestCase):
             for triple in product(PAYLOADS, repeat=3):
                 rows = tuple(Row(smt.TRUE, {"k": Value("Int32", smt.FALSE, smt.int_value(i % 2)),
                                              "v": _value(bits)}) for i, bits in enumerate(triple))
-                result = evaluator._aggregate(group, Relation(plan.tables[0].columns, rows))
+                result = evaluator.aggregates.reduce(group, Relation(plan.tables[0].columns, rows))
                 observed = [row.values["avg"].value.atom for row in result.rows if row.present == smt.TRUE]
                 expected = [len(set(map(_class, values)) - {None}) for values in
                             ((triple[::2], triple[1::2]) if grouped else (triple,))]
@@ -133,8 +134,8 @@ class DoubleDistinctTest(unittest.TestCase):
                      for i, (k, v) in enumerate(pairs))
         source = Relation(plan.tables[0].columns, rows)
         for index in range(len(rows)):
-            schedule = _FloatingSchedule((), (), lambda: smt.int_value(index))
-            result = evaluator._aggregate(node, source, schedule)
+            schedule = FloatingSchedule((), (), lambda: smt.int_value(index))
+            result = evaluator.aggregates.reduce(node, source, schedule)
             self.assertEqual([tuple(r.values[k].value.atom for k in node.keys)
                               for r in result.rows if r.present == smt.TRUE],
                              [pairs[1 if index == 1 else 0], pairs[3]])
@@ -149,11 +150,11 @@ class DoubleDistinctTest(unittest.TestCase):
                 rows = tuple(Row(smt.TRUE, {"k": Value("Int32", smt.FALSE, smt.ZERO), "v": _value(bits)})
                              for bits in (first, last))
                 source = Relation(plan.tables[0].columns, rows, sequence=True)
-                schedule = _FloatingSchedule((), (smt.FALSE,), lambda: smt.ONE)
-                result = evaluator._aggregate(node, source, schedule)
+                schedule = FloatingSchedule((), (smt.FALSE,), lambda: smt.ONE)
+                result = evaluator.aggregates.reduce(node, source, schedule)
                 self.assertEqual(result.rows[0].values["avg"].value.atom, first)
                 family = RelationFamily((Outcome(smt.TRUE, source, smt.FALSE),))
-                visited, = evaluator._floating_aggregate_family(node, family).outcomes
+                visited, = evaluator.aggregates.floating_family(node, family).outcomes
                 # The set may choose the second input even for an ordered scan.
                 # The reverse loop iteration checks the other sign.
                 script = evaluator.scalar.script

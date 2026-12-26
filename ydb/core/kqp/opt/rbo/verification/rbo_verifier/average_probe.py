@@ -316,7 +316,7 @@ def _prepare_inputs(before, inputs, order, bound, timeout_ms):
     cells = [r.values[target["argument"]] for r in rows]
     # Choosing the first slot as a representative saves an all-pairs grouping
     # pass. A miss is harmless because the complete verifier runs next.
-    members = [smt.and_(row.present, smt.not_(cell.is_null), evaluator._same_group(group, row, rows[0]))
+    members = [smt.and_(row.present, smt.not_(cell.is_null), evaluator.aggregates.same_group(group, row, rows[0]))
                for row, cell in zip(rows, cells)]
 
     def copies(value=None):

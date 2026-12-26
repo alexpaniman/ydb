@@ -1,0 +1,233 @@
+"""Evaluate logical and task-local windows on one execution.
+
+A frame can require a nondeterministic order even when the final answer is
+a bag. Preserve the choice and its legality alongside every computed value.
+Calls with a shared order must use the same positions and peer groups.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import Mapping, NamedTuple
+
+from . import construction, keys as key_facts, ordering, smt, window as window_kernel
+from .errors import RelationError
+from .ir import Expr, Project, WINDOW_FRAME_KINDS, WindowFrame
+from .rows import BoundedChoice, Relation, Row, merge_choices
+from .scalar import Encoder as ScalarEncoder, Value
+
+
+def _unordered(source: Relation) -> Relation:
+    """The internal window order is private. The rows and keys survive."""
+    return replace(source, sequence=False, order=None, ordinals=None, present_prefix=False)
+
+
+class WindowResult(NamedTuple):
+    """Values and the exact schedule under which they are observable."""
+
+    relation: Relation
+    values: tuple[Mapping[Expr, Value], ...]
+    enabled: smt.Term
+    choices: tuple[BoundedChoice, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class WindowEvaluator:
+    scalar: ScalarEncoder
+    choice_scope: str
+
+    def rank_values(
+        self,
+        node: Project,
+        source: Relation,
+        ranks: tuple[Expr, ...],
+        outcome_index: int,
+    ) -> WindowResult:
+        """All calls on a moving frame use the same positions and membership matrix."""
+        def work(expr):
+            key_cost = max(1, len(expr.order_by or ())) + len(expr.partition_by or ())
+            if expr.kind == "window_dense_rank":
+                return 2 * key_cost
+            if expr.kind in WINDOW_FRAME_KINDS:
+                return key_cost + 1 + len(expr.partition_by or ())
+            return key_cost
+
+        construction.require_row_pairs(len(source.rows) ** 2 * sum(map(work, ranks)), "window rank")
+        present = tuple(row.present for row in source.rows)
+        relational_values: list[dict[Expr, Value]] = [{} for _ in source.rows]
+        enabled, choices = smt.TRUE, ()
+        numbers = members = None
+        peer_ranks = {}
+
+        def rank_values(call, partitions, *, dense=False):
+            # Transported ANSI Rank calls may have separate keys.
+            order = call.order_by
+            spec = (call.partition_by, order, dense)
+            if spec not in peer_ranks:
+                keys = tuple(tuple(row.values[item.column] for item in order) for row in source.rows)
+                active = (window_kernel.first_peers(present, keys, partitions, self.scalar.not_distinct)
+                          if dense else present)
+                peer_ranks[spec] = window_kernel.rank_values(
+                    active, keys, partitions, lambda a, b: ordering.key_less(a, b, order), self.scalar.not_distinct)
+            return peer_ranks[spec]
+
+        def number_rows(call, partitions):
+            order = call.order_by
+            if len(source.rows) <= 1 or key_facts.covers_unique_key(
+                    source, set(call.partition_by).union(k.column for k in order)):
+                return rank_values(call, partitions), smt.TRUE, ()
+            if not order and not call.partition_by:
+                if not source.sequence:
+                    raise RelationError("ROW_NUMBER without keys needs the input visitation order")
+                positions = (source.ordinals if source.ordinals is not None else
+                             tuple(smt.int_value(i) for i in range(len(source.rows))))
+                allowed, variables = smt.TRUE, ()
+            else:
+                positions, variables = ordering.fresh_ordinals(
+                    self.scalar.script, f"{self.choice_scope}:row_number:{node.id}:{outcome_index}", source.rows)
+                # Each per-partition tie permutation extends to a global order
+                # on the same keys. Ranking those positions removes gaps.
+                allowed = ordering.ordinal_constraints(source.rows, positions, order or None)
+            consecutive = window_kernel.rank_values(
+                present, positions, partitions, smt.lt, self.scalar.not_distinct)
+            return consecutive, allowed, variables
+
+        for call in ranks:
+            order = call.order_by
+            assert order is not None and call.partition_by is not None
+            ordering.require_order_columns(source.columns, order, "window rank")
+            partitions = tuple(tuple(row.values[k] for k in call.partition_by) for row in source.rows)
+            frame = call.window_frame if call.kind in WINDOW_FRAME_KINDS else None
+
+            # Admission requires one shared definition for moving reductions
+            # and ROW_NUMBER, so both see exactly the same peer permutation.
+            if numbers is None and (call.kind == "window_row_number" or frame is not None and frame.unit == "rows"):
+                numbers, enabled, choices = number_rows(call, partitions)
+
+            if call.kind == "window_row_number":
+                values = numbers
+            elif frame is None:
+                values = rank_values(call, partitions, dense=call.kind == "window_dense_rank")
+            else:
+                assert isinstance(frame, WindowFrame)
+                if members is None:
+                    if frame.uses_key_distance:
+                        key, = order
+                        members = window_kernel.frame_members(
+                            frame, present, partitions, tuple(r.values[key.column] for r in source.rows),
+                            self.scalar.not_distinct, ascending=key.ascending, nulls_first=key.nulls_first,
+                            binary64=self.scalar.binary64)
+                    else:
+                        positions = numbers if frame.unit == "rows" else rank_values(call, partitions)
+                        members = window_kernel.frame_members(
+                            frame, present, partitions, positions, self.scalar.not_distinct)
+                inputs = tuple(row.values[call.window_input] for row in source.rows)
+                values = tuple(window_kernel.reduce_frame(
+                    call.kind.removeprefix("window_frame_"), call.result_type, call.nullable,
+                    inputs, selection, self.scalar.integral_integer_average,
+                ) for selection in members)
+            for row_values, value in zip(relational_values, values):
+                row_values[call] = value
+        return WindowResult(
+            _unordered(source),
+            tuple(relational_values),
+            enabled,
+            choices,
+        )
+
+    def rows_values(
+        self,
+        node: Project,
+        source: Relation,
+        windows: tuple[Expr, ...],
+        outcome_index: int,
+    ) -> WindowResult:
+        """Evaluate q51's task-local unstable ROWS-prefix windows.
+
+        Every transported definition lowers an independent unstable sort.
+        Equal-date peers may therefore use a different permutation in each
+        leaf, including the two outer MAX calls.  The Project publishes no
+        downstream sequence contract.
+        """
+
+        ordered_windows = tuple(
+            sorted(windows, key=lambda window: window.execution_order)
+        )
+        row_count = len(source.rows)
+        construction_cost = len(ordered_windows) * (
+            row_count * row_count + row_count * (row_count - 1) // 2
+        )
+        construction.require_row_pairs(construction_cost, "q51 ROWS window")
+        enabled: list[smt.Term] = []
+        choices: tuple[BoundedChoice, ...] = ()
+        relational_values: list[dict[Expr, Value]] = [
+            {} for _row in source.rows
+        ]
+        ordinals = None
+        for window in ordered_windows:
+            assert window.window_input is not None
+            assert window.partition_by is not None and len(window.partition_by) == 1
+            assert window.execution_order is not None
+            assert window.order_by is not None and len(window.order_by) == 1
+            assert window.result_type is not None
+            ordering.require_order_columns(source.columns, window.order_by, "q51 ROWS window")
+            partition = window.partition_by[0]
+            if partition not in {column.name for column in source.columns}:
+                raise RelationError(
+                    f"q51 ROWS window partition column {partition!r} is unavailable"
+                )
+            # One native Window applies every accumulator to the same sorted
+            # partition. Transported physical definitions can own independent sorts.
+            if ordinals is None or not node.logical_window:
+                ordinals, window_choices = ordering.fresh_ordinals(
+                    self.scalar.script,
+                    f"{self.choice_scope}:window_rows:{node.id}:"
+                    f"{outcome_index}:{window.execution_order}:ordinal",
+                    source.rows,
+                )
+                enabled.append(ordering.window_rows_ordinal_constraints(
+                    self.scalar, source.rows, ordinals, partition, window.order_by,
+                ))
+                choices = merge_choices(choices, window_choices)
+            values = window_kernel.rows_prefix_values(
+                window.kind,
+                window.result_type,
+                tuple(row.values[window.window_input] for row in source.rows),
+                tuple(row.present for row in source.rows),
+                tuple(row.values[partition] for row in source.rows),
+                ordinals,
+                self.scalar.not_distinct,
+            )
+            for row_values, value in zip(relational_values, values):
+                row_values[window] = value
+        return WindowResult(
+            _unordered(source),
+            tuple(relational_values),
+            smt.and_(*enabled),
+            choices,
+        )
+
+    def whole_partition_value(
+        self,
+        expression: Expr,
+        source: Relation,
+        candidate: Row,
+    ) -> Value:
+        assert expression.window_input is not None
+        assert expression.partition_by is not None
+        assert expression.result_type is not None
+        assert expression.nullable is not None
+        return window_kernel.whole_partition(
+            expression.kind,
+            expression.result_type,
+            expression.nullable,
+            tuple(row.values[expression.window_input] for row in source.rows),
+            tuple(row.present for row in source.rows),
+            tuple(
+                tuple(row.values[key] for key in expression.partition_by)
+                for row in source.rows
+            ),
+            tuple(candidate.values[key] for key in expression.partition_by),
+            self.scalar.not_distinct,
+            self.scalar.integral_integer_average,
+        )

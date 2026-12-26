@@ -11,6 +11,7 @@ except ImportError:
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, floating, smt, window
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import construction, ordering, relation as relation_model
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.window_evaluation import WindowEvaluator
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr,
     Project,
@@ -22,7 +23,6 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
-    Evaluator,
     RelationError,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
@@ -568,11 +568,9 @@ def _concrete_values(windows, slots):
         tuple(Projection(f"result{index}", window) for index, window in enumerate(windows)),
         False,
     )
-    evaluator = object.__new__(Evaluator)
     script = smt.Script()
-    evaluator.scalar = Encoder(script)
-    evaluator.choice_scope = "test"
-    return evaluator._window_rows_values(node, source, windows, 0)
+    evaluator = WindowEvaluator(Encoder(script), "test")
+    return evaluator.rows_values(node, source, windows, 0)
 
 
 class ExplicitWindowKernelTest(unittest.TestCase):

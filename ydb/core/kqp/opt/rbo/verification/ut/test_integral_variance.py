@@ -92,7 +92,7 @@ class DistinctDeviationTest(unittest.TestCase):
         rows = tuple(Row(smt.TRUE, {"k": Value("Int32", smt.FALSE, smt.int_value(key)),
                                     "v": Value("Int64", smt.bool_value(v is None), smt.int_value(v or 0))})
                      for key, v in ((0, x), (1, None), (0, x), (0, x + 1), (2, x)))
-        result = evaluator._aggregate(group, Relation(plan.tables[0].columns[:2], rows))
+        result = evaluator.aggregates.reduce(group, Relation(plan.tables[0].columns[:2], rows))
         outputs = [row.values["sd"] for row in result.rows if row.present == smt.TRUE]
         self.assertEqual([v.is_null for v in outputs], [smt.FALSE, smt.TRUE, smt.FALSE])
         kernel = encoder.binary64

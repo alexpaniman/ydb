@@ -1,19 +1,18 @@
 """Evaluate logical operators over shared symbolic rows.
 
 Evaluator owns plan traversal, subplan invocations and operator composition.
-The module also exports the established row and family API. Data structures,
-input construction, order, slicing and comparison live in separate modules."""
+Each operator consumes and returns a family of executions. The established
+row, family and comparison APIs remain available from this module.
+"""
 
 from __future__ import annotations
 
 from collections import ChainMap
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Callable, Iterator, Literal, Mapping
 
-from . import (
-    aggregate as aggregate_kernel, construction, decimal, floating, join as join_kernel, keys as key_facts,
-    ordering, smt, window as window_kernel,
-)
+from . import construction, join as join_kernel, keys as key_facts, ordering, smt
+from .aggregate_evaluation import AggregateEvaluator
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .comparison_proofs import FamilyComparison
 from .construction import (
@@ -27,30 +26,25 @@ from .family_comparison import (
     bundle_mismatch, check_bundle_choices, compare_families, family_equal, family_mismatch,
     successful_family_reachable,
 )
-from .integral_average import integral_average_input
 from .ir import (
-    Aggregate, AggregateTrait, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey,
-    LateralApply, Limit, OuterBind, PlanNode, PointLookup, Project, ScalarSubplan, Scan, Snapshot, Sort,
-    SortOrder, Subplan, UnionAll, WINDOW_FRAME_KINDS, WindowFrame, expression_columns, has_bound_body,
-    plan_node_inputs,
+    Aggregate, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit,
+    OuterBind, PlanNode, PointLookup, Project, ScalarSubplan, Scan, Snapshot, Sort, SortOrder, Subplan, UnionAll,
+    expression_columns, has_bound_body, plan_node_inputs,
 )
 from .limit import limit_family, ordered_slice_bag, slice_can_avoid
 from .observation import bag_equal, compressed_rank, live_row_indices, relations_equal, sequence_equal
 from .outcomes import FamilyMismatch, MismatchBranch
 from .rows import (
     BoundedChoice, Decisions, NodeObserver, Occurrence, Outcome, PartitionFact, Relation, RelationFamily, Row,
-    combine_families, common_partition_facts, derived_occurrence, map_family, merge_choices, merge_decisions,
-    single,
+    combine_families, derived_occurrence, map_family, merge_choices, merge_decisions, single,
 )
 from .scalar import (
-    DecimalAverageState, DecimalSumState, Encoder as ScalarEncoder, IntegralAverageCertificate,
-    IntegralAverageState, Value,
+    DecimalAverageState, Encoder as ScalarEncoder, IntegralAverageCertificate, IntegralAverageState, Value,
 )
 from .sorting import merge_family, sort_family, visitation_family
-from .types import BOOL, DOUBLE
-from .value_transport import (
-    ValueTransportError, select_scalar, validated_decimal_sum_state as _validated_decimal_sum_state,
-)
+from .types import BOOL
+from .value_transport import ValueTransportError, select_scalar
+from .window_evaluation import WindowEvaluator
 
 __all__ = [
     "BoundedChoice", "Column", "Database", "Evaluator", "FamilyComparison", "FamilyMismatch",
@@ -82,23 +76,6 @@ class _DelayedCrossPlan:
     schedule: tuple[tuple[Join, tuple[JoinKey, ...]], ...]
     local_conjuncts: Mapping[str, tuple[Expr, ...]]
     columns: tuple[Column, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _FloatingSchedule:
-    """Total reductions share a tree. Each extremum may return any tied payload."""
-
-    merges: tuple[smt.Term, ...]
-    reverse_sum: tuple[smt.Term, ...]
-    choose_peer: Callable[[], smt.Term]
-    independent: Mapping[str, _DistinctVisit] = field(default_factory=dict)
-
-
-@dataclass(frozen=True, slots=True)
-class _DistinctVisit:
-    source: Relation
-    members: tuple[smt.Term, ...]
-    schedule: _FloatingSchedule
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +210,8 @@ class Evaluator:
         self.node_overrides = frozenset((node_overrides or {}).keys())
         self.edge_inputs = edge_inputs or {}
         self.choice_scope = choice_scope
+        self.aggregates = AggregateEvaluator(_context, database, scalar, choice_scope)
+        self.windows = WindowEvaluator(scalar, choice_scope)
         self.defer_pushed_limits = defer_pushed_limits
         self.node_observer = node_observer
         self.project_input_observer = project_input_observer
@@ -300,1210 +279,410 @@ class Evaluator:
         return family
 
     def _evaluate(self, node: PlanNode) -> RelationFamily:
+        """Dispatch a node once. Cache and observation belong to node()."""
         if isinstance(node, EmptySource):
-            return single(
-                Relation(
-                    (),
-                    (Row(smt.TRUE, {}, Occurrence("empty", node.id)),),
+            return single(Relation((), (Row(smt.TRUE, {}, Occurrence("empty", node.id)),)))
+        if isinstance(node, Scan):
+            return self._scan(node)
+        if isinstance(node, PointLookup):
+            return self._point_lookup(node)
+        if isinstance(node, OuterBind):
+            return self._outer_bind(node)
+        if isinstance(node, Project):
+            return self._project(node)
+        if isinstance(node, Filter):
+            return self._filter(node)
+        if isinstance(node, Limit):
+            return self._limit(node)
+        if isinstance(node, Sort):
+            return self._sort(node)
+        if isinstance(node, Aggregate):
+            return self.aggregates.evaluate(node, self._input(node.id, 0, node.input))
+        if isinstance(node, LateralApply):
+            return self._lateral_apply(node)
+        if isinstance(node, Join):
+            left = self._input(node.id, 0, node.left)
+            right = self._input(node.id, 1, node.right)
+            return combine_families((left, right), lambda inputs: self._join(node, *inputs))
+        if isinstance(node, UnionAll):
+            return self._union_all(node)
+        raise AssertionError(f"unknown plan node {type(node).__name__}")
+
+    def _scan(self, node: Scan) -> RelationFamily:
+        source = self.database.relations[node.table]
+        source_columns = {column.name: column for column in source.columns}
+        columns = tuple(
+            Column(mapping.output, source_columns[mapping.source].type, source_columns[mapping.source].nullable)
+            for mapping in node.columns
+        )
+
+        def scan_values(row, mappings):
+            values = {}
+            for mapping in mappings:
+                value = row.values[mapping.source]
+                if node.storage is not None and value.type in {"String", "Utf8"}:
+                    value = stored_text_value(value, node.storage)
+                values[mapping.output] = value
+            return values
+
+        rows = []
+        for row in source.rows:
+            values = scan_values(row, node.columns)
+            present = row.present
+            if node.predicate is not None:
+                predicate_values = values | scan_values(row, node.predicate_columns)
+                present = smt.and_(
+                    present,
+                    self.scalar.is_true(
+                        self.scalar.evaluate(node.predicate, predicate_values)
+                    ),
+                )
+            rows.append(
+                Row(
+                    present,
+                    values,
+                    row.occurrence,
+                    row.partition_facts,
                 )
             )
-
-        if isinstance(node, Scan):
-            source = self.database.relations[node.table]
-            source_columns = {column.name: column for column in source.columns}
-            columns = tuple(
-                Column(mapping.output, source_columns[mapping.source].type, source_columns[mapping.source].nullable)
-                for mapping in node.columns
+        unique = None
+        if self.database.logical_key_compaction:
+            unique = key_facts.scan_unique_key(node, self.snapshot.table_map()[node.table])
+        family = single(Relation(columns, tuple(rows), null_safe_unique_key=unique))
+        if node.pushed_limit is not None and not self.defer_pushed_limits:
+            raise RelationError(
+                "pushed scan limits must be evaluated per column-source task"
             )
+        return family
 
-            def scan_values(row, mappings):
-                values = {}
-                for mapping in mappings:
-                    value = row.values[mapping.source]
-                    if node.storage is not None and value.type in {"String", "Utf8"}:
-                        value = stored_text_value(value, node.storage)
-                    values[mapping.output] = value
-                return values
+    def _point_lookup(self, node: PointLookup) -> RelationFamily:
+        target = self.database.relations[node.table]
+        columns = tuple(self.schemas[node.id].values())
 
+        def lookup(probes: Relation) -> Relation:
+            construction.require_rows(len(probes.rows) * len(target.rows), "point lookup candidates")
             rows = []
-            for row in source.rows:
-                values = scan_values(row, node.columns)
-                present = row.present
-                if node.predicate is not None:
-                    predicate_values = values | scan_values(row, node.predicate_columns)
-                    present = smt.and_(
-                        present,
-                        self.scalar.is_true(
-                            self.scalar.evaluate(node.predicate, predicate_values)
-                        ),
+            for probe in probes.rows:
+                for row in target.rows:
+                    equal = (self.scalar.not_distinct(probe.values[key.input], row.values[key.source])
+                             for key in node.keys)
+                    rows.append(Row(
+                        smt.and_(probe.present, row.present, *equal),
+                        {column.output: row.values[column.source] for column in node.columns},
+                        Occurrence("point_lookup", node.id,
+                                   inputs=tuple(x for x in (probe.occurrence, row.occurrence) if x is not None)),
+                        # Lookup requests return to the requesting task. The
+                        # target's source partition must never gate fetching.
+                        probe.partition_facts,
+                    ))
+            return Relation(columns, tuple(rows))
+
+        return map_family(self._input(node.id, 0, node.input), lookup)
+
+    def _outer_bind(self, node: OuterBind) -> RelationFamily:
+        value = self.outer_bindings.get(node.id)
+        if value is None:
+            raise RelationError(
+                f"outer_bind {node.id!r} was evaluated outside a "
+                "correlated scalar invocation"
+            )
+        if value.type != node.type:
+            raise RelationError(
+                f"outer_bind {node.id!r} expected {node.type!r}, "
+                f"got {value.type!r}"
+            )
+        source = self._input(node.id, 0, node.input)
+        column = Column(node.local_column, node.type, node.nullable)
+        return map_family(
+            source,
+            # Binding one constant per invocation neither drops nor
+            # duplicates rows, so every existing key remains valid.
+            lambda relation: replace(
+                relation, columns=relation.columns + (column,),
+                rows=tuple(
+                    Row(
+                        row.present,
+                        dict(row.values) | {node.local_column: value},
+                        row.occurrence,
+                        row.partition_facts,
+                    )
+                    for row in relation.rows
+                ),
+            ),
+        )
+
+    def _project(self, node: Project) -> RelationFamily:
+        source = self._input(node.id, 0, node.input)
+        effects = self._context.project_effects[node.id]
+        if effects.require_totality:
+            if self.project_input_observer is None:
+                raise RelationError("guarded Project needs a mandatory totality observer")
+            # Observe actual routed inputs before projecting a value or
+            # erasing an audited guard, including inputs across stage edges.
+            self.project_input_observer(self.choice_scope, node.id, source)
+        columns = self._columns(node.id)
+        windows, ranks, row_windows = effects.partition_windows, effects.ranks, effects.row_windows
+        required_concats = self.result_concats.get(node.id)
+
+        def project(
+            relation: Relation,
+            bindings: Callable[[int, Row], Mapping[str, Value]],
+            supplied_relational_values: (
+                tuple[Mapping[Expr, Value], ...] | None
+            ) = None,
+            *,
+            failures: list[smt.Term] | None = None,
+        ) -> Relation:
+            relational_values = tuple(
+                dict(values) for values in (
+                    supplied_relational_values
+                    if supplied_relational_values is not None
+                    else ({} for _row in relation.rows)
+                )
+            )
+            for window in windows:
+                if not window.partition_by:
+                    # Every row sees the same global aggregate, including
+                    # its NULL result when every input value is absent.
+                    if relation.rows:
+                        value = self.windows.whole_partition_value(window, relation, relation.rows[0])
+                        for values in relational_values:
+                            values[window] = value
+                    continue
+                pairs = len(relation.rows) ** 2
+                operation = window.kind.replace("_", " ")
+                construction.require_row_pairs(pairs, operation)
+                comparisons = pairs * len(window.partition_by)
+                # Preserve the construction budget of the original
+                # five-key AVG for arbitrarily wide partition tuples.
+                if comparisons > 5 * construction.MAX_RELATION_ROW_PAIRS:
+                    raise RelationError(f"{operation} requires {comparisons} partition-key comparisons, "
+                                        f"exceeding the {5 * construction.MAX_RELATION_ROW_PAIRS} comparison construction bound")
+                # Whole-partition reductions and ANSI Rank are deterministic
+                # over the same source outcome; neither can overwrite the
+                # other's relational values or skip its bound checks.
+                for values, row in zip(relational_values, relation.rows):
+                    values[window] = self.windows.whole_partition_value(window, relation, row)
+            rows = []
+            for row_index, row in enumerate(relation.rows):
+                values = dict(row.values) | bindings(row_index, row)
+                projected = {}
+                for projection in node.columns:
+                    if required_concats and projection.output in required_concats:
+                        assert failures is not None
+                        value, failure = self.scalar.result_concat(projection.expression, values)
+                        failures.append(smt.and_(row.present, failure))
+                        projected[projection.output] = value
+                        continue
+                    value = self.scalar.evaluate(
+                        projection.expression,
+                        values,
+                        relational_values[row_index],
+                    )
+                    projected[projection.output] = (
+                        replace(value, is_null=smt.FALSE)
+                        if projection.error_on_null
+                        else value
                     )
                 rows.append(
                     Row(
-                        present,
-                        values,
+                        row.present,
+                        projected,
                         row.occurrence,
                         row.partition_facts,
                     )
                 )
-            unique = None
-            if self.database.logical_key_compaction:
-                unique = key_facts.scan_unique_key(node, self.snapshot.table_map()[node.table])
-            family = single(Relation(columns, tuple(rows), null_safe_unique_key=unique))
-            if node.pushed_limit is not None and not self.defer_pushed_limits:
-                raise RelationError(
-                    "pushed scan limits must be evaluated per column-source task"
-                )
-            return family
-
-        if isinstance(node, PointLookup):
-            target = self.database.relations[node.table]
-            columns = tuple(self.schemas[node.id].values())
-
-            def lookup(probes: Relation) -> Relation:
-                construction.require_rows(len(probes.rows) * len(target.rows), "point lookup candidates")
-                rows = []
-                for probe in probes.rows:
-                    for row in target.rows:
-                        equal = (self.scalar.not_distinct(probe.values[key.input], row.values[key.source])
-                                 for key in node.keys)
-                        rows.append(Row(
-                            smt.and_(probe.present, row.present, *equal),
-                            {column.output: row.values[column.source] for column in node.columns},
-                            Occurrence("point_lookup", node.id,
-                                       inputs=tuple(x for x in (probe.occurrence, row.occurrence) if x is not None)),
-                            # Lookup requests return to the requesting task. The
-                            # target's source partition must never gate fetching.
-                            probe.partition_facts,
-                        ))
-                return Relation(columns, tuple(rows))
-
-            return map_family(self._input(node.id, 0, node.input), lookup)
-
-        if isinstance(node, OuterBind):
-            value = self.outer_bindings.get(node.id)
-            if value is None:
-                raise RelationError(
-                    f"outer_bind {node.id!r} was evaluated outside a "
-                    "correlated scalar invocation"
-                )
-            if value.type != node.type:
-                raise RelationError(
-                    f"outer_bind {node.id!r} expected {node.type!r}, "
-                    f"got {value.type!r}"
-                )
-            source = self._input(node.id, 0, node.input)
-            column = Column(node.local_column, node.type, node.nullable)
-            return map_family(
-                source,
-                # Binding one constant per invocation neither drops nor
-                # duplicates rows, so every existing key remains valid.
-                lambda relation: replace(
-                    relation, columns=relation.columns + (column,),
-                    rows=tuple(
-                        Row(
-                            row.present,
-                            dict(row.values) | {node.local_column: value},
-                            row.occurrence,
-                            row.partition_facts,
-                        )
-                        for row in relation.rows
-                    ),
+            return Relation(
+                columns,
+                tuple(rows),
+                sequence=relation.sequence and not node.logical_window,
+                order=None if node.logical_window else _projected_order(relation.order, node),
+                ordinals=None if node.logical_window else relation.ordinals,
+                present_prefix=relation.present_prefix and not node.logical_window,
+                null_safe_unique_key=key_facts.projected_key(
+                    relation.null_safe_unique_key,
+                    node,
+                ),
+                task_partition_key=key_facts.projected_key(
+                    relation.task_partition_key,
+                    node,
                 ),
             )
 
-        if isinstance(node, Project):
-            source = self._input(node.id, 0, node.input)
-            effects = self._context.project_effects[node.id]
-            if effects.require_totality:
-                if self.project_input_observer is None:
-                    raise RelationError("guarded Project needs a mandatory totality observer")
-                # Observe actual routed inputs before projecting a value or
-                # erasing an audited guard, including inputs across stage edges.
-                self.project_input_observer(self.choice_scope, node.id, source)
-            columns = self._columns(node.id)
-            windows, ranks, row_windows = effects.partition_windows, effects.ranks, effects.row_windows
-            required_concats = self.result_concats.get(node.id)
-
-            def project(
-                relation: Relation,
-                bindings: Callable[[int, Row], Mapping[str, Value]],
-                supplied_relational_values: (
-                    tuple[Mapping[Expr, Value], ...] | None
-                ) = None,
-                *,
-                failures: list[smt.Term] | None = None,
-            ) -> Relation:
-                relational_values = tuple(
-                    dict(values) for values in (
-                        supplied_relational_values
-                        if supplied_relational_values is not None
-                        else ({} for _row in relation.rows)
+        def project_error(relation: Relation) -> smt.Term:
+            return smt.or_(
+                *(
+                    smt.and_(row.present, smt.lt(smt.ONE, row.values[effects.demanded_count].value))
+                    for row in relation.rows if effects.demanded_count is not None
+                ),
+                *(
+                    smt.and_(
+                        row.present,
+                        row.values[source].is_null,
                     )
+                    for row in relation.rows
+                    for source in effects.null_error_sources
+                ),
+                *(
+                    smt.and_(
+                        row.present,
+                        self.scalar.checked_concat_failure(
+                            expression,
+                            row.values,
+                        ),
+                    )
+                    for row in relation.rows
+                    for expression in effects.checked_concats
+                ),
+            )
+
+        if required_concats:
+            # The demand proof admits no other effects at this Project.
+            # Keep the error with its own source outcome, even on ties.
+            assert not (effects.has_errors or effects.require_totality or windows or ranks
+                        or row_windows or self.snapshot.plan.subplans)
+
+            def result_project(outcome: Outcome) -> Outcome:
+                failures = []
+                result = project(outcome.relation, lambda _index, _row: {}, failures=failures)
+                return replace(outcome, relation=result, error=smt.or_(outcome.error, *failures))
+
+            return RelationFamily(tuple(map(result_project, source.outcomes)))
+
+        if ranks or row_windows:
+            # Windows cannot invoke subplans themselves. Subplans below
+            # this input are already represented by the same source outcome.
+            if ranks and row_windows:
+                raise RelationError("cannot combine two window schedules at the same Project")
+            compute = self.windows.rank_values if ranks else self.windows.rows_values
+            outcomes: list[Outcome] = []
+            for index, outcome in enumerate(source.outcomes):
+                window = compute(node, outcome.relation, ranks or row_windows, index)
+                result = project(window.relation, lambda _index, _row: {}, window.values)
+                error = project_error(window.relation) if effects.has_errors else smt.FALSE
+                outcomes.append(Outcome(
+                    smt.and_(outcome.enabled, window.enabled),
+                    result,
+                    smt.or_(outcome.error, error),
+                    outcome.decisions,
+                    merge_choices(outcome.choices, window.choices),
+                ))
+            return RelationFamily(tuple(outcomes))
+
+        return self._with_consumer_subplans(
+            node.id,
+            source,
+            project,
+            local_error=(
+                None
+                if not effects.has_errors
+                else project_error
+            ),
+        )
+
+    def _sort(self, node: Sort) -> RelationFamily:
+        family = sort_family(
+            self._input(node.id, 0, node.input),
+            node.order,
+            self.scalar.script,
+            f"{self.choice_scope}:sort:{node.id}",
+            compact_prefix=(
+                node.limit is not None
+                and node.phase == "intermediate"
+            ),
+        )
+        if node.limit is not None:
+            family = limit_family(
+                family,
+                node.limit,
+                None,
+                self.scalar.script,
+                f"{self.choice_scope}:topsort:{node.id}",
+            )
+        return family
+
+    def _limit(self, node: Limit) -> RelationFamily:
+        return limit_family(
+            self._input(node.id, 0, node.input),
+            node.count,
+            node.offset,
+            self.scalar.script,
+            f"{self.choice_scope}:limit:{node.id}",
+            ensure_at_most_one=node.ensure_at_most_one,
+        )
+
+    def _union_all(self, node: UnionAll) -> RelationFamily:
+        sources = tuple(
+            self._input(node.id, index, item.node)
+            for index, item in enumerate(node.inputs)
+        )
+        if node.ordered:
+            sources = tuple(
+                source
+                if source.sequence
+                else ordering.as_sequence_family(
+                    source,
+                    self.scalar.script,
+                    f"{self.choice_scope}:union:{node.id}:input:{index}",
                 )
-                for window in windows:
-                    if not window.partition_by:
-                        # Every row sees the same global aggregate, including
-                        # its NULL result when every input value is absent.
-                        if relation.rows:
-                            value = self._whole_partition_value(window, relation, relation.rows[0])
-                            for values in relational_values:
-                                values[window] = value
-                        continue
-                    pairs = len(relation.rows) ** 2
-                    operation = window.kind.replace("_", " ")
-                    construction.require_row_pairs(pairs, operation)
-                    comparisons = pairs * len(window.partition_by)
-                    # Preserve the construction budget of the original
-                    # five-key AVG for arbitrarily wide partition tuples.
-                    if comparisons > 5 * construction.MAX_RELATION_ROW_PAIRS:
-                        raise RelationError(f"{operation} requires {comparisons} partition-key comparisons, "
-                                            f"exceeding the {5 * construction.MAX_RELATION_ROW_PAIRS} comparison construction bound")
-                    # Whole-partition reductions and ANSI Rank are deterministic
-                    # over the same source outcome; neither can overwrite the
-                    # other's relational values or skip its bound checks.
-                    for values, row in zip(relational_values, relation.rows):
-                        values[window] = self._whole_partition_value(window, relation, row)
-                rows = []
-                for row_index, row in enumerate(relation.rows):
-                    values = dict(row.values) | bindings(row_index, row)
-                    projected = {}
-                    for projection in node.columns:
-                        if required_concats and projection.output in required_concats:
-                            assert failures is not None
-                            value, failure = self.scalar.result_concat(projection.expression, values)
-                            failures.append(smt.and_(row.present, failure))
-                            projected[projection.output] = value
-                            continue
-                        value = self.scalar.evaluate(
-                            projection.expression,
-                            values,
-                            relational_values[row_index],
-                        )
-                        projected[projection.output] = (
-                            replace(value, is_null=smt.FALSE)
-                            if projection.error_on_null
-                            else value
-                        )
+                for index, source in enumerate(sources)
+            )
+
+        def union(relations: tuple[Relation, ...]) -> Relation:
+            construction.require_rows(
+                sum(len(source.rows) for source in relations),
+                "union-all",
+            )
+            rows: list[Row] = []
+            for input_ordinal, (item, source) in enumerate(
+                zip(node.inputs, relations)
+            ):
+                for row in source.rows:
                     rows.append(
                         Row(
                             row.present,
-                            projected,
-                            row.occurrence,
+                            {
+                                output: row.values[input_name]
+                                for output, input_name in zip(
+                                    node.output, item.columns
+                                )
+                            },
+                            derived_occurrence(
+                                "union_all",
+                                node.id,
+                                row.occurrence,
+                                ordinal=input_ordinal,
+                            ),
                             row.partition_facts,
                         )
                     )
-                return Relation(
-                    columns,
-                    tuple(rows),
-                    sequence=relation.sequence and not node.logical_window,
-                    order=None if node.logical_window else _projected_order(relation.order, node),
-                    ordinals=None if node.logical_window else relation.ordinals,
-                    present_prefix=relation.present_prefix and not node.logical_window,
-                    null_safe_unique_key=key_facts.projected_key(
-                        relation.null_safe_unique_key,
-                        node,
-                    ),
-                    task_partition_key=key_facts.projected_key(
-                        relation.task_partition_key,
-                        node,
-                    ),
-                )
-
-            def project_error(relation: Relation) -> smt.Term:
-                return smt.or_(
-                    *(
-                        smt.and_(row.present, smt.lt(smt.ONE, row.values[effects.demanded_count].value))
-                        for row in relation.rows if effects.demanded_count is not None
-                    ),
-                    *(
-                        smt.and_(
-                            row.present,
-                            row.values[source].is_null,
-                        )
-                        for row in relation.rows
-                        for source in effects.null_error_sources
-                    ),
-                    *(
-                        smt.and_(
-                            row.present,
-                            self.scalar.checked_concat_failure(
-                                expression,
-                                row.values,
-                            ),
-                        )
-                        for row in relation.rows
-                        for expression in effects.checked_concats
-                    ),
-                )
-
-            if required_concats:
-                # The demand proof admits no other effects at this Project.
-                # Keep the error with its own source outcome, even on ties.
-                assert not (effects.has_errors or effects.require_totality or windows or ranks
-                            or row_windows or self.snapshot.plan.subplans)
-
-                def result_project(outcome: Outcome) -> Outcome:
-                    failures = []
-                    result = project(outcome.relation, lambda _index, _row: {}, failures=failures)
-                    return replace(outcome, relation=result, error=smt.or_(outcome.error, *failures))
-
-                return RelationFamily(tuple(map(result_project, source.outcomes)))
-
-            if ranks or row_windows:
-                # Windows cannot invoke subplans themselves. Subplans below
-                # this input are already represented by the same source outcome.
-                outcomes: list[Outcome] = []
-                for outcome_index, source_outcome in enumerate(source.outcomes):
-                    if ranks:
-                        (
-                            windowed,
-                            relational_values,
-                            window_enabled,
-                            window_choices,
-                        ) = self._window_rank_values(
-                            node,
-                            source_outcome.relation,
-                            ranks,
-                            outcome_index,
-                        )
-                    else:
-                        (
-                            windowed,
-                            relational_values,
-                            window_enabled,
-                            window_choices,
-                        ) = self._window_rows_values(
-                            node,
-                            source_outcome.relation,
-                            row_windows,
-                            outcome_index,
-                        )
-                    outcomes.append(
-                        Outcome(
-                            smt.and_(source_outcome.enabled, window_enabled),
-                            project(
-                                windowed,
-                                lambda _index, _row: {},
-                                relational_values,
-                            ),
-                            smt.or_(
-                                source_outcome.error,
-                                (
-                                    smt.FALSE
-                                    if not effects.has_errors
-                                    else project_error(windowed)
-                                ),
-                            ),
-                            source_outcome.decisions,
-                            merge_choices(
-                                source_outcome.choices,
-                                window_choices,
-                            ),
+            ordinals: tuple[smt.Term, ...] | None = None
+            if node.ordered and any(
+                source.ordinals is not None for source in relations
+            ):
+                ordinal_items: list[smt.Term] = []
+                prior_rows: list[Row] = []
+                for source in relations:
+                    offset = smt.add(
+                        *(
+                            smt.ite(row.present, smt.ONE, smt.ZERO)
+                            for row in prior_rows
                         )
                     )
-                return RelationFamily(tuple(outcomes))
-
-            return self._with_consumer_subplans(
-                node.id,
-                source,
-                project,
-                local_error=(
-                    None
-                    if not effects.has_errors
-                    else project_error
-                ),
-            )
-
-        if isinstance(node, Filter):
-            return self._filter(node)
-
-        if isinstance(node, Limit):
-            return limit_family(
-                self._input(node.id, 0, node.input),
-                node.count,
-                node.offset,
-                self.scalar.script,
-                f"{self.choice_scope}:limit:{node.id}",
-                ensure_at_most_one=node.ensure_at_most_one,
-            )
-
-        if isinstance(node, Sort):
-            family = sort_family(
-                self._input(node.id, 0, node.input),
-                node.order,
-                self.scalar.script,
-                f"{self.choice_scope}:sort:{node.id}",
-                compact_prefix=(
-                    node.limit is not None
-                    and node.phase == "intermediate"
-                ),
-            )
-            if node.limit is not None:
-                family = limit_family(
-                    family,
-                    node.limit,
-                    None,
-                    self.scalar.script,
-                    f"{self.choice_scope}:topsort:{node.id}",
-                )
-            return family
-
-        if isinstance(node, Aggregate):
-            if node.uses_floating_schedule:
-                return self._floating_aggregate_family(node, self._input(node.id, 0, node.input))
-            source = self._input(node.id, 0, node.input)
-            if any(trait.function == "some" for trait in node.aggregates):
-                if node.phase == "intermediate":
-                    from .some_reduction import selection
-                    selected = selection(self.snapshot)
-                    assert selected is not None  # Checked by stage admission.
-                    size = len(self.database.relations[selected.table.name].rows)
-                    if selected.needs_schedule(size):
-                        raise RowConstructionLimit(
-                            "split SOME with nullable arguments exceeds the two-row shared order audit bound")
-                # All lanes see the same visit order. Enumerate tiny bags and
-                # use bounded symbolic ordinals for larger ones, as for LIMIT.
-                source = ordering.as_sequence_family(source, self.scalar.script, f"{self.choice_scope}:some:{node.id}")
-            if self._has_double_keys(node):
-                # Choosing the returned key payload needs no permutation of
-                # the whole group. Keep any SOME visitation above intact.
-                return RelationFamily(tuple(self._double_outcome(node, outcome) for outcome in source.outcomes))
-            return map_family(
-                source,
-                lambda relation: self._aggregate(node, relation),
-            )
-
-        if isinstance(node, LateralApply):
-            return self._lateral_apply(node)
-
-        if isinstance(node, Join):
-            return combine_families(
-                (
-                    self._input(node.id, 0, node.left),
-                    self._input(node.id, 1, node.right),
-                ),
-                lambda relations: self._join(node, relations[0], relations[1]),
-            )
-
-        if isinstance(node, UnionAll):
-            sources = tuple(
-                self._input(node.id, index, item.node)
-                for index, item in enumerate(node.inputs)
-            )
-            if node.ordered:
-                sources = tuple(
-                    source
-                    if source.sequence
-                    else ordering.as_sequence_family(
-                        source,
-                        self.scalar.script,
-                        f"{self.choice_scope}:union:{node.id}:input:{index}",
+                    ordinal_items.extend(
+                        smt.add(offset, compressed_rank(source, index))
+                        for index in range(len(source.rows))
                     )
-                    for index, source in enumerate(sources)
-                )
-
-            def union(relations: tuple[Relation, ...]) -> Relation:
-                construction.require_rows(
-                    sum(len(source.rows) for source in relations),
-                    "union-all",
-                )
-                rows: list[Row] = []
-                for input_ordinal, (item, source) in enumerate(
-                    zip(node.inputs, relations)
-                ):
-                    for row in source.rows:
-                        rows.append(
-                            Row(
-                                row.present,
-                                {
-                                    output: row.values[input_name]
-                                    for output, input_name in zip(
-                                        node.output, item.columns
-                                    )
-                                },
-                                derived_occurrence(
-                                    "union_all",
-                                    node.id,
-                                    row.occurrence,
-                                    ordinal=input_ordinal,
-                                ),
-                                row.partition_facts,
-                            )
-                        )
-                ordinals: tuple[smt.Term, ...] | None = None
-                if node.ordered and any(
-                    source.ordinals is not None for source in relations
-                ):
-                    ordinal_items: list[smt.Term] = []
-                    prior_rows: list[Row] = []
-                    for source in relations:
-                        offset = smt.add(
-                            *(
-                                smt.ite(row.present, smt.ONE, smt.ZERO)
-                                for row in prior_rows
-                            )
-                        )
-                        ordinal_items.extend(
-                            smt.add(offset, compressed_rank(source, index))
-                            for index in range(len(source.rows))
-                        )
-                        prior_rows.extend(source.rows)
-                    ordinals = tuple(ordinal_items)
-                return Relation(
-                    self._columns(node.id),
-                    tuple(rows),
-                    sequence=node.ordered,
-                    ordinals=ordinals,
-                )
-
-            return combine_families(sources, union)
-
-        raise AssertionError(f"unknown plan node {type(node).__name__}")
-
-    def _window_rank_values(
-        self,
-        node: Project,
-        source: Relation,
-        ranks: tuple[Expr, ...],
-        outcome_index: int,
-    ) -> tuple[
-        Relation,
-        tuple[Mapping[Expr, Value], ...],
-        smt.Term,
-        tuple[BoundedChoice, ...],
-    ]:
-        """All calls on a moving frame use the same positions and membership matrix."""
-        def work(expr):
-            key_cost = max(1, len(expr.order_by or ())) + len(expr.partition_by or ())
-            if expr.kind == "window_dense_rank":
-                return 2 * key_cost
-            if expr.kind in WINDOW_FRAME_KINDS:
-                return key_cost + 1 + len(expr.partition_by or ())
-            return key_cost
-
-        construction.require_row_pairs(len(source.rows) ** 2 * sum(map(work, ranks)), "window rank")
-        present = tuple(row.present for row in source.rows)
-        relational_values: list[dict[Expr, Value]] = [{} for _ in source.rows]
-        enabled, choices = smt.TRUE, ()
-        numbers = members = None
-        peer_ranks = {}
-
-        def rank_values(call, partitions, *, dense=False):
-            # Transported ANSI Rank calls may have separate keys.
-            order = call.order_by
-            spec = (call.partition_by, order, dense)
-            if spec not in peer_ranks:
-                keys = tuple(tuple(row.values[item.column] for item in order) for row in source.rows)
-                active = (window_kernel.first_peers(present, keys, partitions, self.scalar.not_distinct)
-                          if dense else present)
-                peer_ranks[spec] = window_kernel.rank_values(
-                    active, keys, partitions, lambda a, b: ordering.key_less(a, b, order), self.scalar.not_distinct)
-            return peer_ranks[spec]
-
-        def number_rows(call, partitions):
-            order = call.order_by
-            if len(source.rows) <= 1 or key_facts.covers_unique_key(
-                    source, set(call.partition_by).union(k.column for k in order)):
-                return rank_values(call, partitions), smt.TRUE, ()
-            if not order and not call.partition_by:
-                if not source.sequence:
-                    raise RelationError("ROW_NUMBER without keys needs the input visitation order")
-                positions = (source.ordinals if source.ordinals is not None else
-                             tuple(smt.int_value(i) for i in range(len(source.rows))))
-                allowed, variables = smt.TRUE, ()
-            else:
-                positions, variables = ordering.fresh_ordinals(
-                    self.scalar.script, f"{self.choice_scope}:row_number:{node.id}:{outcome_index}", source.rows)
-                # Each per-partition tie permutation extends to a global order
-                # on the same keys. Ranking those positions removes gaps.
-                allowed = ordering.ordinal_constraints(source.rows, positions, order or None)
-            consecutive = window_kernel.rank_values(
-                present, positions, partitions, smt.lt, self.scalar.not_distinct)
-            return consecutive, allowed, variables
-
-        for call in ranks:
-            order = call.order_by
-            assert order is not None and call.partition_by is not None
-            ordering.require_order_columns(source.columns, order, "window rank")
-            partitions = tuple(tuple(row.values[k] for k in call.partition_by) for row in source.rows)
-            frame = call.window_frame if call.kind in WINDOW_FRAME_KINDS else None
-
-            # Admission requires one shared definition for moving reductions
-            # and ROW_NUMBER, so both see exactly the same peer permutation.
-            if numbers is None and (call.kind == "window_row_number" or frame is not None and frame.unit == "rows"):
-                numbers, enabled, choices = number_rows(call, partitions)
-
-            if call.kind == "window_row_number":
-                values = numbers
-            elif frame is None:
-                values = rank_values(call, partitions, dense=call.kind == "window_dense_rank")
-            else:
-                assert isinstance(frame, WindowFrame)
-                if members is None:
-                    if frame.uses_key_distance:
-                        key, = order
-                        members = window_kernel.frame_members(
-                            frame, present, partitions, tuple(r.values[key.column] for r in source.rows),
-                            self.scalar.not_distinct, ascending=key.ascending, nulls_first=key.nulls_first,
-                            binary64=self.scalar.binary64)
-                    else:
-                        positions = numbers if frame.unit == "rows" else rank_values(call, partitions)
-                        members = window_kernel.frame_members(
-                            frame, present, partitions, positions, self.scalar.not_distinct)
-                inputs = tuple(row.values[call.window_input] for row in source.rows)
-                values = tuple(window_kernel.reduce_frame(
-                    call.kind.removeprefix("window_frame_"), call.result_type, call.nullable,
-                    inputs, selection, self.scalar.integral_integer_average,
-                ) for selection in members)
-            for row_values, value in zip(relational_values, values):
-                row_values[call] = value
-        return (
-            replace(
-                source,
-                sequence=False,
-                order=None,
-                ordinals=None,
-                present_prefix=False,
-                null_safe_unique_key=source.null_safe_unique_key,
-                task_partition_key=source.task_partition_key,
-            ),
-            tuple(relational_values),
-            enabled,
-            choices,
-        )
-
-    def _window_rows_values(
-        self,
-        node: Project,
-        source: Relation,
-        windows: tuple[Expr, ...],
-        outcome_index: int,
-    ) -> tuple[
-        Relation,
-        tuple[Mapping[Expr, Value], ...],
-        smt.Term,
-        tuple[BoundedChoice, ...],
-    ]:
-        """Evaluate q51's task-local unstable ROWS-prefix windows.
-
-        Every transported definition lowers an independent unstable sort.
-        Equal-date peers may therefore use a different permutation in each
-        leaf, including the two outer MAX calls.  The Project publishes no
-        downstream sequence contract.
-        """
-
-        ordered_windows = tuple(
-            sorted(windows, key=lambda window: window.execution_order)
-        )
-        row_count = len(source.rows)
-        construction_cost = len(ordered_windows) * (
-            row_count * row_count + row_count * (row_count - 1) // 2
-        )
-        construction.require_row_pairs(construction_cost, "q51 ROWS window")
-        enabled: list[smt.Term] = []
-        choices: tuple[BoundedChoice, ...] = ()
-        relational_values: list[dict[Expr, Value]] = [
-            {} for _row in source.rows
-        ]
-        ordinals = None
-        for window in ordered_windows:
-            assert window.window_input is not None
-            assert window.partition_by is not None and len(window.partition_by) == 1
-            assert window.execution_order is not None
-            assert window.order_by is not None and len(window.order_by) == 1
-            assert window.result_type is not None
-            ordering.require_order_columns(source.columns, window.order_by, "q51 ROWS window")
-            partition = window.partition_by[0]
-            if partition not in {column.name for column in source.columns}:
-                raise RelationError(
-                    f"q51 ROWS window partition column {partition!r} is unavailable"
-                )
-            # One native Window applies every accumulator to the same sorted
-            # partition. Transported physical definitions can own independent sorts.
-            if ordinals is None or not node.logical_window:
-                ordinals, window_choices = ordering.fresh_ordinals(
-                    self.scalar.script,
-                    f"{self.choice_scope}:window_rows:{node.id}:"
-                    f"{outcome_index}:{window.execution_order}:ordinal",
-                    source.rows,
-                )
-                enabled.append(ordering.window_rows_ordinal_constraints(
-                    self.scalar, source.rows, ordinals, partition, window.order_by,
-                ))
-                choices = merge_choices(choices, window_choices)
-            values = window_kernel.rows_prefix_values(
-                window.kind,
-                window.result_type,
-                tuple(row.values[window.window_input] for row in source.rows),
-                tuple(row.present for row in source.rows),
-                tuple(row.values[partition] for row in source.rows),
-                ordinals,
-                self.scalar.not_distinct,
+                    prior_rows.extend(source.rows)
+                ordinals = tuple(ordinal_items)
+            return Relation(
+                self._columns(node.id),
+                tuple(rows),
+                sequence=node.ordered,
+                ordinals=ordinals,
             )
-            for row_values, value in zip(relational_values, values):
-                row_values[window] = value
-        return (
-            replace(
-                source,
-                sequence=False,
-                order=None,
-                ordinals=None,
-                present_prefix=False,
-                null_safe_unique_key=source.null_safe_unique_key,
-                task_partition_key=source.task_partition_key,
-            ),
-            tuple(relational_values),
-            smt.and_(*enabled),
-            choices,
-        )
 
-    def _whole_partition_value(
-        self,
-        expression: Expr,
-        source: Relation,
-        candidate: Row,
-    ) -> Value:
-        assert expression.window_input is not None
-        assert expression.partition_by is not None
-        assert expression.result_type is not None
-        assert expression.nullable is not None
-        return window_kernel.whole_partition(
-            expression.kind,
-            expression.result_type,
-            expression.nullable,
-            tuple(row.values[expression.window_input] for row in source.rows),
-            tuple(row.present for row in source.rows),
-            tuple(
-                tuple(row.values[key] for key in expression.partition_by)
-                for row in source.rows
-            ),
-            tuple(candidate.values[key] for key in expression.partition_by),
-            self.scalar.not_distinct,
-            self.scalar.integral_integer_average,
-        )
-
-    def _double_outcome(self, node: Aggregate, outcome: Outcome, original: Relation | None = None) -> Outcome:
-        """Allocate shared reduction trees and independent tied-payload choices."""
-        size = len(outcome.relation.rows)
-        totals = [t for t in node.aggregates if t.binary64_reduction and t.function in {"sum", "avg"}]
-        groups = 1 if node.at_most_one_row_per_task else size
-        construction.require_row_pairs(groups * len(totals) * construction.unordered_pairs(size), "Double reduction tree")
-        script = self.scalar.script
-        choices = []
-
-        def choose(kind, bound):
-            if bound <= 1:
-                return smt.ZERO
-            term = script.fresh_constant(f"{self.choice_scope}:{kind}:{node.id}:{len(choices)}", smt.INT)
-            choices.append(BoundedChoice(term, bound, smt.ZERO))
-            return term
-
-        def tree(length, traits):
-            merges = tuple(choose("merge", n - 1) for n in range(length, 2, -1)) if traits else ()
-            reverse = ()
-            if any(t.function == "sum" for t in traits):
-                reverse = tuple(smt.eq(choose("reverse_sum", 2), smt.ONE) for _ in range(length - 1))
-            return _FloatingSchedule(merges, reverse, lambda: choose("peer", length))
-
-        # Ordinary reductions share the input visit. Each separate DISTINCT
-        # set can choose another representative and order. When there are
-        # only DISTINCT reductions, the first one can use the main visit.
-        ordered = [t for t in node.aggregates if t.uses_floating_schedule]
-        private = [t for t in ordered if t.distinct]
-        if len(private) == len(ordered):
-            private = private[1:]
-        independent = {}
-        for trait in private:
-            assert original is not None
-            visit = self._distinct_visit(node, trait, original)
-            outcome = replace(outcome, enabled=smt.and_(outcome.enabled, visit.enabled),
-                              choices=merge_choices(outcome.choices, visit.choices))
-            members = self._distinct_group_members(replace(node, aggregates=(trait,)), visit.relation)
-            lane = tree(len(visit.relation.rows), (trait,) if trait in totals else ())
-            independent[trait.output] = _DistinctVisit(visit.relation, members[trait.input], lane)
-        main = tree(size, [t for t in totals if t.output not in independent])
-        schedule = replace(main, independent=independent)
-        if node.may_flush:
-            outcome = self._floating_partials(node, outcome, schedule)
-        else:
-            outcome = replace(outcome, relation=self._aggregate(node, outcome.relation, schedule))
-        script.register_quantified_choices((c.term, c.bound) for c in choices)
-        # The outcome audit adds each registered range exactly once, as
-        # for the preceding visitation ranks.
-        return replace(outcome, choices=merge_choices(outcome.choices, tuple(choices)))
-
-    def _distinct_visit(self, node: Aggregate, trait: AggregateTrait, source: Relation) -> Outcome:
-        # Permute the original rows, never another arm's symbolic permutation.
-        # Only the grouping keys and this argument enter the sorting network.
-        fields = {*node.keys, trait.input}
-        columns = tuple(c for c in source.columns if c.name in fields)
-        rows = tuple(Row(r.present, {c.name: r.values[c.name] for c in columns}) for r in source.rows)
-        family = RelationFamily((Outcome(smt.TRUE, Relation(columns, rows), smt.FALSE),))
-        scope = f"{self.choice_scope}:distinct:{node.id}:{trait.output}"
-        visit, = visitation_family(family, self.scalar.script, scope).outcomes
-        return visit
-
-    @staticmethod
-    def _pad_average_states(relation: Relation, traits: tuple[AggregateTrait, ...]) -> Relation:
-        """Give NULL pads the same tuple layout as real partials before permutation.
-
-        Permute the NULL flag with the tuple. The final reduction excludes
-        that row before reading any state, including the integer extrema.
-        """
-        empty_double = floating.AverageState(floating.ZERO, smt.ZERO)
-        empty_integer = IntegralAverageState(count=smt.ZERO, minimum=smt.ZERO, maximum=smt.ZERO,
-                                            count_bound=0, total=smt.ZERO, positive_total=smt.ZERO)
-        rows = []
-        for row in relation.rows:
-            values = dict(row.values)
-            for trait in traits:
-                v = values[trait.input]
-                if v.is_null == smt.TRUE and v.binary64_state is None and v.average_metadata is None:
-                    values[trait.input] = (replace(v, binary64_state=empty_double) if trait.binary64_average
-                                           else replace(v, average_metadata=empty_integer))
-                elif trait.binary64_average:
-                    if not isinstance(v.binary64_state, floating.AverageState):
-                        raise RelationError("missing Double AVG state on a non-padding input")
-                elif not isinstance(v.average_metadata, IntegralAverageState):
-                    raise RelationError("missing integral AVG state on a non-padding input")
-            rows.append(replace(row, values=values))
-        return replace(relation, rows=tuple(rows))
-
-    def _floating_aggregate_family(self, node: Aggregate, source: RelationFamily) -> RelationFamily:
-        """Share visitation and flush epochs within each aggregate arm.
-
-        Numeric-limit DqHashCombine may flush its whole group map repeatedly.
-        Every such run is a nondecreasing segmentation of its visitation; one
-        row per (SQL key, epoch) carries that partial state. The direct final
-        DqHashAggregate emits one state per key, including when it spills.
-        Extra segmentations/orders only strengthen the universal obligation.
-        """
-        if self.scalar.binary64 is None:
-            raise RelationError("floating reductions require explicit binary64 problem semantics")
-        if node.phase == "final":
-            padded = tuple(t for t in node.aggregates if t.binary64_average or integral_average_input(t))
-            if padded:
-                source = map_family(source, lambda r: self._pad_average_states(r, padded))
-        # A DISTINCT set has no input ordering. Visiting an arbitrary
-        # permutation and keeping the first occurrence of each class can
-        # realize every representative and every order of representatives.
-        if source.sequence and all(t.distinct for t in node.aggregates if t.uses_floating_schedule):
-            source = map_family(source, lambda r: Relation(r.columns, r.rows))
-        original = source
-        source = visitation_family(source, self.scalar.script, f"{self.choice_scope}:visit:{node.id}")
-        return RelationFamily(tuple(self._double_outcome(node, visit, raw.relation)
-                                    for visit, raw in zip(source.outcomes, original.outcomes, strict=True)))
-
-    def _floating_partials(self, node: Aggregate, outcome: Outcome, schedule: _FloatingSchedule) -> Outcome:
-        """Compute each flush segment separately, then remove the private epoch key."""
-        epoch_name = "$binary64_flush_epoch"
-        while any(column.name == epoch_name for column in outcome.relation.columns):
-            epoch_name += ":"
-        count = len(outcome.relation.rows)
-        choices = tuple(BoundedChoice(
-            self.scalar.script.fresh_constant(f"{self.choice_scope}:flush:{node.id}:{i}", smt.INT), count,
-        ) for i in range(count))
-        self.scalar.script.register_quantified_choices((choice.term, choice.bound) for choice in choices)
-        epochs = tuple(choice.term for choice in choices)
-        domain = smt.and_(
-            *(smt.and_(smt.not_(smt.lt(epoch, smt.ZERO)), smt.lt(epoch, smt.int_value(count))) for epoch in epochs),
-            *(smt.not_(smt.lt(b, a)) for a, b in zip(epochs, epochs[1:])),
-        )
-        segmented = Relation(
-            outcome.relation.columns + (Column(epoch_name, "Uint64", False),),
-            tuple(replace(row, values={**row.values, epoch_name: Value("Uint64", smt.FALSE, epoch)})
-                  for row, epoch in zip(outcome.relation.rows, epochs)),
-        )
-        rows = self._grouped_aggregate_rows(replace(node, keys=node.keys + (epoch_name,)), segmented, schedule)
-        relation = Relation(self._columns(node.id), tuple(replace(
-            row, values={name: value for name, value in row.values.items() if name != epoch_name},
-        ) for row in rows))
-        return replace(outcome, enabled=smt.and_(outcome.enabled, domain), relation=relation,
-                       choices=merge_choices(outcome.choices, choices))
-
-    def _aggregate(self, node: Aggregate, source: Relation, schedule: _FloatingSchedule | None = None) -> Relation:
-        # Admission checks all functions and requires keys for DistinctAll.
-        if node.keys:
-            rows = self._grouped_aggregate_rows(node, source, schedule)
-        else:
-            matches = tuple(row.present for row in source.rows)
-            present = smt.or_(*matches) if node.phase == "intermediate" else smt.TRUE
-            rows = (
-                Row(
-                    present,
-                    self._aggregate_values(node, source, matches, None, schedule=schedule),
-                    Occurrence("aggregate", node.id),
-                    (
-                        common_partition_facts(source.rows)
-                        if node.phase == "intermediate"
-                        else frozenset()
-                    ),
-                ),
-            )
-        return Relation(
-            self._columns(node.id),
-            rows,
-            null_safe_unique_key=key_facts.aggregate_unique_key(node),
-            task_partition_key=key_facts.aggregate_partition_key(
-                node,
-                source.task_partition_key,
-            ),
-        )
-
-    def _distinct_group_members(self, node: Aggregate, source: Relation,
-                                schedule: _FloatingSchedule | None = None) -> dict[str, tuple[smt.Term, ...]]:
-        """Mark the first present non-NULL (group keys, argument) occurrence per input."""
-        inputs = sorted({t.input for t in node.aggregates if t.distinct
-                         and (schedule is None or t.output not in schedule.independent)})
-        if not inputs:
-            return {}
-        rows = source.rows
-        construction.require_row_pairs(len(inputs) * construction.unordered_pairs(len(rows)), "grouped distinct aggregate")
-        members = {}
-        for name in inputs:
-            present = tuple(smt.and_(row.present, smt.not_(row.values[name].is_null)) for row in rows)
-            first = []
-            for index, row in enumerate(rows):
-                earlier = (smt.and_(present[j], self._same_group(node, row, rows[j]),
-                                    self.scalar.aggregate_equal(row.values[name], rows[j].values[name]))
-                           for j in range(index))
-                first.append(smt.and_(present[index], smt.not_(smt.or_(*earlier))))
-            members[name] = tuple(first)
-        return members
-
-    def _grouped_aggregate_rows(
-        self,
-        node: Aggregate,
-        source: Relation,
-        schedule: _FloatingSchedule | None = None,
-    ) -> tuple[Row, ...]:
-        row_count = len(source.rows)
-        directional_pair_count = row_count * row_count
-        classes = _aggregate_key_classes(node.keys, source.rows)
-        class_count = len(classes)
-        class_memberships = class_count * row_count
-        class_comparisons = class_count * (class_count + 1) // 2
-        class_pair_count = class_memberships + class_comparisons
-        classes_fit = (
-            class_memberships <= construction.MAX_RELATION_ROW_PAIRS
-            and class_comparisons <= construction.MAX_RELATION_ROW_PAIRS
-        )
-        classes_cheaper = class_pair_count < directional_pair_count
-        # Above the directional cap, classes are an exact way to stay within
-        # the audit bound. Below it, change representation only when they
-        # strictly reduce the audited pair construction.
-        use_classes = (
-            class_count < row_count
-            and classes_fit
-            and (
-                directional_pair_count > construction.MAX_RELATION_ROW_PAIRS
-                or classes_cheaper
-            )
-        )
-        if use_classes:
-            construction.require_row_pairs(
-                class_memberships,
-                "grouped aggregate class membership",
-            )
-            construction.require_row_pairs(
-                class_comparisons,
-                "grouped aggregate class comparison",
-            )
-            return self._shared_grouped_aggregate_rows(node, source, classes, schedule)
-
-        if directional_pair_count <= construction.MAX_RELATION_ROW_PAIRS:
-            construction.require_row_pairs(
-                directional_pair_count,
-                "grouped aggregate",
-            )
-            distinct_members = self._distinct_group_members(node, source, schedule)
-            rows: list[Row] = []
-            for index, candidate in enumerate(source.rows):
-                matches = tuple(
-                    smt.and_(row.present, self._same_group(node, candidate, row))
-                    for row in source.rows
-                )
-                earlier = matches[:index]
-                rows.append(
-                    Row(
-                        smt.and_(
-                            candidate.present,
-                            smt.not_(smt.or_(*earlier)),
-                        ),
-                        self._aggregate_values(node, source, matches, candidate, distinct_members, schedule),
-                        derived_occurrence(
-                            "aggregate",
-                            node.id,
-                            candidate.occurrence,
-                        ),
-                        candidate.partition_facts,
-                    )
-                )
-            return tuple(rows)
-
-        construction.require_row_pairs(
-            row_count * (row_count + 1) // 2,
-            "grouped aggregate",
-        )
-        return self._shared_grouped_aggregate_rows(
-            node,
-            source,
-            tuple((index,) for index in range(row_count)),
-            schedule,
-        )
-
-    def _shared_grouped_aggregate_rows(
-        self,
-        node: Aggregate,
-        source: Relation,
-        classes: tuple[tuple[int, ...], ...],
-        schedule: _FloatingSchedule | None = None,
-    ) -> tuple[Row, ...]:
-        representatives = tuple(
-            source.rows[members[0]]
-            for members in classes
-        )
-        # The classes partition all source indices.  Aggregate membership still
-        # ranges over the original rows so duplicate bag occurrences survive.
-        source_classes = [0] * len(source.rows)
-        for class_index, members in enumerate(classes):
-            for source_index in members:
-                source_classes[source_index] = class_index
-
-        # Null-safe equality is symmetric, but row presence is not. Share one
-        # composite group-key comparison per unordered candidate-class pair.
-        same_groups = {
-            (left_index, right_index): self._same_group(
-                node,
-                representatives[left_index],
-                representatives[right_index],
-            )
-            for left_index in range(len(classes))
-            for right_index in range(left_index, len(classes))
-        }
-
-        def same_group(left_index: int, right_index: int) -> smt.Term:
-            pair = (
-                (left_index, right_index)
-                if left_index <= right_index
-                else (right_index, left_index)
-            )
-            return same_groups[pair]
-
-        class_presence = tuple(
-            smt.or_(*(source.rows[index].present for index in members))
-            for members in classes
-        )
-        rows: list[Row] = []
-        distinct_members = self._distinct_group_members(node, source, schedule)
-        for class_index, members in enumerate(classes):
-            candidate = representatives[class_index]
-            matches = tuple(
-                smt.and_(
-                    row.present,
-                    same_group(class_index, source_classes[source_index]),
-                )
-                for source_index, row in enumerate(source.rows)
-            )
-            earlier = tuple(
-                (
-                    matches[earlier_members[0]]
-                    if len(earlier_members) == 1
-                    else smt.and_(
-                        class_presence[earlier_index],
-                        same_group(class_index, earlier_index),
-                    )
-                )
-                for earlier_index, earlier_members in enumerate(
-                    classes[:class_index]
-                )
-            )
-            member_rows = tuple(source.rows[index] for index in members)
-            rows.append(
-                Row(
-                    smt.and_(
-                        class_presence[class_index],
-                        smt.not_(smt.or_(*earlier)),
-                    ),
-                    self._aggregate_values(node, source, matches, candidate, distinct_members, schedule),
-                    (
-                        derived_occurrence(
-                            "aggregate",
-                            node.id,
-                            candidate.occurrence,
-                        )
-                        if len(members) == 1
-                        else None
-                    ),
-                    common_partition_facts(member_rows),
-                )
-            )
-        return tuple(rows)
-
-    def _has_double_keys(self, node: Aggregate) -> bool:
-        return any(self.schemas[node.input][k].type == DOUBLE for k in node.keys)
-
-    def _group_keys(
-        self, node: Aggregate, source: Relation, matches: tuple[smt.Term, ...],
-        candidate: Row | None, schedule: _FloatingSchedule | None,
-    ) -> dict[str, Value]:
-        if candidate is None:
-            return {}
-        keys = {key: candidate.values[key] for key in node.keys}
-        # A physical combiner may have added a flush epoch to the keys.
-        # The evaluated row includes that private field, the input schema does not.
-        floating_keys = tuple(name for name, value in keys.items() if value.type == DOUBLE)
-        if not floating_keys or len(source.rows) < 2:
-            return keys
-        if schedule is None:
-            raise RelationError("Double group keys require a choice of representative")
-        # The candidate carries the bits of a member whenever this group
-        # is emitted. A nonmember choice falls back to those bits. Use
-        # one index for the tuple to keep multiple key fields correlated.
-        preferred = None
-        for i, (row, match) in enumerate(zip(source.rows, matches)):
-            if (match == smt.FALSE or row is candidate
-                    or all(row.values[k].value == candidate.values[k].value for k in floating_keys)):
-                continue
-            if preferred is None:
-                preferred = schedule.choose_peer()
-            take = smt.and_(match, smt.eq(preferred, smt.int_value(i)))
-            for key in floating_keys:
-                value = keys[key]
-                keys[key] = Value(DOUBLE, value.is_null, smt.ite(take, row.values[key].value, value.value))
-        return keys
-
-    def _aggregate_values(
-        self,
-        node: Aggregate,
-        source: Relation,
-        matches: tuple[smt.Term, ...],
-        candidate: Row | None,
-        distinct_members: dict[str, tuple[smt.Term, ...]] | None = None,
-        schedule: _FloatingSchedule | None = None,
-    ) -> dict[str, Value]:
-        values = self._group_keys(node, source, matches, candidate, schedule)
-        if node.distinct_all:
-            if candidate is None:
-                raise RelationError("DistinctAll requires a group representative")
-            return {
-                trait.output: values[trait.input]
-                for trait in node.aggregates
-            }
-        # Equal ordinary floating traits share membership, visitation and grouping of
-        # additions. Reuse their entire fold across output aliases.
-        floating_values: dict[AggregateTrait, Value] = {}
-        for trait in node.aggregates:
-            if schedule is not None and trait.output in schedule.independent:
-                visit = schedule.independent[trait.output]
-                guards = visit.members
-                if candidate is not None:
-                    guards = tuple(smt.and_(included, self._same_group(node, candidate, row))
-                                   for included, row in zip(guards, visit.source.rows, strict=True))
-                values[trait.output] = self._aggregate_value(
-                    node, trait, visit.source, guards, guards, visit.schedule)
-                continue
-            ordered = (trait.function == "stddev_samp" or
-                       trait.binary64_reduction and trait.function in {"sum", "avg"})
-            signature = replace(trait, output="") if ordered and not trait.distinct else None
-            if signature is not None and signature in floating_values:
-                values[trait.output] = floating_values[signature]
-                continue
-            if trait.distinct and distinct_members is not None:
-                # A group still exists when all of its aggregate arguments are NULL.
-                # Apply the shared first-occurrence mask only to this trait.
-                guards = tuple(smt.and_(match, first) for match, first in zip(matches, distinct_members[trait.input]))
-            else:
-                guards = None
-            values[trait.output] = self._aggregate_value(node, trait, source, matches, guards, schedule)
-            if signature is not None:
-                floating_values[signature] = values[trait.output]
-        return values
-
-    def _aggregate_value(
-        self,
-        node: Aggregate,
-        trait: AggregateTrait,
-        source: Relation,
-        matches: tuple[smt.Term, ...],
-        non_null: tuple[smt.Term, ...] | None = None,
-        schedule: _FloatingSchedule | None = None,
-    ) -> Value:
-        values = tuple(row.values[trait.input] for row in source.rows)
-        if non_null is None:
-            if trait.distinct:
-                construction.require_row_pairs(construction.unordered_pairs(len(source.rows)), "distinct aggregate")
-            non_null = aggregate_kernel.non_null_membership(
-                values, matches, distinct=trait.distinct, equal=self.scalar.aggregate_equal,
-            )
-        if trait.uses_floating_schedule:
-            if self.scalar.binary64 is None:
-                raise RelationError("floating reductions require explicit binary64 problem semantics")
-            if trait.function == "stddev_samp":
-                return aggregate_kernel.variance_value(trait, node.phase, values, non_null, self.scalar.binary64)
-            final_mean = node.phase == "final" and trait.binary64_average
-            if schedule is None or any(v.type != DOUBLE or v.average_metadata is not None
-                                       or (v.binary64_state is not None and not final_mean) for v in values):
-                raise RelationError("Double reduction requires scheduled Double inputs")
-            if trait.function in {"min", "max"}:
-                return aggregate_kernel.binary64_extremum(trait, values, non_null, schedule.choose_peer())
-            reverse = schedule.reverse_sum if trait.function == "sum" else ()
-            return aggregate_kernel.binary64_total(trait, values, non_null, self.scalar.binary64, schedule.merges,
-                                                   reverse, phase=node.phase)
-        if trait.function == "some":
-            return aggregate_kernel.some(trait, values, non_null, source.ordinals)
-        if (
-            trait.function == "sum"
-            and decimal.is_type(trait.output_type)
-            and (node.id, trait.output) in self._context.decimal_sum_state_consumers
-        ):
-            combined = self._combined_decimal_sum_value(trait, source, matches)
-            if combined is not None:
-                return combined
-        return aggregate_kernel.reduce(
-            trait,
-            node.phase,
-            values,
-            non_null,
-            integral_average=self.scalar.integral_integer_average,
-            carry_sum_state=(
-                (node.id, trait.output) in self._context.decimal_sum_state_producers
-            ),
-        )
-
-    def _combined_decimal_sum_value(
-        self,
-        trait: AggregateTrait,
-        source: Relation,
-        matches: tuple[smt.Term, ...],
-    ) -> Value | None:
-        """Admit a complete matching set of private partial SUM states."""
-
-        input_column = next(
-            column for column in source.columns if column.name == trait.input
-        )
-        guarded_states: list[tuple[smt.Term, DecimalSumState]] = []
-        for match, row in zip(matches, source.rows):
-            if row.present == smt.FALSE:
-                continue
-            value = row.values[trait.input]
-            state = _validated_decimal_sum_state(value, input_column.nullable)
-            if state is None or state.sum_type != trait.output_type:
-                return None
-            non_null = smt.and_(match, smt.not_(value.is_null))
-            if non_null != smt.FALSE:
-                guarded_states.append((non_null, state))
-        return aggregate_kernel.try_combine_decimal_sum(
-            tuple(guarded_states), trait.output_type, trait.output_nullable,
-        )
-
-    def _same_group(self, node: Aggregate, left: Row, right: Row) -> smt.Term:
-        return smt.and_(
-            *(
-                self.scalar.same_group(left.values[key], right.values[key])
-                for key in node.keys
-            )
-        )
+        return combine_families(sources, union)
 
     def _input(self, parent: str, ordinal: int, child: str) -> RelationFamily:
         key = (parent, ordinal)
@@ -2514,40 +1693,6 @@ class Evaluator:
 
     def _columns(self, node_id: str) -> tuple[Column, ...]:
         return tuple(self.schemas[node_id].values())
-
-
-def _aggregate_key_classes(
-    keys: tuple[str, ...],
-    rows: tuple[Row, ...],
-) -> tuple[tuple[int, ...], ...]:
-    """Partition candidates whose complete group-key terms are identical."""
-
-    key_values = tuple(
-        tuple(row.values[key] for key in keys)
-        for row in rows
-    )
-    term_ids = iter(smt.structural_ids(
-        tuple(
-            term
-            for values in key_values
-            for value in values
-            for term in (value.is_null, value.value)
-        )
-    ))
-    class_by_signature: dict[tuple[tuple[str, int, int], ...], int] = {}
-    classes: list[list[int]] = []
-    for row_index, values in enumerate(key_values):
-        signature = tuple(
-            (value.type, next(term_ids), next(term_ids))
-            for value in values
-        )
-        class_index = class_by_signature.get(signature)
-        if class_index is None:
-            class_index = len(classes)
-            class_by_signature[signature] = class_index
-            classes.append([])
-        classes[class_index].append(row_index)
-    return tuple(tuple(members) for members in classes)
 
 
 def _retained_order(
