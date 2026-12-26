@@ -12,7 +12,7 @@ from .methods import Method
 from . import average_limits, bundle, conditional_proofs, decimal_probe
 from .aggregate_inputs import moment_requirements
 from .bounds import KeyRowBound, as_table_bounds, at_most_rows
-from .conditions import Condition
+from .conditions import Condition, slot_status
 from .ir import Filter, Project, ScalarSubplan, Scan
 from .moment_examples import compact_scan_example, initial_rounding_example
 from .restricted_proof import with_replay_bounds
@@ -112,7 +112,7 @@ def _prove_restriction(pairs, limits, candidate):
     if candidate is None or candidate == limits:
         return None
     slots = bundle.verify_endpoint_congruence(pairs, candidate)
-    if not all(slot["proved"] for slot in slots):
+    if slot_status(slots, len(pairs)) != "VERIFIED_BOUNDED":
         return None
     mode = next((p.semantic_mode for pair in pairs for p in pair if p.semantic_mode), None)
     proof = Result("VERIFIED_BOUNDED", candidate, input_semantic_mode=mode).to_json()
@@ -154,7 +154,7 @@ def _restrictions(pairs, bound):
 
     def conditional(reason, slots, check: Condition):
         # A slot with no new premises must itself have proved unconditionally.
-        if not all(s["proved"] for s in slots) or not any(s[check.initial_field] for s in slots):
+        if slot_status(slots, len(pairs), check) != "VERIFIED_BOUNDED_CONDITIONAL":
             return None
         return {
             **unknown(reason),

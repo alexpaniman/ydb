@@ -27,7 +27,7 @@ class SourceProfileTest(unittest.TestCase):
         for path in files:
             args.extend(["--source-utf8-csv", "events", str(path)])
         with patch.object(source_profile, "load_capture", return_value=(((self.snapshot, self.snapshot),), {})), \
-                patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"proved": True}]) as prove, \
+                patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"result_ordinal": 0, "proved": True}]) as prove, \
                 patch.object(source_profile, "_measure", wraps=source_profile._measure) as measure, \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             rc = source_profile.main(args, None)
@@ -142,7 +142,7 @@ class SourceProfileTest(unittest.TestCase):
                 return [group]
 
             with patch.object(source_profile, "load_capture", return_value=(pairs, {})), \
-                    patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"proved": False}]), \
+                    patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"result_ordinal": 0, "proved": False}]), \
                     patch.object(source_profile, "verify_group_bound", side_effect=bound), \
                     contextlib.redirect_stdout(io.StringIO()) as output:
                 source_profile.main(options, None)
@@ -160,6 +160,27 @@ class SourceProfileTest(unittest.TestCase):
         self.assertEqual(record["checks"][0]["status"], "UNKNOWN")
         self.assertEqual(record["source_group_check"]["checks"][0]["upper_group_rows"], 2)
 
+    def test_incomplete_endpoint_proof_cannot_be_reused_at_a_smaller_bound(self):
+        source = self.root / "events.csv"
+        source.write_text("k,v,t\n1,7,a\n2,9,b\n")
+        pairs = ((self.snapshot, self.snapshot),) * 2
+        args = ["--capture", "a", "--rows", "1", "3", "--source-utf8-csv", "events", str(source)]
+        first = {"result_ordinal": 0, "proved": True}
+        second = {"result_ordinal": 1, "proved": True}
+        with (
+            patch.object(source_profile, "load_capture", return_value=(pairs, {})),
+            patch.object(source_profile, "verify_endpoint_congruence", side_effect=[[first], [first, second]]) as check,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(source_profile.main(args, None), 2)
+        self.assertEqual(check.call_count, 2)
+        small, large = json.loads(out.getvalue())["captures"][0]["checks"]
+        self.assertEqual(large["status"], "UNKNOWN")
+        self.assertNotIn("method", large)
+        self.assertIn("slot", large["reason"])
+        self.assertEqual(small["status"], "VERIFIED_BOUNDED_FOR_SOURCE_SUBSETS")
+        self.assertNotIn("implied_by_row_bound", small)
+
     def test_exact_moments_do_not_imply_subset_proof(self):
         source = self.root / "events.csv"
         source.write_text("k,v,t\n1,0,a\n1,1,a\n1,1,a\n1,6,a\n")
@@ -170,7 +191,7 @@ class SourceProfileTest(unittest.TestCase):
         slots = [{"result_ordinal": 0, "proved": True, "initial_moment_inputs": [req]}]
         args = ["--capture", "a", "--rows", "3", "4", "10", "--check-moments", "--source-utf8-csv", "events", str(source)]
         with patch.object(source_profile, "load_capture", return_value=(pairs, {})), \
-                patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"proved": False}]), \
+                patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"result_ordinal": 0, "proved": False}]), \
                 patch.object(source_profile, "verify_average_inputs", return_value=slots), \
                 patch.object(source_profile, "_measure_groups", wraps=source_profile._measure_groups) as measure, \
                 contextlib.redirect_stdout(io.StringIO()) as out:
@@ -179,13 +200,15 @@ class SourceProfileTest(unittest.TestCase):
         record, = json.loads(out.getvalue())["captures"]
         subbag, full, large = record["checks"]
         self.assertEqual(subbag["status"], "UNKNOWN")
+        self.assertNotIn("method", subbag)
+        self.assertIn("reason", subbag)
         self.assertEqual(full["implied_by_row_bound"], 10)
         self.assertEqual((large["method"], large["status"]), ("exact_source_moments", "VERIFIED_BOUNDED_FOR_SOURCE_CSV"))
         self.assertEqual(subbag["source_moment_check_row_bound"], 10)
         source.write_text("k,v,t\n1,6,a\n1,6,a\n1,6,a\n1,6,a\n")
         args = ["--capture", "a", "--rows", "3", "--check-moments", "--source-utf8-csv", "events", str(source)]
         with patch.object(source_profile, "load_capture", return_value=(pairs, {})), \
-                patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"proved": False}]), \
+                patch.object(source_profile, "verify_endpoint_congruence", return_value=[{"result_ordinal": 0, "proved": False}]), \
                 patch.object(source_profile, "verify_average_inputs", return_value=slots), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(source_profile.main(args, None), 0)

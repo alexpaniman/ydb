@@ -309,6 +309,26 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertEqual(result["proof_method"], proof["proof_method"])
         self.assertEqual(result["native_structure_sha256"], report["native_structure_sha256"])
 
+    def test_physical_proof_requires_distinct_evidence_for_every_slot(self):
+        first = {"result_ordinal": 0, "proved": True, "initial_average_inputs": []}
+        last = {**first, "result_ordinal": 1}
+        args = ["verify-avg-inputs", "--capture", "attempt.json"]
+        pairs = ((self.after, self.after),) * 2
+        with patch("native_adapter.endpoints.load_capture", return_value=(pairs, {})), \
+                patch("rbo_verifier.bundle.verify_average_inputs") as check:
+            for slots in ([], [first], [first, first], [last, first], [first, last, last],
+                          [first, {**last, "proved": "no"}], [first, {**last, "result_ordinal": True}],
+                          [first, {"result_ordinal": 1, "proved": True}],
+                          [first, {**last, "initial_average_inputs": None}]):
+                with self.subTest(slots=slots):
+                    check.return_value = slots
+                    result = self.check(*args, status="UNKNOWN")
+                    self.assertIn("slot", result["reason"])
+            check.return_value = [first, last]
+            self.check(*args, status="VERIFIED_BOUNDED")
+            check.return_value = [first, {**last, "initial_average_inputs": [{"node": "g"}]}]
+            self.check(*args, status="VERIFIED_BOUNDED_CONDITIONAL")
+
     def test_physical_condition_reports_a_failed_slot_or_unstable_csv_group(self):
         slots = [{"result_ordinal": 0, "proved": True, "initial_average_inputs": []},
                  {"result_ordinal": 1, "proved": False, "initial_average_inputs": [

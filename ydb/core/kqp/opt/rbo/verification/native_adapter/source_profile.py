@@ -9,6 +9,7 @@ from pathlib import Path
 from rbo_verifier.bounds import TableRowBounds, base_table_resolver, bound_json, resolve_table_bounds
 from rbo_verifier.admission import union_catalog
 from rbo_verifier.bundle import verify_average_inputs, verify_endpoint_congruence, verify_group_bound
+from rbo_verifier.conditions import Condition, slot_status
 from rbo_verifier.deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from rbo_verifier.stages import TASKS
 from rbo_verifier.types import STRING_TYPES, integer_bounds
@@ -182,14 +183,15 @@ def _measure_groups(pairs, slots, tables, catalog, options, *, moments=False):
 
 
 def _check_bound(pairs, tables, catalog, options, record, bound, full, result, moment_cache):
+    """Return a proof method only after checking every slot and every extra premise."""
     with construction_deadline(options.construction_timeout_ms):
         slots = verify_endpoint_congruence(pairs, bound)
-    if all(s["proved"] for s in slots):
+    if slot_status(slots, len(pairs)) == "VERIFIED_BOUNDED":
         return slots, "endpoint_congruence"
     if options.check_group_rows is not None:
         with construction_deadline(options.construction_timeout_ms):
             conditional = verify_group_bound(pairs, bound, options.check_group_rows)
-        if all(s["proved"] for s in conditional):
+        if slot_status(conditional, len(pairs), Condition.GROUP) != "UNKNOWN":
             if "source_group_check" not in record:
                 try:
                     record["source_group_check"] = _measure_groups(pairs, conditional, tables, catalog, options)
@@ -200,7 +202,7 @@ def _check_bound(pairs, tables, catalog, options, record, bound, full, result, m
     if options.check_moments:
         with construction_deadline(options.construction_timeout_ms):
             conditional = verify_average_inputs(pairs, bound, include_deviation=True)
-        if all(s["proved"] for s in conditional):
+        if slot_status(conditional, len(pairs), Condition.MOMENT) != "UNKNOWN":
             signature = json.dumps(conditional, sort_keys=True)
             if signature not in moment_cache:
                 try:
@@ -220,7 +222,7 @@ def _check_bound(pairs, tables, catalog, options, record, bound, full, result, m
                     return conditional, "source_moment_subbags"
                 if full:
                     return conditional, "exact_source_moments"
-    return slots, "endpoint_congruence"
+    return slots, None
 
 
 def _prove(pairs, tables, catalog, options, record):
@@ -234,14 +236,18 @@ def _prove(pairs, tables, catalog, options, record):
         # A stable mean or deviation of a complete bag can change under
         # reassociation after deletion. Never carry it to a subbag domain.
         if proof is not None and (proof["method"] != "exact_source_moments" or full):
-            result.update(results=proof["results"], method=proof["method"], implied_by_row_bound=proof["row_bound"])
+            result.update(results=proof["results"], implied_by_row_bound=proof["row_bound"])
+            method = proof["method"]
         else:
+            method = None
             try:
-                result["results"], result["method"] = _check_bound(pairs, tables, catalog, options, record, bound, full,
-                                                                   result, moment_cache)
+                result["results"], method = _check_bound(
+                    pairs, tables, catalog, options, record, bound, full, result, moment_cache,
+                )
             except (ValueError, RecursionError, ConstructionTimeout, DeadlineUnavailable) as error:
                 result["reason"] = str(error)
-        if result.get("results") and all(slot["proved"] for slot in result["results"]):
+        if method is not None:
+            result["method"] = method
             if options.csv_size_only:
                 result["status"] = "VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS" if full else "VERIFIED_BOUNDED_FOR_CSV_SIZE_AND_ROW_LIMITS"
             else:
@@ -252,6 +258,7 @@ def _prove(pairs, tables, catalog, options, record):
                 proof = result
         else:
             result["status"] = "UNKNOWN"
+            result.setdefault("reason", "could not establish every result under the measured source constraints")
         checks[rows] = result
     return [checks[rows] for rows in dict.fromkeys(options.rows)]
 

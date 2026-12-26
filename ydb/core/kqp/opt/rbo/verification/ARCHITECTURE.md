@@ -76,6 +76,11 @@ a decoded counterexample. A `_Probe` can explain why a premise failed or
 fall back to the full comparison. An `_Inconclusive` report must carry
 `UNKNOWN`. A separate chain proof requires a proof of every link.
 
+For a buffered result, [slot_status](rbo_verifier/conditions.py) requires a
+decision for every slot at its original ordinal. An empty set of required
+inputs on a proved slot can mean the slot is unconditional. A missing slot
+can never establish anything about the complete query.
+
 | Step | Where to read | What a reviewer should check |
 | --- | --- | --- |
 | Decode | [Native adapter](native_adapter/lower.py), [JSON reader](rbo_verifier/snapshot_reader.py) | The exporter preserves a typed program. Lowering must justify the interpretation of each callable, binding, state and operator. |

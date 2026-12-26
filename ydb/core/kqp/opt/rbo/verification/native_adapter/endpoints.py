@@ -6,7 +6,7 @@ import argparse
 import json
 import re
 
-from rbo_verifier.conditions import Condition
+from rbo_verifier.conditions import Condition, slot_status
 from rbo_verifier.methods import Method
 from rbo_verifier.ir import SnapshotError
 
@@ -173,8 +173,7 @@ def check_input_condition(arguments, load_endpoint, command: Condition, load_log
                         report["input_semantic_mode"] = check.left.snapshot.semantic_mode
                     report["reason"] = (f"could not match joint reduction inputs, sharing and "
                                         f"{check.observation} observations")
-                slots = [{"proved": schedule_proof is not None}]
-                premise = None
+                report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if schedule_proof is not None else "UNKNOWN"
             elif logical:
                 if concat:
                     from rbo_verifier.conditional_proofs import verify_logical_concat_inputs
@@ -193,32 +192,25 @@ def check_input_condition(arguments, load_endpoint, command: Condition, load_log
                     report["reason"] = f"logical congruence could not establish {kind} equality under the reported {condition}"
                 # Source checks consume the left plan of each pair. The
                 # observation anchor supplies no group or histogram facts.
-                premise = None if group_rows else command.initial_field
                 slots = [{"result_ordinal": 0, "proved": proved, command.initial_field: inputs}]
             elif command is Condition.AVERAGE:
                 slots = verify_average_inputs(pairs, bound)
-                premise = command.initial_field
             elif command is Condition.MOMENT:
                 slots = verify_average_inputs(pairs, bound, include_deviation=True)
-                premise = command.initial_field
             elif command is Condition.SCALAR:
                 slots = verify_scalar_lookup_bound(pairs, bound)
-                premise = command.initial_field
             elif concat:
                 slots = verify_concat_inputs(pairs, bound)
-                premise = command.initial_field
             else:
                 slots = verify_group_bound(pairs, bound, options.max_group_rows)
-                premise = None
+            if not schedules:
+                report["status"] = slot_status(slots, len(pairs), command)
             if not logical:
                 report["results"] = slots
                 failed = [str(s["result_ordinal"]) for s in slots if not s["proved"]]
                 if failed:
                     report["reason"] = ("physical congruence could not establish equality under the "
                                         "reported condition for result ordinals " + ", ".join(failed))
-            report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if all(s["proved"] for s in slots) else "UNKNOWN"
-            if premise is not None and all(s["proved"] and s[premise] == [] for s in slots):
-                report["status"] = "VERIFIED_BOUNDED"
         if (source_check and options.source_utf8_csv
                 and report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL"}):
             if group_rows:
@@ -228,7 +220,8 @@ def check_input_condition(arguments, load_endpoint, command: Condition, load_log
             elif moments:
                 from .moment_csv import check_moment_files
                 checked = check_moment_files(options.source_utf8_csv, slots, pairs, catalog, bound, options.csv_delimiter,
-                                             options.source_query_timeout_ms, premise, options.source_text_null_marker)
+                                             options.source_query_timeout_ms, command.initial_field,
+                                             options.source_text_null_marker)
             elif command is Condition.SCALAR:
                 from .scalar_csv import check_scalar_files
                 checked = check_scalar_files(options.source_utf8_csv, slots, pairs, catalog, bound, options.csv_delimiter)

@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from enum import Enum, unique
 from types import MappingProxyType
+from typing import Literal
+
+from .errors import VerificationError
 
 
 AVG_INPUT_CONDITION = "integral_avg_final_mean_v2"
@@ -99,3 +102,36 @@ class Condition(Enum):
 
 
 INPUT_CHECKS = MappingProxyType({check.command: check for check in Condition})
+
+
+def slot_status(
+    slots: list[dict], count: int, condition: Condition | None = None,
+) -> Literal["VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "UNKNOWN"]:
+    """Every result must prove under the intersection of its reported premises.
+
+    An empty list of premises on a proved slot means its check succeeded
+    unconditionally. A requested group bound always remains a premise.
+    """
+    if type(count) is not int or count < 1 or not isinstance(slots, list) or len(slots) != count:
+        raise VerificationError("expected one check per result slot")
+    field = condition.initial_field if condition is not None else None
+    fields = {"result_ordinal", "proved"}
+    if field is not None:
+        fields.add(field)
+    proved = True
+    conditional = condition is Condition.GROUP
+    for index, slot in enumerate(slots):
+        if (not isinstance(slot, dict) or slot.keys() != fields
+                or type(slot["result_ordinal"]) is not int or slot["result_ordinal"] != index
+                or type(slot["proved"]) is not bool):
+            raise VerificationError(f"invalid proof record for result slot {index}")
+        if not slot["proved"]:
+            proved = False
+        elif field is not None:
+            inputs = slot[field]
+            if not isinstance(inputs, list) or not all(isinstance(item, dict) for item in inputs):
+                raise VerificationError(f"invalid {field} for result slot {index}")
+            conditional |= bool(inputs)
+    if not proved:
+        return "UNKNOWN"
+    return "VERIFIED_BOUNDED_CONDITIONAL" if conditional else "VERIFIED_BOUNDED"
