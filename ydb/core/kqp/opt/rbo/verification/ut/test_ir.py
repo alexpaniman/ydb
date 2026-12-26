@@ -1870,6 +1870,7 @@ class SnapshotTest(unittest.TestCase):
                         "outputs": [{"index": 0, "node": "scan"}], "source_storage": "row"}],
         }
         for predicate in (lower, upper, scan["predicate"],
+                          {"kind": "literal", "type": "Bool", "value": False},
                           {"kind": "literal", "type": "Bool", "value": True}):
             accepted = copy.deepcopy(value)
             accepted["plan"]["nodes"][0]["predicate"] = predicate
@@ -1898,7 +1899,7 @@ class SnapshotTest(unittest.TestCase):
         null_distinct["schema"]["tables"][0]["unique_keys"][0]["nulls_distinct"] = True
         mutations.append(null_distinct)
         for predicate in (
-            {"kind": "literal", "type": "Bool", "value": False},
+            {"kind": "literal", "type": "Bool", "value": 0},
             {"kind": "and", "args": [upper, lower]},
             {"kind": "and", "args": [lower, lower]},
             {"kind": "and", "args": [lower, upper, lower]},

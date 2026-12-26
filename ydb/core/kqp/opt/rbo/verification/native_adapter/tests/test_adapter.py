@@ -379,6 +379,20 @@ class LiteralRowRangeTest(unittest.TestCase):
 
 
 class ConditionalRangeTest(unittest.TestCase):
+    def test_row_range_requires_a_folded_constant(self):
+        for truth in (True, False):
+            f, nodes = conditional_scan(truth)
+            read = f.raw["operators"][2]
+            read["fields"]["storage_type"] = 1
+            table = f.call("KqpTable", [f.expr("Atom", s) for s in ("T", "1:2", "", "1")], data_type("Void"))
+            next(role for role in read["expressions"] if role["role"] == "table")["root"] = table
+            with self.assertRaisesRegex(AdapterError, "expected a folded constant"):
+                lower(f.raw)
+            nodes["choice"]["children"][0] = nodes["value"]["id"]
+            predicate = parse_snapshot(lower(f.raw)).plan.nodes[0].predicate
+            self.assertEqual(predicate.kind, "literal")
+            self.assertIs(predicate.value, truth)
+
     def test_bad_arms_metadata_and_condition_are_rejected_even_on_a_dead_branch(self):
         for fault in ("flag", "annotated", "unsafe", "swap", "wrong_type", "arity", "nullable", "input", "integer"):
             with self.subTest(fault=fault):

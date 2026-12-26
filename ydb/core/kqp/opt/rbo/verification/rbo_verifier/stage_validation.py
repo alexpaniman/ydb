@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import Mapping
 
 from . import decimal
-from .types import BOOL, DOUBLE, VOID
+from .types import BOOL, DOUBLE, INTEGER_TYPES, VOID
 from .expression_types import validate_order_column
 from .ir import (
     Aggregate, Column, Expr, Filter, HASH_FUNCTIONS, Join, MarkJoin, Plan, PointLookup, Project, STAGE_CONNECTION_FIELDS,
@@ -219,12 +219,13 @@ def _validate_row_read_range_predicate(snapshot: Snapshot, scan: Scan, path: str
                 _fail(path, "expected Decimal lower then upper bound")
         return
 
-    if any(key.type not in {"Int32", "Int64"} or key.nullable for key in keys):
-        _fail(path, "row read interval requires non-null Int32 or Int64 keys")
-    if len(keys) == 1 and predicate.kind == "literal" and predicate.result_type == BOOL and predicate.value is True:
+    if (len(keys) == 1 and keys[0].type in INTEGER_TYPES and not keys[0].nullable
+            and predicate.kind == "literal" and predicate.result_type == BOOL and type(predicate.value) is bool):
         if sum(c.source == keys[0].name for c in scan.columns + scan.predicate_columns) != 1:
             _fail(path, "row read range key requires one exact scan binding")
         return
+    if any(key.type not in {"Int32", "Int64"} or key.nullable for key in keys):
+        _fail(path, "row read interval requires non-null Int32 or Int64 keys")
     if len(keys) == 1 and predicate.kind != "and":
         check(predicate, keys[0], {"gt", "gte", "lt", "lte"})
         return

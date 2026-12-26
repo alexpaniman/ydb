@@ -373,7 +373,8 @@ def storage_range(reader, node, scan, table) -> StorageRange:
             require(nodes[roles["literal_range"]]["kind"] == "List" and fields["range_expected_max_ranges"] == 1,
                     "unsupported literal override on row read")
             return StorageRange(_row_literal_range(reader, roles["literal_range"], key, catalog, used, scan_columns))
-        require(decimal_key, "unsupported computed row range")
+        require(decimal_key or (len(key) == 1 and fields["range_expected_max_ranges"] == 1),
+                "unsupported computed row range")
 
     def wrapper(root, name, minimum, maximum):
         term = nodes[root]
@@ -546,6 +547,15 @@ def storage_range(reader, node, scan, table) -> StorageRange:
             return terms[0]
         return {"kind": "or" if name == "RangeUnion" else "and", "args": terms}
 
+    if storage == 1:
+        # A folded constant predicate can leave the computed RangeConst
+        # on a row source, with no literal boundary to supersede it.
+        test, = args(union, "RangeUnion", 1)
+        require(unhex(nodes[test]["content_hex"]) == "If", "unsupported computed row range")
+        result = predicate(test, 0)
+        require(result.get("kind") == "literal" and result.get("type") == "Bool",
+                "expected a folded constant row range")
+        return StorageRange(result)
     return StorageRange(predicate(union, 0))
 
 
