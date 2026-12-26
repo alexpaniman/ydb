@@ -21,7 +21,10 @@ from .scalars import (
     COMPARISON_CALLS, DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, decimal_literal, double_literal,
     float_literal, numeric_cast, tuple_comparison,
 )
-from .storage import check_ordered_reads, ordered_row_read, storage_range, olap_filter, olap_json_projection, storage_predicate
+from .storage import (
+    check_ordered_reads, olap_filter, olap_json_projection, ordered_column_prefix, ordered_row_read,
+    storage_predicate, storage_range,
+)
 from .subplans import Subplans
 from .udfs import UdfCalls
 
@@ -1162,6 +1165,11 @@ class Lowerer:
                 semantic["predicate"] = ranges if residual is None else {"kind": "and", "args": [ranges, residual]}
             if direction and semantic.get("storage") == "row":
                 semantic = ordered_row_read(self, semantic, schema, direction)
+            elif node_id in self.read_directions:
+                prefix = ordered_column_prefix(self, semantic, schema, direction)
+                if prefix is not None:
+                    del self.read_directions[node_id]
+                    semantic = prefix
         elif kind == "Read":
             filtered = node_id in self.unstaged_filtered_reads
             ranged = boolean(fields["has_range_info"])

@@ -6,7 +6,7 @@ from rbo_verifier import regexp
 from rbo_verifier.snapshot_reader import parse_expression
 from rbo_verifier.ir import (
     NATIVE_UDF_FINGERPRINT_PREFIX, Project, Sort, _total_probe_expression,
-    expression_columns, plan_node_inputs,
+    column_scan_limit, expression_columns, plan_node_inputs,
 )
 from rbo_verifier.types import INTEGER_TYPES, STRING_TYPES, integer_bounds, is_decimal_type, temporal_peers
 from .archive import keys, require, uint, unhex
@@ -14,31 +14,75 @@ from .olap_predicates import olap_predicates
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
 
 
-def ordered_row_read(reader, scan, schema, direction):
-    """Expose the ordered row reader as a task-local sort before its Merge."""
-    node_id = scan["id"]
-    graph = reader.execution["graph"]
-    owners = [s for s in graph["stages"] if node_id in s["nodes"]]
-    require(len(owners) == 1 and owners[0]["nodes"] == [node_id] and owners[0]["source_storage"] == "row"
-            and owners[0]["outputs"] == [{"node": node_id, "index": 0}],
-            "ordered row scan must be a private source")
-    edges = [e for e in graph["edges"] if e["producer"] == owners[0]["id"]]
-    require(len(edges) == 1 and edges[0]["kind"] == "merge", "ordered row scan must feed a single merge")
-    order = edges[0]["order"]
+def _ordered_scan(reader, scan, schema, direction, order):
+    """Apply the effective storage cap in primary-key order, including ties on a shorter SQL key."""
     table = reader.tables[scan["table"]]
     key = table.get("primary_key")
     columns = {c["name"]: c for c in table["columns"]}
-    names = {c["output"]: c["source"] for c in scan["columns"]}
-    require(key and [names.get(o["column"]) for o in order] == key
-            and all(columns[k]["type"] in INTEGER_TYPES and not columns[k]["nullable"] for k in key)
-            and all(o["ascending"] == (direction == 1) for o in order),
-            "row sort direction and merge must match the complete required integer primary key")
-    # Row-store range validation checks that filtering is a total predicate
-    # on this key. SequentialInFlight=1 applies the cap to the ordered task.
+    names = {c["source"]: c["output"] for c in scan["columns"]}
+    ascending = direction == 1
+    require(key and order and len(order) <= len(key)
+            and all(k in names and k in columns and columns[k]["type"] in INTEGER_TYPES
+                    and not columns[k]["nullable"] for k in key)
+            and all(o["column"] == names[k] and o["ascending"] == ascending for k, o in zip(key, order)),
+            "row sort direction and downstream order must agree on the complete required integer primary key")
+    # Keep the original Merge or TopSort order. It may legitimately use
+    # only a prefix, while storage breaks ties using the remaining key.
+    full = [*order, *({"column": names[k], "ascending": ascending, "nulls_first": ascending}
+                      for k in key[len(order):])]
+    limit = scan["pushed_limit"]
+    if limit is not None and scan["storage"] == "column":
+        require(limit.get("kind") == "literal" and limit.get("type") == "Uint64" and
+                uint(limit["value"]) < 1 << 64, "expected a Uint64 storage cap")
+        count = column_scan_limit(limit["value"])
+        limit = {**limit, "value": count} if count is not None else None
     source = reader.internal_node({**scan, "pushed_limit": None}, schema)
-    reader.stage_expansions[node_id] = [source]
-    return {"id": node_id, "op": "sort", "phase": "intermediate", "input": source,
-            "order": order, "limit": scan["pushed_limit"]}
+    reader.stage_expansions[scan["id"]] = [source]
+    return {"id": scan["id"], "op": "sort", "phase": "intermediate", "input": source, "order": full, "limit": limit}
+
+
+def ordered_row_read(reader, scan, schema, direction):
+    """A private row source feeding Merge, optionally through an order-preserving Map."""
+    node_id = scan["id"]
+    graph = reader.execution["graph"]
+    owners = [s for s in graph["stages"] if node_id in s["nodes"]]
+    require(len(owners) == 1 and owners[0]["source_storage"] == "row", "ordered row scan must be a private source")
+    stage = owners[0]
+    members = stage["nodes"]
+    sink = members[-1]
+    require(stage["outputs"] == [{"node": sink, "index": 0}], "ordered row scan must have one output")
+    edges = [e for e in graph["edges"] if e["producer"] == stage["id"]]
+    require(len(edges) == 1 and edges[0]["kind"] == "merge", "ordered row scan must feed a single merge")
+    order = edges[0]["order"]
+    if members != [node_id]:
+        # Endpoint Maps append fresh fields in input order. The full
+        # expression (including any error guard) stays above the read cap.
+        project = reader.archive.operators[sink]
+        require(members == [node_id, sink] and project["kind"] == "Map" and project["children"] == [node_id]
+                and all(d["output"] not in schema for d in project["fields"]["definitions"]),
+                "ordered row scan requires a private key-preserving Map")
+    return _ordered_scan(reader, scan, schema, direction, order)
+
+
+def ordered_column_prefix(reader, scan, schema, direction):
+    """Retain the storage selection if a local TopSort observes a proper prefix of the key."""
+    key = reader.tables[scan["table"]].get("primary_key")
+    if not key or len(key) < 2 or scan["op"] != "scan" or scan.get("predicate") is not None:
+        return None
+    node_id = scan["id"]
+    consumers = [op for op in reader.archive.operators.values() if node_id in op["children"]]
+    if len(consumers) != 1 or consumers[0]["kind"] != "TopSort":
+        return None
+    top = consumers[0]
+    order = top["fields"]["order"]
+    if len(order) >= len(key):
+        return None
+    owners = [s for s in reader.execution["graph"]["stages"] if node_id in s["nodes"]]
+    require(len(owners) == 1 and owners[0]["source_storage"] == "column" and top["id"] in owners[0]["nodes"]
+            and all(o["node"] != node_id for o in owners[0]["outputs"])
+            and top["stage_id"] == reader.archive.operators[node_id]["stage_id"]
+            and top["fields"]["phase"] == "Intermediate", "ordered prefix requires a private task-local TopSort")
+    return _ordered_scan(reader, scan, schema, direction, order)
 
 
 def check_ordered_reads(snapshot, directions):

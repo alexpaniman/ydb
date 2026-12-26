@@ -856,6 +856,31 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "complete required integer primary key"):
             lower(f.raw)
         key["column"] = "0"
+        table.update(primary_key=["k", "x"], unique_keys=[{"columns": ["k", "x"], "nulls_distinct": False}])
+        nodes = parse_snapshot(lower(f.raw)).plan.node_map()
+        self.assertEqual([o.column for o in nodes["o2"].order], ["0", "1"])
+        self.assertEqual(nodes["o2"].limit.value, count)
+        # A local Map appends columns in read order and stays above the cap.
+        project = copy.deepcopy(f.raw)
+        expression = f.lambda_(lambda arg: f.member(arg, "1"), result_type=data_type())
+        mapped = Fixture.op("o3", "Map", ["o2"], row_type({**f.scope, "2": ("Int32", False)}),
+                            {"definitions": [{"output": "2", "expression": expression}], "need_to_push": False}, [])
+        mapped["stage_id"] = 0
+        project["expressions"] = f.raw["expressions"]
+        project["operators"].append(mapped)
+        project["operators"][1]["children"] = ["o3"]
+        project["operators"][1]["type"] = mapped["type"]
+        source, target = project["execution"]["graph"]["stages"]
+        source["nodes"].append("o3")
+        source["outputs"][0]["node"] = "o3"
+        target["inputs"] = ["o3"]
+        mapped_nodes = parse_snapshot(lower(project)).plan.node_map()
+        self.assertEqual(mapped_nodes["o3"].input, "o2")
+        self.assertTrue(mapped_nodes["o3"].ordered)
+        self.assertEqual(mapped_nodes["o2"].limit.value, count)
+        mapped["fields"]["definitions"][0]["output"] = "1"
+        with self.assertRaisesRegex(AdapterError, "key-preserving Map"):
+            lower(project)
         scan["pushed_limit"]["value"] = 3
         with self.assertRaisesRegex(AdapterError, "limit differs"):
             lower(f.raw)
@@ -923,8 +948,28 @@ class AdapterTest(unittest.TestCase):
             field.update(ascending=False, nulls_first=False)
         self.assertIsNone(parse_snapshot(lower(f.raw)).plan.node_map()["o2"].pushed_limit)
         order.pop()
-        with self.assertRaisesRegex(AdapterError, "complete required integer primary key"):
+        for request, effective in ((2, 2), (3, 3), (2**32, None), (2**32 + 3, 3)):
+            # Storage can break ties before the local TopSort observes a
+            # shorter order. Even an insufficient storage cap is observable.
+            prefix(request)
+            nodes = parse_snapshot(lower(f.raw)).plan.node_map()
+            self.assertIsNone(nodes[nodes["o2"].input].pushed_limit)
+            self.assertEqual([o.column for o in nodes["o2"].order], ["0", "1"])
+            self.assertFalse(any(o.ascending for o in nodes["o2"].order))
+            self.assertEqual([o.column for o in nodes["o1"].order], ["0"])
+            self.assertEqual(nodes["o1"].limit.value, 3)
+            limit = nodes["o2"].limit
+            self.assertEqual(limit.value if limit else None, effective)
+        for change in ({"column": "1"}, {"ascending": True}):
+            previous = order[0].copy()
+            order[0].update(change)
+            with self.assertRaisesRegex(AdapterError, "complete required integer primary key"):
+                lower(f.raw)
+            order[0] = previous
+        sort["fields"]["phase"] = "Final"
+        with self.assertRaisesRegex(AdapterError, "private task-local TopSort"):
             lower(f.raw)
+        sort["fields"]["phase"] = "Intermediate"
         scan["pushed_limit"]["value"] = 10
         with self.assertRaisesRegex(AdapterError, "limit differs"):
             lower(f.raw)

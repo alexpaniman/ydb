@@ -309,8 +309,20 @@ primary key in the same direction, each shard can discard everything after
 its first J qualifying rows when the task requests at most J. Every discarded
 row already has J better rows in that task. The interpreter checks the actual
 32-bit storage limit, the read predicate's totality, the key bindings, and
-the stage boundary before applying this rule. A sort on just part of the key
-can tie on rows with different payloads and needs a separate order model.
+the stage boundary before applying this rule.
+
+If a private local TopSort uses only a leading part of the key, the adapter
+keeps the complete storage order and its effective cap on each modeled
+source partition. For example, with key `(a, b)`, `ORDER BY a LIMIT 1` may
+choose either of two rows with the same `a`. A storage prefix of one in
+ascending order keeps the smaller `b`. A difference between these outcome
+sets records a restriction on tie choices. SQL may permit both selections.
+
+An ordered row read retains its full 64-bit limit. Its Merge may use a
+leading prefix of the primary key. A private Map can append fields between
+the reader and Merge, with any error checks evaluated after the read cap.
+A Merge compares the declared keys across input streams and preserves the
+order of rows from the same stream.
 
 The type of a new optimizer expression can be absent until the next type pass.
 The interpreter derives member types from the bound row, constant types from

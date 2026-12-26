@@ -214,6 +214,12 @@ class Expr:
     ansi: bool | None = None
 
 
+def column_scan_limit(requested: int) -> int | None:
+    """ColumnShard narrows ItemsLimit to Uint32 and interprets zero as no limit."""
+    # TEvKqpScan -> TScannerConstructorContext -> TReadMetadataBase::SetRequestedLimit.
+    return (requested % (1 << 32)) or None
+
+
 @dataclass(frozen=True, slots=True)
 class ScanColumn:
     source: str
@@ -237,12 +243,10 @@ class Scan:
         # to one, so the task consumes one prefix across its assigned shards.
         if self.storage == "row":
             return self.pushed_limit
-        # TEvKqpScan carries ui64, but ColumnShard's TScannerConstructorContext
-        # takes ui32. TReadMetadataBase::SetRequestedLimit treats zero as absent.
         if self.pushed_limit is None:
             return None
-        count = self.pushed_limit.value % (1 << 32)
-        return replace(self.pushed_limit, value=count) if count else None
+        count = column_scan_limit(self.pushed_limit.value)
+        return replace(self.pushed_limit, value=count) if count is not None else None
 
 
 @dataclass(frozen=True, slots=True)

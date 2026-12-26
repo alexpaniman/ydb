@@ -681,7 +681,10 @@ def _sequence_ordinals(relation: Relation) -> tuple[smt.Term, ...]:
 def _require_merge_order(relation: Relation, edge: StageEdge) -> None:
     if not relation.sequence or relation.order is None:
         raise StageError(f"merge edge {edge.id!r} input is not ordered")
-    if len(relation.order) != len(edge.order):
+    # A lexicographic producer order also sorts every leading prefix.
+    # Preserve the producer ordinals within each stream. Only the Merge
+    # keys compare rows from different streams.
+    if len(relation.order) < len(edge.order):
         raise StageError(f"merge edge {edge.id!r} input order arity differs")
     columns = {column.name: column for column in relation.columns}
     for item in relation.order + edge.order:
