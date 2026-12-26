@@ -16,10 +16,10 @@ from dataclasses import replace
 from . import decimal
 from .aggregate_inputs import fold_argument_deduplication
 from .ir import (
-    Aggregate, Filter, Join, Project, Scan, WINDOW_PARTITION_KINDS, _conjuncts, _total_probe_expression,
+    Aggregate, Filter, Join, Limit, Project, ScalarSubplan, Scan, WINDOW_PARTITION_KINDS, _conjuncts, _total_probe_expression,
     plan_node_inputs,
 )
-from .logical_algebra import RewriteRules, input_cardinality_bound, moment_summary, result_signature
+from .logical_algebra import RewriteRules, input_cardinality_bound, moment_summary, picked_scalar_signature, result_signature
 from .logical_premises import InitialInputs, RecordedInputs
 from .logical_reductions import ScheduledReductions, scheduled_trait
 from .logical_terms import OutsideAlgebra
@@ -302,6 +302,22 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
     if (before_evaluation and preserve_scan_order and all(s is not None for s in schemas)
             and _matching_scan_reductions(before, after, schemas, row_bound, intern)):
         return "bag"
+
+    if (before_evaluation and not conditional and all(s is not None for s in schemas)
+            and bool(before.plan.subplans) != bool(after.plan.subplans)
+            and any(isinstance(sub, ScalarSubplan) and not sub.dependencies
+                    for plan in (before.plan, after.plan) for sub in plan.subplans)
+            and all(any(isinstance(n, Limit) and n.count.value == 1 for n in plan.nodes)
+                    for plan in (before.plan, after.plan))):
+        # One closed scalar chooses a single row once. Its counted form
+        # must admit exactly the same choices, including the empty input.
+        try:
+            a, b = (picked_scalar_signature(s, intern, row_bound=row_bound, schemas=types)
+                    for s, types in zip((before, after), schemas))
+            if a == b:
+                return a[0].observation
+        except OutsideAlgebra:
+            pass
 
     def has_window_lookup(window_plan, join_plan):
         groups = {n.id for n in join_plan.nodes if isinstance(n, Aggregate) and n.phase == "undefined"}

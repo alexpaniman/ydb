@@ -1978,6 +1978,16 @@ value could distinguish which occurrences were chosen. For the same
 reason a complete logical sort can be ignored in this size calculation
 only after the consumer has been checked.
 
+An unordered scalar LIMIT 1 observes *which* row is chosen. A serial
+gather of unordered scans preserves every possible choice when each
+local cap allows at least one row. The [logical comparison](rbo_verifier/logical_algebra.py)
+matches the closed scalar with the COUNT and MIN of the same selected
+occurrence. It checks the input bag and the selected expression. If
+the bag is empty the count is zero. Otherwise the count is one and
+MIN returns the selected value, including NULL. One choice is shared
+by all reads of that scalar. The checker rejects an offset, ordering,
+a second independent choice or a different selection domain.
+
 The scan request carries a 64-bit ItemsLimit. ColumnShard converts it to a
 32-bit unsigned integer when it constructs the reader, and a stored zero
 disables the limit. The bounded stage evaluator applies that effective limit

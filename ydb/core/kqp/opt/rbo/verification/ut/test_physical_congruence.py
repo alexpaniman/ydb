@@ -1420,6 +1420,50 @@ class EndpointCongruenceTest(unittest.TestCase):
         self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(flipped), 10**18))
         self.compare((before, physical(1, above=False)), "COUNTEREXAMPLE", proved=False)
 
+    def test_closed_scalar_limit_keeps_one_shared_choice_and_all_eligible_values(self):
+        def col(name):
+            return Expr("column", column=name)
+
+        table = Table("A", (Column("x", "Int64", True), Column("y", "Int64", True)), ())
+        probe = Table("B", (Column("n", "Int64", False),), ())
+        scan = Scan("read", "A", (ScanColumn("x", "x"), ScanColumn("y", "y")), None, None)
+        left = Scan("probe", "B", (ScanColumn("n", "n"),), None, None)
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        limit = Limit("choose", scan.id, one, None, "undefined")
+        use = Filter("selected", left.id, Expr("eq", (col("n"), col("value"))))
+        scalar = ScalarSubplan("value", limit.id, SubplanOutput("x", "Int64", True), (use.id,), ())
+        initial = Snapshot((table, probe), Plan((scan, limit, left, use), use.id, ("n",), (scalar,)))
+        outputs = (Projection("x", col("x")), Projection("y", col("y")), Projection("one", one))
+        fields = Project("fields", limit.id, outputs, True)
+        count = AggregateTrait("one", "count", "c", "Uint64", False, False, False)
+        minimum = AggregateTrait("x", "min", "m", "Int64", True, False, False)
+        check = Projection("value", col("v"), require_at_most_one="count")
+        total = Project("check", "final", (check,), True)
+        join = Join("join", left.id, total.id, "inner", (JoinKey("n", "value"),),
+                    Expr("literal", result_type="Bool", nullable=False, value=True))
+        stages = (stage("read", [scan.id], storage="column"), stage("choose", [limit.id, fields.id, "partial"], [scan.id]),
+                  stage("result", ["final", total.id], ["partial"]), stage("left", [left.id], storage="column"),
+                  stage("root", [join.id], [left.id, total.id]))
+        edges = (StageEdge("gather", "read", "choose", 0, 0, 0, "union_all", parallel=False),
+                 StageEdge("finish", "choose", "result", 0, 0, 0, "union_all", parallel=False),
+                 StageEdge("forward", "left", "root", 0, 0, 0, "map"),
+                 StageEdge("share", "result", "root", 0, 0, 1, "broadcast"))
+
+        def routed(field="x", *, offset=None, count_rows=1):
+            partial = Aggregate("partial", fields.id, (), (count, replace(minimum, input=field)), "intermediate", False)
+            final = Aggregate("final", partial.id, (), (replace(count, input="c", function="sum", output="count"),
+                                                        replace(minimum, input="m", output="v")), "final", False)
+            read = replace(scan, pushed_limit=one)
+            selected = replace(limit, phase="final", count=replace(one, value=count_rows), offset=offset)
+            plan = Plan((read, selected, fields, partial, final, total, left, join), join.id, ("n",), ())
+            return Snapshot(initial.tables, plan, stage_graph=StageGraph("root", stages, edges))
+
+        for after, same in ((routed(), True), (routed("y"), False), (routed(offset=one), False)):
+            self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(initial), ValidatedPlan(after), 10**18), same)
+            self.compare((initial, after), "VERIFIED_BOUNDED" if same else "COUNTEREXAMPLE", proved=same)
+        self.assertFalse(physical_congruence.proves_endpoint(
+            ValidatedPlan(initial), ValidatedPlan(routed(count_rows=2)), 10**18))
+
     def test_global_count_of_gathered_prefix_requires_enough_rows_per_shard(self):
         base = _snapshot(unique=False)
         scan = base.plan.nodes[0]

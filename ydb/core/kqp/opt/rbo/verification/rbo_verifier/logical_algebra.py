@@ -50,6 +50,7 @@ class RewriteRules:
     fold_partition_joins: bool = False
     padding_filters: Mapping[str, frozenset[str]] | None = None
     match_scalar_errors: bool = False
+    pick_scalar: bool = False
 
 
 class _GroupInput(NamedTuple):
@@ -69,6 +70,16 @@ def result_signature(snapshot: Snapshot, intern, *, before_evaluation: bool, row
         snapshot, intern, before_evaluation=before_evaluation, row_bound=row_bound, schemas=schemas,
         rules=rules, premises=premises, joint_reductions=joint_reductions,
     ).result()
+
+
+def picked_scalar_signature(snapshot, intern, *, row_bound, schemas):
+    """Report the choice domain separately, even if the output loses a field."""
+    algebra = _Algebra(snapshot, intern, before_evaluation=True, row_bound=row_bound, schemas=schemas,
+                       rules=RewriteRules(pick_scalar=True))
+    result = algebra.result()
+    if algebra.picked_row is None:
+        raise OutsideAlgebra
+    return result, algebra.picked_row
 
 
 def _producer(snapshot, row_bound, schemas):
@@ -326,6 +337,7 @@ class _Algebra:
         self.joint_reductions = joint_reductions
         self.instances = Counter()
         self.running_windows = set()
+        self.picked_row = None
         self.window_counts = {}
         self.bound_group, self.fixed_keys = None, ()
         self.source_key_bound = None
@@ -1008,6 +1020,33 @@ class _Algebra:
         self.record_types(node, rows)
         return self.normalized(rows)
 
+    def _single_pick(self, root, source):
+        """One shared choice of a row from a closed unordered bag."""
+        if not self.rules.pick_scalar or source.order is not None or source.limit is None:
+            return source
+        prefix = self.nodes[root]
+        while (isinstance(prefix, Project) and not prefix.logical_window and prefix.id not in self.bindings
+               and all(_total_probe_expression(c.expression) and not c.error_on_null and not c.require_total
+                       and c.require_at_most_one is None for c in prefix.columns)):
+            prefix = self.nodes[prefix.input]
+        if (self.picked_row is not None or not isinstance(prefix, Limit) or prefix.phase != "undefined"
+                or prefix.offset is not None or prefix.ensure_at_most_one or prefix.count.value != 1
+                or not _closed_probe_input(prefix.input, self.nodes, self.virtual_sites)):
+            raise OutsideAlgebra
+        scan = self.nodes[prefix.input]
+        while isinstance(scan, (Project, Filter)):
+            scan = self.nodes[scan.input]
+        if not isinstance(scan, Scan):
+            raise OutsideAlgebra
+        # A nonempty input permits every occurrence; an empty input
+        # supplies no row. Bind all fields to that one occurrence. Reject
+        # repeated visits so no shared choice is replaced by independent ones.
+        picked = self.intern(("selected row", replace(source, limit=None).bag()))
+        self.picked_row = picked
+        self.counts.factor_bounds[picked] = 1
+        columns = {k: self.intern(("selected field", picked, v)) for k, v in source.columns.items()}
+        return LogicalRows(frozenset((picked,)), frozenset(), columns, 1)
+
     def bind_subplans(self, node, source):
         if node.id not in self.bindings:
             return source, source.columns
@@ -1028,6 +1067,8 @@ class _Algebra:
                 columns[sub.binding] = self.intern(("correlated scalar", body, args))
                 continue
             inner = self.visit(sub.root)
+            if isinstance(sub, ScalarSubplan) and not sub.dependencies and len(sub.consumers) == 1:
+                inner = self._single_pick(sub.root, inner)
             factors, predicates = inner.bag()
             if source.factors & factors:
                 raise OutsideAlgebra
@@ -1106,6 +1147,10 @@ class _Algebra:
             # so the remaining UNION ALL arms still match their peers.
             return LogicalRows(frozenset(), frozenset(), {}, 1, exactly_one=True)
         source = self.visit(node.input)
+        if (self.rules.pick_scalar and not self.snapshot.plan.subplans
+                and not node.keys and node.phase == "undefined" and not node.distinct_all
+                and len(node.aggregates) == 2 and {t.function for t in node.aggregates} == {"count", "min"}):
+            source = self._single_pick(node.input, source)
         if counts_rows and source.limit is not None and source.limit[1] is None:
             prefix = self.nodes[node.input]
             while (isinstance(prefix, Project) and not prefix.logical_window and prefix.id not in self.bindings

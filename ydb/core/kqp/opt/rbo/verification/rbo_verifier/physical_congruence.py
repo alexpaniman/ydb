@@ -64,20 +64,21 @@ def _combined_group(partial, final):
 
 
 def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks, total_projection):
-    """A serial COUNT of required values observes only the size of a prefix.
+    """Preserve the size of a serial counted prefix or one scalar choice.
 
-    With a global cap K, each shard can keep any K or more qualifying
-    rows. Summing the retained counts and capping at K gives the same
-    count even if the global prefix draws all its rows from one shard.
+    A COUNT of required values observes only the size. For a global cap
+    K, retaining at least min(K, shard size) occurrences per task suffices.
+    A COUNT/MIN scalar under LIMIT 1 also observes the selected value.
+    Require an unordered read and serial gather. Any eligible occurrence
+    can be kept locally and selected globally, including a NULL payload.
     """
     admitted = set()
     if schemas is None:
         return admitted
     for group in nodes.values():
         if (not isinstance(group, Aggregate) or group.phase not in {"intermediate", "final"}
-                or group.keys or group.distinct_all
-                or not group.aggregates or any(t.function != "count" or t.distinct or t.unwrap or t.state
-                                               or schemas[group.input][t.input].nullable for t in group.aggregates)):
+                or group.keys or group.distinct_all or not group.aggregates
+                or any(t.distinct or t.unwrap or t.state for t in group.aggregates)):
             continue
         prefix = nodes[group.input]
         if (not isinstance(prefix, Project) or prefix.logical_window
@@ -87,6 +88,11 @@ def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks, total_proj
         limit = nodes[prefix.input]
         if (not isinstance(limit, Limit) or limit.phase != "final" or limit.offset is not None
                 or limit.ensure_at_most_one or limit.count.kind != "literal" or limit.count.value <= 0):
+            continue
+        counts = all(t.function == "count" and not schemas[group.input][t.input].nullable for t in group.aggregates)
+        picked = (group.phase == "intermediate" and limit.count.value == 1
+                  and len(group.aggregates) == 2 and {t.function for t in group.aggregates} == {"count", "min"})
+        if not counts and not picked:
             continue
         # A local LIMIT or a per-task COUNT can multiply the cap. Require
         # one gather before LIMIT and one copy all the way to COUNT.
@@ -102,7 +108,7 @@ def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks, total_proj
             continue
         if isinstance(source, Scan) and edge.kind == "union_all" and not edge.parallel:
             local = source.task_items_limit
-        elif isinstance(source, Sort) and edge.kind == "merge":
+        elif counts and isinstance(source, Sort) and edge.kind == "merge":
             # The edge pass already checked the complete order. A local
             # top K also retains min(K, shard size) occurrences.
             local = source.limit
