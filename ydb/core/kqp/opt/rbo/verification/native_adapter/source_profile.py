@@ -9,7 +9,7 @@ from pathlib import Path
 from rbo_verifier.bounds import TableRowBounds, base_table_resolver, bound_json, resolve_table_bounds
 from rbo_verifier.admission import union_catalog
 from rbo_verifier.bundle import verify_average_inputs, verify_endpoint_congruence, verify_group_bound
-from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline
+from rbo_verifier.deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from rbo_verifier.stages import TASKS
 from rbo_verifier.types import STRING_TYPES, integer_bounds
 
@@ -182,12 +182,12 @@ def _measure_groups(pairs, slots, tables, catalog, options, *, moments=False):
 
 
 def _check_bound(pairs, tables, catalog, options, record, bound, full, result, moment_cache):
-    with _construction_deadline(options.construction_timeout_ms):
+    with construction_deadline(options.construction_timeout_ms):
         slots = verify_endpoint_congruence(pairs, bound)
     if all(s["proved"] for s in slots):
         return slots, "endpoint_congruence"
     if options.check_group_rows is not None:
-        with _construction_deadline(options.construction_timeout_ms):
+        with construction_deadline(options.construction_timeout_ms):
             conditional = verify_group_bound(pairs, bound, options.check_group_rows)
         if all(s["proved"] for s in conditional):
             if "source_group_check" not in record:
@@ -198,7 +198,7 @@ def _check_bound(pairs, tables, catalog, options, record, bound, full, result, m
             if record["source_group_check"]["satisfied"]:
                 return conditional, "source_group_rows"
     if options.check_moments:
-        with _construction_deadline(options.construction_timeout_ms):
+        with construction_deadline(options.construction_timeout_ms):
             conditional = verify_average_inputs(pairs, bound, include_deviation=True)
         if all(s["proved"] for s in conditional):
             signature = json.dumps(conditional, sort_keys=True)
@@ -239,7 +239,7 @@ def _prove(pairs, tables, catalog, options, record):
             try:
                 result["results"], result["method"] = _check_bound(pairs, tables, catalog, options, record, bound, full,
                                                                    result, moment_cache)
-            except (ValueError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
+            except (ValueError, RecursionError, ConstructionTimeout, DeadlineUnavailable) as error:
                 result["reason"] = str(error)
         if result.get("results") and all(slot["proved"] for slot in result["results"]):
             if options.csv_size_only:
@@ -292,7 +292,7 @@ def main(arguments, load_endpoint):
             record = {"capture": str(path)}
             report["captures"].append(record)
             try:
-                with _construction_deadline(options.construction_timeout_ms):
+                with construction_deadline(options.construction_timeout_ms):
                     pairs, meta = load_capture(path, load_endpoint)
                     record.update(meta)
                     catalog = union_catalog(pairs)
@@ -314,7 +314,7 @@ def main(arguments, load_endpoint):
                         layouts[name] = table.name, layout
                     tables[table.name] = layout, report["sources"][name]
                 record["checks"] = _prove(pairs, tables, catalog, options, record)
-            except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
+            except (ValueError, OSError, RecursionError, ConstructionTimeout, DeadlineUnavailable) as error:
                 record.update(status="UNKNOWN", reason=str(error))
         unused = sorted(sources.keys() - layouts.keys())
         if unused:

@@ -10,7 +10,7 @@ from rbo_verifier.admission import validate_transformation
 from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
 from rbo_verifier.evaluation import Evaluation
 from rbo_verifier.problem import diagnostic_problem
-from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
+from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
 from rbo_verifier.global_scalar import global_scalar_equivalent, global_use
 from rbo_verifier.ir import (
     Aggregate, Expr, Filter, InSubplan, Join, PointLookup, Project, Scan, expression_columns, plan_node_inputs, query_parameters,
@@ -371,7 +371,7 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
     report = {"scope": "logical_scalar_demand", **bound_json(bound), "task_bound": TASKS, "attempts": []}
     if paired:
         report["scope"] = "logical_scalar_demand_pair"
-    with _construction_deadline(construction_ms):
+    with construction_deadline(construction_ms):
         if any(s.stage_graph for s in (before, after, observation)):
             raise ValueError("scalar timing requires logical plans")
         left, right, _ = validate_transformation(before, after, observation, bound)
@@ -396,10 +396,10 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
             searches.insert(0, at_most_rows(bound, 2))
     for search in searches:
         try:
-            with _construction_deadline(construction_ms):
+            with construction_deadline(construction_ms):
                 problem, sites, symbols, branches, shared = _search(
                     left, right, search, timeout_ms, paired=paired, prefer_pair=prefer_pair)
-        except (_ConstructionTimeout, ValueError) as error:
+        except (ConstructionTimeout, ValueError) as error:
             report["attempts"].append({**bound_json(search), "status": "UNKNOWN", "reason": str(error)})
             continue
         queries = verify.query_diagnostic_obligations(

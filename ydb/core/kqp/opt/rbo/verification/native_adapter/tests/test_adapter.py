@@ -1644,6 +1644,7 @@ class AdapterTest(unittest.TestCase):
 
     def test_pair_bound_sweep_pins_plans_observation_and_domain(self):
         from rbo_verifier import cli
+        from rbo_verifier.deadline import ConstructionTimeout
         args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
                 "--solver", "z3", "--row-bounds", "0", "100", "4", "1", "4"]
         loader = mock.Mock(side_effect=lambda path: (object(), str(path)))
@@ -1678,7 +1679,7 @@ class AdapterTest(unittest.TestCase):
 
         # A deadline before the anchor was loaded leaves no admitted pair for
         # that attempt. Never apply a later witness to it.
-        anchor.side_effect = [cli._ConstructionTimeout("loading expired"), (object(), "original")]
+        anchor.side_effect = [ConstructionTimeout("loading expired"), (object(), "original")]
         with (mock.patch.object(cli, "build_transformation_pair_problem", side_effect=build),
               mock.patch.object(cli, "solve", side_effect=solve_bound), redirect_stdout(io.StringIO()) as output):
             rc = cli.main(args, native_loader=loader, native_observation_loader=anchor, native_context_prover=prover)

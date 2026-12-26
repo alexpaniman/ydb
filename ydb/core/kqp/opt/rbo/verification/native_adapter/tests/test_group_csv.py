@@ -260,10 +260,11 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertNotIn("conditional_proof", explicit)
 
     def test_optional_schedule_timeout_keeps_the_projection_and_reason(self):
-        from rbo_verifier.cli import _ConstructionTimeout, _explain_reductions
+        from rbo_verifier.cli import _explain_reductions
+        from rbo_verifier.deadline import ConstructionTimeout
 
         report = {"status": "UNKNOWN", "reason": "unresolved"}
-        with patch("rbo_verifier.bundle._matched_reductions", side_effect=_ConstructionTimeout) as check:
+        with patch("rbo_verifier.bundle._matched_reductions", side_effect=ConstructionTimeout) as check:
             _explain_reductions(report, (self.before, self.after), self.before, 2)
         check.assert_called_once()
         self.assertEqual(report.pop("schedule_independent_projection")["columns"], ["k"])
@@ -437,7 +438,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
     def test_rounding_limits_cannot_replace_the_original_verdict(self):
-        from rbo_verifier.cli import _ConstructionTimeout
+        from rbo_verifier.deadline import ConstructionTimeout
 
         args = (*self.args, "--rows", str(10**18), "--max-key-rows=items:k=1",
                 "--max-key-rows=sales:k=3", "--solver", os.environ["RBO_Z3"])
@@ -445,7 +446,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertEqual(report["key_row_bounds"][-1]["max"], 3)
         replay = report["restricted_proofs"]["key_rows"]["replay_bounds"]
         self.assertEqual(replay, [f"--rows={10**18}", "--max-key-rows=items:k=1", "--max-key-rows=sales:k=2"])
-        with patch("rbo_verifier.average_limits.prove_restricted_pair", side_effect=_ConstructionTimeout):
+        with patch("rbo_verifier.average_limits.prove_restricted_pair", side_effect=ConstructionTimeout):
             fallback = self.check("verify", *args, status="UNKNOWN")
         self.assertIn("rounding_example", fallback)
         self.assertNotIn("restricted_proofs", fallback)

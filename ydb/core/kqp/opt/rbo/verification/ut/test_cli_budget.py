@@ -10,6 +10,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.deadline import (
+    ConstructionTimeout, DeadlineUnavailable, construction_deadline,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness_policy import ModelSemantics
 from .test_join import SOLVER
@@ -35,7 +38,7 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
 
         pair = plan(("filter", "distinct", 2)), staged_distinct(threshold=12)
         hashes = {"native_capture_sha256": "report", "native_structure_sha256": [{"before": "a", "after": "b"}]}
-        loader = mock.Mock(side_effect=[cli._ConstructionTimeout("expired while reading"), ((pair,), hashes)])
+        loader = mock.Mock(side_effect=[ConstructionTimeout("expired while reading"), ((pair,), hashes)])
         code, report = cli.run(["--capture", "report", "--solver", str(SOLVER), "--row-bounds", "2", "20"],
                                native_capture_loader=loader)
         small, large = report["results"]
@@ -354,10 +357,21 @@ class ConstructionDeadlineTest(unittest.TestCase):
         timer.assert_not_called()
         handler.assert_not_called()
 
+    def test_unavailable_deadline_cannot_erase_the_callers_handler(self):
+        previous = signal.getsignal(signal.SIGALRM)
+        for value in (0, -1, True, 10**400):
+            with self.subTest(value=value), self.assertRaises(DeadlineUnavailable), construction_deadline(value):
+                self.fail("construction started without its requested deadline")
+            self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
+        with (mock.patch.object(signal, "getsignal", return_value=None), mock.patch.object(signal, "signal") as install,
+              self.assertRaises(DeadlineUnavailable), construction_deadline(100)):
+            self.fail("a native handler would have been lost")
+        install.assert_not_called()
+
     def test_exception_restores_the_original_signal_handler(self):
         previous = signal.getsignal(signal.SIGALRM)
         with self.assertRaisesRegex(RuntimeError, "construction failed"):
-            with cli._construction_deadline(500):
+            with construction_deadline(500):
                 raise RuntimeError("construction failed")
         self.assertEqual(signal.getsignal(signal.SIGALRM), previous)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0, 0))
@@ -365,7 +379,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
     def test_bundle_timeout_preserves_comparison_scope(self):
         with (
             mock.patch.object(cli, "load_bundle"),
-            mock.patch.object(cli, "build_bundle_problem", side_effect=cli._ConstructionTimeout("expired")),
+            mock.patch.object(cli, "build_bundle_problem", side_effect=ConstructionTimeout("expired")),
             mock.patch.object(cli, "solve") as solve,
             redirect_stdout(io.StringIO()) as output,
         ):

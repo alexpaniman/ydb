@@ -5,11 +5,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import signal
 import sys
-import threading
 import time
-from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Sequence
@@ -23,6 +20,7 @@ from .bound_reports import implied_proof, sampled_witness, sweep_witness
 from .bounds import at_most_rows, bound_json, table_rows
 from .admission import union_catalog
 from .bundle import build_bundle_problem, load_bundle
+from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .errors import DecimalAccumulatorLimit, RowConstructionLimit
 from .input_options import (
@@ -44,40 +42,6 @@ from .verify import (
     outcome_equality_metadata,
     solve,
 )
-
-
-class _ConstructionTimeout(Exception):
-    pass
-
-
-class _ConstructionDeadlineUnavailable(Exception):
-    pass
-
-
-@contextmanager
-def _construction_deadline(timeout_ms: int | None):
-    """Interrupt only construction, before any solver subprocess can exist."""
-    if timeout_ms is None:
-        yield
-        return
-    if not all(hasattr(signal, name) for name in ("SIGALRM", "ITIMER_REAL", "setitimer", "getitimer")):
-        raise _ConstructionDeadlineUnavailable("construction deadline requires POSIX interval timers")
-    if threading.current_thread() is not threading.main_thread():
-        raise _ConstructionDeadlineUnavailable("construction deadline requires the main thread")
-    if any(signal.getitimer(signal.ITIMER_REAL)):
-        raise _ConstructionDeadlineUnavailable("construction deadline cannot replace an active interval timer")
-    previous = signal.getsignal(signal.SIGALRM)
-
-    def expired(signum, frame):
-        raise _ConstructionTimeout(f"construction deadline exceeded ({timeout_ms} ms); no proof was attempted")
-
-    signal.signal(signal.SIGALRM, expired)
-    try:
-        signal.setitimer(signal.ITIMER_REAL, timeout_ms / 1000)
-        yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
 
 
 def parser(*, native=False, native_endpoints=False, contracts=False, rewrites=False) -> argparse.ArgumentParser:
@@ -341,7 +305,7 @@ def _chain_proof(options, original, load, direct):
 
     for index, (first, last) in enumerate(zip(paths, paths[1:]), 1):
         try:
-            with _construction_deadline(options.construction_timeout_ms):
+            with construction_deadline(options.construction_timeout_ms):
                 # A parameter may disappear from an intermediate plan and
                 # reappear with a conflicting declaration several links later.
                 for path in ((first, last) if index == 1 else (last,)):
@@ -355,7 +319,7 @@ def _chain_proof(options, original, load, direct):
                             return stopped(index, "UNSUPPORTED", f"inconsistent declaration for parameter {name!r}")
         except SnapshotError as error:
             return stopped(index, "UNSUPPORTED", str(error))
-        except (_ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
+        except (ConstructionTimeout, DeadlineUnavailable) as error:
             return stopped(index, "UNKNOWN", str(error))
         settings = argparse.Namespace(**{**vars(options), "before": first, "after": last})
         _, link = direct(settings)
@@ -408,7 +372,7 @@ def _explain_scalar_timing(options, results, load, explain):
     if not pending:
         return
     try:
-        with _construction_deadline(options.construction_timeout_ms):
+        with construction_deadline(options.construction_timeout_ms):
             from .guard_probe import applicable
             if not applicable(load(options.before)[0], load(options.after)[0]):
                 return
@@ -422,7 +386,7 @@ def _explain_scalar_timing(options, results, load, explain):
             domain = resolve_input_bounds(options, before.tables, rows=max(eligible))
         example, proof = explain(before, after, anchor, domain, tuple(eligible), options.solver,
                                  options.timeout_ms, options.construction_timeout_ms)
-    except (ValueError, SolverError, _ConstructionTimeout, _ConstructionDeadlineUnavailable):
+    except (ValueError, SolverError, ConstructionTimeout, DeadlineUnavailable):
         return  # An optional diagnostic cannot erase the original reason.
     if example is not None:
         for size, verdict in eligible.items():
@@ -446,7 +410,7 @@ def _scalar_witness(options, results, load, check):
         return None
     bound = max(unresolved)
     try:
-        with _construction_deadline(options.construction_timeout_ms):
+        with construction_deadline(options.construction_timeout_ms):
             before, after = load(options.before)[0], load(options.after)[0]
             if any(isinstance(p, (NativeContextBoundary, NativeWindowProgram)) for p in (before, after)):
                 return None
@@ -460,7 +424,7 @@ def _scalar_witness(options, results, load, check):
             declared = results[bound].get("table_row_bounds", {})
             base = {t.name: declared.get(t.name, bound) for t in before.tables if not t.derived_from}
             caps = {name: min(n, 2 if name in sources else 1) for name, n in base.items()}
-    except (_ConstructionTimeout, _ConstructionDeadlineUnavailable):
+    except (ConstructionTimeout, DeadlineUnavailable):
         return None
     if caps == base:
         return None
@@ -601,7 +565,7 @@ def _optional_output_comparison(options, pair, observation, bound, started):
             return None
     columns = None
     try:
-        with _construction_deadline(remaining):
+        with construction_deadline(remaining):
             adapted = lift_optional_outputs(*pair, observation)
             if adapted is None:
                 return None
@@ -611,7 +575,7 @@ def _optional_output_comparison(options, pair, observation, bound, started):
             problem = build_transformation_pair_problem(
                 *inputs, bound, options.timeout_ms, observation_snapshot=observation)
         result = solve(problem, options.solver, bound, options.timeout_ms)
-    except (ValueError, SolverError, _ConstructionTimeout, _ConstructionDeadlineUnavailable, MemoryError) as error:
+    except (ValueError, SolverError, ConstructionTimeout, DeadlineUnavailable, MemoryError) as error:
         if columns is None:
             return None
         return {**bound_json(bound), "task_bound": TASKS, "status": "UNKNOWN",
@@ -635,7 +599,7 @@ def _explain_reductions(report, inputs, observation, bound):
         return
     try:
         explain_logical_reductions(report, *inputs, observation, bound)
-    except (ValueError, RecursionError, _ConstructionTimeout, MemoryError):
+    except (ValueError, RecursionError, ConstructionTimeout, MemoryError):
         return
 
 
@@ -656,7 +620,7 @@ def _pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver
                 proof = prove_restricted_pair(*inputs, observation, candidate, timeout_ms, solver, boundaries=boundaries)
                 if proof is not None:
                     report["restricted_proofs"] = {"max_text_bytes": proof}
-        except (ValueError, SolverError, _ConstructionTimeout, MemoryError):
+        except (ValueError, SolverError, ConstructionTimeout, MemoryError):
             pass  # The conditional proof is independent of this optional restriction.
     else:
         try:
@@ -749,7 +713,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
     solver_ms = options.timeout_ms
     started = time.monotonic()
     try:
-        with _construction_deadline(options.construction_timeout_ms):
+        with construction_deadline(options.construction_timeout_ms):
             if options.capture is not None:
                 pairs, hashes = native_capture_loader(options.capture)
                 observation_metadata.update(_capture_identity(pairs, hashes))
@@ -837,7 +801,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 return 1, _scoped(hit, comparison_scope, observation_metadata)
             solver_ms = max(1, solver_ms - int(1000 * (time.monotonic() - probe_start)))
             del lookup_probe
-        with _construction_deadline(construction_ms):
+        with construction_deadline(construction_ms):
             explain_pair = (options.diagnostic_transformation_pair and not options.explicit_rows
                             and not any(isinstance(p, NativeWindowProgram) for p in inputs)
                             and "observation_snapshot" in observation_options and observer is None
@@ -998,7 +962,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                     # Preserve the unconditional exclusion even when an optional
                     # structural recheck runs out of construction time.
                     try:
-                        with _construction_deadline(remaining):
+                        with construction_deadline(remaining):
                             args = (*inputs, observation_options["observation_snapshot"], bound,
                                     solver_ms, options.solver, boundaries)
                             if "compact_rounding_example" in example:
@@ -1014,7 +978,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                                 example["restricted_proofs"] = proofs
                             if pair_diagnostics and not boundaries and "guard_example" not in example:
                                 _explain_reductions(example, inputs, observation_options["observation_snapshot"], bound)
-                    except (ValueError, SolverError, _ConstructionTimeout, MemoryError):
+                    except (ValueError, SolverError, ConstructionTimeout, MemoryError):
                         pass
                 if chain_failure is not None:
                     example["chain_stopped"] = chain_failure
@@ -1022,7 +986,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             probe = None
             solver_ms = max(1, solver_ms - int(1000 * (time.monotonic() - probe_start)))
             if problem is None:
-                with _construction_deadline(remaining):
+                with construction_deadline(remaining):
                     try:
                         problem = builder(*inputs, bound, solver_ms, **observation_options)
                     except VerificationError as error:
@@ -1085,7 +1049,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             # Structural certificates and reduced obligations name their method
             # at construction. The general path proves the bounded mismatch UNSAT.
             observation_metadata["proof_method"] = ReportMethod.SMT.code
-    except (_ConstructionTimeout, MemoryError) as error:
+    except (ConstructionTimeout, MemoryError) as error:
         if isinstance(error, MemoryError):
             # Release the failed renderer's frames and the accumulated DAG
             # before allocating the verdict under the same process limit.
@@ -1103,7 +1067,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             **unresolved_restrictions(options, observation_metadata),
         }, comparison_scope, observation_metadata)
         return 2, verdict
-    except _ConstructionDeadlineUnavailable as error:
+    except DeadlineUnavailable as error:
         return 2, _scoped({"status": "INVALID_ARGUMENT", "reason": str(error)}, comparison_scope)
     except (SchemaMismatch, ObservationSchemaMismatch) as error:
         if isinstance(error, SchemaMismatch):
@@ -1126,11 +1090,11 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             if remaining is not None:
                 remaining = max(1, remaining - int(1000 * (time.monotonic() - started)))
             try:
-                with _construction_deadline(remaining):
+                with construction_deadline(remaining):
                     report = explain_limit(error.before, error.after, bound, str(error), solver_ms, options.solver)
                 if report is not None:
                     return 2, _scoped(report, comparison_scope, observation_metadata)
-            except (ValueError, SolverError, _ConstructionTimeout, MemoryError):
+            except (ValueError, SolverError, ConstructionTimeout, MemoryError):
                 pass  # A second mismatch or an interrupted recheck cannot support a restriction.
         return 2, _scoped({"status": "UNSUPPORTED", "reason": str(error)}, comparison_scope,
                           observation_metadata if restricted or "native_structure_sha256" in observation_metadata else None)
@@ -1147,7 +1111,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         if remaining is not None:
             remaining = max(1, remaining - int(1000 * (time.monotonic() - started)))
         try:
-            with _construction_deadline(remaining):
+            with construction_deadline(remaining):
                 if lookup_diagnostic:
                     from . import endpoint_probe
                     if proof := endpoint_probe.restricted_lookup_proof(pairs, bound):
@@ -1167,7 +1131,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                         proofs = double_group_proof(*inputs, observation, bound, solver_ms, options.solver)
                         if proofs:
                             verdict["restricted_proofs"] = proofs
-        except (ValueError, SolverError, _ConstructionDeadlineUnavailable, _ConstructionTimeout, MemoryError):
+        except (ValueError, SolverError, DeadlineUnavailable, ConstructionTimeout, MemoryError):
             pass  # Optional restrictions cannot replace the original solver verdict.
     if observer is not None:
         try:

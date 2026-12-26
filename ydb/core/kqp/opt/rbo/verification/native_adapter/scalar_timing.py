@@ -8,7 +8,7 @@ from rbo_verifier.admission import validate_transformation
 from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
 from rbo_verifier.methods import Method, ReportMethod
 from rbo_verifier.problem import diagnostic_problem
-from rbo_verifier.cli import _ConstructionTimeout, _construction_deadline
+from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
 from rbo_verifier.global_scalar import global_use
 from rbo_verifier.ir import (
     Aggregate, Expr, Filter, Join, Project, ScalarSubplan, _plan_descendants, query_parameters,
@@ -197,7 +197,7 @@ def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms
         try:
             proof = verify_timing(before, after, observation, bound, solver, timeout_ms,
                                   construction_ms, alternative, structural_only=True)
-        except (ValueError, _ConstructionTimeout):
+        except (ValueError, ConstructionTimeout):
             break  # Keep the example even if the secondary proof is unavailable.
         if proof is not None and proof["status"] == "VERIFIED_BOUNDED_CONDITIONAL":
             return example, proof
@@ -210,7 +210,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
     bound = as_table_bounds(bound)
     report = {"scope": "logical_pair_with_scalar_timing", "timing": timing, "assumption": _ASSUMPTIONS[timing],
               "comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR", **bound_json(bound), "task_bound": TASKS}
-    with _construction_deadline(construction_ms):
+    with construction_deadline(construction_ms):
         if any(s.stage_graph is not None or s.semantic_mode is not None for s in (before, after, observation)):
             raise ValueError("scalar timing requires logical plans in the default scalar mode")
         left, right, anchor = validate_transformation(before, after, observation, bound)
@@ -266,9 +266,9 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
             searches.insert(0, (replace(small, caps={**small.caps, **empty}), True))
     for sample, errors_only in searches:
         try:
-            with _construction_deadline(construction_ms):
+            with construction_deadline(construction_ms):
                 problem, branches, flags = _problem(plans, sites, sample, timing, timeout_ms, errors_only=errors_only)
-        except (ValueError, _ConstructionTimeout):
+        except (ValueError, ConstructionTimeout):
             if sample == bound:
                 raise
             continue

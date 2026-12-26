@@ -77,7 +77,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
     from rbo_verifier.integral_variance import DEVIATION_INPUT_CONDITION
     from rbo_verifier.admission import union_catalog
     from rbo_verifier.bundle import verify_average_inputs, verify_concat_inputs, verify_group_bound, verify_scalar_lookup_bound
-    from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline
+    from rbo_verifier.deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
     from rbo_verifier.input_options import COLUMN_RESTRICTIONS, add_input_restrictions, requested_fields, resolve_input_bounds
     from rbo_verifier.stages import TASKS
 
@@ -146,7 +146,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
         if (options.rows < 0 or (group_rows and options.max_group_rows < 0) or options.construction_timeout_ms <= 0
                 or (group_rows or moments) and options.source_query_timeout_ms <= 0):
             raise ValueError("row bounds must be nonnegative and timeouts positive")
-        with _construction_deadline(options.construction_timeout_ms):
+        with construction_deadline(options.construction_timeout_ms):
             if logical:
                 from rbo_verifier.cli import load_native_pair
                 before, after, observation, digests = load_native_pair(
@@ -258,7 +258,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
             else:
                 report.update(status="VERIFIED_BOUNDED_FOR_SOURCE_CSV",
                               scope="logical_pair_with_csv_source_tables" if logical else "buffered_results_with_csv_source_tables")
-    except (ValueError, OSError, RecursionError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
+    except (ValueError, OSError, RecursionError, ConstructionTimeout, DeadlineUnavailable) as error:
         report.update(status="UNKNOWN", reason=str(error))
     if logical and report["status"] != "UNKNOWN":
         if "semantic_mode" in report:

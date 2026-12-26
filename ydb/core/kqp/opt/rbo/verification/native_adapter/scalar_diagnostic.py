@@ -12,9 +12,8 @@ from rbo_verifier.analysis import source_table_sets
 from rbo_verifier.bounds import bound_json, table_rows
 from rbo_verifier.admission import admit_bundle, union_catalog
 from rbo_verifier.bundle import build_scalar_guard_search
-from rbo_verifier.cli import (
-    _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, load_native_pair,
-)
+from rbo_verifier.cli import load_native_pair
+from rbo_verifier.deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from rbo_verifier.input_options import add_input_restrictions, resolve_input_bounds
 from rbo_verifier.ir import Expr, Filter, NativeContextBoundary, ScalarSubplan, Snapshot, _conjuncts, expression_columns
 from rbo_verifier.physical_congruence import bounded_scalar_guards, scalar_guards_match_demanded_errors
@@ -90,7 +89,7 @@ def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
     if not guarded:
         return {**report, "status": "NO_FINAL_GUARD"}
     try:
-        with _construction_deadline(construction_ms):
+        with construction_deadline(construction_ms):
             validated = admit_bundle(pairs, bound).roots
             method = ReportMethod.GUARD_CARDINALITY.code
             for index, guards in guarded.items():
@@ -102,16 +101,16 @@ def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
                 method = ReportMethod.GUARD_MATCH.code
             else:
                 return {**report, "status": "NO_CANDIDATE", "proof_method": method}
-    except (_ConstructionTimeout, ValueError):
+    except (ConstructionTimeout, ValueError):
         pass
     variants = [("captured", pairs)]
     prefilter_timeout = None
     try:
-        with _construction_deadline(construction_ms):
+        with construction_deadline(construction_ms):
             filtered = tuple((_prefilter_scalar_comparisons(left), right) for left, right in pairs)
             if any(left is not original for (left, _), (original, _) in zip(filtered, pairs)):
                 variants.append(("independent_conjuncts_first", filtered))
-    except _ConstructionTimeout as error:
+    except ConstructionTimeout as error:
         prefilter_timeout = str(error)
     for search in _search_bounds(pairs, tables, bound):
         attempts = []
@@ -120,7 +119,7 @@ def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
             attempts.append(attempt)
             report["attempts"].append(attempt)
             try:
-                with _construction_deadline(construction_ms):
+                with construction_deadline(construction_ms):
                     problem = build_scalar_guard_search(endpoints, search, timeout_ms)
                 query, = query_diagnostic_obligations(problem, (problem.semantic_mismatch,), solver, timeout_ms,
                                                       include_inputs=True)
@@ -130,7 +129,7 @@ def find_inputs(pairs, tables, bound, solver, timeout_ms, construction_ms):
                 if query.status == "sat":
                     candidate = decode_model_inputs(problem, query.values)
                     return {**report, "status": "CANDIDATE", "candidate": candidate, "initial_filter_order": order}
-            except (_ConstructionTimeout, VerificationError, smt.SmtError) as error:
+            except (ConstructionTimeout, VerificationError, smt.SmtError) as error:
                 attempt.update(status="UNKNOWN", reason=str(error))
     # The last search covers the full input bound. Both modeled evaluation
     # orders must exclude a candidate before reporting its absence.
@@ -190,7 +189,7 @@ def main(arguments, load_endpoint, load_logical, *, compare=False):
     try:
         if options.rows < 0 or min(options.timeout_ms, options.construction_timeout_ms) <= 0:
             raise ValueError("row bounds must be nonnegative and time budgets positive")
-        with _construction_deadline(options.construction_timeout_ms):
+        with construction_deadline(options.construction_timeout_ms):
             if logical:
                 before, after, anchor, digests = load_native_pair(*pair, load_logical)
                 metadata["native_structure_sha256"] = digests
@@ -217,6 +216,6 @@ def main(arguments, load_endpoint, load_logical, *, compare=False):
         if report["status"] == "COUNTEREXAMPLE_CONDITIONAL":
             return 1
         return 2 if report["status"] == "UNKNOWN" else 0
-    except (ValueError, OSError, SolverError, _ConstructionTimeout, _ConstructionDeadlineUnavailable) as error:
+    except (ValueError, OSError, SolverError, ConstructionTimeout, DeadlineUnavailable) as error:
         print(json.dumps({**metadata, "scope": scope, "status": "UNKNOWN", "reason": str(error)}), file=sys.stderr)
         return 2

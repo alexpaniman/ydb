@@ -20,6 +20,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/cross_schedule.py
     rbo_verifier/database.py
     rbo_verifier/dataflow.py
+    rbo_verifier/deadline.py
     rbo_verifier/decimal.py
     rbo_verifier/decimal_probe.py
     rbo_verifier/dependent_domain.py

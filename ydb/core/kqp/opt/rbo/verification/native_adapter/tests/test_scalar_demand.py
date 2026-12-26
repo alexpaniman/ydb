@@ -370,8 +370,8 @@ class ScalarTimingTests(unittest.TestCase):
             self.assertEqual(proof["replay_bounds"], [
                 f"--rows={row['row_bound']}", "--table-rows=T=1", "--integer-range=T.v=7..7"])
         # A failed optional recheck cannot erase the original exclusion.
-        from rbo_verifier.cli import _ConstructionTimeout
-        with mock.patch("rbo_verifier.guard_probe.restricted_proof", side_effect=_ConstructionTimeout):
+        from rbo_verifier.deadline import ConstructionTimeout
+        with mock.patch("rbo_verifier.guard_probe.restricted_proof", side_effect=ConstructionTimeout):
             code, result = check("--rows", "2")
         self.assertEqual((code, result["status"]), (2, "UNKNOWN"))
         self.assertIn("guard_example", result)

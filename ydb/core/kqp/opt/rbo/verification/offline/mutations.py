@@ -7,7 +7,7 @@ from pathlib import Path
 from native_adapter.cli import load_for_verification
 from rbo_verifier import verify
 from rbo_verifier.analysis import ValidatedPlan
-from rbo_verifier.cli import _construction_deadline, _ConstructionTimeout
+from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, Table,
@@ -110,7 +110,7 @@ def controls():
 def check(before, mutant, observation, rows, solver, timeout_ms):
     """Check normally, then compare against a fresh explicit row model."""
     def build(explicit):
-        with _construction_deadline(timeout_ms):
+        with construction_deadline(timeout_ms):
             return verify.build_transformation_pair_problem(
                 before, mutant.after, rows, timeout_ms, observation_snapshot=observation,
                 explicit_rows=explicit)
@@ -129,7 +129,7 @@ def check(before, mutant, observation, rows, solver, timeout_ms):
             if problem.proof_method:
                 result["proof_method"] = problem.proof_method
             return result
-        except _ConstructionTimeout:
+        except ConstructionTimeout:
             return {"status": "UNKNOWN", "reason": "construction timeout"}
         except (ValueError, OfflineError) as error:
             return {"status": "UNSUPPORTED", "reason": str(error)}
@@ -216,14 +216,14 @@ def _captured(root, rule, per_kind, solver, rows, timeout_ms):
                 if sha != files[role]["sha256"]:
                     raise OfflineError("native archive changed during mutation run")
                 return plan
-            with _construction_deadline(timeout_ms):
+            with construction_deadline(timeout_ms):
                 base = load("after")
                 if base.stage_graph is not None:
                     skipped["staged"] += 1
                     continue
                 observation = load("observation")
                 schema = _schema(base)
-        except (ValueError, _ConstructionTimeout):
+        except (ValueError, ConstructionTimeout):
             skipped["seed unavailable"] += 1
             continue
         for mutant in mutations(base):
