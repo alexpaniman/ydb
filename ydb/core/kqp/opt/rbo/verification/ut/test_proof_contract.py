@@ -9,7 +9,9 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
     FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows, cap_scalar_tables, resolve_table_bounds,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Limit, SnapshotError, UniqueKey
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    BINARY64_SEMANTIC_MODE, Expr, Limit, ResultObservation, SnapshotError, UniqueKey, ValueType,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_scalar import GuardReduction
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import (
@@ -120,6 +122,54 @@ class ProofDomainTest(unittest.TestCase):
         bad = replace(source, tables=(replace(table, columns=(replace(column, type="Uint7"),)),))
         with self.assertRaisesRegex(SnapshotError, "Uint7"):
             verify.build_transformation_pair_problem(bad, bad, 2, observation_snapshot=bad, structural_only=True)
+
+    def test_equal_but_invalid_anchor_does_not_inherit_admission(self):
+        source = _snapshot()
+        invalid = replace(source, unordered_result=0)
+        self.assertEqual(source, invalid)
+        with self.assertRaisesRegex(SnapshotError, "unordered_result"):
+            verify.build_transformation_pair_problem(source, source, 2, observation_snapshot=invalid)
+
+    def test_common_mode_cannot_overwrite_an_unknown_mode(self):
+        source = _snapshot()
+        binary = replace(source, semantic_mode=BINARY64_SEMANTIC_MODE)
+        unknown = replace(source, semantic_mode="unknown")
+        for before, after, anchor in ((unknown, binary, binary), (binary, unknown, binary), (binary, source, unknown)):
+            with self.subTest(before=before.semantic_mode, after=after.semantic_mode):
+                with self.assertRaisesRegex(SnapshotError, "semantic_mode"):
+                    verify.build_transformation_pair_problem(before, after, 2, observation_snapshot=anchor)
+        with self.assertRaisesRegex(SnapshotError, "semantic_mode"):
+            bundle.build_bundle_problem(((binary, _snapshot(staged=True)), (unknown, _snapshot(staged=True))), 2)
+
+    def test_thin_observation_has_a_checked_immutable_interface(self):
+        source = _snapshot()
+        arguments = {"$s": ValueType("List<Optional<String>>", False)}
+        anchor = ResultObservation(source.tables, source.output_schema(), False, arguments, None)
+        arguments.clear()
+        self.assertIn("$s", anchor.parameters)
+        with self.assertRaises(TypeError):
+            anchor.parameters["$s"] = ValueType("String", True)
+        column, = anchor.output
+        bad = (
+            dict(ordered=0), dict(semantic_mode="unknown"),
+            dict(output=(replace(column, nullable=int(column.nullable)),)),
+            dict(output=(replace(column, type="Uint7"),)), dict(output=(column, column)),
+            dict(parameters={"$s": ValueType("List<String>", True)}),
+            dict(parameters={"$s": ValueType("Uint7", False)}),
+            dict(parameters={"s": ValueType("String", False)}),
+        )
+        for changes in bad:
+            with self.subTest(changes=changes), self.assertRaises(SnapshotError):
+                replace(anchor, **changes)
+        problem = verify.build_transformation_pair_problem(source, source, 2, observation_snapshot=anchor)
+        self.assertTrue(problem.unconditional_certificate)
+
+    def test_bundle_does_not_drop_or_join_malformed_pairs(self):
+        before, after = _snapshot(), _snapshot(staged=True)
+        for pairs in (((before, after, before),), ((before,), (after,)), ((before, after), ())):
+            with self.subTest(sizes=tuple(map(len, pairs))):
+                with self.assertRaisesRegex(verify.VerificationError, "each result requires"):
+                    bundle.build_bundle_problem(pairs, 2, use_physical_congruence=True)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_fixed_input_agreement_cannot_be_presented_as_a_general_proof(self):

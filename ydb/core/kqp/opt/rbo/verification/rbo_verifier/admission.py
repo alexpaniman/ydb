@@ -15,7 +15,7 @@ from .errors import ObservationSchemaMismatch, SchemaMismatch, VerificationError
 from .ir import (
     BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column, Filter, INTEGRAL_AVG_RANK_COMPARISON, Join, Limit,
     NativeContextBoundary, ResultObservation, Scan, Snapshot, Sort, SortOrder, Table, ValueType,
-    checked_concat_corridor, query_parameters,
+    checked_concat_corridor, query_parameters, uses_binary64,
 )
 
 SnapshotPair = tuple[Snapshot, Snapshot]
@@ -128,7 +128,10 @@ def normalize_snapshots(snapshots: tuple[Snapshot, ...], *, required_mode: str |
     binary64, interpret every Double as bits and promote legacy AVG order tags;
     otherwise leave even the snapshot objects unchanged.
     """
-    if required_mode != BINARY64_SEMANTIC_MODE and not any(snapshot.semantic_mode == BINARY64_SEMANTIC_MODE for snapshot in snapshots):
+    # Validate every role before rewriting any mode, including those after
+    # the first binary64 root. Short-circuiting would hide unsupported modes.
+    modes = tuple(uses_binary64(snapshot.semantic_mode) for snapshot in snapshots)
+    if not uses_binary64(required_mode) and not any(modes):
         return snapshots
 
     def order(items: tuple[SortOrder, ...]) -> tuple[SortOrder, ...]:
@@ -219,7 +222,7 @@ def validate_transformation(
     """Admit each distinct role once. Only the original schema and order may flow from the anchor."""
     if observation.stage_graph is not None:
         raise VerificationError("transformation-pair observation requires a logical initial snapshot")
-    if observation is before or observation == before:
+    if observation is before:
         left, right = admit_pair(before, after, row_bound)
         return left, right, left
     before, after, observation = normalize_snapshots((before, after, observation))
@@ -235,7 +238,8 @@ def validate_transformation(
     except SchemaMismatch as error:
         # Distinguish an earlier change of interface from a defect in this adjacent pair.
         raise ObservationSchemaMismatch(f"observation snapshot is incompatible with pair output: {error}") from error
-    return left, right, anchor
+    # Equal but distinct typed anchors still need independent validation.
+    return left, right, left if observation == before else anchor
 
 
 def _check_observation(before_validated: ValidatedPlan, after_validated: ValidatedPlan,
@@ -303,10 +307,15 @@ class ValidatedBundle:
 
 def admit_bundle(pairs: tuple[SnapshotPair, ...], row_bound: RowBound) -> ValidatedBundle:
     """Check the joint domain, parameter namespace and every result interface."""
+    pairs = tuple(pairs)
     if not pairs:
         raise VerificationError("a result bundle must contain at least one result")
+    for pair in pairs:
+        if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+                or not all(isinstance(item, Snapshot) for item in pair)):
+            raise VerificationError("each result requires exactly one initial and one final snapshot")
     snapshots = normalize_snapshots(tuple(snapshot for pair in pairs for snapshot in pair))
-    pairs = tuple(zip(snapshots[::2], snapshots[1::2]))
+    pairs = tuple(zip(snapshots[::2], snapshots[1::2], strict=True))
     for before, after in pairs:
         check_boundary_roles(before, after)
     tables = union_catalog(pairs)

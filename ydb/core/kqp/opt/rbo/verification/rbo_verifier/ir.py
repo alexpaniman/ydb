@@ -613,13 +613,38 @@ class StageGraph:
 
 @dataclass(frozen=True, slots=True)
 class ResultObservation:
-    """Original logical result interface for a diagnostic transformation pair."""
+    """Original logical result interface when no full anchor plan is available.
+
+    Check this interface independently. Equality with a valid snapshot is
+    insufficient because Python equates integer flags with Booleans.
+    """
 
     tables: tuple[Table, ...]
     output: tuple[Column, ...]
     ordered: bool
-    parameters: dict[str, ValueType]
+    parameters: Mapping[str, ValueType]
     semantic_mode: str | None
+
+    def __post_init__(self) -> None:
+        _bool(self.ordered, "observation.ordered")
+        validate_catalog(self.tables, binary64_mode=uses_binary64(self.semantic_mode))
+        if not isinstance(self.output, tuple) or not self.output:
+            _fail("observation.output", "expected a nonempty tuple of columns")
+        for column in self.output:
+            if not isinstance(column, Column):
+                _fail("observation.output", "expected a result column")
+            _string(column.name, "observation.output.name")
+            if not isinstance(column.type, str) or not is_scalar_type(column.type):
+                _fail("observation.output", f"unsupported result type {column.type!r}")
+            _bool(column.nullable, "observation.output.nullable")
+            _bool(column.integral_avg_rank, "observation.output.integral_avg_rank")
+        _unique([column.name for column in self.output], "observation.output")
+        if not isinstance(self.parameters, Mapping):
+            _fail("observation.parameters", "expected a parameter map")
+        parameters = dict(self.parameters)
+        for name, value_type in parameters.items():
+            _validate_parameter(name, value_type)
+        object.__setattr__(self, "parameters", MappingProxyType(parameters))
 
 
 @dataclass(frozen=True, slots=True)
@@ -896,6 +921,19 @@ def snapshot_expressions(snapshot: Snapshot) -> Iterator[Expr]:
         yield expression
 
 
+def _validate_parameter(name: str, declaration: ValueType) -> None:
+    if not isinstance(name, str) or len(name) < 2 or not name.startswith("$"):
+        _fail("snapshot.parameters", "only external SQL parameter names beginning with '$' are modeled")
+    if not isinstance(declaration, ValueType) or not isinstance(declaration.name, str):
+        _fail("snapshot.parameters", "expected a parameter type")
+    _bool(declaration.nullable, "snapshot.parameters.nullable")
+    if declaration.name in LIST_TYPES:
+        if declaration.nullable:
+            _fail("snapshot.parameters", "the list itself cannot be nullable")
+    elif not supports_parameter(declaration.name):
+        _fail("snapshot.parameters", f"unsupported query parameter type {declaration.name!r}")
+
+
 def query_parameters(snapshot: Snapshot) -> dict[str, ValueType]:
     """All used query inputs, including parameters in pruned/unreachable nodes.
 
@@ -908,20 +946,19 @@ def query_parameters(snapshot: Snapshot) -> dict[str, ValueType]:
             continue
         name = expression.parameter
         scalar_type = expression.result_type
-        if not isinstance(name, str) or len(name) < 2 or not name.startswith("$"):
-            _fail("snapshot.parameters", "only external SQL parameter names beginning with '$' are modeled")
         if expression.kind == "in_parameter":
-            if (expression.parameter_type not in LIST_TYPES
+            if (not isinstance(expression.parameter_type, str) or expression.parameter_type not in LIST_TYPES
                     or len(expression.args) != 1 or type(expression.ansi) is not bool
                     or expression.result_type != BOOL or type(expression.nullable) is not bool):
                 _fail("snapshot.parameters", "malformed IN parameter declaration")
             value_type = ValueType(expression.parameter_type, False)
         else:
-            if not isinstance(scalar_type, str) or not supports_parameter(scalar_type):
+            if not isinstance(scalar_type, str) or scalar_type in LIST_TYPES:
                 _fail("snapshot.parameters", f"unsupported query parameter type {scalar_type!r}")
             if type(expression.nullable) is not bool or expression.args:
                 _fail("snapshot.parameters", "parameter must be a typed leaf with exact nullability")
             value_type = ValueType(scalar_type, expression.nullable)
+        _validate_parameter(name, value_type)
         previous = result.setdefault(name, value_type)
         if previous != value_type:
             _fail("snapshot.parameters", f"parameter {name!r} has inconsistent declared types")
@@ -1334,6 +1371,15 @@ def validate_catalog(catalog: tuple[Table, ...], *, binary64_mode: bool) -> dict
     return tables
 
 
+def uses_binary64(mode: str | None) -> bool:
+    """Reject unknown scalar semantics before any common-mode promotion."""
+    if mode is None:
+        return False
+    if mode != BINARY64_SEMANTIC_MODE:
+        _fail("snapshot.semantic_mode", "unsupported semantic mode")
+    return True
+
+
 def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     """Validate references and types, returning every node's output schema."""
 
@@ -1345,8 +1391,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     from .subplan_validation import subplan_columns, validate_subplans
     from .window_admission import validate_window_dataflow
 
-    if snapshot.semantic_mode not in {None, BINARY64_SEMANTIC_MODE}:
-        _fail("snapshot.semantic_mode", "unsupported semantic mode")
+    binary64_mode = uses_binary64(snapshot.semantic_mode)
     if type(snapshot.unordered_result) is not bool:
         _fail("snapshot.unordered_result", "expected a Boolean")
     if snapshot.stage_graph is not None:
@@ -1354,7 +1399,6 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     for index, node in enumerate(snapshot.plan.nodes):
         validate_node_options(node, f"snapshot.plan.nodes[{index}]")
     query_parameters(snapshot)
-    binary64_mode = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
     orders = [item for node in snapshot.plan.nodes if isinstance(node, Sort) for item in node.order]
     if snapshot.stage_graph is not None:
         orders.extend(item for edge in snapshot.stage_graph.edges for item in edge.order)

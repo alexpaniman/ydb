@@ -11,7 +11,7 @@ value and none can reach row evaluation, SMT, or witness construction.
 """
 
 from rbo_verifier.ir import (
-    BINARY64_SEMANTIC_MODE, Column, NativeWindowProgram, ResultObservation, parse_catalog, validate_catalog,
+    Column, NativeWindowProgram, ResultObservation, parse_catalog,
 )
 from rbo_verifier.types import INTEGER_TYPES, is_ordered_type
 
@@ -210,11 +210,10 @@ class _Reader(Lowerer):
         require(isinstance(steps[-1], tuple) and steps[-1][0] == "sort", "missing terminal sort")
         interface = ResultObservation(parse_catalog(self.input_catalog()), tuple(Column(k, *t) for k, t in output.items()),
                                       True, {}, self.semantic_mode())
-        tables = validate_catalog(interface.tables, binary64_mode=interface.semantic_mode == BINARY64_SEMANTIC_MODE)
         if self.unstaged_joins:
             require(len(self.unstaged_joins) == 1 and sum(n["op"] == "join" for n in self.nodes.values()) == 1,
                     "expected one join assignment")
-            check_count_order(steps, tables)
+            check_count_order(steps, {table.name: table for table in interface.tables})
         return NativeWindowProgram(interface, (*steps, ("result", tuple(values.items()))),
                                    assigned_count_join=bool(self.unstaged_joins))
 
