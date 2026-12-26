@@ -26,13 +26,14 @@ from .ir import (
     _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, checked_concat_corridor,
     expression_columns, has_bound_body, plan_node_inputs, snapshot_expressions,
 )
+from .join import Payload, Retain, shape
 from .logical_premises import GroupPremises, InitialInputs, RecordedInputs
 from .logical_reductions import GroupKind, GroupReductions, MomentSummary, ReductionScope, ScheduledReductions
 from .logical_terms import (
     LogicalRows, LogicalTerms, OutsideAlgebra, ResultSignature, TRANSITIVE_TYPES, TRUE, UNFILTERED_TEXT,
     VOID_LITERAL,
 )
-from .row_cardinality import grouping_subset, outer_join_bound
+from .row_cardinality import grouping_subset
 from .types import (
     DOUBLE, INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_exact_group_type,
     key_matches_itself, partition_reduction_type,
@@ -875,6 +876,7 @@ class _Algebra:
             return self.terms.call(Expr("eq"), pair)
         keys = frozenset(join_key(k) for k in node.keys)
         matches = keys | self.terms.conjuncts(node.predicate, columns)
+        layout = shape(node.kind)
         if node.kind in {"cross", "inner"}:
             maximum = left.max_rows * right.max_rows
             if self.before_evaluation and node.keys:
@@ -883,10 +885,10 @@ class _Algebra:
                 if self.unique_join_side(node, left, True):
                     maximum = min(maximum, right.max_rows)
             rows = LogicalRows(lvars | rvars, lp | rp | matches, columns, maximum)
-        elif node.kind in {"left_semi", "left_anti", "right_semi", "right_anti"}:
-            outer, inner = (left, right) if node.kind.startswith("left") else (right, left)
+        elif Payload.ABSENT in layout.payloads:
+            outer, inner = (left, right) if layout.left else (right, left)
             retains = self.terms.exists(inner, matches)
-            if node.kind.endswith("anti"):
+            if (layout.left or layout.right) is Retain.UNMATCHED:
                 retains = self.terms.call(Expr("not"), (retains,))
             rows = replace(outer, predicates=outer.predicates | {retains}, exactly_one=False)
         else:
@@ -939,7 +941,9 @@ class _Algebra:
                 matches = self.conditions.normalize(matches, self.terms.call, propagate_ranges=True)
             join, projected = _outer_join_fields(self.intern, node.kind, left, right, left_domain, right_domain, matches)
             lmax, rmax = self.counts.product_bound(left), self.counts.product_bound(right)
-            bound = outer_join_bound(node.kind, lmax, rmax)
+            bound = layout.max_rows(lmax, rmax)
+            if bound is None:
+                raise OutsideAlgebra
             # With a unique left key each right row contributes at most
             # once, even in a FULL JOIN. The unmatched left rows add at
             # most lmax more. The symmetric bound holds for a unique right.

@@ -293,8 +293,8 @@ def _node_row(node):
 def _join_row(name):
     layout = join.shape(name)
     left, right = layout.payloads
-    retention = {None: "-", "semi": "matched", "anti": "unmatched", "outer": "unmatched"}
-    return (name, "yes" if layout.pairs else "no", retention[layout.left], retention[layout.right],
+    return (name, "yes" if layout.pairs else "no",
+            layout.left.value if layout.left else "-", layout.right.value if layout.right else "-",
             left.value, right.value)
 
 
@@ -447,6 +447,13 @@ def _operator_details(topic: str):
         for row in table.rows:
             if row[0] in names:
                 lines = [table.title, *(f"{key}  {value}" for key, value in zip(table.headers, row, strict=True))]
+                if row[0] in join.SHAPES:
+                    layout = join.shape(row[0])
+                    lines.extend((
+                        "Example inputs  1 left slot, 2 right slots",
+                        f"Candidate slots  {layout.candidate_count(1, 2)}",
+                        f"Maximum live rows  {layout.max_rows(1, 2)}",
+                    ))
                 if "Source" not in table.headers:
                     lines.append(textwrap.fill(table.description(False), 96))
                 yield "\n".join(lines)

@@ -99,6 +99,13 @@ def _reference(kind, left, right, *, equal_nulls=False):
 
 
 class JoinKernelTest(unittest.TestCase):
+    def test_a_shape_must_emit_pairs_or_a_valid_combination_of_standalone_rows(self):
+        matched, unmatched = join.Retain.MATCHED, join.Retain.UNMATCHED
+        for args in ((False,), (1,), (True, "outer"), (True, matched), (False, matched, unmatched),
+                     (False, unmatched, matched), (False, matched, matched)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                join.Shape(*args)
+
     def test_every_kind_matches_independent_small_bag_oracle(self):
         for kind in KINDS:
             for left, right in product(product((ABSENT, None, 0, 1), repeat=2), repeat=2):

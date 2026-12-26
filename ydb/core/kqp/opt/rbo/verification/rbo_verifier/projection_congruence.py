@@ -5,14 +5,15 @@ from dataclasses import replace
 
 from .aggregate_inputs import fold_double_deduplication
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
-from .join_traversal import traversal_changes
 from .ir import (
     Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
     _total_probe_expression, expression_columns, plan_node_inputs, snapshot_expressions,
 )
-from .logical_terms import PURE_OPERATIONS
+from .join import Payload, shape
+from .join_traversal import traversal_changes
 from .logical_congruence import input_cardinality_bound, proven_observation
+from .logical_terms import PURE_OPERATIONS
 from .row_lifting import _pure_project
 from .subquery_rules import bag_observed_nodes
 from .types import STRING_TYPES, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES
@@ -455,18 +456,20 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
             left, right = (c for _, c in children)
             # Even a shared scan supplies independent left and right row
             # occurrences. Outer joins can NULL-extend one of these copies.
-            present = (node.kind in {"inner", "cross", "left", "left_semi", "left_anti"},
-                       node.kind in {"inner", "cross", "right", "right_semi", "right_anti"})
-            sides = [{name: join_field((site, side), v, present[side]) for name, v in source.items()}
-                     for side, source in enumerate((left, right))]
+            payloads = shape(node.kind).payloads
+            sides = [
+                {name: join_field((site, side), value, payloads[side] is Payload.PRESENT)
+                 for name, value in source.items()}
+                for side, source in enumerate((left, right))
+            ]
             keys = tuple((left[k.left], right[k.right], k.equal_nulls) for k in node.keys)
             combined = sides[0] | sides[1]
             spec = (node.kind, keys, scalar(node.predicate, combined))
             if node.kind == "inner" and len(keys) > 1:
                 composite_joins[site] = key
-            if node.kind in {"left_semi", "left_anti"}:
+            if payloads[1] is Payload.ABSENT:
                 columns = sides[0]
-            elif node.kind in {"right_semi", "right_anti"}:
+            elif payloads[0] is Payload.ABSENT:
                 columns = sides[1]
             else:
                 columns = combined

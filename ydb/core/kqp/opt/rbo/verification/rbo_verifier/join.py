@@ -11,12 +11,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
-from typing import Literal
 
 from . import smt
 
 
-Side = Literal["semi", "anti", "outer"]
+class Retain(Enum):
+    """When to emit a single occurrence independently of matching pairs."""
+
+    MATCHED = "matched"
+    UNMATCHED = "unmatched"
 
 
 class Payload(Enum):
@@ -32,38 +35,68 @@ class Shape:
     """Matching pairs and the rule for additional rows from each side."""
 
     pairs: bool
-    left: Side | None = None
-    right: Side | None = None
+    left: Retain | None = None
+    right: Retain | None = None
+
+    def __post_init__(self):
+        sides = (self.left, self.right)
+        if type(self.pairs) is not bool or any(s is not None and not isinstance(s, Retain) for s in sides):
+            raise ValueError("invalid join emission rule")
+        if not self.pairs and sides == (None, None):
+            raise ValueError("a join must have an emission rule")
+        if Retain.MATCHED in sides and (self.pairs or None not in sides):
+            raise ValueError("a semi join can emit only its matched side")
 
     @property
     def payloads(self) -> tuple[Payload, Payload]:
         """An unmatched outer row introduces NULLs on the opposite side."""
-        def payload(side: Side | None, opposite: Side | None) -> Payload:
+        def payload(side: Retain | None, opposite: Retain | None) -> Payload:
             if not self.pairs and side is None:
                 return Payload.ABSENT
-            return Payload.NULL_EXTENDED if opposite == "outer" else Payload.PRESENT
+            return Payload.NULL_EXTENDED if opposite is not None else Payload.PRESENT
 
         return payload(self.left, self.right), payload(self.right, self.left)
 
     def candidate_count(self, left: int, right: int) -> int:
+        """Allocated slots, including mutually exclusive guards."""
         return (
             int(self.pairs) * left * right
             + int(self.left is not None) * left
             + int(self.right is not None) * right
         )
 
+    def max_rows(self, left: int | None, right: int | None) -> int | None:
+        """Tight bound on live rows without key facts. None means unknown."""
+        def alone(rule: Retain | None, count: int | None, other: int | None) -> int | None:
+            if rule is None or (rule is Retain.MATCHED and other == 0):
+                return 0
+            return count
+
+        left_alone = alone(self.left, left, right)
+        right_alone = alone(self.right, right, left)
+        if left_alone is None or right_alone is None:
+            return None
+        if not self.pairs:
+            return left_alone + right_alone
+        if left is None or right is None:
+            return None
+        # With x, y >= 1 matched occurrences there are at most x*y pairs.
+        # Increasing x or y by one adds at least one potential pair and
+        # loses at most one padded row. Also allow no matches at all.
+        return max(left * right, left_alone + right_alone)
+
 
 SHAPES = MappingProxyType({
     "cross": Shape(True),
     "inner": Shape(True),
-    "left": Shape(True, "outer"),
-    "right": Shape(True, right="outer"),
-    "full": Shape(True, "outer", "outer"),
-    "left_semi": Shape(False, "semi"),
-    "right_semi": Shape(False, right="semi"),
-    "left_anti": Shape(False, "anti"),
-    "right_anti": Shape(False, right="anti"),
-    "exclusion": Shape(False, "outer", "outer"),
+    "left": Shape(True, Retain.UNMATCHED),
+    "right": Shape(True, right=Retain.UNMATCHED),
+    "full": Shape(True, Retain.UNMATCHED, Retain.UNMATCHED),
+    "left_semi": Shape(False, Retain.MATCHED),
+    "right_semi": Shape(False, right=Retain.MATCHED),
+    "left_anti": Shape(False, Retain.UNMATCHED),
+    "right_anti": Shape(False, right=Retain.UNMATCHED),
+    "exclusion": Shape(False, Retain.UNMATCHED, Retain.UNMATCHED),
 })
 
 
@@ -111,7 +144,7 @@ def reference_rows(
         for index, present in enumerate(presence):
             side_matches = matches[index] if is_left else tuple(row[index] for row in matches)
             matched = smt.or_(*side_matches)
-            retained = matched if mode == "semi" else smt.not_(matched)
+            retained = matched if mode is Retain.MATCHED else smt.not_(matched)
             rows.append(
                 Emission(
                     smt.and_(present, retained),

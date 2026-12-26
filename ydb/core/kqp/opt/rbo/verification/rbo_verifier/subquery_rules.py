@@ -13,6 +13,7 @@ from .ir import (
     Aggregate, AggregateTrait, Expr, Filter, Join, LateralApply, Limit, Project, Projection, Sort, UnionAll,
     _total_probe_expression, plan_node_inputs,
 )
+from .join import Payload, shape
 from .types import BOOL, INTEGER_TYPES, STRING_TYPES
 
 
@@ -64,9 +65,10 @@ def simplify_probe_inputs(snapshot, schemas):
     for join in plan.nodes:
         if not isinstance(join, Join) or join.predicate != true:
             continue
-        if join.kind in {"left_semi", "left_anti"}:
+        left, right = shape(join.kind).payloads
+        if right is Payload.ABSENT:
             probe, keys = nodes[join.right], {k.right for k in join.keys}
-        elif join.kind in {"right_semi", "right_anti"}:
+        elif left is Payload.ABSENT:
             probe, keys = nodes[join.left], {k.left for k in join.keys}
         else:
             continue

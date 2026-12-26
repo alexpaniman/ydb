@@ -7,6 +7,7 @@ from rbo_verifier.ir import (
     Aggregate, EmptySource, Filter, Join, Project, RequiredGroupBound, Scan, Sort, UnionAll,
     _total_probe_expression, expression_columns,
 )
+from rbo_verifier.join import Payload, shape
 from rbo_verifier.terminal_order import logical_terminal
 from rbo_verifier.types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, supports_stable_pickle
 
@@ -324,18 +325,17 @@ def _unique_keys(snapshot, schemas):
             key = key_facts.aggregate_unique_key(node) if node.keys else frozenset()
         elif isinstance(node, Join):
             left, right = unique[node.left], unique[node.right]
-            if node.kind in {"left_semi", "left_anti"}:
-                key = left
-            elif node.kind in {"right_semi", "right_anti"}:
-                key = right
-            elif schemas[node.left].keys().isdisjoint(schemas[node.right]):
+            lhs, rhs = shape(node.kind).payloads
+            if Payload.ABSENT in (lhs, rhs):
+                key = key_facts.join_key(node.kind, left, right)
+            elif Payload.PRESENT in (lhs, rhs) and schemas[node.left].keys().isdisjoint(schemas[node.right]):
                 # Each kept occurrence has at most one partner if the opposite
                 # equality columns cover a key. An outer miss emits it once.
-                if node.kind in {"left", "inner", "cross"} and right is not None and right <= {k.right for k in node.keys}:
+                if lhs is Payload.PRESENT and right is not None and right <= {k.right for k in node.keys}:
                     key = left
-                if key is None and node.kind in {"right", "inner", "cross"} and left is not None and left <= {k.left for k in node.keys}:
+                if key is None and rhs is Payload.PRESENT and left is not None and left <= {k.left for k in node.keys}:
                     key = right
-                if key is None and node.kind in {"left", "right", "inner", "cross"} and left is not None and right is not None:
+                if key is None and left is not None and right is not None:
                     # The pair identifies a match. An unmatched preserved row
                     # occurs once and cannot also have a matched partner.
                     key = left | right

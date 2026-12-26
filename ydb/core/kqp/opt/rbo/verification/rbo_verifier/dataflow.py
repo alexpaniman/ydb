@@ -9,11 +9,12 @@ from __future__ import annotations
 from typing import Mapping
 
 from . import decimal
-from .types import BOOL, VOID
 from .ir import (
     Aggregate, AggregateTrait, Column, EmptySource, Filter, Join, LateralApply, Limit, OuterBind, PlanNode,
     PointLookup, Project, Scan, Snapshot, Sort, UnionAll, _fail, expression_columns, plan_node_inputs,
 )
+from .join import Payload, shape
+from .types import BOOL, VOID
 
 
 def _void_columns(columns: Mapping[str, Column]) -> set[str]:
@@ -486,15 +487,9 @@ def validate_void_dataflow(
             ):
                 _fail(f"node {node.id!r}", message)
 
-            dropped = set()
-            retained = set()
-            if node.kind in {"left_semi", "left_anti"}:
-                dropped = right_voids
-                retained = left_voids
-            elif node.kind in {"right_semi", "right_anti"}:
-                dropped = left_voids
-                retained = right_voids
-            if not dropped.issubset(retained):
+            left, right = shape(node.kind).payloads
+            if (right is Payload.ABSENT and not right_voids <= left_voids
+                    or left is Payload.ABSENT and not left_voids <= right_voids):
                 _fail(f"node {node.id!r}", message)
             continue
 

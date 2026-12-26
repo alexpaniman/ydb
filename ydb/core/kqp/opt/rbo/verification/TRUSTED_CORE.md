@@ -782,13 +782,21 @@ contributors. The [small-bag tests](ut/test_row_cardinality.py) compute
 these counts independently by enumerating tables of up to two rows over
 NULL, 0 and 1, with and without duplicates.
 
-For outer joins, count live outputs. A left occurrence produces its
+The [join shape](rbo_verifier/join.py) distinguishes allocated candidate
+slots from live outputs. A semi join keeps one occurrence if any partner
+matches. An anti join keeps it if none match. Both omit the other side's
+columns. An outer join keeps unmatched occurrences and supplies NULLs in
+the other side's columns. Only a side that contributes a real row on
+every output can preserve a partition key by itself.
+
+For outer joins, count live outputs. A left occurrence in a LEFT JOIN produces its
 matches or one padded row. For FULL JOIN with $x$ matched left and $y$
 matched right occurrences out of $L$ and $R$, the total is at most
 $xy + (L-x) + (R-y)$. With a match this is at most $LR$. Without one
 there are $L+R$ outputs. EXCLUSION retains only unmatched rows.
-The [matrix test](ut/test_row_cardinality.py) checks every match pattern
-through three occurrences per side against the join kernel.
+The [matrix test](ut/test_row_cardinality.py) checks the slot count and
+the maximum live output for every join kind through three occurrences per
+side. The [independent bag tests](ut/test_join.py) check which rows survive.
 
 Swapping the inputs of FULL JOIN or EXCLUSION preserves each match
 and each unmatched occurrence if the predicate, input filters and

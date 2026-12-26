@@ -206,6 +206,16 @@ a bag or sequence of slots. An outcome adds an enabling condition, a query
 error and the choices made along one execution. A family collects the
 alternatives. A reused producer must make the same choice at each consumer.
 
+For a concrete example, run `python3 -m rbo_verifier --explain full`.
+With one left row and two right rows, a full join has five candidate slots.
+Two represent potential pairs and three represent unmatched rows. At most
+three can be live at once. If all rows miss, there are three outputs,
+even when all three display the same NULLs. The [join rules](rbo_verifier/join.py)
+drive the reference evaluator, [column nullability](rbo_verifier/plan_schema.py),
+[key propagation](rbo_verifier/keys.py) and the upper bound used by proofs.
+The [bag tests](ut/test_join.py) and [match matrices](ut/test_row_cardinality.py)
+check multiplicity and bounds separately.
+
 [Operator dispatch](rbo_verifier/relation.py) uses the evaluated inputs
 of each node. For a [projection](rbo_verifier/project_evaluation.py),
 [analysis](rbo_verifier/analysis.py) records which guarded columns need

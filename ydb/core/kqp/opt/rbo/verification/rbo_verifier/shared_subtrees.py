@@ -4,7 +4,6 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from functools import cache
 
-from .methods import ReportMethod
 from . import decimal
 from .aggregate_stability import AggregateFacts, aggregate_units, stable_aggregate
 from .analysis import AnalysisError, ValidatedPlan, _order_insensitive_limits, analyze_validated
@@ -13,9 +12,10 @@ from .ir import (
     Aggregate, EmptySource, Filter, Join, LateralApply, Limit, OuterBind, Project, Scan, SnapshotError, Sort, UnionAll,
     _total_probe_expression, plan_node_inputs,
 )
+from .join import shape
 from .logical_congruence import input_cardinality_bound
+from .methods import ReportMethod
 from .projection_congruence import _total_at_site, projected_observation
-from .row_cardinality import outer_join_bound
 from .row_lifting import _pure_project
 from .split_aggregate import order_insensitive_split_arms
 from .types import DOUBLE
@@ -65,16 +65,7 @@ def order_independent_groups(context, bound, work_limit):
             sizes = [max_rows(a.node) for a in n.inputs]
             return None if None in sizes else sum(sizes)
         if isinstance(n, Join):
-            left, right = max_rows(n.left), max_rows(n.right)
-            if n.kind in ("left_semi", "left_anti"):
-                return left
-            if n.kind in ("right_semi", "right_anti"):
-                return right
-            if left is None or right is None:
-                return None
-            if n.kind in {"cross", "inner"}:
-                return left * right
-            return outer_join_bound(n.kind, left, right)
+            return shape(n.kind).max_rows(max_rows(n.left), max_rows(n.right))
         return None
 
     @cache

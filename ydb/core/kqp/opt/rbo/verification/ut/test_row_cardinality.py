@@ -12,7 +12,6 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_cardinality import outer_join_bound
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scan_filters import filtered_domain, stored_filter
 
 
@@ -105,16 +104,28 @@ class ScanFilterTest(unittest.TestCase):
 
 
 class RowCardinalityTest(unittest.TestCase):
-    def test_outer_bounds_are_attainable_and_cover_every_small_match_matrix(self):
-        for kind, left, right in product(("left", "right", "full", "exclusion"), range(4), range(4)):
+    def test_join_bounds_are_attainable_and_cover_every_small_match_matrix(self):
+        for kind, left, right in product(join.SHAPES, range(4), range(4)):
             layout = join.shape(kind)
             maximum = 0
             for entries in product((smt.FALSE, smt.TRUE), repeat=left * right):
                 matches = tuple(entries[i * right:(i + 1) * right] for i in range(left))
                 rows = join.reference_rows(layout, (smt.TRUE,) * left, (smt.TRUE,) * right, matches)
+                self.assertEqual(len(rows), layout.candidate_count(left, right))
                 maximum = max(maximum, sum(row.present == smt.TRUE for row in rows))
             with self.subTest(kind=kind, left=left, right=right):
-                self.assertEqual(outer_join_bound(kind, left, right), maximum)
+                self.assertEqual(layout.max_rows(left, right), maximum)
+
+    def test_one_sided_joins_can_bound_the_output_without_bounding_the_probe(self):
+        for kind in join.SHAPES:
+            layout = join.shape(kind)
+            self.assertIsNone(layout.max_rows(None, None))
+            self.assertEqual(layout.max_rows(3, None), 3 if kind in {"left_semi", "left_anti"} else None)
+            self.assertEqual(layout.max_rows(None, 3), 3 if kind in {"right_semi", "right_anti"} else None)
+        self.assertEqual(join.shape("left_semi").max_rows(None, 0), 0)
+        self.assertEqual(join.shape("right_semi").max_rows(0, None), 0)
+        self.assertIsNone(join.shape("left_anti").max_rows(None, 0))
+        self.assertIsNone(join.shape("right_anti").max_rows(0, None))
 
     def test_bounds_cover_every_two_row_bag_including_nulls_and_duplicates(self):
         bags = small_bags()
