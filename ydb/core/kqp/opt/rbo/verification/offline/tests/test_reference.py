@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import get_args
 from unittest.mock import patch
 
-from rbo_verifier import cli, construction, decimal, ir, operations, reference, types
+from rbo_verifier import bounds, cli, construction, decimal, input_options, ir, operations, reference, types
 from rbo_verifier.expression_types import TYPE_HANDLERS
 from rbo_verifier.list_parameters import LIST_TYPES
 from rbo_verifier.methods import Method, ReportMethod, WitnessMethod
@@ -20,6 +20,30 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ReferenceTest(unittest.TestCase):
+    def test_input_restrictions_reach_both_the_checker_and_the_report(self):
+        table = ir.Table("T", (ir.Column("k", "Int32", False), ir.Column("x", "Int64", True),
+                               ir.Column("t", "String", True), ir.Column("d", "Decimal(7,2)", False)), ())
+        args = ["--rows", "6", "--table-rows", "T=4", "--integer-range", "T.x=-5..10", "--determines", "T:k=x",
+                "--max-text-bytes", "T.t=7", "--max-key-rows", "T:k=1", "--max-decimal-abs-sum", "T.d=100"]
+        options = cli.parser().parse_args(args)
+        limits = input_options.resolve_input_bounds(options, [table])
+        report = bounds.bound_json(limits)
+        fields = input_options.requested_fields(options)
+        self.assertEqual(fields, report.keys() - {"row_bound"})
+        self.assertEqual(fields, input_options.RESTRICTION_FIELDS)
+        self.assertEqual(input_options.resolve_input_bounds(options, [table], rows=2), bounds.at_most_rows(limits, 2))
+        interrupted = input_options.unresolved_restrictions(options, {"max_text_bytes": report["max_text_bytes"]})
+        self.assertEqual(interrupted, {
+            "requested_table_rows": ["T=4"], "requested_integer_ranges": ["T.x=-5..10"],
+            "requested_functional_dependencies": ["T:k=x"], "requested_key_row_bounds": ["T:k=1"],
+            "requested_max_decimal_abs_sum": ["T.d=100"],
+        })
+        text = " ".join(reference.describe("limits").split())
+        for option in input_options.RESTRICTIONS:
+            self.assertIn(option.flag, text)
+            self.assertIn(option.field, text)
+            self.assertIn(option.meaning, text)
+
     def test_committed_reference_is_current(self):
         actual = (ROOT / "contracts" / "CATALOG.md").read_text(encoding="utf-8")
         self.assertEqual(actual, reference.markdown(),

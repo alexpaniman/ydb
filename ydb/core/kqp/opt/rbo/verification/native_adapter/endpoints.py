@@ -72,12 +72,13 @@ def _source_failure(checked, command, size_only):
 
 def check_input_condition(arguments, load_endpoint, command, load_logical):
     from functools import partial
-    from rbo_verifier.bounds import bound_json, resolve_table_bounds
+    from rbo_verifier.bounds import bound_json
     from rbo_verifier.integral_average import AVG_INPUT_CONDITION
     from rbo_verifier.integral_variance import DEVIATION_INPUT_CONDITION
     from rbo_verifier.admission import union_catalog
     from rbo_verifier.bundle import verify_average_inputs, verify_concat_inputs, verify_group_bound, verify_scalar_lookup_bound
-    from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions
+    from rbo_verifier.cli import _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline
+    from rbo_verifier.input_options import COLUMN_RESTRICTIONS, add_input_restrictions, requested_fields, resolve_input_bounds
     from rbo_verifier.stages import TASKS
 
     group_rows = command == "verify-group-bound"
@@ -156,8 +157,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                 pairs, metadata = load_capture(options.capture, load_endpoint)
                 report.update(metadata)
             catalog = union_catalog(pairs)
-            bound = resolve_table_bounds(options.rows, options.table_rows, catalog, options.integer_range,
-                                         options.determines, options.max_text_bytes, options.max_key_rows, options.max_decimal_abs_sum)
+            bound = resolve_input_bounds(options, catalog)
             if command == "verify-scalar-lookups" and options.source_utf8_csv:
                 from .source_csv import source_paths
                 shards = source_paths(options.source_utf8_csv, catalog, set(), "--source-utf8-csv")
@@ -250,8 +250,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
             if not checked["satisfied"]:
                 report["status"] = "UNKNOWN"
                 report["reason"] = _source_failure(checked, command, concat and options.csv_size_only)
-            elif any((options.integer_range, options.determines, options.max_text_bytes,
-                      options.max_key_rows, options.max_decimal_abs_sum)):
+            elif requested_fields(options) & COLUMN_RESTRICTIONS:
                 report["status"] = "VERIFIED_BOUNDED_CONDITIONAL"
             elif concat and options.csv_size_only:
                 report.update(status="VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS",

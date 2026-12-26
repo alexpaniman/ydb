@@ -13,6 +13,7 @@ from typing import get_args
 
 from . import construction, decimal, ir, join, operations, types
 from .expression_types import TYPE_HANDLERS
+from .input_options import RESTRICTIONS
 from .list_parameters import LIST_TYPES
 from .methods import Method, ReportMethod, WitnessMethod
 from .scalar import VALUE_HANDLERS
@@ -288,6 +289,14 @@ def _nodes():
 
 
 def _limits():
+    yield Table(
+        "Input restrictions",
+        "Every restriction narrows the claim. Each option can be repeated. "
+        "Check the resolved report fields before reusing a result.",
+        ("Option", "Report field", "Premise"),
+        tuple((option.flag + " " + option.metavar, option.field, option.meaning) for option in RESTRICTIONS),
+        sources=("input_options", "bounds"),
+    )
     yield Table(
         "Model and admission limits",
         "Selected restrictions on accepted plans. Shape, type and dataflow checks still apply.",

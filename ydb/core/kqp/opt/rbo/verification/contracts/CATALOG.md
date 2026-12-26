@@ -297,6 +297,19 @@ At most 2 tasks per stage. Every stream occurrence has a producer port and a con
 | `union_all` | parallel | Gather to one task or assign producer partitions to parallel consumers. |
 | `merge` | order | Merge ordered streams into one sequence, preserving each input order. |
 
+## Input restrictions
+
+Every restriction narrows the claim. Each option can be repeated. Check the resolved report fields before reusing a result. See [rbo_verifier/input_options.py](../rbo_verifier/input_options.py) and [rbo_verifier/bounds.py](../rbo_verifier/bounds.py).
+
+| Option | Report field | Premise |
+| --- | --- | --- |
+| `--table-rows TABLE=N` | table_row_bounds | Cap one base table by catalog identity or absolute path. |
+| `--integer-range TABLE.COLUMN=MIN..MAX` | integer_ranges | Each present non-NULL integer in this column lies in the inclusive range. |
+| `--max-key-rows TABLE:COLUMN[,COLUMN...]=N` | key_row_bounds | At most N rows share a key tuple in a base table. NULLs group together. |
+| `--max-text-bytes TABLE.COLUMN=BYTES` | max_text_bytes | Each present non-NULL String or Utf8 value fits in this many bytes. |
+| `--max-decimal-abs-sum TABLE.COLUMN=N` | max_decimal_abs_sum | Non-NULL Decimal inputs are finite and their absolute scaled integers sum to at most N. |
+| `--determines TABLE:KEY[,KEY...]=COLUMN` | functional_dependencies | Matching non-NULL integer keys determine one nullable integer value. |
+
 ## Model and admission limits
 
 Selected restrictions on accepted plans. Shape, type and dataflow checks still apply.

@@ -9,12 +9,13 @@ import sys
 from rbo_verifier.methods import ReportMethod
 from rbo_verifier import smt
 from rbo_verifier.analysis import source_table_sets
-from rbo_verifier.bounds import bound_json, resolve_table_bounds, table_rows
+from rbo_verifier.bounds import bound_json, table_rows
 from rbo_verifier.admission import admit_bundle, union_catalog
 from rbo_verifier.bundle import build_scalar_guard_search
 from rbo_verifier.cli import (
-    _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, add_input_restrictions, load_native_pair,
+    _ConstructionDeadlineUnavailable, _ConstructionTimeout, _construction_deadline, load_native_pair,
 )
+from rbo_verifier.input_options import add_input_restrictions, resolve_input_bounds
 from rbo_verifier.ir import Expr, Filter, NativeContextBoundary, ScalarSubplan, Snapshot, _conjuncts, expression_columns
 from rbo_verifier.physical_congruence import bounded_scalar_guards, scalar_guards_match_demanded_errors
 from rbo_verifier.stages import TASKS
@@ -201,8 +202,7 @@ def main(arguments, load_endpoint, load_logical, *, compare=False):
             else:
                 pairs, metadata = load_capture(options.capture, load_endpoint)
                 tables = union_catalog(pairs)
-            bound = resolve_table_bounds(options.rows, options.table_rows, tables, options.integer_range, options.determines,
-                                         options.max_text_bytes, options.max_key_rows, options.max_decimal_abs_sum)
+            bound = resolve_input_bounds(options, tables)
             metadata.update(bound_json(bound))
         if compare:
             from .scalar_timing import verify_timing

@@ -19,11 +19,15 @@ from .ir import (
     Aggregate, Join, Limit, NativeContextBoundary, NativeWindowProgram, Project, ResultObservation, ScalarSubplan,
     Scan, Snapshot, SnapshotError, Sort, load_snapshot, parse_snapshot, query_parameters,
 )
-from .bounds import at_most_rows, bound_json, resolve_table_bounds, table_rows
+from .bounds import at_most_rows, bound_json, table_rows
 from .admission import union_catalog
 from .bundle import build_bundle_problem, load_bundle
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
 from .errors import DecimalAccumulatorLimit, RowConstructionLimit
+from .input_options import (
+    COLUMN_RESTRICTIONS, RESTRICTION_FIELDS, add_input_restrictions, requested_fields,
+    resolve_input_bounds, unresolved_restrictions,
+)
 from .methods import Method, ReportMethod
 from .stages import TASKS
 from .verify import (
@@ -73,21 +77,6 @@ def _construction_deadline(timeout_ms: int | None):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
-
-
-def add_input_restrictions(result):
-    result.add_argument("--table-rows", action="append", default=[], metavar="TABLE=N",
-                        help="cap one base table by catalog identity or absolute path (repeatable)")
-    result.add_argument("--integer-range", action="append", default=[], metavar="TABLE.COLUMN=MIN..MAX",
-                        help="assume each present non-NULL integer in this column is in the inclusive range (repeatable)")
-    result.add_argument("--max-key-rows", action="append", default=[], metavar="TABLE:COLUMN[,COLUMN...]=N",
-                        help="cap rows per tuple of key values in a base table, grouping NULLs together (repeatable)")
-    result.add_argument("--max-text-bytes", action="append", default=[], metavar="TABLE.COLUMN=BYTES",
-                        help="assume each present non-NULL String or Utf8 value fits in this many bytes (repeatable)")
-    result.add_argument("--max-decimal-abs-sum", action="append", default=[], metavar="TABLE.COLUMN=N",
-                        help="require finite non-NULL Decimal inputs whose absolute scaled integers sum to at most N (repeatable)")
-    result.add_argument("--determines", action="append", default=[], metavar="TABLE:KEY[,KEY...]=COLUMN",
-                        help="assume matching non-NULL integer keys determine one nullable integer value (repeatable)")
 
 
 def parser(*, native=False, native_endpoints=False, contracts=False, rewrites=False) -> argparse.ArgumentParser:
@@ -320,13 +309,8 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
                   and verdict.get("native_structure_sha256")
                   and verdict["native_structure_sha256"] == witness.get("native_structure_sha256")
                   and verdict.get("native_capture_sha256") == witness.get("native_capture_sha256")
-                  and (not options.table_rows or "table_row_bounds" in verdict)
-                  and all(not requested or (field in witness and verdict.get(field) == witness[field])
-                          for requested, field in ((options.integer_range, "integer_ranges"),
-                                                   (options.max_text_bytes, "max_text_bytes"),
-                                                   (options.max_key_rows, "key_row_bounds"),
-                                                   (options.max_decimal_abs_sum, "max_decimal_abs_sum"),
-                                                   (options.determines, "functional_dependencies")))):
+                  and requested_fields(options) <= verdict.keys()
+                  and all(verdict.get(k) == witness.get(k) for k in COLUMN_RESTRICTIONS)):
                 results[bound] = {**witness, "row_bound": bound,
                                   "witness_row_bound": witness.get("witness_row_bound", witness["row_bound"])}
                 if options.table_rows:
@@ -361,8 +345,6 @@ def _chain_proof(options, original, load, direct):
     observation = "bag_and_sequence"
     local_fields = {"status", "proof_method", "observation_kind", "observation_source",
                     "native_structure_sha256", "solver_row_bound", "runtime_warnings"}
-    restrictions = {"table_row_bounds", "integer_ranges", "max_text_bytes", "key_row_bounds",
-                    "max_decimal_abs_sum", "functional_dependencies"}
 
     def stopped(index, status, reason):
         return 2, {**original, "chain_stopped": {"link": index, "status": status, "reason": reason}}
@@ -407,7 +389,7 @@ def _chain_proof(options, original, load, direct):
             domain = common
         if (common != domain or any(k in original and v != original[k] for k, v in common.items())
                 or "semantic_mode" in original and original["semantic_mode"] != common.get("semantic_mode")
-                or any(original.get(k) != common.get(k) for k in restrictions)):
+                or any(original.get(k) != common.get(k) for k in RESTRICTION_FIELDS)):
             return stopped(index, "UNKNOWN", "links use different proof domains")
         kind = link.get("observation_kind")
         if kind not in {"bag", "sequence", "bag_and_sequence"} or (
@@ -447,9 +429,7 @@ def _explain_scalar_timing(options, results, load, explain):
             eligible = {n: r for n, r in pending.items() if r["native_structure_sha256"] == digests}
             if not eligible or not isinstance(anchor, Snapshot):
                 return
-            domain = resolve_table_bounds(max(eligible), options.table_rows, before.tables, options.integer_range,
-                                          options.determines, options.max_text_bytes, options.max_key_rows,
-                                          options.max_decimal_abs_sum)
+            domain = resolve_input_bounds(options, before.tables, rows=max(eligible))
         example, proof = explain(before, after, anchor, domain, tuple(eligible), options.solver,
                                  options.timeout_ms, options.construction_timeout_ms)
     except (ValueError, SolverError, _ConstructionTimeout, _ConstructionDeadlineUnavailable):
@@ -779,8 +759,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
     observer = NonemptyOutputObserver() if options.diagnose_nonempty_output else None
     observation_options = {} if observer is None else {"boundary_observer": observer}
     bound = options.rows
-    restricted = (options.table_rows or options.integer_range or options.determines or options.max_text_bytes
-                  or options.max_key_rows or options.max_decimal_abs_sum)
+    restricted = requested_fields(options)
     observation_metadata: dict[str, object] = {}
     native = native_loader is not None or native_capture_loader is not None
     pair_diagnostics = False
@@ -831,9 +810,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
                 observation_metadata["runtime_warnings"] = warnings
             if restricted:
                 try:
-                    bound = resolve_table_bounds(bound, options.table_rows, union_catalog(pairs),
-                                                 options.integer_range, options.determines, options.max_text_bytes,
-                                                 options.max_key_rows, options.max_decimal_abs_sum)
+                    bound = resolve_input_bounds(options, union_catalog(pairs))
                 except ValueError as error:
                     return 2, _scoped({"status": "INVALID_ARGUMENT", "reason": str(error)}, comparison_scope)
                 observation_metadata.update(bound_json(bound))
@@ -1140,16 +1117,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
         verdict = _scoped({
             "status": "UNKNOWN", **failure,
             "row_bound": options.rows, "task_bound": TASKS,
-            **({"requested_table_rows": options.table_rows} if options.table_rows and "table_row_bounds" not in observation_metadata else {}),
-            **({"requested_integer_ranges": options.integer_range} if options.integer_range and "integer_ranges" not in observation_metadata else {}),
-            **({"requested_key_row_bounds": options.max_key_rows}
-               if options.max_key_rows and "key_row_bounds" not in observation_metadata else {}),
-            **({"requested_max_decimal_abs_sum": options.max_decimal_abs_sum}
-               if options.max_decimal_abs_sum and "max_decimal_abs_sum" not in observation_metadata else {}),
-            **({"requested_max_text_bytes": options.max_text_bytes}
-               if options.max_text_bytes and "max_text_bytes" not in observation_metadata else {}),
-            **({"requested_functional_dependencies": options.determines}
-               if options.determines and "functional_dependencies" not in observation_metadata else {}),
+            **unresolved_restrictions(options, observation_metadata),
         }, comparison_scope, observation_metadata)
         return 2, verdict
     except _ConstructionDeadlineUnavailable as error:
