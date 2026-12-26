@@ -106,8 +106,13 @@ def olap_predicates(reader, node, schema, row, body, flow_type):
                 field = reader.atom(field)
                 require(field not in declared, "duplicate OLAP kernel field")
                 declared[field] = reader.descriptor(descriptor, require_annotation=True)
-            require(declared == schema, "OLAP kernel struct differs from the read schema")
-            if node["type"] is not None:
+            # A copied scan can prune columns after filter pushdown.
+            # KQP binds Apply and UDF arguments by ColumnName. Check the
+            # original descriptor and every surviving column, then resolve
+            # each actual argument against the *current* read below.
+            require(schema.items() <= declared.items() and declared.keys() <= reader.archive.registry.keys(),
+                    "OLAP kernel struct differs from the read schema")
+            if node["type"] is not None and declared == schema:
                 row_name = node["type"]["item"]["text"]
             else:
                 require(all(field.isascii() and field.isdecimal() for field in declared), "invalid untyped read IU")

@@ -1021,6 +1021,19 @@ class AdapterTest(unittest.TestCase):
             reader.archive.expressions[name]["content_hex"] = hx(module + "._yql_AsciiContainsIgnoreCase")
             self.assertEqual(olap_filter(reader, read, f.scope), {"kind": "not", "arg": expected.expression})
 
+        # Only the named column survives in the duplicated read.
+        pruned = Lowerer(copy.deepcopy(f.raw))
+        pruned.archive.expressions[struct]["type"]["text"] = "Type<Struct<'0':Int32,'1':Utf8?>>"
+        kept = {"1": f.scope["1"]}
+        self.assertEqual(olap_filter(pruned, read, kept), {"kind": "not", "arg": expected.expression})
+        with self.assertRaisesRegex(AdapterError, "differs from the read schema"):
+            olap_filter(pruned, read, {"1": ("Utf8", False)})
+        with self.assertRaisesRegex(AdapterError, "unsupported OLAP kernel column"):
+            olap_filter(pruned, read, {"0": f.scope["0"]})
+        pruned.archive.expressions[struct]["type"]["text"] = "Type<Struct<'1':Utf8?>>"
+        with self.assertRaisesRegex(AdapterError, "differs from the read type"):
+            olap_filter(pruned, read, kept)
+
         for node, change, error in (
                 (name, {"content_hex": hx("Unknown._yql_AsciiContainsIgnoreCase")}, "unsupported OLAP UDF"),
                 (udf, {"children": [args, name, f.descriptor("Bool", True)]}, "required Boolean"),
