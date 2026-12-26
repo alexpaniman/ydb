@@ -1,6 +1,7 @@
 # Current trusted core and audit map
 
-This is the current review map. The full
+The [architecture guide](ARCHITECTURE.md) traces one query through the checker.
+The [verifier reference](contracts/CATALOG.md) links each method to its code. The full
 [bounded theorem and solver protocol](contracts/THEOREM.md) and
 [external runtime assumptions](contracts/EXTERNAL_ASSUMPTIONS.md) are maintained
 separately so their exact restrictions remain visible without milestone history.
@@ -23,7 +24,7 @@ its premise cannot be established.
 | Try a structural proof | [proof selection](rbo_verifier/logical_proofs.py), [logical congruence](rbo_verifier/logical_congruence.py), [projection congruence](rbo_verifier/projection_congruence.py) | Check the side conditions for the whole matched expression or operator. A successful certificate can avoid allocating rows even at a very large bound. A failed match alone establishes nothing. |
 | Construct the bounded comparison | [rows](rbo_verifier/relation.py), [scalars](rbo_verifier/scalar.py) | Both plans read the same symbolic database. Track row presence, duplicate counts, NULL flags, values, possible errors and execution choices. |
 | Compare two executions | [observation](rbo_verifier/observation.py) | Errors agree with errors. Successful observations require identical multiplicities or identical ordered rows, as chosen above. |
-| Compare all possible executions | [outcomes](rbo_verifier/outcomes.py), [comparison proofs](rbo_verifier/comparison_proofs.py), [solver protocol](rbo_verifier/verify.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
+| Compare all possible executions | [outcomes](rbo_verifier/outcomes.py), [comparison proofs](rbo_verifier/comparison_proofs.py), [solver protocol](rbo_verifier/solver.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
 
 ### Row list parameters
 
@@ -168,13 +169,13 @@ This excludes empty execution sets and mixed success and failure.
 An empty result bag counts as success.
 
 [Model flags](rbo_verifier/smt.py) appear after `check-sat` only in
-the [witness request](rbo_verifier/verify.py). Z3 returns them alongside
+the [witness request](rbo_verifier/smt_process.py). Z3 returns them alongside
 the input values in one `get-value` response. They add no assertions.
 The verifier skips both flags if their shared graph exceeds 16,384
 nodes or retains a quantifier.
 
 An abstract model can suggest a real mismatch and still get the
-direction wrong. After confirming the mismatch, [witness replay](rbo_verifier/verify.py)
+direction wrong. After confirming the mismatch, [witness replay](rbo_verifier/replay.py)
 tries to refute each direction on the same input. It retains only the
 decoded rows, scalar parameters and any independently established
 arithmetic facts. The direction is reported only if its negation is
@@ -572,7 +573,7 @@ a failing group unprobed, that candidate cannot establish a difference.
   distinct values. Transitivity supplies every other comparison.
 * For `function_independent`, agreement means there is no unmatched
   execution in either direction. The initial SAT search leaves the
-  source choices free. [Replay](rbo_verifier/verify.py) binds them
+  source choices free. [Replay](rbo_verifier/replay.py) binds them
   existentially inside the negation of the mismatch, retaining their
   ranges, enabledness conditions and the response quantifiers. One
   matching execution or a disabled choice cannot establish equality
@@ -679,7 +680,7 @@ distinguish two filters that compare these results with zero.
   one row per table containing a Double, with each Double set to +0 or 1.
   This can expose a changed AVG argument before exploring addition orders.
   Only disjointness on the full problem can certify a witness.
-* For one table with a Double field, the [search](rbo_verifier/verify.py)
+* For one table with a Double field, the [search](rbo_verifier/replay.py)
   also tries two rows. The first uses 1 and the second can repeat it or
   use +0. The sample facts cover the sums and means of both pairs.
   The solver first tries setting the free schedule choices to zero.
@@ -754,7 +755,7 @@ the row evaluator or the side labels on exclusions and witnesses.
 An unconditional rule must establish its own error and domain conditions.
 If the rule needs checks performed by the row evaluator, add it to
 `in_domain_method`. That method can discharge the semantic mismatch only.
-The [solver protocol](rbo_verifier/verify.py) must still rule out every
+The [solver protocol](rbo_verifier/solver.py) must still rule out every
 domain exclusion before reporting a bounded proof.
 
 ### Auditing predicate and lookup proofs
@@ -1064,7 +1065,7 @@ partition and order.
 
 For a new optimization, compare the result with explicit evaluation on
 small inputs, include a mutation that must change the answer, and check
-the case just outside its admission rule. [Solver protocol tests](ut/test_verify.py)
+the case just outside its admission rule. [Solver protocol tests](ut/test_solver.py)
 also compare the optimized and canonical formulas with actual solver runs.
 Passing these checks gives regression evidence. The semantic argument for
 each new rule still needs review against the runtime.
@@ -1157,7 +1158,7 @@ unchanged; the proof still must rule them out. Counterexample output includes a
 | [IR and entry points](rbo_verifier/ir.py), [reader](rbo_verifier/snapshot_reader.py) | Decode the versioned format and check the same catalog and plan contracts for typed callers. |
 | [Plan schemas](rbo_verifier/plan_schema.py), [expressions](rbo_verifier/expression_types.py), [aggregate types](rbo_verifier/aggregate_types.py) | Resolve each input, type and NULL flag independently of the optimizer's conclusions. |
 | [Bindings](rbo_verifier/subplan_validation.py), [dataflow](rbo_verifier/dataflow.py), [windows](rbo_verifier/window_admission.py), [stages](rbo_verifier/stage_validation.py) | Check scope, hidden state, consumer topology, routing and task counts before freezing [plan facts](rbo_verifier/analysis.py). |
-| [types.py](rbo_verifier/types.py), [scalar.py](rbo_verifier/scalar.py), [decimal.py](rbo_verifier/decimal.py), [string_order.py](rbo_verifier/string_order.py) | Domains, NULLs, scalar semantics, closed opaque identities, and certified aggregate/value metadata. |
+| [types.py](rbo_verifier/types.py), [operations](rbo_verifier/operations.py), [scalar.py](rbo_verifier/scalar.py), [decimal.py](rbo_verifier/decimal.py), [string_order.py](rbo_verifier/string_order.py) | Domains, NULLs, scalar semantics, closed opaque identities, and certified aggregate/value metadata. |
 | [stable_pickle.py](rbo_verifier/stable_pickle.py) | Reviewed scalar serialization equality; linear left-inverse axioms preserve NULL and value identity under every bounded choice. Byte contents and cross-type identity remain abstract. |
 | [floating.py](rbo_verifier/floating.py) | Explicit binary64 primitive identities, bit comparisons, and literal Welford state transitions; requires the sufficient-proof mode, not default language equality. |
 | [join.py](rbo_verifier/join.py), [relation.py](rbo_verifier/relation.py) | Operator semantics, baseline and optimized encodings, family composition and validation of execution choices. |
@@ -1167,7 +1168,10 @@ unchanged; the proof still must rule them out. Counterexample output includes a
 | [sort_strategy.py](rbo_verifier/sort_strategy.py) | Pure cost/certificate-based encoding selection; choosing an encoding still affects the trusted proof path. |
 | [ordinal_proof.py](rbo_verifier/ordinal_proof.py), [outcomes.py](rbo_verifier/outcomes.py) | Candidate execution checks, slot alignment, choice correspondence and comparison of outcome languages. |
 | [sort_network.py](rbo_verifier/sort_network.py), [smt.py](rbo_verifier/smt.py) | Exact network topology, typed owned terms, binder hygiene, structural sharing, and SMT serialization. |
-| [verify.py](rbo_verifier/verify.py), [bundle.py](rbo_verifier/bundle.py) | Shared database, joint buffered result slots, explicit comparison mode, model-domain observation, exact solver portfolio, one-deadline status interpretation, and witness extraction. |
+| [Admission](rbo_verifier/admission.py), [bounds](rbo_verifier/bounds.py), [methods](rbo_verifier/methods.py) | Check the observation and the input domain. Distinguish reductions, diagnostics and replay. |
+| [Pair construction](rbo_verifier/verify.py), [bundles](rbo_verifier/bundle.py), [evaluation](rbo_verifier/evaluation.py) | Select reductions or explicit evaluation. Share inputs and collect mandatory exclusions for every result slot. |
+| [Problem](rbo_verifier/problem.py), [solver](rbo_verifier/solver.py), [protocol](rbo_verifier/smt_process.py) | Associate evidence with a bounded claim. Interpret each answer under the original deadline and require full coverage before proving equality. |
+| [Replay](rbo_verifier/replay.py), [witness](rbo_verifier/witness.py) | Decode concrete inputs, check realizability and replay abstract candidates without fixing the solver's choice of functions. |
 
 Large-script quantifier rendering may reuse an immutable body's independently
 hygienic text and complete source-name set. Enclosing lets still reserve those
@@ -2020,7 +2024,7 @@ not only successful-row comparisons.
 | StageGraph and routing | [concrete two-task reference](ut/test_stagegraph_reference.py), [passive ports and shared choices](ut/test_stage_ports.py), [compaction tests](ut/test_stage_compaction.py) |
 | NULL/scalars/Decimals/subplans/windows | [semantic unit tests](ut) and cross-language exporter mutations |
 | Sort/Limit/result languages | [sort tests](ut/test_sort.py), [limit tests](ut/test_limit.py), [native Sort/Merge NULL-order comparator and mutation checks](native_cpp_ut/native_snapshot_ut.cpp) |
-| SMT ownership/rendering/solver protocol | [SMT tests](ut/test_smt.py), [verdict tests](ut/test_verify.py) |
+| SMT ownership/rendering/solver protocol | [SMT tests](ut/test_smt.py), [verdict tests](ut/test_solver.py), [proof contract](ut/test_proof_contract.py) |
 | Reach and operational regressions | [coverage policy](benchmark_ut/coverage_policy.json), [benchmark runbook](BENCHMARK_COVERAGE.md) |
 
 Small exhaustive and solver-backed differential tests provide strong evidence
@@ -2065,7 +2069,7 @@ the **original mismatch** with the absence of every input slot after the
 first in each table. All declared slots, row constraints, shared choices
 and model parameters stay
 in the formula. Thus SAT with a model supplies a witness at the requested
-bound. The [solver driver](rbo_verifier/verify.py) checks it in the usual
+bound. The [solver driver](rbo_verifier/solver.py) checks it in the usual
 way. An unsuccessful search, including UNSAT, discharges no obligation.
 The normal solver still sees the entire input space.
 
@@ -2075,7 +2079,7 @@ for two distinct divisions by the same constant or two symbolic divisions.
 The heuristic skips abstract mismatches, structural reductions and list
 parameters. Search and model extraction together receive at most 500 ms
 and a fifth of the remaining budget. The main deadline keeps running.
-The [protocol tests](ut/test_verify.py) include a difference that requires
+The [protocol tests](ut/test_solver.py) include a difference that requires
 two rows, a timeout and an unresolved model exclusion.
 
 ### Null-equal join keys
@@ -2149,7 +2153,7 @@ the count reaches or exceeds w. Z3's `ext_rotate_left` and
 prove both variable rotations equivalent to two complementary logical
 shifts and a bitwise OR at each width.
 
-For exact row comparisons the [witness search](rbo_verifier/verify.py)
+For exact row comparisons the [witness search](rbo_verifier/replay.py)
 can try at most one row per table and three input patterns. It assigns 1 to
 fields involved in bit operations, then alternates all-zero and all-one
 words in both orders. Unrelated keys and NULL flags stay free. Every
@@ -4236,7 +4240,7 @@ join. The two paths share the [typed aggregate kernels](rbo_verifier/aggregate.p
 Integer SUM wraps at the result width. Interval SUM adds microseconds
 with checked Decimal(35,0) headroom and casts once at the end. A total
 outside the Interval domain gives NULL even if all inputs are required.
-For integer AVG, [verify.py](rbo_verifier/verify.py) checks each output's
+For integer AVG, [evaluation.py](rbo_verifier/evaluation.py) checks each output's
 rounding certificate at its producer, before any join or filter can
 discard it. An inexact group of more than two contributors can leave
 the proof open. The [tests](native_adapter/tests/test_window_context.py)
@@ -4882,7 +4886,7 @@ For integer AVG, at most two inputs allow one binary64 addition in
 either order. For Decimal SUM and AVG, the group size times the largest
 finite input magnitude must fit the widened accumulator, even when
 signs cancel. Counts must fit Uint64. The adapter keeps these as
-per-group obligations and [checks them at each bound](rbo_verifier/verify.py).
+per-group obligations and [checks them at each bound](rbo_verifier/admission.py).
 Projections, filters, sorts and nonempty grouping keys cannot increase
 the scan bound. A global aggregation has at most one output. A join
 requires an independent cardinality argument. The new Decimal and

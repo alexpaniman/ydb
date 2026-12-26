@@ -26,6 +26,13 @@ class StandaloneTest(unittest.TestCase):
             env["PYTHONPATH"] = str(source)
         return subprocess.run([*command, *args], env=env, cwd=work, text=True, capture_output=True, timeout=30)
 
+    def test_method_reference_needs_no_solver_or_capture(self):
+        with tempfile.TemporaryDirectory() as work:
+            result = self.run_verifier(work, "--explain", "logical_keyed_scalar_congruence")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("rbo_verifier/keyed_scalar.py", result.stdout)
+            self.assertIn("multiple matches", result.stdout)
+
     def test_native_options_are_explicit(self):
         with tempfile.TemporaryDirectory() as work:
             for args, option in (([], "--bundle"), (["--native"], "--row-bounds"),

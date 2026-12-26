@@ -1,5 +1,8 @@
 # Bounded theorem
 
+The [architecture guide](../ARCHITECTURE.md) follows this theorem through one check.
+The [generated catalog](CATALOG.md) lists every method code and its checker.
+
 By default (no `semantic_mode`), for a strictly accepted initial snapshot `I`,
 final snapshot `F`, and row bound `N`, the verifier constructs:
 

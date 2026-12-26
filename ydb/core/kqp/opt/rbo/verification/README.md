@@ -6,6 +6,19 @@ logical plan, or check Initial against the routed Final StageGraph. A proof
 covers every input within the stated bounds and model assumptions. The
 exporter and every encoding strategy are part of the trusted path.
 
+Start with [one comparison from capture to verdict](ARCHITECTURE.md).
+The [verifier reference](contracts/CATALOG.md) lists result codes, proof
+methods and their checkers, scalar types, expression forms and plan nodes.
+To look up a report field from a checkout, run these from the repository root.
+The lookups need only Python.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+PYTHONPATH="$v" python3 -m rbo_verifier --explain
+PYTHONPATH="$v" python3 -m rbo_verifier --explain logical_keyed_scalar_congruence
+PYTHONPATH="$v" python3 -m rbo_verifier --explain types
+```
+
 The default checks equality of the sets of possible outcomes. For binary64
 arithmetic, look at the fields in a successful verdict.
 
@@ -28,8 +41,7 @@ For a code review, start with [how a verdict is justified](TRUSTED_CORE.md#revie
 For details, see [the semantic contract](PLAN.md), [the audit map](TRUSTED_CORE.md),
 [the findings and regression ledger](FINDINGS.md), or
 [the benchmark runbook](BENCHMARK_COVERAGE.md). The
-[historical archive](history/README.md) preserves the previous milestone journals;
-historical test counts and workload outcomes are not current guarantees.
+[historical archive](history/README.md) preserves previous results and milestone journals.
 
 For a local visual walkthrough, open the standalone
 [RBO Observatory](../verification_explorer/README.md): saved plan graphs,
@@ -70,7 +82,7 @@ To check a whole rule across queries in one run, use an
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification
-"$v/bin/kqp_rbo_verify" --native-corpus "$corpora/subqueries" \
+PYTHONPATH="$v" python3 "$v/bin" --native-corpus "$corpora/subqueries" \
   --rule 'Push filter into join' --rows 2 --solver "$solver" --workers 8
 ```
 

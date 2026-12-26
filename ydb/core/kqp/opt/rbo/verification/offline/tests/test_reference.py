@@ -1,0 +1,63 @@
+"""The offline manual must describe the checker that ships with it."""
+
+import io
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import get_args
+from unittest.mock import patch
+
+from rbo_verifier import cli, decimal, ir, operations, reference, types
+from rbo_verifier.list_parameters import LIST_TYPES
+from rbo_verifier.methods import Method, ReportMethod, WitnessMethod
+from rbo_verifier.problem import ResultStatus
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class ReferenceTest(unittest.TestCase):
+    def test_committed_reference_is_current(self):
+        actual = (ROOT / "contracts" / "CATALOG.md").read_text(encoding="utf-8")
+        self.assertEqual(actual, reference.markdown(),
+                         "Regenerate with python3 -m rbo_verifier.reference > contracts/CATALOG.md")
+
+    def test_every_method_and_status_has_a_description(self):
+        text = reference.describe("methods")
+        for entry in (*Method, *ReportMethod, *WitnessMethod):
+            with self.subTest(entry=entry):
+                details = reference.describe(entry.code)
+                self.assertIn(entry.code, text)
+                self.assertIn(entry.claim, details)
+                self.assertTrue((ROOT / "rbo_verifier" / (entry.checker + ".py")).is_file())
+        for status in get_args(ResultStatus):
+            self.assertIn(status, reference.describe(status))
+        self.assertIn("only in the reported direction", reference.describe(ReportMethod.SHARED_REPLAY.code))
+
+    def test_type_and_expression_lookups_use_the_live_grammar(self):
+        for name in (*types.FIXED_SCALAR_TYPES, *LIST_TYPES, types.VOID, *decimal.TYPES):
+            self.assertIn(name, reference.describe(name))
+        self.assertIn("-9999999..9999999", reference.describe("Decimal(7,2)"))
+        self.assertIn("0..255", reference.describe("Uint8"))
+        self.assertIn("opaque input", reference.describe("Float"))
+        self.assertIn("binary64", reference.describe("Double"))
+        for name, signature in operations.OPERATIONS.items():
+            self.assertIn(f"arity {signature.arity}", reference.describe(name))
+        for name, arity in operations.TEXT_ARITIES.items():
+            self.assertIn(f"arity {arity}", reference.describe(name))
+        nodes = reference.describe("nodes")
+        for node in (*get_args(ir.PlanNode), *get_args(ir.Subplan)):
+            self.assertIn(node.__name__, nodes)
+        for tag in ir.JOIN_KINDS | ir.AGGREGATE_FUNCTIONS | ir.STAGE_CONNECTION_KINDS:
+            self.assertIn(tag, nodes)
+
+    def test_cli_explanations_never_start_a_comparison(self):
+        with patch.object(cli, "run", side_effect=AssertionError("unexpected comparison")):
+            for args in ([], *([topic] for topic in reference.TOPICS), ["logical_keyed_scalar_congruence"]):
+                with self.subTest(args=args), redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(cli.main(["--explain", *args]), 0)
+                    self.assertTrue(out.getvalue().strip())
+            for args in (["Decimal(4,5)"], ["unregistered"], ["--native"], ["types", "--rows", "1"]):
+                with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+                    cli.main(["--explain", *args])
+                self.assertEqual(stopped.exception.code, 2)

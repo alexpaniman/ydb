@@ -1,0 +1,234 @@
+# Verifier reference
+
+Start with [the proof path](../ARCHITECTURE.md) and [the theorem](THEOREM.md). These tables describe the semantic IR. The [native adapter](../native_adapter/README.md) checks which captured YQL programs can be lowered to it.
+
+Look up a name with `python3 -m rbo_verifier --explain NAME`. Regenerate this file from the verification directory with `python3 -m rbo_verifier.reference > contracts/CATALOG.md`.
+
+## Verdicts
+
+A row bound caps each base table. Read all table and value restrictions, assumptions and the observation.
+
+| Status | Interpretation |
+| --- | --- |
+| `VERIFIED_BOUNDED` | All admitted inputs in the reported domain satisfy the comparison. |
+| `COUNTEREXAMPLE` | A difference exists in the model. Check the witness or the reason it could not be decoded. |
+| `UNKNOWN` | The check is inconclusive. A smaller proof, projection or inclusion has only its stated scope. |
+| `SCHEMA_MISMATCH` | The observable output interfaces differ. No solver witness is needed. |
+| `UNSUPPORTED` | The plan, type or observation lies outside the accepted model. |
+| `INVALID_ARGUMENT` | Correct the request before checking the plans. |
+| `SOLVER_ERROR` | The solver process or its protocol failed. No conclusion follows. |
+| `FORMULA_EMITTED` | The requested SMT obligation was written without deciding it. |
+| `WITNESS_NOT_REPRODUCED` | The fixed input failed to reproduce the difference. Other inputs remain unchecked. |
+| `VERIFIED_BOUNDED_CONDITIONAL` | The reported extra premises are required for equality. |
+| `COUNTEREXAMPLE_CONDITIONAL` | The reported extra premises are required for this difference. |
+| `NO_CANDIDATE` | The targeted diagnostic found no candidate. Overall equivalence remains open. |
+| `VERIFIED_BOUNDED_FOR_SOURCE_CSV` | The proof covers the supplied source tables under the reported checks. |
+| `VERIFIED_BOUNDED_FOR_SOURCE_SUBSETS` | The proof covers subsets of those sources up to the stated row limits. |
+| `VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS` | The proof uses the reported size limits derived from the CSV inputs. |
+| `VERIFIED_BOUNDED_FOR_CSV_SIZE_AND_ROW_LIMITS` | The proof uses both CSV size limits and smaller row limits. |
+
+## Checked reductions
+
+A reduction may leave SMT or domain obligations. Only the enclosing verdict establishes its scope.
+
+| Code | Source | What it checks |
+| --- | --- | --- |
+| `logical_bag_congruence` | [rbo_verifier/logical_proofs.py](../rbo_verifier/logical_proofs.py) | Match relational inputs, output multiplicities and any required order, including observable errors. |
+| `logical_projection_congruence` | [rbo_verifier/projection_congruence.py](../rbo_verifier/projection_congruence.py) | Trace result fields through projections and check that dropping fields preserves demand and ordering. |
+| `logical_sort_limit_congruence` | [rbo_verifier/projection_congruence.py](../rbo_verifier/projection_congruence.py) | Match ordering and the returned interval after expanding the top sort. |
+| `logical_union_reassociation` | [rbo_verifier/projection_congruence.py](../rbo_verifier/projection_congruence.py) | Reassociate UNION ALL inputs while preserving duplicate rows and the observed layout. |
+| `logical_shared_subtree_congruence` | [rbo_verifier/shared_subtrees.py](../rbo_verifier/shared_subtrees.py) | Compare shared subplans in their enclosing contexts, preserving correlated choices. |
+| `logical_domain_congruence` | [rbo_verifier/dependent_domain.py](../rbo_verifier/dependent_domain.py) | Check when a dependent lookup domain can be removed without changing results. |
+| `logical_checked_filter_congruence` | [rbo_verifier/subquery_congruence.py](../rbo_verifier/subquery_congruence.py) | Pair scalar checks with their filter gates and the rows demanded by the enclosing limit. |
+| `logical_membership_scalar_congruence` | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) | Match membership tests and which failing scalar lookups reach them. |
+| `logical_keyed_scalar_congruence` | [rbo_verifier/keyed_scalar.py](../rbo_verifier/keyed_scalar.py) | Match correlated lookups per key, including empty and multiple matches. |
+| `logical_global_scalar_congruence` | [rbo_verifier/global_scalar.py](../rbo_verifier/global_scalar.py) | Match uncorrelated scalar values and when their cardinality errors are visible. |
+| `logical_returned_scalars` | [rbo_verifier/returned_scalars.py](../rbo_verifier/returned_scalars.py) | Preserve scalar lookups demanded by returned rows, including pages. |
+| `logical_subquery_group_congruence` | [rbo_verifier/subquery_congruence.py](../rbo_verifier/subquery_congruence.py) | Compare Boolean subqueries with grouped forms, including empty groups and NULLs. |
+| `logical_guarded_congruence` | [rbo_verifier/logical_proofs.py](../rbo_verifier/logical_proofs.py) | Match results inside the modeled domain. The solver must still rule out every reachable exclusion. |
+| `logical_scan_reduction` | [rbo_verifier/logical_congruence.py](../rbo_verifier/logical_congruence.py) | Match Decimal reductions on the same scan inputs under the declared bounds. |
+| `logical_reduction_projection` | [rbo_verifier/reduction_projection.py](../rbo_verifier/reduction_projection.py) | Prove every observed field independently while preserving the joint result and required order. |
+| `logical_lookup_reduction` | [rbo_verifier/lookup_reduction.py](../rbo_verifier/lookup_reduction.py) | Check a lookup transformation against the rows contributing to each reduction. |
+| `logical_key_average` | [rbo_verifier/key_average.py](../rbo_verifier/key_average.py) | Check the identity for an average whose argument is fixed by the group key. |
+| `logical_product_reduction` | [rbo_verifier/product_reduction.py](../rbo_verifier/product_reduction.py) | Match aggregate inputs and multiplicities across product rewrites. |
+| `logical_split_aggregate_congruence` | [rbo_verifier/split_aggregate.py](../rbo_verifier/split_aggregate.py) | Match direct and split reductions, checking the state, grouping and allowed schedules. |
+| `logical_checked_concat_congruence` | [rbo_verifier/logical_proofs.py](../rbo_verifier/logical_proofs.py) | Match checked concatenations and prove that the rewrite preserves observable failures. |
+| `native_archive_identity` | [native_adapter/constant_context.py](../native_adapter/constant_context.py) | Match the retained native programs including implementation choices. |
+| `native_expression_congruence` | [native_adapter/constant_context.py](../native_adapter/constant_context.py) | Match the native contexts after checked expression simplifications. |
+| `native_grouped_join_congruence` | [rbo_verifier/grouped_join.py](../rbo_verifier/grouped_join.py) | Match a grouped join with its retained native implementation under the input bounds. |
+| `native_window_congruence` | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) | Match all window steps and the original ordered result interface. |
+| `native_window_count_order` | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) | Match the window count pipeline after checking assignment and the Uint64 count bound. |
+| `native_partition_expansion` | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) | Check partition keys, kernels and accumulator bounds for the expanded window. |
+| `native_scalar_product_pruning` | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) | Check the remaining partition reductions after pruning a scalar product. |
+| `physical_plan_congruence` | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) | Match a staged endpoint to its logical plan, checking routing, local limits and ordering. |
+| `buffered_scalar_cardinality` | [rbo_verifier/bundle.py](../rbo_verifier/bundle.py) | Use a common scalar failure to mask all buffered slots outside a tighter table cap. |
+| `single_row_bag_smt` | [rbo_verifier/row_lifting.py](../rbo_verifier/row_lifting.py) | Compare a singleton by SMT after proving that bag equality lifts to the requested bound. |
+| `single_row_ordered_smt` | [rbo_verifier/row_lifting.py](../rbo_verifier/row_lifting.py) | Compare a singleton by SMT after checking the common order, slice and row-local computation. |
+
+## Solver, composition and diagnostics
+
+Read the enclosing status, conditions and output positions. A diagnostic can establish only part of the claim.
+
+| Code | Source | What it checks |
+| --- | --- | --- |
+| `smt` | [rbo_verifier/solver.py](../rbo_verifier/solver.py) | Exclude a mismatch by SMT. An in-domain result still leaves the reported exclusions open. |
+| `native_pair_chain` | [rbo_verifier/cli.py](../rbo_verifier/cli.py) | Compose verified adjacent pairs with the same observation, bounds and assumptions. |
+| `joint_reduction_congruence` | [rbo_verifier/bundle.py](../rbo_verifier/bundle.py) | Match aggregate inputs assuming the same joint choices of reduction schedules on both sides. |
+| `logical_shared_input_replay` | [rbo_verifier/shared_subtrees.py](../rbo_verifier/shared_subtrees.py) | Replay a shared input at every copy. This proves inclusion only in the reported direction. |
+| `physical_reduction_projection` | [rbo_verifier/bundle.py](../rbo_verifier/bundle.py) | Prove the reported output positions after checking the physical fold. Other positions remain open. |
+| `keyed_scalar_demand_congruence` | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) | Match per-key scalar demand under the reported error timing assumption. |
+| `scalar_demand_congruence` | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) | Match scalar demand under the reported error timing assumption. |
+| `scalar_timing_smt` | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) | Use SMT to rule out mismatches under the reported error timing assumption. |
+| `scalar_guard_cardinality` | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) | Rule out a scalar error candidate by bounding lookup multiplicity. Other differences remain possible. |
+| `scalar_guard_matches_initial_error` | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) | Match scalar guards to initial errors. This only rules out this family of candidates. |
+
+## Witness replay
+
+Replay fixes the decoded inputs and leaves the remaining admissible choices free.
+
+| Code | Source | What it checks |
+| --- | --- | --- |
+| `function_independent` | [rbo_verifier/replay.py](../rbo_verifier/replay.py) | Rule out agreement and domain exclusions for every admitted function interpretation on the same input. |
+| `disjoint_outcomes` | [rbo_verifier/replay.py](../rbo_verifier/replay.py) | Rule out any common outcome and domain exclusions on this input with binary64 operations left abstract. |
+| `binary64_ground_replay` | [rbo_verifier/replay.py](../rbo_verifier/replay.py) | Rule out agreement and exclusions using independently evaluated binary64 operations on concrete arguments. |
+
+## Scalar types
+
+NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Double storage requires explicit binary64 semantics and Double ordering needs a checked comparison tag. Opaque values support transport only.
+
+| Type | Meaning | SMT | Stored | Parameter | Sort | NULL-equal join | StablePickle |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `Bool` | Boolean | Bool | yes | yes | no | yes | yes |
+| `Double` | Double | Int | yes | no | no | no | no |
+| `String` | byte string | Int | yes | yes | yes | yes | yes |
+| `Utf8` | byte string | Int | yes | yes | yes | yes | yes |
+| `Date` | date, time or interval | Int | yes | yes | yes | yes | yes |
+| `Date32` | date, time or interval | Int | yes | yes | yes | no | no |
+| `Datetime` | date, time or interval | Int | yes | yes | yes | yes | yes |
+| `Datetime64` | date, time or interval | Int | yes | yes | yes | no | no |
+| `Interval` | date, time or interval | Int | yes | yes | yes | no | no |
+| `Interval64` | date, time or interval | Int | yes | yes | yes | no | no |
+| `Timestamp` | date, time or interval | Int | yes | yes | yes | yes | yes |
+| `Timestamp64` | date, time or interval | Int | yes | yes | yes | no | no |
+| `TzTimestamp` | derived UTC timestamp | Int | no | no | no | no | no |
+| `Int16` | fixed-width integer | Int | yes | yes | yes | yes | yes |
+| `Int32` | fixed-width integer | Int | yes | yes | yes | yes | yes |
+| `Int64` | fixed-width integer | Int | yes | yes | yes | yes | yes |
+| `Int8` | fixed-width integer | Int | yes | yes | yes | yes | yes |
+| `Uint16` | fixed-width integer | Int | yes | yes | yes | yes | yes |
+| `Uint32` | fixed-width integer | Int | yes | yes | yes | yes | yes |
+| `Uint64` | fixed-width integer | Int | yes | yes | yes | yes | yes |
+| `Uint8` | fixed-width integer | Int | yes | yes | yes | yes | yes |
+| `DyNumber` | opaque input | Int | yes | no | no | no | no |
+| `Float` | opaque input | Int | yes | no | no | no | no |
+| `JsonDocument` | opaque input | Int | yes | no | no | no | no |
+| `Decimal(p,s)` | scaled Decimal | Int | yes | yes | yes | yes | yes |
+| `Void` | unit marker | Bool | no | no | no | no | no |
+
+## Other input rules
+
+Type identity matters even when two payloads have the same SMT sort.
+
+| Form | Scope |
+| --- | --- |
+| `Decimal(p,s)` | 1 <= p <= 35, 0 <= s <= p. Scaled integer or a special value (nan, neg_inf, pos_inf). |
+| `List<Optional<String>>, List<String>` | External IN membership only. A list is never a stored scalar. |
+| `Double` | Derived passive carrier in default mode. Explicit binary64 mode checks its own arithmetic contract. |
+| `String, Utf8` | Integer ranks encode byte order. Some operations also track lengths or abstract functions. |
+
+## Canonical expression kinds
+
+116 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability.
+
+| Group | Arity | Result | Kinds |
+| --- | --- | --- | --- |
+| `References` | 0 | inferred | bound, column |
+| `Values` | 0 | declared | literal, null, parameter, void |
+| `Boolean folds` | 1..1023 | inferred | and, or |
+| `Boolean tests` | 1 | inferred | exists, not |
+| `Comparisons` | 2 | inferred | eq, gt, gte, lt, lte |
+| `Static membership` | 2..513 | inferred | in |
+| `List membership` | 1 | declared | in_parameter |
+| `Branches` | 3 | declared | if, if_present |
+| `Arithmetic` | 2 | declared | add, div, mul, rem, sub |
+| `Absolute values` | 1 | declared | decimal_abs, integer_abs |
+| `Extrema` | 2 | declared | greatest, least |
+| `Bit operations` | 2 | declared | bit_and, bit_or, bit_xor, rotate_left, rotate_right, shift_left, shift_right |
+| `Bit complement` | 1 | declared | bit_not |
+| `Conversions` | 1 | declared | cast_decimal, cast_double, cast_integral, decimal_to_int, double_to_int, utf8_bytes, widen_integral, wrap_integral |
+| `Stable serialization` | 1 | declared | stable_pickle |
+| `Double operations` | 1 | declared | abs_double, ceil_double, floor_double, is_finite_double, is_inf_double, is_nan_double, negate_double, sqrt_double, trunc_double |
+| `Double rounding` | 2 | declared | round_double |
+| `Time operations` | 1 | declared | int_to_utc, interval_from_days, interval_from_hours, interval_from_microseconds, interval_from_milliseconds, interval_from_minutes, interval_from_seconds, temporal_to_int, timestamp_from_microseconds, timestamp_from_milliseconds, timestamp_from_seconds, to_date, to_date32, to_datetime, to_datetime64, to_days, to_hours, to_interval, to_interval64, to_microseconds, to_milliseconds, to_minutes, to_seconds, to_timestamp, to_timestamp64, utc_day, utc_hour, utc_iso_week, utc_microsecond, utc_millisecond, utc_minute, utc_month, utc_ordinal, utc_second, utc_start_day, utc_start_month, utc_start_quarter, utc_start_week, utc_start_year, utc_week, utc_weekday, utc_year |
+| `Text calls` | 1..3 | declared | text_call |
+| `Partition windows` | 0 | declared | window_avg, window_count, window_max, window_min, window_sum |
+| `Framed windows` | 0 | declared | window_frame_avg, window_frame_count, window_frame_max, window_frame_min, window_frame_sum |
+| `Running windows` | 0 | declared | window_rows_max, window_rows_sum |
+| `Ranking` | 0 | declared | window_dense_rank, window_rank, window_row_number |
+| `Opaque function` | 0..1023 | declared | opaque |
+| `Passive Double` | 3 | declared | opaque_double |
+| `Checked concatenation` | 1..2 | declared | checked_concat |
+
+## Named text calls
+
+32 operations use text_call. A recognized name alone cannot authorize an arbitrary signature.
+
+| Arity | Names |
+| --- | --- |
+| `1` | FormatDate, FormatDatetime, FormatInteger, FormatTimestamp, ParseDate, ParseInteger, ParseTimestamp, Size, String.AsciiToLower, String.AsciiToTitle, String.AsciiToUpper, Unicode.GetLength, Unicode.Strip, Unicode.ToLower, Unicode.ToTitle, Unicode.ToUpper, ValidateUtf8 |
+| `2` | Concat, EndsWith, EndsWithIgnoreCase, EqualsIgnoreCase, ILike, Like, Re2.Grep, Re2.Match, StartsWith, StartsWithIgnoreCase, StringContains, StringContainsIgnoreCase |
+| `3` | Substring, Unicode.ReplaceAll, Unicode.Substring |
+
+## Relational nodes
+
+Logical windows are projects with window expressions. Column order and output names are observable.
+
+| IR class | Fields |
+| --- | --- |
+| `EmptySource` | id |
+| `Scan` | id, table, columns, predicate, pushed_limit, predicate_columns, storage |
+| `PointLookup` | id, input, table, keys, columns |
+| `Project` | id, input, columns, ordered, logical_window |
+| `Filter` | id, input, predicate |
+| `OuterBind` | id, input, dependency, type, nullable, output |
+| `LateralApply` | id, left, right, bindings |
+| `Limit` | id, input, count, offset, phase, ensure_at_most_one |
+| `Sort` | id, input, order, limit, phase |
+| `Aggregate` | id, input, keys, aggregates, phase, distinct_all |
+| `Join` | id, left, right, kind, keys, predicate |
+| `UnionAll` | id, inputs, output, ordered |
+
+## Logical subplans
+
+Consumers bind a value to an outer row. Eliminate all subplans before the physical stage graph.
+
+| IR class | Fields |
+| --- | --- |
+| `ScalarSubplan` | binding, root, output, consumers, dependencies |
+| `ExistsSubplan` | binding, root, predicate, dependencies, consumers, bound_body |
+| `InSubplan` | binding, root, lookup, output, consumers, nullable, dependencies, predicate, element, bound_body |
+
+## Operator settings
+
+Admission also checks phases, state descriptors, demand, dataflow and storage restrictions.
+
+| Setting | Names |
+| --- | --- |
+| `Join` | cross, exclusion, full, inner, left, left_anti, left_semi, right, right_anti, right_semi |
+| `Aggregate` | avg, count, distinct, max, min, some, stddev_samp, sum |
+| `State required` | avg, stddev_samp |
+| `Phase` | final, intermediate, undefined |
+| `Hash function` | ColumnShardHashV1, HashV1, HashV2 |
+
+## Stage connections
+
+At most 2 tasks per stage. Every stream occurrence has a producer port and a consumer slot.
+
+| Kind | Required settings |
+| --- | --- |
+| `map` | - |
+| `stream_lookup` | - |
+| `broadcast` | - |
+| `hash_shuffle` | hash_function, keys, use_spilling |
+| `union_all` | parallel |
+| `merge` | order |

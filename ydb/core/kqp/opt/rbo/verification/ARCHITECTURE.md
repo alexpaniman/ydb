@@ -1,0 +1,123 @@
+# How the RBO verifier reaches a verdict
+
+**Does replacing the before-plan by the after-plan preserve what the query can return?**
+For every database and parameter assignment in the reported domain, compare
+the possible observable results. A result can be an error, a bag with duplicates
+or an ordered sequence. Two errors agree. A success and an error differ.
+[The theorem](contracts/THEOREM.md) gives the exact observation and binary64 variants.
+
+## Check a captured rewrite
+
+Work in `ydb/core/kqp/opt/rbo/verification`. Set `pair` to a saved case directory
+and `RBO_Z3` to an existing Z3 executable. After capture, this path needs only
+the Python source, the three archives and Z3.
+
+```bash
+python3 -m native_adapter verify "$pair/before.json" "$pair/after.json" \
+  --observation "$pair/observation.json" --rows 2 --solver "$RBO_Z3"
+```
+
+The observation archive is the original logical Initial plan. For an ordinal
+capture or a complete physical query, see [the runbook](README.md#check-a-captured-rule-change).
+To check how a decision was reached, use the [generated reference](contracts/CATALOG.md)
+or look up a name locally. These commands do not start a solver.
+
+```bash
+python3 -m rbo_verifier --explain logical_bag_congruence
+python3 -m rbo_verifier --explain 'Decimal(7,2)'
+python3 -m rbo_verifier --explain expressions
+```
+
+For example, the ClickBench Q1 early-pruning pair at two rows reports
+`VERIFIED_BOUNDED`, `bag` and `logical_bag_congruence`. Adding `--explicit-rows`
+to the same command proves the same observation by `smt`. This checks the
+shortcut against the row evaluator. Both checks still rely on the same
+adapter, type rules and scalar semantics.
+
+## Follow one comparison
+
+```text
+native archives -> native adapter ----+
+semantic JSON ---> snapshot reader ---+--> typed IR and validation
+Python builders ----------------------+         |
+                                                v
+                                  admitted pair, bounds and observation
+                                                |
+                           +--------------------+--------------------+
+                           v                                         v
+                checked structural rule                    symbolic evaluation
+                (may finish directly)                (full rows or proved reduction)
+                           |                                         |
+                           +--------------------+--------------------+
+                                                v
+                                 Problem with outstanding obligations
+                                                |
+                                    domain check and comparison
+                                                |
+                                witness replay when required
+                                                |
+                                          Result -> JSON
+```
+
+| Step | Where to read | What a reviewer should check |
+| --- | --- | --- |
+| Decode | [Native adapter](native_adapter/lower.py), [JSON reader](rbo_verifier/snapshot_reader.py) | The exporter preserves a typed program. Lowering must justify the interpretation of each callable, binding, state and operator. |
+| Validate | [validate_snapshot](rbo_verifier/ir.py), [plan schemas](rbo_verifier/plan_schema.py) | Check table constraints, names, types, nullability and inputs before comparing even identical trees. [Subplans](rbo_verifier/subplan_validation.py), [state flow](rbo_verifier/dataflow.py), [windows](rbo_verifier/window_admission.py) and [stages](rbo_verifier/stage_validation.py) have additional checks. |
+| Fix the claim | [Admission](rbo_verifier/admission.py), [bounds](rbo_verifier/bounds.py), [analysis](rbo_verifier/analysis.py) | The two inputs must share compatible catalogs, parameter declarations and result interfaces. Initial decides whether order matters. Facts about Initial's intermediate rows cannot constrain either side. |
+| Choose a proof | [Pair construction](rbo_verifier/verify.py), [logical rules](rbo_verifier/logical_proofs.py), [physical rules](rbo_verifier/physical_congruence.py) | A rule must establish every premise. An unmatched rule can fall through to explicit rows. A failed terminal reduction retries the original roots on a fresh script. |
+| Evaluate | [Shared evaluation](rbo_verifier/evaluation.py), [rows](rbo_verifier/relation.py), [stages](rbo_verifier/stages.py), [bundles](rbo_verifier/bundle.py) | Both plans read the same inputs. Preserve correlated choices within a plan, independent executions across plans and the effect of an error on all buffered results. |
+| Compare | [Observation](rbo_verifier/observation.py), [outcomes](rbo_verifier/outcomes.py), [problem](rbo_verifier/problem.py) | Check missing executions, success versus error, multiplicity and any required ordering. Keep failures of model assumptions separate from query errors. |
+| Decide | [Solver](rbo_verifier/solver.py), [Z3 protocol](rbo_verifier/smt_process.py), [replay](rbo_verifier/replay.py), [witness decoding](rbo_verifier/witness.py) | Exclude unsupported executions first. Cover the whole difference for a proof. A witness needs only one real difference within the domain. |
+
+## What can justify a decision
+
+[Method](rbo_verifier/methods.py) names a checked reduction. Its checker and
+side conditions are part of the trusted code. Method names, hashes and SMT
+transcripts alone cannot reconstruct a proof. Review the checker and the
+[external assumptions](contracts/EXTERNAL_ASSUMPTIONS.md) together.
+
+| Evidence | What follows |
+| --- | --- |
+| A structural rule covers the requested domain | No input rows need to be allocated. A bound of 10¹⁸ can be a number in an arithmetic side condition. |
+| A reduction leaves a smaller SMT problem | Prove the lifting argument and discharge the remaining obligations. A smaller failing database can refute the original claim. A smaller proof alone covers only its own domain. |
+| A modeled operation can leave its valid domain | Rule out each such case before returning a proof. A reachable exclusion can leave `UNKNOWN` even with `in_domain_proof_method`. |
+| A search probe returns UNSAT | The probe failed to find a difference. A proof needs the full mismatch or a checked cover of every branch. |
+| A mismatch depends on an abstract function | Use the model to propose input rows and parameters. Replay leaves interpretations free except for independently established facts. Without confirmation the result stays `UNKNOWN`. |
+| A fixed input gives no difference | `replay_input` returns `WITNESS_NOT_REPRODUCED`. A constrained comparison cannot establish a claim about all inputs. |
+
+A partial projection, an inclusion in one direction or a proof under an extra
+schedule assumption can appear inside an inconclusive report. Read the
+**outer status**, the row and task bounds, the input restrictions and the
+observation. In binary64 mode, also check whether the theorem matches sets of
+outcomes or requires every enabled pair of schedules to agree.
+
+## Extend one layer at a time
+
+- **Scalar type** — Start in [types.py](rbo_verifier/types.py). Specify the
+  payload sort, valid values, stored and parameter roles, ordering, equality
+  and NULL rules. Keep [encoding](rbo_verifier/scalar.py) and
+  [decoding](rbo_verifier/witness.py) consistent at the boundaries.
+- **Expression** — Add a canonical shape to [operations.py](rbo_verifier/operations.py).
+  Justify the native lowering, then check its [overloads](rbo_verifier/expression_types.py),
+  error behavior and SMT interpretation. An unfamiliar function needs an
+  explicit contract for purity, totality and inputs before it can be abstracted.
+- **Operator or aggregate** — Check inputs, output schema and
+  [aggregate states](rbo_verifier/aggregate_types.py). Define row behavior
+  before adding shortcuts. Test absent rows, duplicates, NULLs, order ties,
+  hidden errors and choices shared by multiple consumers.
+- **Proof rule** — Give the checked fact a code and a source in
+  [methods.py](rbo_verifier/methods.py). Add a positive case and a mutation
+  violating each premise. Cross-check small instances with explicit rows and
+  an independent concrete oracle where possible. Keep diagnostics separate.
+
+Run the [contract tests](ut/test_proof_contract.py) with
+`python3 dev.py --suite core --require-solver`. Regenerate the catalog after
+a registry change and run the complete offline suite.
+
+```bash
+python3 -m rbo_verifier.reference > contracts/CATALOG.md
+python3 dev.py --suite all --require-solver
+```
+
+See the [audit map](TRUSTED_CORE.md) for rule-specific arguments, known
+restrictions, concrete tests and runtime evidence.

@@ -90,7 +90,10 @@ def add_input_restrictions(result):
 
 
 def parser(*, native=False, native_endpoints=False, contracts=False, rewrites=False) -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Check bounded equivalence of two new-RBO snapshots")
+    help_text = None if native or native_endpoints else (
+        "Use --explain [NAME] by itself to look up verdicts, methods, types, expressions or nodes offline."
+    )
+    result = argparse.ArgumentParser(description="Check bounded equivalence of two new-RBO snapshots", epilog=help_text)
     result.add_argument("before", type=Path, nargs="?")
     result.add_argument("after", type=Path, nargs="?")
     if rewrites:
@@ -157,7 +160,11 @@ def parser(*, native=False, native_endpoints=False, contracts=False, rewrites=Fa
 
 
 def main(arguments: Sequence[str] | None = None, **loaders) -> int:
-    return report(*run(arguments, **loaders))
+    args = sys.argv[1:] if arguments is None else arguments
+    if not loaders and args and args[0] == "--explain":
+        from .reference import explain
+        return explain(args[1:])
+    return report(*run(args, **loaders))
 
 
 def report(code, verdict):
