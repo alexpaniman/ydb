@@ -49,6 +49,12 @@ after the [builder](../rbo_verifier/problem.py) marks the comparison.
 question with a raw solver status. Adding a trace alias preserves every
 valuation because the alias is fresh and equal to an existing term.
 Sealing the string universe only realizes the already registered domains.
+Text limits become constraints when the string ranks are assigned. A late
+limit, literal or quantified choice changes the scope. A structural proof
+can omit the table slots entirely. Its `Problem.formula()` transcript
+uses the currently allocated symbols without sealing the live input
+domain. A later inspection can still allocate the original bounded inputs
+and assign ranks to all of them together.
 See the [contract regressions](../ut/test_proof_contract.py).
 
 Native snapshots use numeric plan-local IDs for internal bindings and an explicit

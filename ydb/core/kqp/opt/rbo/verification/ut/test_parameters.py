@@ -14,6 +14,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, decimal, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr, SnapshotError, Stage, StageGraph, StageOutput, ValueType, parse_snapshot, query_parameters,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import MismatchBranch
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, date_domain, integer_domain
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     VerificationError, build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
@@ -60,6 +61,36 @@ def problem(before, after):
 
 
 class ParameterAdmissionTest(unittest.TestCase):
+    def test_exporting_a_certificate_does_not_freeze_a_partial_string_domain(self):
+        raw = snapshot(parameter(scalar_type="String"))
+        raw["schema"]["tables"][0]["columns"][0]["type"] = "String"
+        source = parse_snapshot(raw)
+
+        def proof(rows):
+            problem = build_transformation_pair_problem(
+                source, source, rows, observation_snapshot=source, structural_only=True)
+            self.assertTrue(problem.unconditional_certificate)
+            return problem
+
+        small, large = proof(2), proof(10**18)
+        for problem in (small, large):
+            initial = problem.script.assertions
+            emitted = problem.formula()
+            self.assertEqual(emitted, problem.branch_formula(problem.semantic_mismatch))
+            self.assertIn("(assert false)", emitted)
+            self.assertIn("(assert true)", problem.probe(MismatchBranch("live", smt.TRUE)).formula())
+            self.assertEqual(problem.script.assertions, initial)
+            self.assertEqual(len(problem.script.declarations), 1)  # Only the parameter.
+            self.assertEqual(solve(problem, "unused").status, "VERIFIED_BOUNDED")
+
+        # Compare with allocating two slots before requesting any transcript.
+        reference = proof(2)
+        self.assertEqual(small.witness_values(), reference.witness_values())
+        self.assertEqual(small.formula(), reference.formula())
+        self.assertEqual(len(small.script.string_literals), 3)  # Two keys plus the parameter.
+        self.assertFalse(small.script.restricted)
+        self.assertEqual(solve(small, "unused").status, "VERIFIED_BOUNDED")
+
     def test_exact_supported_types_and_nullability(self):
         for scalar_type in TYPES:
             for nullable in (False, True):

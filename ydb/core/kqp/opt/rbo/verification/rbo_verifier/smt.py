@@ -11,6 +11,7 @@ import re
 import sys
 from collections import OrderedDict
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence, TypeAlias
 
@@ -1804,6 +1805,21 @@ class Script:
     @property
     def assertions(self) -> tuple[Term, ...]:
         return tuple(self._assertions)
+
+    def preview(self, branch: Term | None, values: tuple[ModelValue, ...], timeout_ms: int | None) -> str:
+        """Render a transcript without fixing string ranks for future input slots.
+
+        A discharged comparison can be exported before any tables exist.
+        Sealing on this copy appends only global assertions. Share immutable
+        terms and declarations, and keep the live assertion logs untouched.
+        """
+        draft = copy(self)
+        draft._global_assertions = self._global_assertions.copy()
+        draft._assertions = self._assertions.copy()
+        draft._scope_render_cache = _ScopeRenderCache()
+        if branch is None:
+            return draft.render(values, timeout_ms)
+        return draft.render_branch(branch, values, timeout_ms)
 
     def render(
         self,

@@ -8,7 +8,6 @@ the mismatch is already false. A lifted check retains its SMT mismatch.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from functools import cached_property
 from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 
@@ -24,26 +23,31 @@ from .scalar import Encoder, Value
 from .stages import TASKS
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _LazyInputs(Mapping[str, tuple[WitnessRow, ...]]):
     """Keep inputs accessible to diagnostics after a proof discharges the mismatch."""
 
     catalog: InputCatalog
     row_bound: RowBound
     script: smt.Script
+    _rows: Mapping[str, tuple[WitnessRow, ...]] | None = field(init=False, default=None, compare=False)
 
-    @cached_property
-    def rows(self) -> Mapping[str, tuple[WitnessRow, ...]]:
-        # No table slots are needed for UNSAT. Materializing slots on demand
-        # still goes through Database's ordinary allocation and resource checks.
-        try:
-            with self.script._realize_declared_domain():
-                return Database(self.catalog, self.row_bound, self.script).witness
-        except RelationError as error:
-            raise VerificationError(str(error)) from error
+    @property
+    def pending(self) -> bool:
+        return self._rows is None
 
     def __getitem__(self, table: str) -> tuple[WitnessRow, ...]:
-        return self.rows[table]
+        # No table slots are needed for UNSAT. Materializing slots on demand
+        # still goes through Database's ordinary allocation and resource checks.
+        rows = self._rows
+        if rows is None:
+            try:
+                with self.script._realize_declared_domain():
+                    rows = Database(self.catalog, self.row_bound, self.script).witness
+            except (RelationError, smt.SmtError) as error:
+                raise VerificationError(str(error)) from error
+            object.__setattr__(self, "_rows", rows)
+        return rows[table]
 
     def __iter__(self) -> Iterator[str]:
         return (t.name for t in self.catalog.tables if t.derived_from is None)
@@ -340,14 +344,11 @@ class Problem:
     ) -> str:
         if self.diagnostic_only:
             return self.branch_formula(self.semantic_mismatch, values, timeout_ms)
-        try:
-            text = self.script.render(values, timeout_ms)
-            if self.semantic_mode is not None and self.uses_structural_reduction:
-                # The residual formula alone cannot audit the structural step.
-                return "; Structural reduction for outcome language equality.\n" + text
-            return text
-        except smt.SmtError as error:
-            raise VerificationError(str(error)) from error
+        text = self._render(None, values, timeout_ms)
+        if self.semantic_mode is not None and self.uses_structural_reduction:
+            # The residual formula alone cannot audit the structural step.
+            return "; Structural reduction for outcome language equality.\n" + text
+        return text
 
     def obligations(self) -> Iterator[MismatchBranch]:
         """All branches authorized for rendering on this script."""
@@ -368,12 +369,17 @@ class Problem:
     ) -> str:
         if not any(branch is candidate for candidate in self.obligations()):
             raise VerificationError("solver branch does not belong to this problem")
+        return self._render(branch.predicate, values, timeout_ms)
+
+    def _render(self, predicate: smt.Term | None, values: Iterable[smt.ModelValue], timeout_ms: int | None) -> str:
         try:
-            return self.script.render_branch(
-                branch.predicate,
-                values,
-                timeout_ms,
-            )
+            # Requesting values may itself allocate the previously unused inputs.
+            projection = tuple(values)
+            if isinstance(self.witness, _LazyInputs) and self.witness.pending:
+                return self.script.preview(predicate, projection, timeout_ms)
+            if predicate is None:
+                return self.script.render(projection, timeout_ms)
+            return self.script.render_branch(predicate, projection, timeout_ms)
         except smt.SmtError as error:
             raise VerificationError(str(error)) from error
 
