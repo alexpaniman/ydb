@@ -49,8 +49,10 @@ void CheckWindowSort(const TString& function, bool extraSortKey, bool ascending)
                 ctx.NewCallable(pos, "Int32", {ctx.NewAtom(pos, literal)})})}));
     }
     UNIT_ASSERT(TPhysicalWindowBuilder::CanBuildWindow(*window));
-    auto physical = TPhysicalWindowBuilder(*window, ctx, pos, names).BuildPhysicalOp(
-        ctx.NewCallable(pos, "AsList", std::move(rows)));
+    const auto input = NPhysicalConvertionUtils::TStageBody::Narrow(
+        ctx.NewCallable(pos, "Iterator", {ctx.NewCallable(pos, "AsList", std::move(rows))}));
+    const auto body = TPhysicalWindowBuilder(*window, ctx, pos, names).BuildPhysicalOp(input);
+    auto physical = body.AsNarrow(ctx);
     UNIT_ASSERT_C(NYql::InstantAnnotateTypes(physical, ctx, false, types), ctx.IssueManager.GetIssues().ToString());
     const auto* item = physical->GetTypeAnn()->Cast<TStreamExprType>()->GetItemType()->Cast<TStructExprType>();
     UNIT_ASSERT(item->FindItemType(names.Get(result)) == resultType);
