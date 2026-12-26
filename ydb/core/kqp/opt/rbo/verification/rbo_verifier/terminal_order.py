@@ -444,7 +444,7 @@ def complete_order_mismatch(terminals, families, scalar):
     changed = smt.or_(*(changes_order(a, b) for a in rows for b in rows if a is not b))
     different = smt.not_(bag_equal(*bags, scalar))
     branches = (MismatchBranch("different_order", changed), MismatchBranch("different_bags", different))
-    return FamilyMismatch(smt.or_(changed, different), branches)
+    return FamilyMismatch(branches)
 
 
 def observed_slices(terminals, families):

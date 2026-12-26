@@ -3745,7 +3745,7 @@ class BundleContractTest(unittest.TestCase):
             conditions = (key, key) if fixed else (answer, smt.not_(answer))
             guards = [relation_model.MismatchBranch("count", predicate, scalar_guard=ScalarGuard(side, "lookup"))
                       for side, predicate in zip(("before", "after"), conditions, strict=True)]
-            mismatch = relation_model.FamilyMismatch(smt.FALSE, ())
+            mismatch = relation_model.FamilyMismatch((relation_model.MismatchBranch("same", smt.FALSE),))
             problem = assemble_problem(script, {}, mismatch, guards, row_bound=2, method=methods.Method.GUARDED,
                                        abstract_text=True,
                                        parameters={"key": Value("Bool", smt.FALSE, key)})
@@ -3832,7 +3832,7 @@ class BundleContractTest(unittest.TestCase):
         excluded = script.fresh_function("opaque", (smt.INT,), smt.BOOL)(smt.ZERO)
         guard = relation_model.MismatchBranch("guard", excluded)
         branch = relation_model.MismatchBranch("different", smt.TRUE)
-        mismatch = relation_model.FamilyMismatch(smt.TRUE, (branch,))
+        mismatch = relation_model.FamilyMismatch((branch,))
         problem = assemble_problem(script, {}, mismatch, [guard], abstract_udf=True)
         # A candidate can choose f(0) = false. Confirmation has to allow
         # f(0) = true even though the mismatch itself is unconditional.
@@ -3858,7 +3858,7 @@ class BundleContractTest(unittest.TestCase):
         answer = script.fresh_function("byte_text:EndsWith", (smt.INT, smt.INT), smt.BOOL)(
             text, script.string_atom("京"),
         )
-        mismatch = relation_model.FamilyMismatch(chosen, (relation_model.MismatchBranch("candidate", chosen),))
+        mismatch = relation_model.FamilyMismatch((relation_model.MismatchBranch("candidate", chosen),))
         problem = assemble_problem(script, witness, mismatch, [], parameters=parameters, abstract_text=True)
         result = solve(problem, SOLVER, 1, 5000)
         self.assertEqual(result.to_json()["witness_method"], "function_independent")
@@ -3893,7 +3893,7 @@ class BundleContractTest(unittest.TestCase):
                                smt.bool_value(bool(mask & (1 << offset))))
 
             test = smt.ite(at_literal, branch(2), branch(0))
-            mismatch = relation_model.FamilyMismatch(test, (relation_model.MismatchBranch("case", test),))
+            mismatch = relation_model.FamilyMismatch((relation_model.MismatchBranch("case", test),))
             problem = assemble_problem(script, {}, mismatch, [], abstract_udf=True,
                                        parameters={"$x": Value("String", smt.FALSE, x)})
             result = solve(problem, SOLVER, 1, 5000)

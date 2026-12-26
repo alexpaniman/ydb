@@ -249,8 +249,13 @@ preferred admission premises =>
 ```
 
 These equalities concern the selected mode's obligation.
-[language_mismatch](../rbo_verifier/outcomes.py) assembles the canonical and general forms by local Boolean
-distribution. The preferred equivalence additionally relies on the admitted
+[FamilyMismatch](../rbo_verifier/outcomes.py) derives both forms from one
+immutable list of alternatives. For a common guard `G` and two differences
+`A` and `B`, the canonical term keeps `G AND (A OR B)` together. The
+general branches test `G AND A` and `G AND B` separately. Empty languages
+remain independent alternatives. [Contract tests](../ut/test_proof_contract.py)
+check this distribution and reject domain exclusions as semantic differences.
+The preferred equivalence additionally relies on the admitted
 null-safe uniqueness and key-covering total order. Solver-backed representative
 regressions prove both equalities, including sparse nullable composite keys,
 and pin branch order. A future edit to either representation requires reviewing

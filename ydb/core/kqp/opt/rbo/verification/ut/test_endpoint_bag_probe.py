@@ -291,7 +291,7 @@ class EndpointProbeHookTests(unittest.TestCase):
             return original(state, *args, **kwargs)
 
         branch = MismatchBranch("probe", smt.FALSE)
-        mismatch = FamilyMismatch(smt.FALSE, (branch,))
+        mismatch = FamilyMismatch((branch,))
         with (patch.object(evaluation.Evaluation, "boundary", observe),
               patch.object(verify, "endpoint_bag_mismatch", return_value=mismatch),
               patch.object(evaluation, "assemble_problem", wraps=assemble_problem) as finish):

@@ -399,7 +399,7 @@ def certified_problem(catalog: InputCatalog, row_bound: RowBound, scalar: Encode
 def discharged_mismatch(method: Method) -> FamilyMismatch:
     """Keep the semantic disjunct false, regardless of outstanding exclusions."""
     branch = MismatchBranch(method.code, smt.FALSE)
-    return FamilyMismatch(smt.FALSE, (branch,), (branch,))
+    return FamilyMismatch((branch,), preferred_branches=(branch,))
 
 
 def discharged_problem(script, witness, method: Method, semantic_mode, row_bound, *,

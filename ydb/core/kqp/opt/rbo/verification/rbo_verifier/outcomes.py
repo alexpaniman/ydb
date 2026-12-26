@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import KW_ONLY, dataclass, replace
 from enum import Enum
+from functools import cached_property
 from typing import TYPE_CHECKING, Literal
 
 from . import smt
@@ -99,6 +100,11 @@ class MismatchBranch:
                        domain_reason=reason, scalar_guard=replace(site, kind=kind))
 
 
+def _check_alternative(branch: MismatchBranch) -> None:
+    if not isinstance(branch, MismatchBranch) or branch.domain_reason is not None or branch.scalar_guard is not None:
+        raise ValueError("an exact mismatch needs semantic branches without domain exclusions")
+
+
 @dataclass(frozen=True, slots=True)
 class ScheduleProof:
     """All checks must be UNSAT. Only then is the residual an exact cover.
@@ -118,8 +124,14 @@ class ScheduleProof:
         return self.checks + optional + self.residual
 
     def __post_init__(self):
+        object.__setattr__(self, "checks", tuple(self.checks))
+        object.__setattr__(self, "residual", tuple(self.residual))
         if not self.checks:
             raise ValueError("schedule proof requires at least one check")
+        if self.abstract_residual is not None and not self.residual:
+            raise ValueError("an abstract residual needs exact branches for fallback")
+        for branch in self.obligations:
+            _check_alternative(branch)
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,12 +163,35 @@ class ExecutionStatus:
         return smt.and_(self.failure, smt.not_(self.success), other.success, smt.not_(other.failure))
 
 
-@dataclass(frozen=True, slots=True)
-class FamilyMismatch:
-    """Canonical mismatch formula, exact branches and optional stronger tests."""
+@dataclass(frozen=True)
+class GuardedBranches:
+    """Keep the common guard factored in the formula and distribute it for independent checks."""
 
-    counterexample: smt.Term
-    branches: tuple[MismatchBranch, ...]
+    guard: smt.Term
+    alternatives: tuple[MismatchBranch, ...]
+
+    def __post_init__(self):
+        object.__setattr__(self, "alternatives", tuple(self.alternatives))
+        if self.guard.sort != smt.BOOL or not self.alternatives:
+            raise ValueError("guarded alternatives need a Boolean guard and at least one branch")
+        for branch in self.alternatives:
+            _check_alternative(branch)
+
+    @cached_property
+    def predicate(self) -> smt.Term:
+        return smt.and_(self.guard, smt.or_(*(b.predicate for b in self.alternatives)))
+
+    @cached_property
+    def branches(self) -> tuple[MismatchBranch, ...]:
+        return tuple(replace(b, predicate=smt.and_(self.guard, b.predicate)) for b in self.alternatives)
+
+
+@dataclass(frozen=True)
+class FamilyMismatch:
+    """One exact disjunction. Derive the canonical and expanded queries from the same cases."""
+
+    alternatives: tuple[MismatchBranch | GuardedBranches, ...]
+    _: KW_ONLY
     # Optional exact portfolio whose shape is preferable to the canonical
     # formula for the solver.  None deliberately means that ordinary
     # canonical-first scheduling remains in force.
@@ -167,6 +202,41 @@ class FamilyMismatch:
     # For an all-schedules comparison, a fixed input distinguishes the
     # plans only if both languages exist and no observation is shared.
     disjointness_blocker: smt.Term | None = None
+
+    def __post_init__(self):
+        object.__setattr__(self, "alternatives", tuple(self.alternatives))
+        if not self.alternatives:
+            raise ValueError("an exact mismatch needs at least one alternative")
+        for branch in self.alternatives:
+            if not isinstance(branch, GuardedBranches):
+                _check_alternative(branch)
+        if self.preferred_branches is not None:
+            object.__setattr__(self, "preferred_branches", tuple(self.preferred_branches))
+            if not self.preferred_branches:
+                raise ValueError("a preferred exact portfolio needs at least one branch")
+            for branch in self.preferred_branches:
+                _check_alternative(branch)
+        object.__setattr__(self, "sufficient_proofs", tuple(self.sufficient_proofs))
+        if any(not isinstance(proof, ScheduleProof) for proof in self.sufficient_proofs):
+            raise ValueError("each sufficient proof needs its own schedule checks")
+        if self.witness_errors is not None:
+            object.__setattr__(self, "witness_errors", tuple(self.witness_errors))
+            if len(self.witness_errors) != 2 or any(flag.sort != smt.BOOL for flag in self.witness_errors):
+                raise ValueError("a witness needs one Boolean error flag per side")
+        if self.disjointness_blocker is not None and self.disjointness_blocker.sort != smt.BOOL:
+            raise ValueError("the outcome overlap check must be Boolean")
+
+    @cached_property
+    def counterexample(self) -> smt.Term:
+        # Preserve the identity of a sole predicate, including a large disjunction.
+        if len(self.alternatives) == 1:
+            return self.alternatives[0].predicate
+        return smt.or_(*(b.predicate for b in self.alternatives))
+
+    @cached_property
+    def branches(self) -> tuple[MismatchBranch, ...]:
+        return tuple(branch for case in self.alternatives
+                     for branch in (case.branches if isinstance(case, GuardedBranches) else (case,)))
 
     def with_status(self, left: ExecutionStatus, right: ExecutionStatus) -> FamilyMismatch:
         flags = left.always_fails_against(right), right.always_fails_against(left)
@@ -308,8 +378,8 @@ def language_mismatch(
         overlap = smt.or_(*(smt.and_(a.enabled, b.enabled, equality[i][j])
                             for i, a in enumerate(left) for j, b in enumerate(right)))
         blocker = smt.or_(empty[0].predicate, empty[1].predicate, overlap)
-        return FamilyMismatch(smt.or_(*(b.predicate for b in branches)), branches,
-                              preferred_branches=preferred, sufficient_proofs=proofs, disjointness_blocker=blocker)
+        return FamilyMismatch(branches, preferred_branches=preferred, sufficient_proofs=proofs,
+                              disjointness_blocker=blocker)
 
     enabled = smt.and_(
         smt.or_(*(o.enabled for o in left)),
@@ -320,13 +390,11 @@ def language_mismatch(
         ("left", tuple(_unmatched(left, right, equality))),
         ("right", tuple(_unmatched(right, left, tuple(zip(*equality, strict=True))))),
     )
-    differences = smt.or_(*(p for _, side in unmatched for p in side))
-    counterexample = smt.or_(empty[0].predicate, empty[1].predicate, smt.and_(enabled, differences))
-    branches = empty + tuple(
-        MismatchBranch(f"{name}_outcome_{i}_unmatched", smt.and_(enabled, predicate))
+    differences = tuple(
+        MismatchBranch(f"{name}_outcome_{i}_unmatched", predicate)
         for name, side in unmatched for i, predicate in enumerate(side)
     )
-    mismatch = FamilyMismatch(counterexample, branches)
+    mismatch = FamilyMismatch((*empty, GuardedBranches(enabled, differences)))
     if any(o.error != smt.FALSE for o in (*left, *right)):
         mismatch = mismatch.with_status(ExecutionStatus.of(left), ExecutionStatus.of(right))
     if len(left) != 1 or len(right) != 1 or not (left[0].choices or right[0].choices):

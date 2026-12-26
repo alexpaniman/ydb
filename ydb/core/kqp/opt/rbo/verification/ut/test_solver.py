@@ -399,15 +399,14 @@ class SolverProtocolTest(unittest.TestCase):
         script = smt.Script()
         left = script.fresh_constant("left_mismatch", smt.BOOL)
         right = script.fresh_constant("right_mismatch", smt.BOOL)
-        predicate = smt.or_(left, right)
-        mismatch = relation_model.FamilyMismatch(predicate, (
+        mismatch = relation_model.FamilyMismatch((
             relation_model.MismatchBranch("left", left),
             relation_model.MismatchBranch("right", right),
         ))
         problem = assemble_problem(script, mock.Mock(witness={}), mismatch, [])
         emitted = problem.formula()
         # A syntactically redundant OR must not lose the canonical identity.
-        self.assertIs(script.assertions[-1], predicate)
+        self.assertIs(script.assertions[-1], mismatch.counterexample)
         unsat = subprocess.CompletedProcess(["z3"], 0, "unsat\n", "")
         with (
             mock.patch.object(smt, "_render_scope", side_effect=AssertionError("canonical body rebuilt")),
@@ -447,7 +446,8 @@ class SolverProtocolTest(unittest.TestCase):
                         else:
                             assemble_problem(
                                 script, mock.Mock(witness={}),
-                                relation_model.FamilyMismatch(predicate, ()), exclusions,
+                                relation_model.FamilyMismatch((relation_model.MismatchBranch("test", predicate),)),
+                                exclusions,
                             )
                         return (script.render(), script.render_branch(predicate, values[:2], timeout_ms=7))
                     self.assertEqual(render(False), render(True))
@@ -457,8 +457,7 @@ class SolverProtocolTest(unittest.TestCase):
         left = script.fresh_constant("left_mismatch", smt.BOOL)
         right = script.fresh_constant("right_mismatch", smt.BOOL)
         excluded = script.fresh_constant("excluded", smt.BOOL)
-        predicate = smt.or_(left, right)
-        mismatch = relation_model.FamilyMismatch(predicate, (
+        mismatch = relation_model.FamilyMismatch((
             relation_model.MismatchBranch("left", left),
             relation_model.MismatchBranch("right", right),
         ))
@@ -621,7 +620,7 @@ class SolverProtocolTest(unittest.TestCase):
         def mismatch(left, right, empty=smt.FALSE):
             predicates = (empty, smt.FALSE, left, right)
             branches = tuple(relation_model.MismatchBranch(str(i), p) for i, p in enumerate(predicates))
-            return relation_model.FamilyMismatch(smt.or_(*predicates), branches)
+            return relation_model.FamilyMismatch(branches)
 
         # Exact structural equality accepts separate nodes, not just identity.
         original = smt.not_(a)
@@ -640,7 +639,7 @@ class SolverProtocolTest(unittest.TestCase):
                 self.assertIsNone(comparison_proofs._preferred_singleton_mismatch_branches(mismatch(left, right, empty)))
         exact = mismatch(a, a)
         self.assertIsNone(comparison_proofs._preferred_singleton_mismatch_branches(
-            replace(exact, branches=exact.branches + (relation_model.MismatchBranch("extra", b),)),
+            replace(exact, alternatives=exact.alternatives + (relation_model.MismatchBranch("extra", b),)),
         ))
 
     @unittest.skipUnless(SOLVER, "requires Z3 for bitwise witness search")

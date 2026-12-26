@@ -262,7 +262,7 @@ def endpoint_bag_mismatch(
     # a differing count necessarily identifies an existing present row value.
     predicate = smt.not_(smt.eq(multiplicity(lrel, lrows), multiplicity(rrel, rrows)))
     branch = MismatchBranch("endpoint_bag_multiplicity", predicate)
-    return FamilyMismatch(predicate, (branch,), (branch,))
+    return FamilyMismatch((branch,), preferred_branches=(branch,))
 
 
 def family_mismatch(
@@ -371,7 +371,7 @@ def bundle_mismatch(
                 # With both successes possible, neither slot's successful
                 # language is empty. A missing replay check must allow overlap.
                 shared_slots.append(slot.disjointness_blocker if slot.disjointness_blocker is not None else smt.TRUE)
-    mismatch = FamilyMismatch(smt.or_(*(b.predicate for b in branches)), tuple(branches))
+    mismatch = FamilyMismatch(tuple(branches))
     if not universal:
         return mismatch.with_status(lhs, rhs)
     # Independent slots can agree simultaneously on a successful tuple.

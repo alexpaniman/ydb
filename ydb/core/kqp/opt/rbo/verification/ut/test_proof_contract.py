@@ -21,7 +21,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_terms import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import (
-    FamilyMismatch, GuardKind, MismatchBranch, ScalarGuard,
+    FamilyMismatch, GuardedBranches, GuardKind, MismatchBranch, ScalarGuard, ScheduleProof,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import (
     assemble_problem, diagnostic_problem, discharged_mismatch, discharged_problem,
@@ -457,6 +457,58 @@ class ScalarGuardTest(unittest.TestCase):
 
 
 class ProofEvidenceTest(unittest.TestCase):
+    def test_exact_mismatch_has_one_immutable_source(self):
+        gate = smt.symbol("gate", smt.BOOL)
+        first = MismatchBranch("one", smt.symbol("a", smt.BOOL))
+        second = MismatchBranch("two", smt.symbol("b", smt.BOOL), witness_error_side="before")
+        terms = [second]
+        cases = [first, GuardedBranches(gate, terms)]
+        mismatch = FamilyMismatch(cases)
+        self.assertEqual(mismatch.counterexample, smt.or_(first.predicate, smt.and_(gate, second.predicate)))
+        terms.clear()
+        cases.clear()
+        self.assertEqual(mismatch.branches, (first, replace(second, predicate=smt.and_(gate, second.predicate))))
+        with self.assertRaisesRegex(TypeError, "counterexample"):
+            replace(mismatch, counterexample=smt.FALSE)
+        with self.assertRaisesRegex(TypeError, "branches"):
+            replace(mismatch, branches=(first,))
+
+        domain = MismatchBranch("outside", smt.TRUE, "assumption violation")
+        for constructor in (
+            lambda: FamilyMismatch(()),
+            lambda: FamilyMismatch((domain,)),
+            lambda: FamilyMismatch((first,), preferred_branches=()),
+            lambda: FamilyMismatch((first,), preferred_branches=(domain,)),
+            lambda: FamilyMismatch((first,), sufficient_proofs=(first,)),
+            lambda: FamilyMismatch((first,), witness_errors=(smt.FALSE,)),
+            lambda: FamilyMismatch((first,), witness_errors=(smt.FALSE, smt.ONE)),
+            lambda: FamilyMismatch((first,), disjointness_blocker=smt.ONE),
+            lambda: ScheduleProof((first,), (domain,)),
+            lambda: ScheduleProof((first,), abstract_residual=second),
+            lambda: GuardedBranches(smt.ONE, (first,)),
+            lambda: GuardedBranches(gate, ()),
+            lambda: GuardedBranches(gate, (domain,)),
+        ):
+            with self.assertRaises(ValueError):
+                constructor()
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_expanded_mismatch_agrees_with_the_factored_boolean_formula(self):
+        script = smt.Script()
+        missing, enabled, left, right = (script.fresh_constant(k, smt.BOOL)
+                                         for k in ("empty", "enabled", "left", "right"))
+        match = FamilyMismatch((
+            MismatchBranch("empty", missing),
+            GuardedBranches(enabled, (MismatchBranch("left", left), MismatchBranch("right", right))),
+        ))
+        expected = smt.or_(missing, smt.and_(enabled, smt.or_(left, right)))
+        expanded = smt.or_(*(b.predicate for b in match.branches))
+        script.assert_obligation(smt.or_(
+            smt.not_(smt.eq(expected, match.counterexample)),
+            smt.not_(smt.eq(expected, expanded)),
+        ))
+        self.assertEqual(verify.query_solver(verify.Problem(script, {}), SOLVER, timeout_ms=3000).status, "unsat")
+
     def test_verdict_cannot_hide_or_mislabel_evidence(self):
         for status, fields in (
             ("VERIFIED", {}),
@@ -495,7 +547,7 @@ class ProofEvidenceTest(unittest.TestCase):
 
     def test_singleton_check_needs_a_lifting_argument_and_an_smt_result(self):
         branch = MismatchBranch("different", smt.TRUE)
-        mismatch = FamilyMismatch(smt.TRUE, (branch,))
+        mismatch = FamilyMismatch((branch,))
 
         def build(method, slots):
             return assemble_problem(smt.Script(), {}, mismatch, [], row_bound=10, method=method, solver_row_bound=slots)
