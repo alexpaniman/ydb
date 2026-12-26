@@ -36,9 +36,10 @@ TString HermeticSolver() {
 class TRecordingSemanticSnapshotSink final : public IRBOSemanticSnapshotSink {
 public:
     explicit TRecordingSemanticSnapshotSink(
-        std::optional<ui64> transformationPrefixTarget = std::nullopt, TString stage = {})
+        std::optional<ui64> transformationPrefixTarget = std::nullopt, TString stage = {}, bool native = false)
         : TransformationPrefixTarget(transformationPrefixTarget)
         , Stage(std::move(stage))
+        , Native(native)
     {
     }
 
@@ -55,6 +56,10 @@ public:
         return Stage;
     }
 
+    bool CaptureNativeStructure() const override {
+        return Native;
+    }
+
     TVector<TRBOSemanticSnapshotBoundaryResultV1> Extract() {
         std::lock_guard guard(Mutex);
         return std::move(Results);
@@ -63,6 +68,7 @@ public:
 private:
     const std::optional<ui64> TransformationPrefixTarget;
     const TString Stage;
+    const bool Native;
     std::mutex Mutex;
     TVector<TRBOSemanticSnapshotBoundaryResultV1> Results;
 };
@@ -580,15 +586,16 @@ struct TSnapshotPair {
     NJson::TJsonValue Verdict;
 };
 
-TSnapshotPair CaptureRealHostSnapshotPair(
+TVector<TRBOSemanticSnapshotBoundaryResultV1> CaptureBoundaries(
     TKikimrRunner& kikimr,
-    const TString& query)
+    const TString& query,
+    bool native)
 {
     NYql::TExprContext moduleContext;
     NYql::IModuleResolver::TPtr moduleResolver;
     UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
 
-    auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
+    auto sink = std::make_shared<TRecordingSemanticSnapshotSink>(std::nullopt, TString{}, native);
     auto host = MakeHost(
         kikimr.GetTestServer(),
         std::move(moduleResolver),
@@ -600,11 +607,18 @@ TSnapshotPair CaptureRealHostSnapshotPair(
     });
     UNIT_ASSERT_C(prepared.Success(), prepared.Issues().ToString());
 
-    const auto results = sink->Extract();
+    auto results = sink->Extract();
     UNIT_ASSERT_VALUES_EQUAL(results.size(), 2);
     UNIT_ASSERT(results[0].Boundary == ERBOSemanticSnapshotBoundaryV1::Initial);
     UNIT_ASSERT(results[1].Boundary == ERBOSemanticSnapshotBoundaryV1::Final);
+    return results;
+}
 
+TSnapshotPair CaptureRealHostSnapshotPair(
+    TKikimrRunner& kikimr,
+    const TString& query)
+{
+    const auto results = CaptureBoundaries(kikimr, query, false);
     auto initial = ParseSnapshot(results[0]);
     auto final = ParseSnapshot(results[1]);
     UNIT_ASSERT(initial["stage_graph"].IsNull());
@@ -1234,6 +1248,41 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             subplans[0]["dependencies"].GetArraySafe().size(),
             1);
         UNIT_ASSERT(pair.Final["plan"]["subplans"].GetArraySafe().empty());
+    }
+
+    Y_UNIT_TEST(NativeMarkJoinMapsTheRangeFilteredColumnShards) {
+        TKikimrRunner kikimr;
+        CreateExistsColumnTables(kikimr);
+        const auto results = CaptureBoundaries(kikimr, R"(--!syntax_v1
+            SELECT l.Id
+            FROM `/Root/RboExistsInner` AS l
+            WHERE l.Payload IS NOT NULL OR EXISTS (
+                SELECT 1 FROM `/Root/RboExistsOuter` AS r
+                WHERE l.MatchKey = r.Id AND r.Id > 0
+            );
+        )", true);
+        const auto& final = results.back();
+        NJson::TJsonValue archive;
+        UNIT_ASSERT_C(NJson::ReadJsonTree(final.NativeStructureJson, &archive, true), final.NativeStructureError);
+        UNIT_ASSERT_C(archive["execution"].IsMap(), archive["execution_error"].GetStringSafe());
+        const auto& execution = archive["execution"];
+        size_t ranges = 0;
+        for (const auto& op : archive["operators"].GetArraySafe()) {
+            if (op["kind"].GetStringSafe() == "Read" && op["fields"]["has_range_info"].GetBooleanSafe()) {
+                const auto& read = execution["reads"][op["id"].GetStringSafe()];
+                UNIT_ASSERT(read["predicate"].IsMap() || read["native_range"].GetBooleanSafe());
+                ++ranges;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ranges, 1);
+        size_t shuffles = 0;
+        for (const auto& edge : execution["graph"]["edges"].GetArraySafe()) {
+            if (edge["kind"].GetStringSafe() == "hash_shuffle") {
+                UNIT_ASSERT_VALUES_EQUAL(edge["hash_function"].GetStringSafe(), "ColumnShardHashV1");
+                ++shuffles;
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(shuffles, 1);
     }
 
     Y_UNIT_TEST(RealHostVerifiesTwoDependencyCorrelatedExists) {

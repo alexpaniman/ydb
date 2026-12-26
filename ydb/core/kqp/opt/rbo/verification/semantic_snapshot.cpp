@@ -14285,9 +14285,12 @@ private:
         {
             return false;
         }
+        // A key range, like a pushed filter, selects rows on their
+        // original shards. ExportStorageRead must still encode the
+        // predicate or require explicit range checking by the adapter.
         const auto* read = ColumnShardOrigin(*join.GetChild(mapSide));
         if (!read || read->StorageType != NYql::EStorageType::ColumnStorage || read->SortDir != ESortDir::None ||
-            read->Limit || read->RangeInfo)
+            read->Limit)
         {
             return false;
         }
