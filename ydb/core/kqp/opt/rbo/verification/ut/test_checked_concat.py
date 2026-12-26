@@ -11,6 +11,8 @@ except ImportError:
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import admission, verify as verifier
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_inputs
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column,
     Expr,
@@ -1203,8 +1205,6 @@ class CheckedConcatProofTest(unittest.TestCase):
         assert_abstract_candidate(self, problem)
 
     def test_same_selector_sees_the_same_visits_even_when_a_name_can_be_discarded(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_concat_inputs
-
         for top in (False, True):
             before, after = (_name_product(inner, top=top) for inner in (False, True))
             for a, b in ((before, after), (after, before)):
@@ -1213,10 +1213,10 @@ class CheckedConcatProofTest(unittest.TestCase):
                         a, b, 10**18, 5000, observation_snapshot=before, structural_only=True)
                     self.assertEqual(problem.proof_method, "logical_checked_concat_congruence")
                     self.assertEqual(problem.observation_kind, "sequence")
-                    proved, inputs, kind, _ = verify_logical_concat_inputs(a, b, before, 10**18)
-                    self.assertTrue(proved)
-                    self.assertEqual(inputs, [])
-                    self.assertEqual(kind, "sequence")
+                    check = verify_logical_inputs(a, b, before, 10**18, Condition.CONCAT)
+                    self.assertEqual(check.method, problem.method)
+                    self.assertEqual(check.inputs, [])
+                    self.assertEqual(check.observation, "sequence")
 
     def test_same_visits_need_matching_driver_order_payload_and_selector(self):
         for mutation in ("nonunique", "join", "separator", "operands", "order", "limit", "top"):
@@ -1257,8 +1257,6 @@ class CheckedConcatProofTest(unittest.TestCase):
                             self.assertIsNone(problem)
 
     def test_logical_concat_through_filter_reordering_and_top_requires_each_input_tuple(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_concat_inputs
-
         before = _native_concat(_six_scan_snapshot(), prefix="t0").snapshot
         raw = _six_scan_snapshot()
         nodes = raw["plan"]["nodes"]
@@ -1276,22 +1274,21 @@ class CheckedConcatProofTest(unittest.TestCase):
                 with self.subTest(customers=customers, returns=returns, root=a.plan.root):
                     problem = verifier.build_transformation_pair_problem(
                         a, b, bound, 5000, observation_snapshot=before, structural_only=True)
-                    proved, inputs, kind, _ = verify_logical_concat_inputs(a, b, before, bound)
-                    self.assertTrue(proved)
-                    self.assertEqual(kind, "sequence")
+                    check = verify_logical_inputs(a, b, before, bound, Condition.CONCAT)
+                    self.assertEqual(check.method.code, "logical_checked_concat_congruence")
+                    self.assertEqual(check.observation, "sequence")
                     if covered:
-                        self.assertEqual(inputs, [])
+                        self.assertEqual(check.inputs, [])
                         self.assertEqual(problem.proof_method, "logical_checked_concat_congruence")
                         self.assertEqual(problem.observation_kind, "sequence")
                         self.assertEqual(solve(problem, "unused", bound, 5000).status, "VERIFIED_BOUNDED")
                     else:
                         self.assertIsNone(problem)
-                        condition, = inputs
+                        condition, = check.inputs
                         self.assertEqual(condition["input"], "filter")
                         self.assertEqual(condition["literal_bytes"], 2)
 
     def test_logical_concat_condition_rejects_changed_eligibility_sort_limit_and_payload(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_concat_inputs
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import logical_concat_observation
 
         before = _native_concat(_six_scan_snapshot(), prefix="t0")
@@ -1308,8 +1305,8 @@ class CheckedConcatProofTest(unittest.TestCase):
                                    fallback="x" if mutation == "default" else "", reverse=mutation == "operand")
             with self.subTest(mutation=mutation):
                 self.assertIsNone(logical_concat_observation(before, after, 2))
-                self.assertFalse(verify_logical_concat_inputs(
-                    before.snapshot, after.snapshot, before.snapshot, 10**18)[0])
+                self.assertFalse(verify_logical_inputs(
+                    before.snapshot, after.snapshot, before.snapshot, 10**18, Condition.CONCAT).proved)
 
     def test_base_row_evidence_follows_one_scan_occurrence(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan

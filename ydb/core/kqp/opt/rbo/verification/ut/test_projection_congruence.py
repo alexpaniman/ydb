@@ -7,7 +7,8 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds, resolve_table_bounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_aggregate_inputs
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_inputs
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit,
     EmptySource, OuterBind, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
@@ -258,14 +259,14 @@ class ProjectionCongruenceTest(unittest.TestCase):
         for size in (2, bound):
             problem = build_transformation_pair_problem(full, candidate, size, observation_snapshot=full, structural_only=True)
             self.assertEqual((problem.proof_method, problem.observation_kind), ("logical_bag_congruence", "sequence"))
-        proved, inputs, kind, _ = verify_logical_aggregate_inputs(full, candidate, full, 10)
-        self.assertTrue(proved)
-        self.assertEqual((len(inputs), kind), (2, "sequence"))
+        check = verify_logical_inputs(full, candidate, full, 10, Condition.AVERAGE)
+        self.assertTrue(check.proved)
+        self.assertEqual((len(check.inputs), check.observation), (2, "sequence"))
         for change in (replace(local, limit=literal("Uint64", 0)),
                        replace(local, order=(replace(local.order[0], ascending=False), local.order[1])),
                        replace(local, order=(local.order[0], replace(local.order[1], nulls_first=False)))):
             changed = plan(change, limited, top)
-            self.assertFalse(verify_logical_aggregate_inputs(full, changed, full, 10)[0])
+            self.assertFalse(verify_logical_inputs(full, changed, full, 10, Condition.AVERAGE).proved)
             self.assertIsNone(build_transformation_pair_problem(full, changed, bound, observation_snapshot=full, structural_only=True))
         for change in (replace(top, limit=literal("Uint64", 0)),
                        replace(top, order=(replace(order[0], ascending=False), order[1]))):

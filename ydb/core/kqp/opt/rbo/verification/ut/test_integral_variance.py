@@ -8,7 +8,8 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_aggregate_inputs
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_inputs
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.integral_variance import (
     _rounded_sqrt, deviation_profile, sequential_sample_deviation, stable_variance_domain,
 )
@@ -53,18 +54,18 @@ class DistinctDeviationTest(unittest.TestCase):
             for left, right in ((direct, grouped_values), (grouped_values, direct)):
                 self.assertEqual(build_transformation_pair_problem(
                     left, right, 2, observation_snapshot=direct).proof_method, "logical_bag_congruence")
-                self.assertFalse(verify_logical_aggregate_inputs(left, right, direct, 3)[0])
+                self.assertFalse(verify_logical_inputs(left, right, direct, 3, Condition.AVERAGE).proved)
                 for upper, stable in ((3, True), (4, False)):
                     bound = TableRowBounds(10**18, {}, integer_ranges={("T", "v"): (1, upper)})
-                    self.assertEqual(verify_logical_aggregate_inputs(left, right, direct, bound)[0], stable)
-                proved, terms, _, _ = verify_logical_aggregate_inputs(
-                    left, right, direct, 10**18, include_deviation=True)
-                self.assertTrue(proved)
-                self.assertEqual(terms, [{"argument": "v", "keys": list(group.keys), "type": "Int64",
+                    self.assertEqual(verify_logical_inputs(left, right, direct, bound, Condition.AVERAGE).proved, stable)
+                check = verify_logical_inputs(
+                    left, right, direct, 10**18, Condition.MOMENT)
+                self.assertTrue(check.proved)
+                self.assertEqual(check.inputs, [{"argument": "v", "keys": list(group.keys), "type": "Int64",
                                           "node": group.id, "input": scan.id, "function": "stddev_samp",
                                           "distinct": True}])
-            self.assertFalse(verify_logical_aggregate_inputs(direct, wrong, direct, 2)[0])
-            self.assertFalse(verify_logical_aggregate_inputs(direct, wrong, direct, 3, include_deviation=True)[0])
+            self.assertFalse(verify_logical_inputs(direct, wrong, direct, 2, Condition.AVERAGE).proved)
+            self.assertFalse(verify_logical_inputs(direct, wrong, direct, 3, Condition.MOMENT).proved)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_rounding_example_uses_three_distinct_values_in_both_directions(self):

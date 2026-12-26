@@ -73,6 +73,7 @@ Read the enclosing status, conditions and output positions. A diagnostic can est
 | --- | --- | --- |
 | `smt` | [rbo_verifier/solver.py](../rbo_verifier/solver.py) | Exclude a mismatch by SMT. An in-domain result still leaves the reported exclusions open. |
 | `native_pair_chain` | [rbo_verifier/cli.py](../rbo_verifier/cli.py) | Compose verified adjacent pairs with the same observation, bounds and assumptions. |
+| `logical_group_input_congruence` | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) | Match the complete input bags of visible groups whose AVG arguments are grouping keys. |
 | `joint_reduction_congruence` | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) | Match aggregate inputs assuming the same joint choices of reduction schedules on both sides. |
 | `logical_shared_input_replay` | [rbo_verifier/shared_subtrees.py](../rbo_verifier/shared_subtrees.py) | Replay a shared input at every copy. This proves inclusion only in the reported direction. |
 | `physical_reduction_projection` | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) | Prove the reported output positions after checking the physical fold. Other positions remain open. |

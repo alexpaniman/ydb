@@ -9,8 +9,9 @@ from itertools import product
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import (
-    logical_reduction_projection, verify_logical_aggregate_inputs,
+    logical_reduction_projection, verify_logical_inputs,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
@@ -343,7 +344,9 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertTrue(average_probe.applicable(a, b, 3))
                 expected = {"node": node, "input": source, "keys": ["k"] if grouped else [],
                             "argument": "x", "type": "Int64", "distinct": True}
-                self.assertEqual(verify_logical_aggregate_inputs(a, b, before, 10**18)[:2], (True, [expected]))
+                check = verify_logical_inputs(a, b, before, 10**18, Condition.AVERAGE)
+                self.assertEqual(check.method.code, "logical_split_aggregate_congruence")
+                self.assertEqual(check.inputs, [expected])
                 probe = average_probe.prepare(a, b, before, 3, 5000)
                 report = average_probe.check(probe, SOLVER, 3, 5000)
                 self.assertEqual(report["status"], "UNKNOWN")
@@ -377,7 +380,7 @@ class LogicalCongruenceTest(unittest.TestCase):
 
         def proof(initial):
             split = replace(after, plan=replace(after.plan, nodes=tuple(nodes.values())))
-            return verify_logical_aggregate_inputs(initial, split, initial, 10**18)[0]
+            return verify_logical_inputs(initial, split, initial, 10**18, Condition.AVERAGE).proved
 
         self.assertTrue(proof(before))
         group = before.plan.node_map()["group"]
@@ -545,18 +548,31 @@ class LogicalCongruenceTest(unittest.TestCase):
                 direct = build_logical_kernel_problem_for_tests(hide(a), hide(b), 2, 5000)
                 self.assertEqual(solve(direct, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
 
+    def test_input_conditions_cannot_substitute_schedule_or_lookup_premises(self):
+        before, after = split_distinct_pair(True, average=True)
+        for condition in (Condition.SCHEDULE, Condition.SCALAR):
+            with self.subTest(condition=condition), self.assertRaisesRegex(ValueError, "input condition"):
+                verify_logical_inputs(before, after, before, 2, condition)
+        with self.assertRaisesRegex(ValueError, "only a group check"):
+            verify_logical_inputs(before, after, before, 2, Condition.MOMENT, group_limit=2)
+        with self.assertRaisesRegex(ValueError, "nonnegative integer"):
+            verify_logical_inputs(before, after, before, 2, Condition.GROUP)
+
     def test_split_aggregate_stability_condition_uses_original_group_leaves(self):
         before, after = split_distinct_pair(True, average=True)
         for a, b, node, source, key, value in ((before, after, "group", "scan", "k", "v"),
                                                (after, before, "right", "b", "key", "value")):
-            for moments in (False, True):
-                def check(n):
-                    return verify_logical_aggregate_inputs(a, b, before, n, include_deviation=moments)
-                self.assertEqual(check(2)[:2], (True, []))
+            for condition in (Condition.AVERAGE, Condition.MOMENT):
+                small = verify_logical_inputs(a, b, before, 2, condition)
+                self.assertEqual(small.method.code, "logical_split_aggregate_congruence")
+                self.assertEqual(small.inputs, [])
                 expected = {"node": node, "input": source, "keys": [key], "argument": value, "type": "Int64"}
-                if moments:
+                if condition is Condition.MOMENT:
                     expected["function"] = "avg"
-                self.assertEqual(check(10**18), (True, [expected], "bag", BINARY64_SEMANTIC_MODE))
+                large = verify_logical_inputs(a, b, before, 10**18, condition)
+                self.assertEqual(large.method, small.method)
+                self.assertEqual((large.inputs, large.observation, large.semantic_mode),
+                                 ([expected], "bag", BINARY64_SEMANTIC_MODE))
 
     def test_split_aggregate_stability_cannot_cover_changed_argument_or_keys(self):
         before, after = split_distinct_pair(True, average=True)
@@ -574,7 +590,7 @@ class LogicalCongruenceTest(unittest.TestCase):
             lhs, rhs = (replace(s, tables=(table,), plan=replace(s.plan, nodes=tuple(
                 nodes.get(n.id, n) for n in s.plan.nodes))) for s in (before, after))
             for a, b in ((lhs, rhs), (rhs, lhs)):
-                self.assertFalse(verify_logical_aggregate_inputs(a, b, lhs, 10**18, include_deviation=True)[0])
+                self.assertFalse(verify_logical_inputs(a, b, lhs, 10**18, Condition.MOMENT).proved)
 
     def test_split_aggregate_compact_rounding_proves_only_smaller_or_group_limited_inputs(self):
         before, after = split_distinct_pair(True, average=True, source_type="Int16")

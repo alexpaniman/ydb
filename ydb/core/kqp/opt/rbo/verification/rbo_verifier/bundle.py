@@ -16,7 +16,7 @@ from . import smt
 from .admission import SnapshotPair, admit_bundle
 from .aggregate_inputs import aggregate_groups, moment_requirements
 from .analysis import AnalysisError, project_effects
-from .bounds import RowBound, cap_scalar_tables, table_rows, validate_group_limit
+from .bounds import RowBound, cap_scalar_tables, table_rows
 from .conditions import Condition
 from .database import Database
 from .errors import RelationError, VerificationError
@@ -139,10 +139,7 @@ def verify_inputs(
 
     if not isinstance(condition, Condition) or not condition.accepts_capture:
         raise VerificationError("a physical input check needs a condition on an Initial plan")
-    if condition is Condition.GROUP:
-        validate_group_limit(group_limit)
-    elif group_limit is not None:
-        raise VerificationError("only a group check can assume a group row limit")
+    condition.validate_limit(group_limit)
 
     def check(left, right):
         if condition is Condition.GROUP:

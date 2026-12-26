@@ -181,6 +181,10 @@ class ReportMethod(_Entry):
         "native_pair_chain", "cli",
         "Compose verified adjacent pairs with the same observation, bounds and assumptions.",
     )
+    GROUP_INPUTS = (
+        "logical_group_input_congruence", "conditional_proofs",
+        "Match the complete input bags of visible groups whose AVG arguments are grouping keys.",
+    )
     REDUCTION_SCHEDULES = (
         "joint_reduction_congruence", "conditional_proofs",
         "Match aggregate inputs assuming the same joint choices of reduction schedules on both sides.",

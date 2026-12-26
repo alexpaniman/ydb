@@ -15,8 +15,8 @@ from typing import NamedTuple
 from .admission import admit_bundle, admit_pair, validate_transformation
 from .aggregate_inputs import aggregate_groups, moment_requirements
 from .analysis import ValidatedPlan, analyze_validated
-from .bounds import RowBound, as_table_bounds, validate_group_limit
-from .conditions import CONCAT_INPUT_CONDITION, DOUBLE_SCHEDULES, REDUCTION_SCHEDULES
+from .bounds import RowBound, as_table_bounds
+from .conditions import DOUBLE_SCHEDULES, REDUCTION_SCHEDULES, Condition
 from .errors import VerificationError
 from .ir import (
     Aggregate, ExistsSubplan, Expr, Project, Projection, ResultObservation, SnapshotError, _plan_descendants,
@@ -112,22 +112,53 @@ def _validated_logical_pair(before, after, observation, row_bound):
     return left, right, ordered
 
 
-def verify_logical_concat_inputs(before, after, observation, row_bound):
-    """Check a full logical result subject to byte bounds on eligible before rows."""
+@dataclass(frozen=True, slots=True)
+class LogicalInputs:
+    """The rule that matched, its before-plan inputs and the original observation."""
+
+    condition: Condition
+    method: Method | ReportMethod | None
+    inputs: list[dict]
+    observation: str
+    semantic_mode: str | None
+
+    @property
+    def proved(self) -> bool:
+        return self.method is not None
+
+    def initial_slot(self) -> dict:
+        # The CSV checker consumes the left plan. The observation anchor
+        # supplies neither the group keys nor the argument histogram.
+        return {"result_ordinal": 0, "proved": self.proved, self.condition.initial_field: self.inputs}
+
+
+def verify_logical_inputs(
+    before, after, observation, row_bound: RowBound, condition: Condition, *, group_limit: int | None = None,
+) -> LogicalInputs:
+    """Check a full logical result subject to conditions on the before plan."""
+    if not isinstance(condition, Condition) or not condition.accepts_pair or condition is Condition.SCHEDULE:
+        raise VerificationError("expected an input condition on a logical pair")
+    condition.validate_limit(group_limit)
+    left, right, ordered = _validated_logical_pair(before, after, observation, row_bound)
+    if condition is Condition.CONCAT:
+        method, inputs = _concat_inputs(left, right, ordered, row_bound)
+    else:
+        method, inputs = _aggregate_inputs(left, right, ordered, row_bound, condition, group_limit)
+    return LogicalInputs(condition, method, inputs, "sequence" if ordered else "bag", left.snapshot.semantic_mode)
+
+
+def _concat_inputs(left, right, ordered, row_bound):
     from .logical_congruence import proven_observation
     from .physical_congruence import logical_concat_observation
 
-    left, right, ordered = _validated_logical_pair(before, after, observation, row_bound)
-    kind = "sequence" if ordered else "bag"
-    mode = left.snapshot.semantic_mode
     direct = proven_observation(left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
                                 schemas=(left.schemas, right.schemas), preserve_scan_order=False)
     if direct == "sequence" or direct == "bag" and not ordered:
-        return True, [], kind, mode
+        return Method.BAG, []
     proof = logical_concat_observation(left, right, row_bound, allow_condition=True)
-    if proof is not None and (proof[0] == "sequence" or not ordered):
-        return True, proof[1], kind, mode
-    return False, [], kind, mode
+    if proof is not None and (proof[0] == "sequence" or proof[0] == "bag" and not ordered):
+        return Method.CHECKED_CONCAT, proof[1]
+    return None, []
 
 
 def concat_limits(terms, bound):
@@ -165,18 +196,18 @@ def concat_limit_diagnostic(before, after, observation, row_bound):
                for n in before.plan.nodes if isinstance(n, Project) for c in n.columns):
         return None
     try:
-        proved, inputs, kind, mode = verify_logical_concat_inputs(before, after, observation, row_bound)
+        check = verify_logical_inputs(before, after, observation, row_bound, Condition.CONCAT)
     except ValueError:
         return None
-    if not proved or not inputs:
+    if check.method is None or not check.inputs:
         return None
     return {
-        "status": "UNKNOWN", **bound_json(row_bound), "task_bound": TASKS, "observation_kind": kind,
-        **({"semantic_mode": mode} if mode is not None else {}),
+        "status": "UNKNOWN", **bound_json(row_bound), "task_bound": TASKS, "observation_kind": check.observation,
+        **({"semantic_mode": check.semantic_mode} if check.semantic_mode is not None else {}),
         "reason": "cannot prove every Concat input fits the byte limit or is evaluated before rows are discarded",
         "conditional_proof": {
-            "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": Method.CHECKED_CONCAT.code,
-            "input_condition": CONCAT_INPUT_CONDITION, "before_concat_inputs": inputs,
+            "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": check.method.code,
+            **check.condition.input_metadata(), check.condition.pair_field: check.inputs,
         },
     }
 
@@ -346,16 +377,12 @@ def reduction_schedule_condition(sites=()):
     }
 
 
-def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, group_limit=None, include_deviation=False):
-    """Check a logical pair under premises on the before plan, independent of the observation anchor."""
+def _aggregate_inputs(left, right, ordered, row_bound, condition, group_limit):
     from .logical_congruence import proven_observation
     from .split_aggregate import split_aggregate_observation
 
-    if group_limit is not None:
-        validate_group_limit(group_limit)
-    left, right, ordered = _validated_logical_pair(before, after, observation, row_bound)
     before = left.snapshot
-    left, right, order = _aggregate_bags(left, right, stable_avg_union=group_limit is None)
+    left, right, order = _aggregate_bags(left, right, stable_avg_union=condition.moments)
 
     def sufficient(kind):
         return kind == "sequence" or kind == "bag" and (bool(order) or not ordered)
@@ -365,26 +392,32 @@ def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, gr
             left.snapshot, right.snapshot, before_evaluation=True, row_bound=row_bound,
             schemas=(left.schemas, right.schemas), match_scalar_errors=True, **conditions))
 
-    if group_limit is not None:
-        inputs = aggregate_groups(before)
-        proved = prove(initial_group_limit=group_limit)
-    else:
-        inputs = []
-        proved = prove()
-        split = any(isinstance(n, Aggregate) and n.phase == "final"
-                    for side in (left, right) for n in side.snapshot.plan.nodes)
-        if not proved and split:
-            proved = sufficient(split_aggregate_observation(left, right, row_bound))
-        if not proved and before.semantic_mode is not None:
-            inputs = moment_requirements(before, include_deviation)
-            proved = bool(inputs) and prove(exact_avg_inputs=not include_deviation, exact_moment_inputs=include_deviation)
-            if (not proved and (order or not ordered) and inputs
-                    and all(t["argument"] in t["keys"] for t in inputs)):
-                proved = _same_visible_group_inputs(left, right, row_bound)
-            if not proved and split:
-                # Name the original inputs, not the synthetic merged node.
-                # Check all leaves with the same keys together, across partials.
-                inputs = moment_requirements(before, include_deviation, include_partial=True)
-                proved = bool(inputs) and sufficient(split_aggregate_observation(
-                    left, right, row_bound, exact_avg_inputs=True))
-    return proved, inputs, "sequence" if ordered else "bag", before.semantic_mode
+    if condition is Condition.GROUP:
+        method = Method.BAG if prove(initial_group_limit=group_limit) else None
+        return method, aggregate_groups(before)
+    if not condition.moments:
+        raise VerificationError("expected a group limit or a moment input condition")
+
+    if prove():
+        return Method.BAG, []
+    split = any(isinstance(n, Aggregate) and n.phase == "final"
+                for side in (left, right) for n in side.snapshot.plan.nodes)
+    if split and sufficient(split_aggregate_observation(left, right, row_bound)):
+        return Method.SPLIT_AGGREGATE, []
+    if before.semantic_mode is None:
+        return None, []
+
+    deviation = condition is Condition.MOMENT
+    inputs = moment_requirements(before, deviation)
+    if inputs and prove(exact_avg_inputs=not deviation, exact_moment_inputs=deviation):
+        return Method.BAG, inputs
+    if ((order or not ordered) and inputs and all(t["argument"] in t["keys"] for t in inputs)
+            and _same_visible_group_inputs(left, right, row_bound)):
+        return ReportMethod.GROUP_INPUTS, inputs
+    if split:
+        # Name the original inputs, not the synthetic merged node.
+        # Check all leaves with the same keys together, across partials.
+        inputs = moment_requirements(before, deviation, include_partial=True)
+        if inputs and sufficient(split_aggregate_observation(left, right, row_bound, exact_avg_inputs=True)):
+            return Method.SPLIT_AGGREGATE, inputs
+    return None, inputs

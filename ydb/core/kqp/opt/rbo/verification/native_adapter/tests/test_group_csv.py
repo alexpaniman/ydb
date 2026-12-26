@@ -621,6 +621,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         # comparison, since it is outside the inner-join algebra for moments.
         self.plans.update(before=after, after=before, anchor=before)
         report = self.check("verify-avg-inputs", *args)
+        self.assertEqual(report["proof_method"], "logical_group_input_congruence")
         self.check("verify-reduction-schedules", *args)
         self.assertEqual(report["before_average_inputs"], [
             {"node": "g", "input": "columns", "keys": ["k"], "argument": "k", "type": "Int64"}])

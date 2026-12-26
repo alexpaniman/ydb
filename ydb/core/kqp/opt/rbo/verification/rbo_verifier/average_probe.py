@@ -14,7 +14,8 @@ from .bounds import (
     KeyRowBound, RowBound, TableRowBounds, as_table_bounds, at_most_rows, bound_json, column_integer_range,
     default_rows, table_rows,
 )
-from .conditional_proofs import verify_logical_aggregate_inputs
+from .conditional_proofs import verify_logical_inputs
+from .conditions import Condition
 from .group_cardinality import scan_source
 from .methods import Method
 from .problem import diagnostic_problem
@@ -265,11 +266,10 @@ def prepare(before, after, observation, bound, timeout_ms):
     compact = _compact_probe(before, after, observation, bound, timeout_ms)
     if compact is not None:
         return compact
-    proved, inputs, order, mode = verify_logical_aggregate_inputs(
-        before, after, observation, bound, include_deviation=True)
-    if not proved or mode != BINARY64_SEMANTIC_MODE:
+    check = verify_logical_inputs(before, after, observation, bound, Condition.MOMENT)
+    if not check.proved or check.semantic_mode != BINARY64_SEMANTIC_MODE:
         return None
-    return _prepare_inputs(before, inputs, order, bound, timeout_ms)
+    return _prepare_inputs(before, check.inputs, check.observation, bound, timeout_ms)
 
 
 def prepare_endpoint(before, after, bound, timeout_ms):
@@ -280,7 +280,7 @@ def prepare_endpoint(before, after, bound, timeout_ms):
     if not report or "conditional_proof" not in report:
         return None, None
     slot, = report["conditional_proof"]["results"]
-    inputs = slot.get("initial_moment_inputs") or slot.get("initial_average_inputs")
+    inputs = slot.get(Condition.MOMENT.initial_field) or slot.get(Condition.AVERAGE.initial_field)
     if not inputs:
         return None, None
     # The complete endpoint observation is in report. The example

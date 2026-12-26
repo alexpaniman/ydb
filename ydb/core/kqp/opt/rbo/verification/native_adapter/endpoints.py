@@ -7,7 +7,6 @@ import json
 import re
 
 from rbo_verifier.conditions import Condition, slot_status
-from rbo_verifier.methods import Method
 from rbo_verifier.ir import SnapshotError
 
 from .archive import array, load_json_artifact, require, uint
@@ -175,24 +174,18 @@ def check_input_condition(arguments, load_endpoint, command: Condition, load_log
                                         f"{check.observation} observations")
                 report["status"] = "VERIFIED_BOUNDED_CONDITIONAL" if schedule_proof is not None else "UNKNOWN"
             elif logical:
-                if concat:
-                    from rbo_verifier.conditional_proofs import verify_logical_concat_inputs
-                    proved, inputs, kind, mode = verify_logical_concat_inputs(before, after, observation, bound)
-                else:
-                    from rbo_verifier.conditional_proofs import verify_logical_aggregate_inputs
-                    deviation = command is Condition.MOMENT
-                    proved, inputs, kind, mode = verify_logical_aggregate_inputs(
-                        before, after, observation, bound, group_limit=options.max_group_rows if group_rows else None,
-                        include_deviation=deviation)
-                if mode is not None:
-                    report["semantic_mode"] = mode
-                report[command.pair_field] = inputs
-                if not proved:
+                from rbo_verifier.conditional_proofs import verify_logical_inputs
+                decision = verify_logical_inputs(
+                    before, after, observation, bound, command, group_limit=options.max_group_rows if group_rows else None,
+                )
+                if decision.semantic_mode is not None:
+                    report["semantic_mode"] = decision.semantic_mode
+                report[command.pair_field] = decision.inputs
+                if not decision.proved:
                     condition = "concat byte limit" if concat else "aggregate condition"
-                    report["reason"] = f"logical congruence could not establish {kind} equality under the reported {condition}"
-                # Source checks consume the left plan of each pair. The
-                # observation anchor supplies no group or histogram facts.
-                slots = [{"result_ordinal": 0, "proved": proved, command.initial_field: inputs}]
+                    report["reason"] = (f"logical congruence could not establish {decision.observation} equality "
+                                        f"under the reported {condition}")
+                slots = [decision.initial_slot()]
             else:
                 slots = verify_inputs(pairs, bound, command, group_limit=options.max_group_rows if group_rows else None)
             if not schedules:
@@ -241,10 +234,7 @@ def check_input_condition(arguments, load_endpoint, command: Condition, load_log
         if "semantic_mode" in report:
             from rbo_verifier.verify import outcome_equality_metadata
             report.update(outcome_equality_metadata(report.pop("semantic_mode")))
-        method = Method.BAG.code
-        if concat and report["before_concat_inputs"]:
-            method = Method.CHECKED_CONCAT.code
-        report.update(proof_method=method, observation_kind=kind)
+        report.update(proof_method=decision.method.code, observation_kind=decision.observation)
     print(json.dumps(report, sort_keys=True))
     return 0 if report["status"] in {"VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL", "VERIFIED_BOUNDED_FOR_SOURCE_CSV",
                                      "VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS"} else 2

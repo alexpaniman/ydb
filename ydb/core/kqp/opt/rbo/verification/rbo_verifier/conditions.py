@@ -90,6 +90,14 @@ class Condition(Enum):
             raise ValueError("a scalar lookup condition requires a capture")
         return self.value[1] if self is Condition.SCHEDULE else "before_" + self.value[1]
 
+    def validate_limit(self, group_limit: int | None) -> None:
+        from .bounds import validate_group_limit
+
+        if self is Condition.GROUP:
+            validate_group_limit(group_limit)
+        elif group_limit is not None:
+            raise VerificationError("only a group check can assume a group row limit")
+
     def input_metadata(self) -> dict:
         """Fixed premises that both the standalone and nested checks can report."""
         if self is Condition.SCALAR:
