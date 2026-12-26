@@ -1114,7 +1114,7 @@ class _Algebra:
                 assert isinstance(sub, InSubplan)
                 # Only a positive Filter conjunct can identify SQL UNKNOWN with FALSE.
                 # Preserve all three outcomes wherever membership itself is observed.
-                if decimal.is_type(sub.lookup.type) or sub.lookup.type == DOUBLE:
+                if any(decimal.is_type(t) or t == DOUBLE for t in (sub.lookup.type, sub.output.type)):
                     raise OutsideAlgebra
                 deps = {k: columns[k] for k in sub.dependencies}
                 scope = deps | inner.columns

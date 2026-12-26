@@ -4546,6 +4546,11 @@ For IN a match wins over any NULL comparison. Without a match, a NULL
 comparison among present rows produces UNKNOWN. An empty bag produces
 FALSE even for a NULL lookup. A Boolean binding can collapse UNKNOWN to
 FALSE only at its validated positive filter use.
+Each eligible row uses [ordinary equality](rbo_verifier/subplan_evaluation.py).
+For Decimal, equal values can have different scaled integers and NaN never
+matches itself. A proof that substitutes grouping identity for equality
+therefore excludes Decimal on either side of the comparison. The
+[membership tests](ut/test_subplans.py) vary precision, scale and NaN.
 
 A [mark join](rbo_verifier/subquery_congruence.py) can express a correlated
 predicate over a repeatable, total inner bag. The proof enumerates the

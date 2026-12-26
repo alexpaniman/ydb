@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Mapping
 
-from .types import BOOL, DATE, DOUBLE, INTEGER_TYPES, ordinary_integer_comparison_compatible
+from .types import BOOL, DOUBLE, equality_comparison_compatible, string_comparison_compatible
 from .expression_types import infer_expression
 from .ir import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, InSubplan, LateralApply, Limit,
@@ -483,13 +483,12 @@ def validate_subplans(
                     _fail(f"{path}.predicate", "EXISTS predicate must be Boolean")
         else:
             assert isinstance(subplan, InSubplan)
-            # DataCompare uses mathematical integers on either side. The
-            # declarations still have to match their own producers exactly.
+            # Membership uses the same ordinary equality as a mark key.
+            # Keep String and Utf8 descriptors distinct at the list boundary.
             lookup, output = subplan.lookup, subplan.output
-            if lookup.type != output.type and not ordinary_integer_comparison_compatible(lookup.type, output.type):
-                _fail(path, "non-integral IN lookup and output types must match exactly")
-            if lookup.type not in INTEGER_TYPES | {DATE, "String", "Utf8"}:
-                _fail(path, "this IN slice supports only fixed-width integral, Date, or String/Utf8 columns")
+            if (not equality_comparison_compatible(lookup.type, output.type)
+                    or lookup.type != output.type and string_comparison_compatible(lookup.type, output.type)):
+                _fail(path, "IN operand types must match exactly or admit numeric comparison")
             actual_output = schema.get(subplan.output.column)
             expected_output = Column(
                 subplan.output.column,

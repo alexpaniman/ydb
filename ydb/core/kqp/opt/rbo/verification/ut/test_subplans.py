@@ -10,7 +10,7 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import logical_scalar, relation, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, logical_scalar, relation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     SnapshotError,
@@ -3637,6 +3637,17 @@ class InSubplanEvaluationTest(unittest.TestCase):
             if _ground(row.present, constants)
         ]
 
+    def test_decimal_membership_aligns_values_and_respects_nan(self):
+        for inner_type, values in (("Decimal(8,2)", (125, 1, decimal.NAN)),
+                                   ("Decimal(8,3)", (1250, 100, decimal.NAN))):
+            with self.subTest(inner_type=inner_type):
+                raw = _in_snapshot(scalar_type="Decimal(5,2)")
+                raw["plan"]["subplans"][0]["output"]["type"] = inner_type
+                raw["schema"]["tables"][1]["columns"][0]["type"] = inner_type
+                _, database, family = self._evaluate(raw)
+                constants = _in_constants(database, (125, 100, decimal.NAN), values)
+                self.assertEqual(self._present_values(family.certain(), constants), [125])
+
     def test_exact_membership_handles_duplicates_empty_not_and_repeated_use(self):
         domains = (
             ("Int32", (1, 2, 3), (2, 2, 9)),
@@ -5394,6 +5405,9 @@ class InSubplanValidationTest(unittest.TestCase):
 
     def test_lookup_and_output_accept_audited_dynamic_in_types(self):
         supported_types = (
+            "Bool",
+            "Decimal(7,2)",
+            "Timestamp",
             "Int8",
             "Int16",
             "Int32",
@@ -5447,14 +5461,10 @@ class InSubplanValidationTest(unittest.TestCase):
                 ):
                     parse_snapshot(raw)
 
-        for scalar_type in ("Bool", "Decimal(7,2)"):
-            with self.subTest(scalar_type=scalar_type):
-                raw = _in_snapshot(scalar_type=scalar_type)
-                with self.assertRaisesRegex(
-                    SnapshotError,
-                    "only fixed-width integral, Date, or String",
-                ):
-                    parse_snapshot(raw)
+        raw = _in_snapshot(scalar_type="Decimal(7,2)")
+        raw["plan"]["subplans"][0]["output"]["type"] = "Decimal(8,2)"
+        with self.assertRaisesRegex(SnapshotError, "declared IN output schema does not match"):
+            parse_snapshot(raw)
 
     def test_nullable_integral_binding_must_be_a_direct_positive_conjunct(self):
         positive = _in_snapshot(
