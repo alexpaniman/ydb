@@ -114,7 +114,7 @@ def explicit_pair(inputs, options, native_loader, digests, observation, bound, s
             *snapshots, sample, solver_ms, observation_snapshot=observation, explicit_rows=True)
     except VerificationError:
         raise failure from None
-    return problem, (sample, str(failure), None) if sample != bound else None
+    return problem
 
 
 def replay_scalar_products(options, native_loader, digests, inputs, observation, bound, solver_ms):

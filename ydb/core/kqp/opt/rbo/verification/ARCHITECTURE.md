@@ -68,6 +68,13 @@ comparison. [Native retries](rbo_verifier/native_pair.py) check archive
 identity before trying another decoding. [Explanations](rbo_verifier/explanations.py)
 can describe a weaker or conditional result inside an inconclusive verdict.
 
+`driver._prepare` makes the strength of each attempt explicit. Only a
+`Problem` for the requested domain reaches `_finish` and can prove the
+direct comparison. A `_WitnessSearch` uses fewer rows and can supply only
+a decoded counterexample. A `_Probe` can explain why a premise failed or
+fall back to the full comparison. An `_Inconclusive` report must carry
+`UNKNOWN`. A separate chain proof requires a proof of every link.
+
 | Step | Where to read | What a reviewer should check |
 | --- | --- | --- |
 | Decode | [Native adapter](native_adapter/lower.py), [JSON reader](rbo_verifier/snapshot_reader.py) | The exporter preserves a typed program. Lowering must justify the interpretation of each callable, binding, state and operator. |

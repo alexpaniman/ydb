@@ -136,3 +136,39 @@ def runtime_warnings(pairs):
                 "reason": "LIMIT 0 can trigger a MiniKQL WideFetch or NarrowMap failure after plan capture. "
                           "The verdict covers only the captured plan semantics.",
             }
+
+
+def explain_example(example, inputs, observation, bound, solver_ms, solver, boundaries):
+    """Preserve the unconditional exclusion even when an optional recheck fails."""
+    args = (*inputs, observation, bound, solver_ms, solver, boundaries)
+    if "compact_rounding_example" in example:
+        # The compact probe already proved its row and group caps.
+        proofs = None
+    elif "guard_example" in example:
+        from . import guard_probe
+        proof = guard_probe.restricted_proof(*args)
+        proofs = {"scalar_lookups": proof} if proof is not None else None
+    else:
+        from . import average_limits
+        proofs = average_limits.restricted_proof(*args)
+    if proofs:
+        example["restricted_proofs"] = proofs
+    if not boundaries and "guard_example" not in example:
+        explain_reductions(example, inputs, observation, bound)
+
+
+def explain_inconclusive(verdict, problem, inputs, observation, bound, solver_ms, solver):
+    """Structural reasoning can still prove a restricted input or a joint subset of fields."""
+    from . import guard_probe, logical_scalar
+
+    explain_reductions(verdict, inputs, observation, bound)
+    if (guard_probe.applicable(*inputs) and any(logical_scalar.returned_page(s) for s in inputs)
+            and any(site.scalar_guard for site in problem.soundness_exclusions)):
+        proof = guard_probe.restricted_proof(*inputs, observation, bound, solver_ms, solver, ())
+        if proof is not None:
+            verdict.setdefault("restricted_proofs", {})["scalar_lookups"] = proof
+    if problem.can_check_disjointness:
+        from .average_limits import double_group_proof
+        proofs = double_group_proof(*inputs, observation, bound, solver_ms, solver)
+        if proofs:
+            verdict.setdefault("restricted_proofs", {}).update(proofs)

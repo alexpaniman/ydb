@@ -211,7 +211,7 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
 
         def direct(settings, check_link=None):
             chain = partial(_chain_proof, settings, load=pair_once, direct=check_link) if check_link else None
-            return driver.check(settings, pair_once, capture_once, bundled, comparison_scope, observation_once,
+            return driver.check(settings, pair_once, capture_once, comparison_scope, observation_once,
                                 context_once if native_context_prover is not None else None, chain, native_function_example)
 
         def check(settings):
@@ -259,7 +259,7 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
         code, verdict = codes[options.rows], results[options.rows]
     else:
         code, verdict = driver.check(
-            options, native_loader, native_capture_loader, bundled, comparison_scope,
+            options, native_loader, native_capture_loader, comparison_scope,
             native_observation_loader, native_context_prover, native_function_example=native_function_example)
         if native_loader is not None and verdict["status"] in {"UNSUPPORTED", "SOLVER_ERROR"}:
             # As in a sweep, retain the requested bound even if loading or
