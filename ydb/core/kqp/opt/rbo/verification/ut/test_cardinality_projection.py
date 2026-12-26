@@ -105,7 +105,7 @@ class CardinalityProjectionValidationTest(unittest.TestCase):
     def test_analysis_marks_guard_without_changing_value_type(self):
         snapshot = parse_snapshot(_snapshot())
         prepared = analysis.analyze_snapshot(snapshot)
-        self.assertTrue(prepared.project_effects["project"].require_totality)
+        self.assertEqual(prepared.project_effects["project"].totality, analysis.TotalityChecks((), ("n",)))
         self.assertEqual(snapshot.plan.nodes[1].columns[0].require_at_most_one, "n")
 
 
@@ -174,7 +174,7 @@ class CardinalityProjectionObligationTest(unittest.TestCase):
         with self.assertRaisesRegex(RelationError, "mandatory totality observer"):
             Evaluator(snapshot, database, ScalarEncoder(script), **args).root()
         exclusions = []
-        observer = evaluation.required_totality_observer(snapshot, "before", script, exclusions)
+        observer = evaluation.required_totality_observer(analysis.analyze_snapshot(snapshot), "before", script, exclusions)
         evaluator = Evaluator(snapshot, database, ScalarEncoder(script), project_input_observer=observer, **args)
         result = evaluator.root()
         evaluator.root()
@@ -195,7 +195,7 @@ class CardinalityProjectionObligationTest(unittest.TestCase):
             enabled=smt.and_(enabled, smt.eq(choice.term, smt.ONE)), choices=(choice,),
         ),))
         exclusions = []
-        evaluation.required_totality_observer(snapshot, "after", script, exclusions)("scope", "project", source)
+        evaluation.required_totality_observer(analysis.analyze_snapshot(snapshot), "after", script, exclusions)("scope", "project", source)
         predicate = exclusions[0].predicate
         self.assertEqual(predicate.operation, "exists")
         for flags in product((False, True), repeat=3):

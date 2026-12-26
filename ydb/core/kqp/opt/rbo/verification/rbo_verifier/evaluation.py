@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Callable, TypeAlias
 
 from . import logical_scalar, smt
-from .analysis import ValidatedPlan, analyze_validated
+from .analysis import AnalyzedPlan, ValidatedPlan, analyze_validated
 from .bounds import RowBound, at_most_rows, cap_scalar_tables
 from .errors import RelationError, VerificationError
 from .ir import Aggregate, Project, Snapshot, query_parameters
@@ -127,7 +127,7 @@ def _integral_average_observer(
 
 
 def required_totality_observer(
-    snapshot: Snapshot,
+    context: AnalyzedPlan,
     side: Side,
     script: smt.Script,
     exclusions: list[MismatchBranch],
@@ -140,45 +140,39 @@ def required_totality_observer(
     The solver must discharge every such obligation before comparing results.
     """
     checked = {
-        node.id: tuple(column for column in node.columns
-                       if column.require_total or column.require_at_most_one is not None)
-        for node in snapshot.plan.nodes
-        if isinstance(node, Project) and any(
-            column.require_total or column.require_at_most_one is not None for column in node.columns)
+        node: effects.totality for node, effects in context.project_effects.items()
+        if effects.totality is not None
     }
     if not checked:
         return None
     boundary = side if choice_scope is None else choice_scope
 
     def observe(scope: str, node_id: str, source: RelationFamily) -> None:
-        columns = checked[node_id]
-        unwraps = tuple(column for column in columns if column.require_total)
-        if unwraps:
+        checks = checked[node_id]
+        if checks.non_null:
             name = f"{boundary}:string_unwrap_non_total:{scope}:{node_id}"
             predicate = successful_family_reachable(
                 source, script, name,
                 lambda relation: smt.or_(*(
-                    smt.and_(row.present, row.values[column.expression.column].is_null)
-                    for row in relation.rows for column in unwraps
+                    smt.and_(row.present, row.values[column].is_null)
+                    for row in relation.rows for column in checks.non_null
                 )),
             )
             exclusions.append(MismatchBranch(name, predicate, "a required unwrap may receive NULL"))
-        guards = tuple(sorted({column.require_at_most_one for column in columns
-                               if column.require_at_most_one is not None}))
-        if guards:
+        if checks.scalar_counts:
             name = f"{boundary}:scalar_cardinality_non_total:{scope}:{node_id}"
             predicate = successful_family_reachable(
                 source, script, name,
                 lambda relation: smt.or_(*(
                     smt.and_(row.present, smt.or_(row.values[guard].is_null,
                                                   smt.lt(smt.ONE, row.values[guard].value)))
-                    for row in relation.rows for guard in guards
+                    for row in relation.rows for guard in checks.scalar_counts
                 )),
             )
             # A nested invocation can be disabled by an outer row guard.
             # Only an unconditionally observed logical producer can bound
             # an independent scalar call elsewhere in the plan.
-            root = snapshot.stage_graph is None and scope == f"{boundary}:logical"
+            root = context.snapshot.stage_graph is None and scope == f"{boundary}:logical"
             site = ScalarGuard(side, node_id if root else None)
             exclusions.append(MismatchBranch(name, predicate, "a scalar subquery cardinality guard may fail",
                                              scalar_guard=site))
@@ -259,7 +253,7 @@ class Evaluation:
         context = analyze_validated(validated)
         scope = side if choice_scope is None else choice_scope
         observed = _integral_average_observer(snapshot, scope, self.scalar.script, self.exclusions, node_observer)
-        totality = required_totality_observer(snapshot, side, self.scalar.script, self.exclusions, choice_scope=scope)
+        totality = required_totality_observer(context, side, self.scalar.script, self.exclusions, choice_scope=scope)
         if snapshot.stage_graph is None:
             evaluator = Evaluator(
                 snapshot, self.database, self.scalar,

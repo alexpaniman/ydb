@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import replace
 from itertools import count
 
-from .analysis import _project_effects
+from .analysis import project_effects
 from .ir import (
     Aggregate, AggregateTrait, Expr, Filter, Join, LateralApply, Limit, Project, Projection, Sort, UnionAll,
     _total_probe_expression, plan_node_inputs,
@@ -86,9 +86,8 @@ def simplify_probe_inputs(snapshot, schemas):
 def projection_chain(nodes, node):
     wrappers = []
     while isinstance(node, Project):
-        effects = _project_effects(node)
-        if (node.logical_window or effects.ranks or effects.row_windows or effects.partition_windows
-                or any(c.require_total or c.error_on_null or c.require_at_most_one is not None for c in node.columns)):
+        effects = project_effects(node)
+        if node.logical_window or effects.has_windows or effects.has_errors or effects.totality is not None:
             return (), None
         wrappers.append(node)
         node = nodes[node.input]

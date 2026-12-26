@@ -4,7 +4,7 @@ import subprocess
 import unittest
 from dataclasses import replace
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import evaluation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis, evaluation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
@@ -64,8 +64,10 @@ def ordered_difference(pair, compact):
     guards = []
 
     def amounts(snapshot, side):
-        observer = evaluation.required_totality_observer(snapshot, side, script, guards, choice_scope=side)
-        evaluator = relation.Evaluator(snapshot, db, scalar, project_input_observer=observer, choice_scope=side + ":logical")
+        context = analysis.analyze_snapshot(snapshot)
+        observer = evaluation.required_totality_observer(context, side, script, guards)
+        evaluator = relation.Evaluator(snapshot, db, scalar, project_input_observer=observer,
+                                       choice_scope=side + ":logical", _context=context)
         outcome, = evaluator.node("range").outcomes
         rows = tuple(replace(row, values={"amount": row.values["amount"]}) for row in outcome.relation.rows)
         column = evaluator.schemas["range"]["amount"]

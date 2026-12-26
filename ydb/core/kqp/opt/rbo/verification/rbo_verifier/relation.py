@@ -353,7 +353,7 @@ class Evaluator:
     def _project(self, node: Project) -> RelationFamily:
         source = self._input(node.id, 0, node.input)
         effects = self._context.project_effects[node.id]
-        if effects.require_totality:
+        if effects.totality is not None:
             if self.project_input_observer is None:
                 raise RelationError("guarded Project needs a mandatory totality observer")
             # Observe actual routed inputs before projecting a value or
@@ -476,8 +476,7 @@ class Evaluator:
             )
 
         if required_concats and (
-            effects.has_errors or effects.require_totality or windows or ranks
-            or row_windows or self.snapshot.plan.subplans
+            effects.has_errors or effects.totality is not None or effects.has_windows or self.snapshot.plan.subplans
         ):
             raise RelationError("result-concat demand needs an isolated Project")
 

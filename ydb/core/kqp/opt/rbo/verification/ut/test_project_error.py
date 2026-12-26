@@ -5,7 +5,7 @@ from dataclasses import replace
 from itertools import product
 from unittest import mock
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import evaluation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis, evaluation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -813,7 +813,7 @@ class RequiredTotalityTest(unittest.TestCase):
         with self.assertRaisesRegex(RelationError, "mandatory totality observer"):
             Evaluator(snapshot, database, ScalarEncoder(script), **arguments).root()
         exclusions = []
-        observe = evaluation.required_totality_observer(snapshot, "before", script, exclusions)
+        observe = evaluation.required_totality_observer(analysis.analyze_snapshot(snapshot), "before", script, exclusions)
         evaluator = Evaluator(
             snapshot, database, ScalarEncoder(script), project_input_observer=observe, **arguments,
         )
@@ -838,7 +838,7 @@ class RequiredTotalityTest(unittest.TestCase):
             source.outcomes[0], enabled=smt.and_(enabled, smt.eq(choice.term, smt.ONE)), choices=(choice,),
         ),))
         exclusions = []
-        evaluation.required_totality_observer(snapshot, "before", script, exclusions)("scope", "project", source)
+        evaluation.required_totality_observer(analysis.analyze_snapshot(snapshot), "before", script, exclusions)("scope", "project", source)
         predicate = exclusions[0].predicate
         self.assertEqual(predicate.operation, "exists")
         self.assertEqual(predicate.arguments[:-1], (choice.term,))

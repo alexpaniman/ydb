@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 
 from .aggregate_inputs import fold_argument_deduplication
-from .analysis import ValidatedPlan, _order_insensitive_limits, _project_effects, analyze_validated
+from .analysis import ValidatedPlan, _order_insensitive_limits, project_effects, analyze_validated
 from .bounds import table_rows
 from .subquery_congruence import subquery_observation
 from .subquery_rules import copy_column, is_key_only_group, simplify_probe_inputs
@@ -242,8 +242,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
     def rowwise_project(node):
         if not isinstance(node, Project) or node.logical_window:
             return False
-        effects = _project_effects(node)
-        return not (effects.ranks or effects.partition_windows or effects.row_windows)
+        return not project_effects(node).has_windows
 
     def merged_sort(node, stage, expected_limit=None):
         match = merged_sources.get((node.id, stage))
@@ -399,7 +398,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
             if node.ordered:
                 return None
         elif isinstance(node, Project):
-            effects = _project_effects(node)
+            effects = project_effects(node)
             numbers = [rank for rank in effects.ranks if rank.kind == "window_row_number"]
             if bool(effects.row_windows or numbers) != node.logical_window:
                 return None
@@ -1734,7 +1733,7 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
                                         schemas=(before.schemas, reduced_schemas), preserve_scan_order=False)
             if proved is None and before.snapshot.plan.subplans:
                 proved = subquery_observation(before, reduced, reduced_schemas, row_bound)
-    if proved is None and any(_project_effects(n).partition_windows for n in before.snapshot.plan.nodes
+    if proved is None and any(project_effects(n).partition_windows for n in before.snapshot.plan.nodes
                               if isinstance(n, Project)):
         window = _window_endpoint(candidate, schemas, row_bound)
         if window is not None:

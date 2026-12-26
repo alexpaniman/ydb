@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import smt
 from .aggregate_inputs import moment_requirements
-from .analysis import AnalysisError, ValidatedPlan, _project_effects, analyze_validated
+from .analysis import AnalysisError, ValidatedPlan, project_effects, analyze_validated
 from .bounds import RowBound, as_table_bounds, cap_scalar_tables, table_rows
 from .ir import (
     Aggregate, EmptySource, ExistsSubplan, Expr, Filter, Join, Limit, Project, Projection, ResultObservation, Scan,
@@ -90,8 +90,8 @@ def _common_error_kind(snapshot: Snapshot) -> str | None:
         return "modeled"
     for node in snapshot.plan.nodes:
         if isinstance(node, Project):
-            effects = _project_effects(node)
-            if effects.null_error_sources or effects.checked_concats or effects.require_totality:
+            effects = project_effects(node)
+            if effects.has_errors or effects.totality is not None:
                 return "modeled"
         elif isinstance(node, Limit):
             if node.ensure_at_most_one:

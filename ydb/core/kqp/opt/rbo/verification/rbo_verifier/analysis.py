@@ -57,6 +57,14 @@ class ValidatedPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class TotalityChecks:
+    """Physical input columns that require independent reachability proofs."""
+
+    non_null: tuple[str, ...]
+    scalar_counts: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ProjectEffects:
     """Validated relational leaves and eager errors, in projection order.
 
@@ -67,13 +75,18 @@ class ProjectEffects:
     partition_windows: tuple[Expr, ...]
     ranks: tuple[Expr, ...]
     row_windows: tuple[Expr, ...]
-    require_totality: bool
+    totality: TotalityChecks | None
     null_error_sources: tuple[str, ...]
     checked_concats: tuple[Expr, ...]
     demanded_count: str | None = None
 
     @property
+    def has_windows(self) -> bool:
+        return bool(self.partition_windows or self.ranks or self.row_windows)
+
+    @property
     def has_errors(self) -> bool:
+        """Errors to evaluate on present rows, including demanded guards."""
         return bool(self.null_error_sources or self.checked_concats or self.demanded_count is not None)
 
     def preserves_input_order(self, node: Project) -> bool:
@@ -137,7 +150,7 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
         demanded = demanded | {guard}
     if not demanded and (keys := demanded_keys(snapshot, nodes)) is not None:
         demanded = frozenset((keys.project,))
-    effects = {node.id: _project_effects(node, demanded=node.id in demanded)
+    effects = {node.id: project_effects(node, demanded=node.id in demanded)
                for node in snapshot.plan.nodes if isinstance(node, Project)}
     _reject_correlated_limit_fanout(snapshot, nodes, frozen_parents, effects)
     producers, consumers = _decimal_sum_state_lineages(snapshot, nodes, frozen_parents)
@@ -197,20 +210,30 @@ def analyze_validated(validated: ValidatedPlan) -> AnalyzedPlan:
     )
 
 
-def _project_effects(node: Project, *, demanded=False) -> ProjectEffects:
+def project_effects(node: Project, *, demanded: bool = False) -> ProjectEffects:
+    """Classify a Project once for the evaluator and its totality observer.
+
+    With certified demand, failing a guard is an observable query error.
+    Otherwise its failure must be proved unreachable on the actual input.
+    """
     expressions = tuple(column.expression for column in node.columns)
     counts = tuple(c.require_at_most_one for c in node.columns if c.require_at_most_one is not None)
-    unwrap = any(c.require_total for c in node.columns)
+    unwraps = tuple(c.expression.column for c in node.columns if c.require_total)
+    totality = None
     if demanded:
-        assert (len(counts) == 1 and not unwrap) or (not counts and unwrap)
+        if not ((len(counts) == 1 and not unwraps) or (not counts and unwraps)):
+            raise AnalysisError("a demand proof must cover one scalar count or the required unwraps")
+    elif counts or unwraps:
+        totality = TotalityChecks(unwraps, tuple(sorted(set(counts))))
+
     return ProjectEffects(
-        tuple(_partition_windows(expressions)),
-        tuple(expression for expression in expressions if expression.kind in WINDOW_ORDERED_KINDS),
-        tuple(expression for expression in expressions if expression.kind in WINDOW_ROWS_KINDS),
-        (bool(counts) or unwrap) and not demanded,
-        tuple(column.expression.column for column in node.columns if column.error_on_null),
-        tuple(expression for expression in expressions if expression.kind == "checked_concat"),
-        counts[0] if demanded and counts else None,
+        partition_windows=tuple(_partition_windows(expressions)),
+        ranks=tuple(expression for expression in expressions if expression.kind in WINDOW_ORDERED_KINDS),
+        row_windows=tuple(expression for expression in expressions if expression.kind in WINDOW_ROWS_KINDS),
+        totality=totality,
+        null_error_sources=tuple(c.expression.column for c in node.columns if c.error_on_null),
+        checked_concats=tuple(expression for expression in expressions if expression.kind == "checked_concat"),
+        demanded_count=counts[0] if demanded and counts else None,
     )
 
 

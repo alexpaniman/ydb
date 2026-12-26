@@ -228,12 +228,13 @@ class AnalyzedPlanTest(unittest.TestCase):
             tables=(Table("A", (Column("k", "String", True),), ()),),
             plan=replace(base.plan, nodes=base.plan.nodes + (project,), root=project.id),
         )
-        with patch.object(analysis, "_project_effects", wraps=analysis._project_effects) as classify:
+        with patch.object(analysis, "project_effects", wraps=analysis.project_effects) as classify:
             facts = analysis.analyze_snapshot(snapshot)
             effects = facts.project_effects[project.id]
-            self.assertEqual(effects, analysis.ProjectEffects((), (), (), True, ("a.k",), ()))
+            self.assertEqual(effects.totality, analysis.TotalityChecks(("a.k",), ()))
+            self.assertEqual(effects.null_error_sources, ("a.k",))
             with self.assertRaises(FrozenInstanceError):
-                effects.require_totality = False
+                effects.totality = None
             for _ in range(2):
                 script = smt.Script()
                 evaluator = relation.Evaluator(snapshot, relation.Database(snapshot, 1, script),
@@ -241,6 +242,24 @@ class AnalyzedPlanTest(unittest.TestCase):
                 with self.assertRaisesRegex(relation.RelationError, "mandatory totality observer"):
                     evaluator.root()
             self.assertEqual(classify.call_count, 1)
+
+    def test_cardinality_check_has_one_owner(self):
+        guarded = Projection("out", Expr("column", column="k"), require_at_most_one="n")
+        node = Project("p", "input", (guarded,), False)
+        guarded_input = analysis.project_effects(node)
+        self.assertEqual(guarded_input.totality, analysis.TotalityChecks((), ("n",)))
+        self.assertFalse(guarded_input.has_errors)
+        demanded = analysis.project_effects(node, demanded=True)
+        self.assertIsNone(demanded.totality)
+        self.assertTrue(demanded.has_errors)
+        self.assertEqual(demanded.demanded_count, "n")
+
+        # A certificate for a single count cannot erase the second count.
+        extra = replace(guarded, output="other", require_at_most_one="m")
+        two = replace(node, columns=(guarded, extra))
+        self.assertEqual(analysis.project_effects(two).totality.scalar_counts, ("m", "n"))
+        with self.assertRaisesRegex(analysis.AnalysisError, "one scalar count"):
+            analysis.project_effects(two, demanded=True)
 
     def test_reuse_does_not_share_evaluation_caches(self):
         snapshot = _snapshot()
