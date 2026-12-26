@@ -1558,23 +1558,42 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                     evidence.MkDirs();
                     TFileOutput((evidence / "query.yql").GetPath()).Write(query);
                     TFileOutput((evidence / "result.yson").GetPath()).Write(FormatResultSetYson(result.GetResultSet(0)));
+
+                    // Both optimizers can drop the row for an empty correlated
+                    // aggregate (R7 and R25). A left join keeps every outer key.
+                    const TString reference = TStringBuilder()
+                        << "PRAGMA YqlSelect = 'force'; SELECT o.Id AS Id, COALESCE(" << function
+                        << "(i.Payload), CAST(0 AS Int64)) AS Value FROM `/Root/RboExistsOuter` AS o "
+                           "LEFT JOIN `/Root/RboExistsInner` AS i ON i.MatchKey = o.MatchKey GROUP BY o.Id;";
+                    const auto control = session.ExecuteQuery(reference, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+                    UNIT_ASSERT_C(control.IsSuccess(), control.GetIssues().ToString());
+                    TFileOutput((evidence / "reference.yql").GetPath()).Write(reference);
+                    TFileOutput((evidence / "expected.yson").GetPath()).Write(FormatResultSetYson(control.GetResultSet(0)));
+                    NYdb::TResultSetParser expected(control.GetResultSet(0));
+                    THashMap<i64, i64> values;
+                    while (expected.TryNextRow()) {
+                        const auto id = expected.ColumnParser("Id").GetInt64();
+                        const auto value = expected.ColumnParser("Value").GetInt64();
+                        UNIT_ASSERT_VALUES_EQUAL(value, (populated && id == 1 ? 5 : 0));
+                        UNIT_ASSERT(values.emplace(id, value).second);
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(values.size(), 3);
+
                     NYdb::TResultSetParser parser(result.GetResultSet(0));
                     THashSet<i64> seen;
-                    bool lostDefault = false;
                     while (parser.TryNextRow()) {
                         const auto id = parser.ColumnParser("Id").GetInt64();
                         UNIT_ASSERT(id >= 1 && id <= 3);
                         UNIT_ASSERT(seen.insert(id).second);
                         const auto value = parser.ColumnParser("Value").GetOptionalInt64();
-                        // COALESCE returns zero both for a missing group
-                        // and for an existing group with all NULL inputs.
-                        const i64 expected = populated && id == 1 ? 5 : 0;
-                        if (!value) {
-                            UNIT_ASSERT_C(newRbo && (!populated || id == 3),
-                                "Unexpected NULL from " << function << " for outer row " << id);
-                            lostDefault = true;
+                        UNIT_ASSERT(values.contains(id));
+                        if (!populated || id == 3) {
+                            UNIT_ASSERT_VALUES_EQUAL(values.at(id), 0);
+                            UNIT_ASSERT_C(!value, "Revisit the missing-group reproducer for " << function << " and row " << id);
                         } else {
-                            UNIT_ASSERT_VALUES_EQUAL(*value, expected);
+                            // A matching row with a NULL payload is an existing group.
+                            UNIT_ASSERT(value);
+                            UNIT_ASSERT_VALUES_EQUAL(*value, values.at(id));
                         }
                     }
                     UNIT_ASSERT_VALUES_EQUAL(seen.size(), 3);
@@ -1583,7 +1602,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                         const auto& verdict = pair.Verdict;
                         TFileOutput((evidence / "verdict.json").GetPath()).Write(NJson::WriteJson(verdict, false));
                         UNIT_ASSERT_VALUES_EQUAL_C(verdict["status"].GetStringSafe(),
-                            lostDefault ? "COUNTEREXAMPLE" : "VERIFIED_BOUNDED", NJson::WriteJson(verdict, false));
+                            "COUNTEREXAMPLE", NJson::WriteJson(verdict, false));
                     }
                 }
             }
