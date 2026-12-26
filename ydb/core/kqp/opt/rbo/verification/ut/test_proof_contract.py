@@ -6,10 +6,10 @@ from unittest.mock import patch
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, smt, solver, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
-    FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows, cap_scalar_tables,
+    FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows, cap_scalar_tables, resolve_table_bounds,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Limit, SnapshotError, UniqueKey
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_scalar import GuardReduction
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import (
@@ -36,6 +36,83 @@ def assert_abstract_candidate(test, problem):
 
 
 class ProofDomainTest(unittest.TestCase):
+    def test_integer_range_cannot_shrink_a_unique_text_key(self):
+        source = _snapshot()
+        table, = source.tables
+        key, = table.columns
+        table = replace(table, columns=(replace(key, type="String"),), unique_keys=(UniqueKey(("k",), False),))
+        source = replace(source, tables=(table,))
+        one = Expr("literal", value=1, result_type="Uint64", nullable=False)
+        limit = Limit("take", source.plan.root, one, None, "undefined")
+        limited = replace(source, plan=replace(source.plan, nodes=(*source.plan.nodes, limit), root=limit.id))
+
+        # A domain of size one for the key used to reduce even the explicit
+        # database to one slot, hiding the second row discarded by LIMIT.
+        bad = TableRowBounds(2, {}, integer_ranges={("A", "k"): (0, 0)})
+        for check in (
+            lambda: resolve_table_bounds(2, [], source.tables, integer_ranges=["A.k=0..0"]),
+            lambda: Database(source, bad, smt.Script()),
+            lambda: verify.build_transformation_pair_problem(
+                source, limited, bad, observation_snapshot=source, explicit_rows=True),
+            lambda: verify.build_transformation_pair_problem(
+                source, source, bad, observation_snapshot=source, structural_only=True),
+        ):
+            with self.assertRaisesRegex(verify.VerificationError, "declared integer column"):
+                check()
+        good = TableRowBounds(2, {}, text_byte_limits={("A", "k"): 6})
+        problem = verify.build_transformation_pair_problem(
+            source, limited, good, observation_snapshot=source, explicit_rows=True)
+        self.assertEqual(len(problem.witness["A"]), 2)
+        if SOLVER:
+            result = verify.solve(problem, SOLVER, timeout_ms=5000)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+            self.assertEqual(len({row["k"] for row in result.witness["A"]}), 2)
+
+    def test_domain_restrictions_need_the_right_columns_before_any_proof(self):
+        before, after = _snapshot(), _snapshot(staged=True)
+        invalid = (
+            TableRowBounds(2, {"typo": 0}),
+            TableRowBounds(2, {}, integer_ranges={("A", "k"): (0, 1 << 63)}),
+            TableRowBounds(2, {}, integer_ranges={("A", "typo"): (0, 0)}),
+            TableRowBounds(2, {}, text_byte_limits={("A", "k"): 0}),
+            TableRowBounds(2, {}, decimal_abs_sums={("A", "k"): 1}),
+            TableRowBounds(2, {}, dependencies=(FunctionalDependency("A", ("k",), "typo"),)),
+            TableRowBounds(2, {}, key_row_bounds=(KeyRowBound("A", ("typo",), 0),)),
+        )
+        for bad in invalid:
+            with self.subTest(bound=bad):
+                with self.assertRaises(verify.VerificationError):
+                    verify.build_problem(before, after, bad)
+                with self.assertRaises(verify.VerificationError):
+                    bundle.build_bundle_problem(((before, after),), bad, use_physical_congruence=True)
+        for names in ((), ("k", "k"), "ab"):
+            with self.assertRaises(ValueError):
+                KeyRowBound("A", names, 2)
+            with self.assertRaises(ValueError):
+                FunctionalDependency("A", names, "x")
+
+    def test_bundle_restrictions_use_the_union_of_the_input_columns(self):
+        def read_column(name, staged):
+            source = _snapshot(staged=staged)
+            table, = source.tables
+            column, = table.columns
+            scan, keep = source.plan.nodes
+            read, = scan.columns
+            return replace(
+                source,
+                tables=(replace(table, columns=(replace(column, name=name),)),),
+                plan=replace(source.plan, nodes=(replace(scan, columns=(replace(read, source=name),)), keep)),
+            )
+
+        pairs = tuple((read_column(name, False), read_column(name, True)) for name in ("k", "v"))
+        bound = TableRowBounds(2, {}, dependencies=(FunctionalDependency("A", ("k",), "v"),),
+                               key_row_bounds=(KeyRowBound("A", ("v",), 1),))
+        for certified in (False, True):
+            problem = bundle.build_bundle_problem(pairs, bound, use_physical_congruence=certified)
+            self.assertEqual(set(problem.witness["A"][0].cells), {"k", "v"})
+            if SOLVER:
+                self.assertEqual(verify.solve(problem, SOLVER, timeout_ms=5000).status, "VERIFIED_BOUNDED")
+
     def test_identity_does_not_bypass_the_input_type_check(self):
         source = _snapshot()
         table, = source.tables

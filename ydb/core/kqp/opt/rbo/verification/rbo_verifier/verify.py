@@ -9,7 +9,7 @@ from typing import Callable, TypeAlias
 from . import admission, evaluation, logical_scalar, smt, terminal_order
 from .admission import ValidatedPair, native_context_requirement
 from .analysis import AnalysisError, analyze_validated
-from .bounds import RowBound, at_most_rows, default_rows
+from .bounds import RowBound, at_most_rows, default_rows, validate_domain
 from .errors import ObservationSchemaMismatch, RelationError, SchemaMismatch, SolverError, VerificationError
 from .evaluation import BoundaryObserver, INTEGRAL_AVG_EXCLUSION
 from .ir import (
@@ -206,7 +206,7 @@ def build_transformation_pair_problem(
     evaluate both original plans without plan-level proof shortcuts.
     """
     if isinstance(before, NativeWindowProgram) or isinstance(after, NativeWindowProgram):
-        default_rows(row_bound)
+        validate_domain(row_bound, before.tables)
         if explicit_rows or boundary_observer is not None:
             raise VerificationError("native window congruence cannot evaluate explicit rows")
         if required_native_context is not None:

@@ -11,6 +11,15 @@ from .ir import Table, decode_table_identity
 from .types import STRING_TYPES, integer_bounds
 
 
+def _columns(columns, option: str) -> tuple[str, ...]:
+    if isinstance(columns, str):
+        raise ValueError(f"{option} needs a collection of column names")
+    columns = tuple(columns)
+    if not columns or any(type(c) is not str or not c for c in columns) or len(set(columns)) != len(columns):
+        raise ValueError(f"{option} requires distinct column names")
+    return columns
+
+
 @dataclass(frozen=True)
 class FunctionalDependency:
     table: str
@@ -18,7 +27,9 @@ class FunctionalDependency:
     dependent: str
 
     def __post_init__(self):
-        object.__setattr__(self, "columns", tuple(self.columns))
+        object.__setattr__(self, "columns", _columns(self.columns, "--determines"))
+        if self.dependent in self.columns:
+            raise ValueError("--determines requires distinct column names")
 
 
 @dataclass(frozen=True, order=True)
@@ -30,7 +41,7 @@ class KeyRowBound:
     def __post_init__(self):
         if type(self.maximum) is not int or self.maximum < 0:
             raise ValueError("key row limits must be nonnegative integers")
-        object.__setattr__(self, "columns", tuple(self.columns))
+        object.__setattr__(self, "columns", _columns(self.columns, "--max-key-rows"))
 
 
 @dataclass(frozen=True)
@@ -46,11 +57,18 @@ class TableRowBounds:
     def __post_init__(self):
         if type(self.default) is not int or self.default < 0:
             raise ValueError("row bound must be a nonnegative integer")
+        for mapping in (self.integer_ranges, self.text_byte_limits, self.decimal_abs_sums):
+            if any(type(k) is not tuple or len(k) != 2 or not all(type(v) is str and v for v in k) for k in mapping):
+                raise ValueError("column restrictions require (table, column) keys")
         if any(type(n) is not int or n < 0 for n in self.caps.values()):
             raise ValueError("table row caps must be nonnegative integers")
         object.__setattr__(self, "caps", MappingProxyType({k: min(self.default, v) for k, v in self.caps.items()}))
         object.__setattr__(self, "dependencies", tuple(self.dependencies))
         object.__setattr__(self, "key_row_bounds", tuple(self.key_row_bounds))
+        if any(not isinstance(d, FunctionalDependency) for d in self.dependencies):
+            raise ValueError("expected functional dependencies")
+        if any(not isinstance(k, KeyRowBound) for k in self.key_row_bounds):
+            raise ValueError("expected per-key row bounds")
         if any(type(n) is not int or not 0 <= n < 2**32 for n in self.text_byte_limits.values()):
             raise ValueError("text byte limits must fit a Uint32")
         object.__setattr__(self, "text_byte_limits", MappingProxyType(dict(self.text_byte_limits)))
@@ -241,15 +259,74 @@ def column_decimal_abs_sum(bound: RowBound, table: Table, column: str) -> int | 
 
 
 def table_dependencies(bound: RowBound, table: Table) -> tuple[FunctionalDependency, ...]:
-    if isinstance(bound, TableRowBounds):
-        return tuple(d for d in bound.dependencies if d.table == (table.derived_from or table.name))
-    return ()
+    if not isinstance(bound, TableRowBounds) or not bound.dependencies:
+        return ()
+    # One buffered root can read a strict subset of the shared schema.
+    # Only use a dependency locally when every column it mentions is in
+    # this root. The shared input database enforces it on the full schema.
+    fields = table.column_map()
+    return tuple(d for d in bound.dependencies if d.table == (table.derived_from or table.name)
+                 and d.dependent in fields and all(k in fields for k in d.columns))
 
 
 def table_key_row_bounds(bound: RowBound, table: Table) -> tuple[KeyRowBound, ...]:
-    if isinstance(bound, TableRowBounds):
-        return tuple(k for k in bound.key_row_bounds if k.table == (table.derived_from or table.name))
-    return ()
+    if not isinstance(bound, TableRowBounds) or not bound.key_row_bounds:
+        return ()
+    fields = table.column_map()
+    return tuple(k for k in bound.key_row_bounds if k.table == (table.derived_from or table.name)
+                 and all(c in fields for c in k.columns))
+
+
+def validate_domain(bound: RowBound, tables: tuple[Table, ...]) -> None:
+    """Check all restrictions against the catalog used by this comparison.
+
+    These facts can reduce row counts before any SMT inputs exist. A rule
+    and the database encoder must agree on exactly which facts are legal.
+    The CLI resolves aliases first. Typed inputs must use actual table IDs.
+    """
+    default_rows(bound)
+    if not isinstance(bound, TableRowBounds):
+        return
+    catalog = {table.name: table for table in tables}
+    schemas = {}
+
+    def schema(name: str, option: str):
+        table = catalog.get(name)
+        if table is None:
+            raise VerificationError(f"{option} references an unknown table {name!r}")
+        if table.derived_from is not None:
+            raise VerificationError(f"{option} must name the base table of index {name!r}")
+        if name not in schemas:
+            schemas[name] = table.column_map()
+        return schemas[name]
+
+    for name in bound.caps:
+        schema(name, "--table-rows")
+    for (name, column), (low, high) in bound.integer_ranges.items():
+        field = schema(name, "--integer-range").get(column)
+        limits = integer_bounds(field.type) if field is not None else None
+        if limits is None:
+            raise VerificationError(f"--integer-range requires a declared integer column, got {name}.{column}")
+        if not limits[0] <= low <= high < limits[1]:
+            raise VerificationError(f"--integer-range for {name}.{column} must be an inclusive interval within {field.type}")
+    for name, column in bound.text_byte_limits:
+        field = schema(name, "--max-text-bytes").get(column)
+        if field is None or field.type not in STRING_TYPES:
+            raise VerificationError(f"--max-text-bytes requires a String or Utf8 column, got {name}.{column}")
+    for name, column in bound.decimal_abs_sums:
+        field = schema(name, "--max-decimal-abs-sum").get(column)
+        if field is None or not decimal.is_type(field.type):
+            raise VerificationError(f"--max-decimal-abs-sum requires a Decimal column, got {name}.{column}")
+    for limit in bound.key_row_bounds:
+        fields = schema(limit.table, "--max-key-rows")
+        if any(c not in fields or (integer_bounds(fields[c].type) is None and fields[c].type not in STRING_TYPES)
+               for c in limit.columns):
+            raise VerificationError("--max-key-rows requires distinct integer, String or Utf8 columns")
+    for dependency in bound.dependencies:
+        fields = schema(dependency.table, "--determines")
+        if any(c not in fields or integer_bounds(fields[c].type) is None
+               for c in (*dependency.columns, dependency.dependent)):
+            raise VerificationError("--determines requires declared integer columns")
 
 
 def base_table_resolver(tables):
@@ -282,6 +359,7 @@ def base_table_resolver(tables):
 
 def resolve_table_bounds(default: int, specifications: list[str], tables, integer_ranges=(), dependencies=(),
                          text_byte_limits=(), key_row_bounds=(), decimal_abs_sums=()) -> TableRowBounds:
+    tables = tuple(tables)
     base_table = base_table_resolver(tables)
     caps = {}
     for specification in specifications:
@@ -300,13 +378,7 @@ def resolve_table_bounds(default: int, specifications: list[str], tables, intege
         if not table_name or not column or not match:
             raise ValueError("--integer-range requires TABLE.COLUMN=MIN..MAX")
         table = base_table(table_name, "--integer-range")
-        declaration = table.column_map().get(column)
-        limits = integer_bounds(declaration.type) if declaration is not None else None
-        if limits is None:
-            raise ValueError(f"--integer-range requires a declared integer column, got {qualified!r}")
         low, high = map(int, match.groups())
-        if not limits[0] <= low <= high < limits[1]:
-            raise ValueError(f"--integer-range for {qualified!r} must be an inclusive interval within {declaration.type}")
         key = table.name, column
         if key in intervals:
             raise ValueError(f"--integer-range repeats column {qualified!r}")
@@ -318,9 +390,6 @@ def resolve_table_bounds(default: int, specifications: list[str], tables, intege
         if not name or not column or not re.fullmatch(r"[0-9]+", width):
             raise ValueError("--max-text-bytes requires TABLE.COLUMN=BYTES")
         table = base_table(name, "--max-text-bytes")
-        declaration = table.column_map().get(column)
-        if declaration is None or declaration.type not in STRING_TYPES:
-            raise ValueError(f"--max-text-bytes requires a String or Utf8 column, got {qualified!r}")
         key = table.name, column
         if key in text_limits:
             raise ValueError(f"--max-text-bytes repeats column {qualified!r}")
@@ -332,9 +401,6 @@ def resolve_table_bounds(default: int, specifications: list[str], tables, intege
         if not name or not column or not re.fullmatch(r"[0-9]+", maximum):
             raise ValueError("--max-decimal-abs-sum requires TABLE.COLUMN=NONNEGATIVE_SCALED_INTEGER")
         table = base_table(name, "--max-decimal-abs-sum")
-        declaration = table.column_map().get(column)
-        if declaration is None or not decimal.is_type(declaration.type):
-            raise ValueError(f"--max-decimal-abs-sum requires a Decimal column, got {qualified!r}")
         key = table.name, column
         if key in sums:
             raise ValueError(f"--max-decimal-abs-sum repeats column {qualified!r}")
@@ -347,11 +413,6 @@ def resolve_table_bounds(default: int, specifications: list[str], tables, intege
         if not name or not all(columns) or not re.fullmatch(r"[0-9]+", maximum):
             raise ValueError("--max-key-rows requires TABLE:COLUMN[,COLUMN...]=N")
         table = base_table(name, "--max-key-rows")
-        declared = table.column_map()
-        if len(set(columns)) != len(columns) or any(
-                c not in declared or (integer_bounds(declared[c].type) is None and declared[c].type not in STRING_TYPES)
-                for c in columns):
-            raise ValueError("--max-key-rows requires distinct integer, String or Utf8 columns")
         key = table.name, columns
         if key in key_limits:
             raise ValueError(f"--max-key-rows repeats key {qualified!r}")
@@ -363,15 +424,14 @@ def resolve_table_bounds(default: int, specifications: list[str], tables, intege
         columns = tuple(sorted(determinants.split(",")))
         if not name or not all(columns) or not dependent:
             raise ValueError("--determines requires TABLE:COLUMN[,COLUMN...]=COLUMN")
-        if dependent in columns or len(set(columns)) != len(columns):
-            raise ValueError("--determines requires distinct column names")
         table = base_table(name, "--determines")
-        declared = table.column_map()
-        if any(c not in declared or integer_bounds(declared[c].type) is None for c in (*columns, dependent)):
-            raise ValueError(f"--determines requires declared integer columns, got {specification!r}")
         dependency = FunctionalDependency(table.name, columns, dependent)
         if dependency in resolved:
             raise ValueError(f"--determines repeats dependency {specification!r}")
         resolved.add(dependency)
-    return TableRowBounds(default, caps, intervals, tuple(sorted(resolved, key=lambda d: (d.table, d.columns, d.dependent))),
-                          text_limits, tuple(sorted(key_limits.values())), sums)
+    bound = TableRowBounds(
+        default, caps, intervals, tuple(sorted(resolved, key=lambda d: (d.table, d.columns, d.dependent))),
+        text_limits, tuple(sorted(key_limits.values())), sums,
+    )
+    validate_domain(bound, tables)
+    return bound

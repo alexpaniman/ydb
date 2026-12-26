@@ -153,10 +153,10 @@ def _prepare_bundle(pairs, row_bound, script):
     pairs = tuple(zip(snapshots[::2], snapshots[1::2]))
     for before, after in pairs:
         check_boundary_roles(before, after)
-    validated = tuple(validate_pair(before, after, row_bound) for before, after in pairs)
     # Database consumes only the catalog. Keep each root's validated plan and
     # analysis separate: local node IDs are not global bundle identities.
     catalog = replace(pairs[0][0], tables=_union_catalog(pairs))
+    validated = tuple(validate_pair(before, after, row_bound, bundle_catalog=catalog.tables) for before, after in pairs)
     scalar = shared_encoder(script, snapshots)
     return pairs, validated, catalog, scalar
 

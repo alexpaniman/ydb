@@ -10,8 +10,8 @@ from typing import Mapping
 
 from . import construction, decimal, smt
 from .bounds import (
-    RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, default_rows, table_dependencies,
-    table_key_row_bounds, table_rows,
+    RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies,
+    table_key_row_bounds, table_rows, validate_domain,
 )
 from .ir import Snapshot, UniqueKey
 from .rows import Occurrence, Relation, Row
@@ -73,7 +73,7 @@ class Database:
                  logical_key_compaction: bool = False) -> None:
         self.logical_key_compaction = logical_key_compaction
         self.has_abstract_inputs = any(c.type in OPAQUE_INPUT_TYPES for t in snapshot.tables for c in t.columns)
-        default_rows(row_bound)
+        validate_domain(row_bound, snapshot.tables)
         self.row_bound = row_bound
         self.script = script
         for table in snapshot.tables:

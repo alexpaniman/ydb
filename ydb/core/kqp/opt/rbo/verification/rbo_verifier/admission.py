@@ -10,11 +10,11 @@ from __future__ import annotations
 from dataclasses import replace
 
 from .analysis import ValidatedPlan
-from .bounds import RowBound, default_rows, table_rows
+from .bounds import RowBound, table_rows, validate_domain
 from .errors import ObservationSchemaMismatch, SchemaMismatch, VerificationError
 from .ir import (
     BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Filter, INTEGRAL_AVG_RANK_COMPARISON, Join, Limit,
-    NativeContextBoundary, ResultObservation, Scan, Snapshot, Sort, SortOrder, checked_concat_corridor, query_parameters,
+    NativeContextBoundary, ResultObservation, Scan, Snapshot, Sort, SortOrder, Table, checked_concat_corridor, query_parameters,
 )
 
 SnapshotPair = tuple[Snapshot, Snapshot]
@@ -26,7 +26,7 @@ def native_context_requirement(boundary: NativeContextBoundary, row_bound: RowBo
     from .group_cardinality import scan_group_bound
     from .logical_congruence import input_cardinality_bound
 
-    default_rows(row_bound)
+    validate_domain(row_bound, boundary.snapshot.tables)
     if not boundary.group_bounds:
         return boundary.reason
     snapshot = boundary.snapshot
@@ -181,9 +181,10 @@ def _check_columns(before_validated: ValidatedPlan, after_validated: ValidatedPl
             )
 
 
-def validate_pair(before: Snapshot, after: Snapshot, row_bound: RowBound) -> ValidatedPair:
+def validate_pair(before: Snapshot, after: Snapshot, row_bound: RowBound,
+                  *, bundle_catalog: tuple[Table, ...] | None = None) -> ValidatedPair:
     """Check both members after normalizing the mode of the whole comparison."""
-    default_rows(row_bound)
+    validate_domain(row_bound, before.tables if bundle_catalog is None else bundle_catalog)
     if before.semantic_mode != after.semantic_mode:
         raise VerificationError("comparison requires a common scalar mode")
     check_concat_demand(before, row_bound)

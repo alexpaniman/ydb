@@ -25,6 +25,13 @@ byte and absolute sum limits, and functional dependencies. A witness found
 in a smaller domain also works in the larger one. A proof in a smaller
 domain needs a separate lifting argument to cover the larger one.
 
+The CLI and Python builders [check each restriction](../rbo_verifier/bounds.py)
+against the base tables before applying cardinality arguments. The CLI
+resolves names first. Python callers use exact table IDs. A buffered query
+uses the union of the columns read by all its slots. A rule for one slot
+can rely on a key limit or dependency only if it can identify every field
+in that fact. The input database enforces all the declared restrictions.
+
 Use `replay_input(problem, solver, tables, parameters, timeout_ms=...)`
 on a fresh comparison to recheck one proposed counterexample. It binds
 all base rows and scalar parameters. Function interpretations and local
