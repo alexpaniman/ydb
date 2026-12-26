@@ -542,7 +542,7 @@ def _ground(term, values=None):
     raise AssertionError(f"unsupported ground operation {term.operation!r}")
 
 
-def _concrete_values(windows, slots):
+def _concrete_values(windows, slots, *, native_prefix=False):
     rows = tuple(
         relation_model.Row(
             smt.TRUE,
@@ -567,9 +567,10 @@ def _concrete_values(windows, slots):
         "source",
         tuple(Projection(f"result{index}", window) for index, window in enumerate(windows)),
         False,
+        logical_window=native_prefix,
     )
     script = smt.Script()
-    evaluator = WindowEvaluator(Encoder(script), "test")
+    evaluator = WindowEvaluator(Encoder(script), "test", window_prefix=native_prefix)
     return evaluator.rows_values(node, source, windows, 0)
 
 
@@ -960,6 +961,29 @@ class WindowRowsTest(unittest.TestCase):
         fanout["plan"]["output"] = outputs
         with self.assertRaisesRegex(SnapshotError, "must not fan out"):
             parse_snapshot(fanout)
+
+    def test_local_prefix_uses_the_same_sorted_peer_positions_as_running_values(self):
+        total = _window_expr("window_rows_sum", 0)
+        maximum = _window_expr("window_rows_max", 1)
+        slots = ((2, 1, 50), (1, 2, 10), (1, 2, 20), (1, None, 5))
+        result, values, enabled, choices = _concrete_values((total, maximum), slots, native_prefix=True)
+        self.assertTrue(result.sequence)
+        self.assertEqual(result.order, (SortOrder("item", True, True), SortOrder("d_date", True, True)))
+        self.assertEqual(len(choices), len(slots))
+
+        def at(positions):
+            return {choice.term.atom: pos for choice, pos in zip(choices, positions)}
+
+        # Swapping the two peers also changes which running values survive LIMIT 2.
+        for positions, running in (((3, 1, 2, 0), 10), ((3, 2, 1, 0), 20)):
+            assignment = at(positions)
+            self.assertTrue(_ground(enabled, assignment))
+            self.assertEqual(tuple(_ground(i, assignment) for i in result.ordinals), positions)
+            second = values[positions.index(1)]
+            self.assertEqual(_ground(second[total].value, assignment), 5 + running)
+            self.assertEqual(_ground(second[maximum].value, assignment), running)
+        self.assertFalse(_ground(enabled, at((0, 2, 3, 1))))  # Wrong partition order.
+        self.assertFalse(_ground(enabled, at((3, 0, 1, 2))))  # NULL must be first.
 
     def test_peer_orders_are_independent_and_null_inputs_are_ignored(self):
         windows = (

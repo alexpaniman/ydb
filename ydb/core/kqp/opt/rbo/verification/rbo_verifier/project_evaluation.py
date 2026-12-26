@@ -28,6 +28,7 @@ class ProjectEvaluator:
     scalar: Encoder
     choice_scope: str
     result_concats: frozenset[str] = frozenset()
+    window_prefix: bool = False
 
     def evaluate(self, source: ConsumerInput, index: int) -> Outcome:
         outcome = source.outcome
@@ -35,7 +36,7 @@ class ProjectEvaluator:
         if self.effects.has_windows:
             # A window never binds a subplan here. Already evaluated subplans
             # below its input retain their choices and errors.
-            schedule = WindowEvaluator(self.scalar, self.choice_scope).evaluate(
+            schedule = WindowEvaluator(self.scalar, self.choice_scope, window_prefix=self.window_prefix).evaluate(
                 self.node, outcome.relation, self.effects, index,
             )
             outcome = replace(
@@ -86,7 +87,7 @@ class ProjectEvaluator:
 
     def _output(self, source: Relation, rows: tuple[Row, ...]) -> Relation:
         """Only direct column aliases can carry order, uniqueness or partition facts."""
-        ordered = self.effects.preserves_input_order(self.node)
+        ordered = self.window_prefix or self.effects.preserves_input_order(self.node)
         return Relation(
             self.columns,
             rows,

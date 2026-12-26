@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Mapping
 
 from .ir import (
-    Aggregate, Column, ExistsSubplan, Filter, InSubplan, Expr, Join, PlanNode, Project, Snapshot, Sort, ValueType,
+    Aggregate, Column, ExistsSubplan, Filter, InSubplan, Expr, Join, Limit, PlanNode, Project, Snapshot, Sort, ValueType,
     MAX_WINDOW_RANKS_PER_PROJECT, MAX_WINDOW_RANKS_PER_SNAPSHOT,
     MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT,
     MAX_WINDOW_ROWS_PER_PROJECT, MAX_WINDOW_ROWS_PER_SNAPSHOT,
@@ -18,7 +18,7 @@ from .ir import (
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
     WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS, WINDOW_ROWS_ORDER_TYPE, WINDOW_ROWS_PARTITION_TYPE,
     _expression_kind_count, _fail, _node_expressions, _plan_descendants,
-    plan_node_inputs, snapshot_expressions,
+    plan_node_inputs, snapshot_expressions, stage_task_counts,
 )
 from .types import INTEGER_TYPES
 
@@ -43,6 +43,20 @@ def _permutation_invariant_group(node):
     return (isinstance(node, Aggregate) and not node.distinct_all
             and all(t.function in {"count", "min", "max", "sum"} and t.output_type in INTEGER_TYPES
                     and not t.distinct and not t.unwrap and t.state is None for t in node.aggregates))
+
+
+def _gathered_window_prefix(snapshot, window, limit):
+    """The local slice observes WideSort. The following multi-task gather publishes a bag."""
+    graph = snapshot.stage_graph
+    for stage in graph.stages:
+        if window.id not in stage.nodes:
+            continue
+        if (limit.id not in stage.nodes or len(stage.outputs) != 1 or stage.outputs[0].node != limit.id
+                or stage_task_counts(snapshot)[stage.id] <= 1):
+            return False
+        edges = [edge for edge in graph.edges if edge.producer == stage.id]
+        return len(edges) == 1 and edges[0].kind == "union_all" and not edges[0].parallel
+    return False
 
 
 def _validate_logical_window(snapshot, node, input_columns):
@@ -73,9 +87,9 @@ def _validate_logical_window(snapshot, node, input_columns):
         elif first.kind not in WINDOW_ROWS_KINDS:
             _fail(path, "only a running Window or ROW_NUMBER may use logical_window in a stage")
         # A physical Window sorts by partition and order within one task. The
-        # evaluator uses that order for the frames and publishes the rows as a
-        # bag. No downstream selector can observe the incidental output order
-        # before another sort. All stage inputs still use their actual routing.
+        # ordinary evaluator only needs the order inside each partition.
+        # A local LIMIT directly on a running Window needs the full sequence
+        # until the first gather. Reject any other observer of this order.
         consumers = {}
         for parent in snapshot.plan.nodes:
             for child in plan_node_inputs(parent):
@@ -93,6 +107,9 @@ def _validate_logical_window(snapshot, node, input_columns):
                 _fail(path, "staged Window needs a fresh result sort or bag observation")
             for parent in consumers.get(current, ()):
                 if isinstance(parent, Sort):
+                    continue
+                if (current == node.id and first.kind in WINDOW_ROWS_KINDS and isinstance(parent, Limit)
+                        and len(consumers[current]) == 1 and _gathered_window_prefix(snapshot, node, parent)):
                     continue
                 if not isinstance(parent, (Project, Filter, Join)) and not _permutation_invariant_group(parent):
                     _fail(path, "staged Window order can be observed before a fresh sort")

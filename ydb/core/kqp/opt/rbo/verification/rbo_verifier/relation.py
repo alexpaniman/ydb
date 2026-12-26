@@ -392,7 +392,10 @@ class Evaluator:
             effects.has_errors or effects.totality is not None or effects.has_windows or self.snapshot.plan.subplans
         ):
             raise RelationError("result-concat demand needs an isolated Project")
-        project = ProjectEvaluator(node, self._columns(node.id), effects, self.scalar, self.choice_scope, concats)
+        window_prefix = (self.snapshot.stage_graph is not None and node.logical_window and bool(effects.row_windows)
+                         and any(isinstance(self.nodes[p], Limit) for p in self._context.parents[node.id]))
+        project = ProjectEvaluator(node, self._columns(node.id), effects, self.scalar, self.choice_scope, concats,
+                                   window_prefix=window_prefix)
         inputs = self._consumer_inputs(node.id, source)
         return RelationFamily(tuple(project.evaluate(item, i) for i, item in enumerate(inputs)))
 

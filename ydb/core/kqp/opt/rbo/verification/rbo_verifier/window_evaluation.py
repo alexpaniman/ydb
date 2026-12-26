@@ -13,7 +13,7 @@ from typing import Mapping, NamedTuple
 from . import construction, keys as key_facts, ordering, smt, window as window_kernel
 from .analysis import ProjectEffects
 from .errors import RelationError
-from .ir import Expr, Project, WINDOW_FRAME_KINDS, WindowFrame
+from .ir import Expr, Project, SortOrder, WINDOW_FRAME_KINDS, WindowFrame
 from .rows import BoundedChoice, Relation, Row, merge_choices
 from .scalar import Encoder as ScalarEncoder, Value
 
@@ -36,6 +36,7 @@ class WindowResult(NamedTuple):
 class WindowEvaluator:
     scalar: ScalarEncoder
     choice_scope: str
+    window_prefix: bool = False
 
     def evaluate(
         self, node: Project, source: Relation, effects: ProjectEffects, index: int,
@@ -188,12 +189,11 @@ class WindowEvaluator:
         windows: tuple[Expr, ...],
         outcome_index: int,
     ) -> WindowResult:
-        """Evaluate q51's task-local unstable ROWS-prefix windows.
+        """Evaluate running Decimal reductions on one task.
 
-        Every transported definition lowers an independent unstable sort.
-        Equal-date peers may therefore use a different permutation in each
-        leaf, including the two outer MAX calls.  The Project publishes no
-        downstream sequence contract.
+        One native Window shares its order across functions. Separate legacy
+        definitions have independent peer permutations. A consuming local
+        LIMIT must use the very permutation that computed the running values.
         """
 
         ordered_windows = tuple(
@@ -210,6 +210,7 @@ class WindowEvaluator:
             {} for _row in source.rows
         ]
         ordinals = None
+        published = _unordered(source)
         for window in ordered_windows:
             assert window.window_input is not None
             assert window.partition_by is not None and len(window.partition_by) == 1
@@ -231,9 +232,17 @@ class WindowEvaluator:
                     f"{outcome_index}:{window.execution_order}:ordinal",
                     source.rows,
                 )
-                enabled.append(ordering.window_rows_ordinal_constraints(
-                    self.scalar, source.rows, ordinals, partition, window.order_by,
-                ))
+                if self.window_prefix:
+                    # TPhysicalWindowBuilder::BuildSortKeys sorts partition
+                    # columns ascending, then each remaining ORDER BY column.
+                    order = (SortOrder(partition, True, True), *(k for k in window.order_by if k.column != partition))
+                    ordering.require_order_columns(source.columns, order, "running Window prefix")
+                    enabled.append(ordering.ordinal_constraints(source.rows, ordinals, order))
+                    published = replace(source, sequence=True, order=order, ordinals=ordinals, present_prefix=False)
+                else:
+                    enabled.append(ordering.window_rows_ordinal_constraints(
+                        self.scalar, source.rows, ordinals, partition, window.order_by,
+                    ))
                 choices = merge_choices(choices, window_choices)
             values = window_kernel.rows_prefix_values(
                 window.kind,
@@ -247,7 +256,7 @@ class WindowEvaluator:
             for row_values, value in zip(relational_values, values):
                 row_values[window] = value
         return WindowResult(
-            _unordered(source),
+            published,
             tuple(relational_values),
             smt.and_(*enabled),
             choices,

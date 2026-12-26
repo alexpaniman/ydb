@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 from . import decimal
+from .bounds import RowBound, table_rows
 from .distinct_unwrap import demanded_keys
 from .physical_scalar import broadcast_guard, drained_join_guards, returned_join_guards
 from .ir import (
@@ -378,7 +379,7 @@ def _reject_correlated_limit_fanout(
 
 
 def _order_insensitive_limits(
-    snapshot: Snapshot, nodes: Mapping[str, PlanNode],
+    snapshot: Snapshot, nodes: Mapping[str, PlanNode], row_bound: RowBound | None = None,
 ) -> frozenset[str]:
     """Certify Take that cannot select rows, even across stage transfers.
 
@@ -389,6 +390,7 @@ def _order_insensitive_limits(
     """
 
     maximum_of_interest = max((node.count.value for node in nodes.values() if isinstance(node, Limit)), default=0) + 1
+    tables = snapshot.table_map()
     tasks = dict.fromkeys(nodes, 1)
     copies: dict[tuple[str, int], int] = {}
     if snapshot.stage_graph is not None:
@@ -410,6 +412,10 @@ def _order_insensitive_limits(
         node = nodes[node_id]
         if isinstance(node, EmptySource):
             return tasks[node_id]
+        if isinstance(node, Scan) and row_bound is not None:
+            # A source partitions one database relation across its tasks.
+            # Count a broadcast only at the consuming input above.
+            return table_rows(row_bound, tables[node.table])
         if isinstance(node, Aggregate):
             # Each nonempty (key, flush epoch) requires at least one input.
             return tasks[node_id] if node.at_most_one_row_per_task else input_bound(node)

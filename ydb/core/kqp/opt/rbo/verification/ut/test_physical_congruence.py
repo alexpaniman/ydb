@@ -888,6 +888,23 @@ class EndpointCongruenceTest(unittest.TestCase):
         with self.assertRaisesRegex(SnapshotError, "fresh result sort or bag observation"):
             ValidatedPlan(replace(correct, unordered_result=False))
 
+        def capped(count):
+            local = Limit("take", both.id, Expr("literal", result_type="Uint64", nullable=False, value=count), None, "intermediate")
+            return staged((both, local), shuffle)
+
+        # A local prefix of two rows includes the full input at this bound.
+        # With one row of capacity two rows in the same partition can lose
+        # an output. A proof must keep the actual cap and its traversal order.
+        for cap in (1, 2):
+            after = capped(cap)
+            proof = physical_congruence.proves_endpoint(ValidatedPlan(logical), ValidatedPlan(after), 2)
+            self.assertEqual(proof, cap == 2)
+            if SOLVER:
+                problem = verify.build_problem(logical, after, 2, 10000, use_physical_congruence=False)
+                expected = "VERIFIED_BOUNDED" if cap == 2 else "COUNTEREXAMPLE"
+                self.assertEqual(verify.solve(problem, SOLVER, 2, 10000).status, expected)
+        self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(logical), ValidatedPlan(capped(2)), 3))
+
     def compare(self, pair, expected, *, proved):
         before, after = pair
         actual = verify.build_problem(before, after, 2, 4000, use_physical_congruence=True)

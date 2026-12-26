@@ -4420,6 +4420,18 @@ and ROW_NUMBER the verifier can bound a single partition by fixing its
 keys, including the NULL group. An empty partition key list still requires
 the entire input to fit. ROW_NUMBER requires a partition or sort key.
 
+A native running Decimal SUM or MAX can feed a task-local LIMIT immediately
+before a serial gather. The [stage check](rbo_verifier/window_admission.py)
+requires a private slice and a gather from multiple tasks. Inside each task
+the [evaluator](rbo_verifier/window_evaluation.py) sorts the partition column
+ascending, then the order column in its declared direction, skipping a repeat.
+All functions on that Window and the local LIMIT observe the same peer
+positions. The gather discards the order. The proof may remove a positive
+zero-offset limit if the row bound already fits, counting broadcast copies
+at the receiving inputs. A binding limit keeps the explicit positions.
+[The peer test](ut/test_window_rows.py) checks both ways to choose the last
+row of a short prefix.
+
 For a staged ROW_NUMBER the [physical builder](../physical_conversion/kqp_rbo_physical_window_builder.cpp)
 sorts by partition keys and then order keys, ignoring repeated keys.
 The [explicit evaluator](rbo_verifier/window_evaluation.py) numbers the rows

@@ -109,7 +109,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         return None
     tasks = stage_task_counts(snapshot)
     nodes = snapshot.plan.node_map()
-    inert_limits = _order_insensitive_limits(snapshot, nodes) if any(isinstance(n, Limit) for n in nodes.values()) else ()
+    inert_limits = _order_insensitive_limits(snapshot, nodes, row_bound) if any(isinstance(n, Limit) for n in nodes.values()) else ()
     parents = {child: node for node in nodes.values() for child in plan_node_inputs(node)}
     uses = Counter(child for node in nodes.values() for child in plan_node_inputs(node))
     if set(uses) != nodes.keys() - {snapshot.plan.root}:
