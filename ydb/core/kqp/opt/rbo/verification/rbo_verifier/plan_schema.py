@@ -13,6 +13,7 @@ from . import decimal
 from .types import BOOL, DOUBLE, INTEGER_TYPES, VOID, equality_comparison_compatible, supports_null_equal_join
 from .expression_types import infer_expression, validate_order_column
 from .operations import check_shape
+from .join import Payload, shape
 from .ir import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, EmptySource, Filter, JOIN_KINDS, Join, LateralApply, Limit,
     OPERATOR_PHASES, OuterBind, PlanNode, PointLookup, Project, Scan, Snapshot, Sort, Table, UnionAll, ValueType,
@@ -371,13 +372,9 @@ def _join(
     right: dict[str, Column],
     binary64_mode: bool,
 ) -> dict[str, Column]:
+    left_payload, right_payload = shape(node.kind).payloads
     overlap = left.keys() & right.keys()
-    if overlap and node.kind not in {
-        "left_semi",
-        "left_anti",
-        "right_semi",
-        "right_anti",
-    }:
+    if overlap and Payload.ABSENT not in (left_payload, right_payload):
         _fail(
             f"node {node.id!r}",
             "join inputs share columns outside a one-sided join: "
@@ -435,19 +432,15 @@ def _join(
     if predicate_type.name != BOOL:
         _fail(f"node {node.id!r}.predicate", "join predicate must be Boolean")
 
-    if node.kind in {"left_semi", "left_anti"}:
-        result = dict(left)
-    elif node.kind in {"right_semi", "right_anti"}:
-        result = dict(right)
-    elif node.kind == "left":
-        result = left | _nullable_columns(right)
-    elif node.kind == "right":
-        result = _nullable_columns(left) | right
-    elif node.kind in {"full", "exclusion"}:
-        result = _nullable_columns(left) | _nullable_columns(right)
-    else:
-        result = left | right
-    return result
+    if right_payload is Payload.ABSENT:
+        return dict(left)
+    if left_payload is Payload.ABSENT:
+        return dict(right)
+    if left_payload is Payload.NULL_EXTENDED:
+        left = _nullable_columns(left)
+    if right_payload is Payload.NULL_EXTENDED:
+        right = _nullable_columns(right)
+    return left | right
 
 
 def _union(node: UnionAll, input_schemas: Sequence[Mapping[str, Column]]) -> dict[str, Column]:

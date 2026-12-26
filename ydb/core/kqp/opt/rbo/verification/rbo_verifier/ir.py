@@ -13,7 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Iterator, Mapping, Sequence, TypeAlias
 
-from . import decimal
+from . import decimal, join
 from .list_parameters import LIST_TYPES
 from .types import (
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TEXT_CONVERSIONS,
@@ -35,20 +35,7 @@ RESTRICTED_CONCAT_FINGERPRINT_PREFIX = (
     f"{OPAQUE_FINGERPRINT_PREFIX}node:8:callable;content:6:Concat;"
 )
 OPAQUE_DOUBLE_FINGERPRINT_PREFIX = "format:21:yql-passive-double-v1;"
-JOIN_KINDS = frozenset(
-    {
-        "cross",
-        "inner",
-        "left",
-        "right",
-        "full",
-        "left_semi",
-        "right_semi",
-        "left_anti",
-        "right_anti",
-        "exclusion",
-    }
-)
+JOIN_KINDS = frozenset(join.SHAPES)
 STAGE_CONNECTION_FIELDS = MappingProxyType({
     "map": frozenset(),
     "stream_lookup": frozenset(),

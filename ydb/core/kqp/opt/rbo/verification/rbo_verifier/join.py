@@ -9,6 +9,8 @@ This kernel neither allocates choices nor interprets provenance certificates.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
+from types import MappingProxyType
 from typing import Literal
 
 from . import smt
@@ -17,11 +19,31 @@ from . import smt
 Side = Literal["semi", "anti", "outer"]
 
 
+class Payload(Enum):
+    """What a side contributes to a result, independent of input nullability."""
+
+    PRESENT = "original columns"
+    NULL_EXTENDED = "nullable columns"
+    ABSENT = "no columns"
+
+
 @dataclass(frozen=True, slots=True)
 class Shape:
+    """Matching pairs and the rule for additional rows from each side."""
+
     pairs: bool
     left: Side | None = None
     right: Side | None = None
+
+    @property
+    def payloads(self) -> tuple[Payload, Payload]:
+        """An unmatched outer row introduces NULLs on the opposite side."""
+        def payload(side: Side | None, opposite: Side | None) -> Payload:
+            if not self.pairs and side is None:
+                return Payload.ABSENT
+            return Payload.NULL_EXTENDED if opposite == "outer" else Payload.PRESENT
+
+        return payload(self.left, self.right), payload(self.right, self.left)
 
     def candidate_count(self, left: int, right: int) -> int:
         return (
@@ -31,7 +53,7 @@ class Shape:
         )
 
 
-_SHAPES = {
+SHAPES = MappingProxyType({
     "cross": Shape(True),
     "inner": Shape(True),
     "left": Shape(True, "outer"),
@@ -42,12 +64,12 @@ _SHAPES = {
     "left_anti": Shape(False, "anti"),
     "right_anti": Shape(False, right="anti"),
     "exclusion": Shape(False, "outer", "outer"),
-}
+})
 
 
 def shape(kind: str) -> Shape:
     try:
-        return _SHAPES[kind]
+        return SHAPES[kind]
     except KeyError as error:
         raise ValueError(f"unknown join kind {kind!r}") from error
 

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Iterable
 
 from .errors import RelationError
 from .ir import Aggregate, Expr, Filter, Join, Project, Scan, SortOrder, Table
+from .join import Payload, shape
 from .types import DOUBLE, is_decimal_type
 
 if TYPE_CHECKING:
@@ -185,26 +186,25 @@ def join_partition_key(kind: str, left: Key | None, right: Key | None) -> Key | 
     Extra matches may repeat a key on the same task. A NULL extension,
     however, could introduce the same all-NULL tuple on several tasks.
     """
-    if kind in {"inner", "cross"}:
-        return left or right
-    if kind in {"left", "left_semi", "left_anti"}:
+    left_payload, right_payload = shape(kind).payloads
+    if left_payload is Payload.PRESENT:
+        if right_payload is Payload.PRESENT:
+            return left or right
         return left
-    if kind in {"right", "right_semi", "right_anti"}:
-        return right
-    return None
+    return right if right_payload is Payload.PRESENT else None
 
 
 def join_key(kind: str, left: Key | None, right: Key | None) -> Key | None:
     """The reference kernel emits each retained occurrence or pair at most once."""
-    if kind in {"left_semi", "left_anti"}:
+    left_payload, right_payload = shape(kind).payloads
+    if right_payload is Payload.ABSENT:
         return left
-    if kind in {"right_semi", "right_anti"}:
+    if left_payload is Payload.ABSENT:
         return right
-    if kind in {"cross", "inner"} and left is not None and right is not None:
-        # The validator requires disjoint schemas for both kinds.
-        return left | right
     # In particular, two NULL-extended misses in a full join can collide.
-    return None
+    if Payload.NULL_EXTENDED in (left_payload, right_payload) or left is None or right is None:
+        return None
+    return left | right
 
 
 def lateral_key(domain: Relation, bodies: Iterable[Relation]) -> Key | None:

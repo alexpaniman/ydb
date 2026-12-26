@@ -141,6 +141,39 @@ class JoinKernelTest(unittest.TestCase):
 
 
 class JoinEncodingTest(unittest.TestCase):
+    def test_retained_columns_and_keys_match_the_concrete_join(self):
+        left, right = frozenset({"L.k"}), frozenset({"R.k"})
+        self.assertEqual(set(KINDS), set(join.SHAPES))
+        for kind in KINDS:
+            snapshot = _snapshot(kind)
+            tables = tuple(replace(t, columns=(Column("k", "Int64", False),),
+                                   unique_keys=(UniqueKey(("k",), False),)) for t in snapshot.tables)
+            snapshot = replace(snapshot, tables=tables)
+            if kind == "cross":
+                scan_l, scan_r, node = snapshot.plan.nodes
+                snapshot = replace(snapshot, plan=replace(snapshot.plan, nodes=(scan_l, scan_r, replace(node, keys=()))))
+            with self.subTest(kind=kind):
+                script = smt.Script()
+                database = Database(snapshot, 2, script, logical_key_compaction=True)
+                evaluator = Evaluator(snapshot, database, Encoder(script))
+                node = snapshot.plan.node_map()["join"]
+                inputs = tuple(evaluator.node(name).certain() for name in ("L", "R"))
+                result = evaluator._join(node, *inputs, encoding="baseline")
+                # Derive nullability independently by joining non-NULL disjoint
+                # inputs. Also include a match so every retained side is seen.
+                rows = _reference(kind, (1, 2), (1, 3))
+                expected = tuple(
+                    Column(name, "Int64", any(row[i] is None for row in rows))
+                    for i, name in enumerate(snapshot.plan.output)
+                )
+                self.assertEqual(result.columns, expected)
+                unique = {
+                    "inner": left | right, "cross": left | right,
+                    "left_semi": left, "left_anti": left,
+                    "right_semi": right, "right_anti": right,
+                }.get(kind)
+                self.assertEqual(result.null_safe_unique_key, unique)
+
     def test_partition_key_needs_a_real_row_on_every_output(self):
         for kind in KINDS:
             _, _, evaluator, node = _evaluator(_snapshot(kind))
