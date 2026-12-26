@@ -5,7 +5,7 @@ from datetime import date, timedelta
 import re
 
 from rbo_verifier import regexp
-from rbo_verifier.ir import DOUBLE_TESTS, NATIVE_UDF_FINGERPRINT_PREFIX
+from rbo_verifier.ir import DOUBLE_TESTS, NATIVE_UDF_FINGERPRINT_PREFIX, RE2_FILTER_PREFIX
 from rbo_verifier.types import (
     ASCII_CASE, EPOCH_UNITS, FROM_UNITS, MAX_DATE, MICROS_PER_UNIT, TO_UNITS, TZ_TIMESTAMP, UNICODE_CASE, UNICODE_TEXT,
     UTC_TYPES, temporal_result,
@@ -219,10 +219,21 @@ class UdfCalls:
             fn, = self.children(fn, "Callable", 1, "AssumeStrict")
         if self.nodes[node_id]["type"] is not None:
             _value_type(self.nodes[node_id], "Bool")
-        literal, name = self._re2_pattern(fn, name, signature)
-        pattern = operand(literal)
-        require(pattern.signature == ("String", False) and pattern.expression["kind"] == "literal",
-                "expected literal RE2 pattern")
+        config, name = self._re2_pattern(fn, name, signature)
+        pattern = operand(config)
+        require(pattern.signature == ("String", False), "expected required String RE2 pattern")
+        if pattern.expression["kind"] != "literal":
+            version = self.lowerer.raw.get("language_version")
+            require(version and name in regexp.OPERATIONS and pattern.expression["kind"] in {"column", "parameter"},
+                    "dynamic RE2 pattern requires a captured language version and a direct input")
+            value = operand(data)
+            require(value.signature == ("String", True), f"{name} needs Optional<String>")
+            # A malformed pattern can raise, including at initialization.
+            # Admission checks the complete short-circuit expression, the
+            # read and evaluation location before relating successful calls.
+            return Scalar({"kind": "opaque", "fingerprint": f"{RE2_FILTER_PREFIX}{version}:{name}",
+                           "args": [value.expression, pattern.expression], "type": "Bool", "nullable": False},
+                          "Bool", False)
         text = pattern.expression["value"]
         if name in {"Like", "ILike"}:
             require(re.fullmatch(regexp.LIKE_PATTERN, text), "unsupported compiled LIKE pattern")
@@ -240,7 +251,7 @@ class UdfCalls:
                        "type": "Bool", "nullable": False}, "Bool", False)
 
     def _re2_pattern(self, fn, name, signature):
-        """Recover the literal only after checking the matching mode and options."""
+        """Recover the configuration only after checking the mode and options."""
 
         def desc(name):
             if name.endswith("?"):
@@ -275,7 +286,9 @@ class UdfCalls:
             descriptor, = self.children(optional, "Callable", 1, "Nothing")
             self.tree(descriptor, ("OptionalType", struct))
             _annotation(self.nodes[descriptor], 9, f"Type<{printed}?>")
-            self.children(pattern_call, "Callable", 1, "String")
+            callee = unhex(self.nodes[pattern_call]["content_hex"])
+            require(callee in {"String", "Member", "Parameter"}, "unsupported RE2 pattern source")
+            self.children(pattern_call, "Callable", 1 if callee == "String" else 2, callee)
             _value_type(self.nodes[pattern_call], "String")
             return pattern_call, name
 

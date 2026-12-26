@@ -3977,6 +3977,31 @@ class BundleContractTest(unittest.TestCase):
 
 
 class BoundaryContractTest(unittest.TestCase):
+    def test_dynamic_regexp_requires_the_same_demand_and_arguments(self):
+        def read(staged, *, language=202603, parameter="$p", reverse=False, change_input=False):
+            data = _stage_schema("A")
+            for column in data["tables"][0]["columns"]:
+                column.update(type="String", nullable=False)
+            scan = dict(copy.deepcopy(SCAN_A), storage="row")
+            calls = [{"kind": "opaque", "fingerprint": f"{ir.RE2_FILTER_PREFIX}{language}:Re2.Match",
+                      "type": "Bool", "nullable": False, "args": [
+                          {"kind": "literal", "type": "String", "value": "abc"}, pattern]}
+                     for pattern in ({"kind": "column", "column": "a.x" if change_input else "a.k"},
+                                     {"kind": "parameter", "type": "String", "name": parameter, "nullable": False})]
+            test = {"id": "test", "op": "filter", "input": "a",
+                    "predicate": {"kind": "and", "args": calls[::-1] if reverse else calls}}
+            stages = [_stage("source", ["a", "test"], [], ["test"], "row")] if staged else None
+            return parse_snapshot(_snapshot_with_stage_graph(data, [scan, test], "test", ["a.x"], stages, []))
+
+        initial, final = read(False), read(True)
+        build_problem(initial, final, 2, use_physical_congruence=True)
+        for changes in ({"language": 202502}, {"parameter": "$q"}, {"reverse": True}, {"change_input": True}):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(VerificationError, "dynamic RE2"):
+                    build_problem(initial, read(True, **changes), 2, use_physical_congruence=True)
+        with self.assertRaisesRegex(VerificationError, "single buffered result"):
+            bundle.build_bundle_problem(((initial, final), (initial, final)), 2, use_physical_congruence=True)
+
     def test_initial_boundary_must_be_logical(self):
         staged = passthrough_stage_snapshot({"kind": "map"})
         logical = passthrough_stage_snapshot()

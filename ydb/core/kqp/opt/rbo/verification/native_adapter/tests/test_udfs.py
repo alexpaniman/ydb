@@ -96,7 +96,7 @@ class Calls:
 
 @unittest.skipUnless(fixtures.SOLVER, "set RBO_Z3")
 class UdfTest(unittest.TestCase):
-    def test_default_regexp_requires_a_checked_literal_and_no_options(self):
+    def test_default_regexp_checks_configuration_and_options(self):
         f = fixtures.Fixture()
         calls = Calls(f)
         fields = ("CaseSensitive DotNl Literal LogErrors LongestMatch MaxMem NeverCapture NeverNl "
@@ -133,6 +133,15 @@ class UdfTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "unsupported RE2 pattern"):
             Lowerer(f.raw).scalar(test, None, {})
         nodes[atom]["content_hex"] = fixtures.hx("abc")
+        parameter = f.call("Parameter", [calls.atom("$pattern"), calls.desc("String")], calls.annotation("String"))
+        nodes[config]["children"][0] = parameter
+        with self.assertRaisesRegex(AdapterError, "captured language version"):
+            Lowerer(f.raw).scalar(test, None, {})
+        f.raw["language_version"] = 202603
+        dynamic = Lowerer(f.raw).scalar(test, None, {})
+        self.assertEqual(dynamic.expression["fingerprint"], "native-re2-filter-v1:202603:Re2.Grep")
+        self.assertEqual(dynamic.expression["args"][1]["name"], "$pattern")
+        nodes[config]["children"][0] = pattern
         item["items"][0]["type"]["text"] = "Uint32"
         with self.assertRaisesRegex(AdapterError, "expected Bool"):
             Lowerer(f.raw).scalar(test, None, {})

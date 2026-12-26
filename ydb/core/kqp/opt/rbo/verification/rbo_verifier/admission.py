@@ -14,8 +14,8 @@ from .bounds import RowBound, table_rows, validate_domain
 from .errors import ObservationSchemaMismatch, SchemaMismatch, VerificationError
 from .ir import (
     BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column, Filter, INTEGRAL_AVG_RANK_COMPARISON, Join, Limit,
-    NativeContextBoundary, ResultObservation, Scan, Snapshot, Sort, SortOrder, Table, ValueType,
-    checked_concat_corridor, query_parameters, uses_binary64,
+    NativeContextBoundary, Project, RE2_FILTER_PREFIX, ResultObservation, Scan, Snapshot, Sort, SortOrder, Table, ValueType,
+    _total_probe_expression, checked_concat_corridor, query_parameters, snapshot_expressions, uses_binary64,
 )
 
 SnapshotPair = tuple[Snapshot, Snapshot]
@@ -192,6 +192,57 @@ def _check_columns(before_validated: ValidatedPlan, after_validated: ValidatedPl
             )
 
 
+def _partial_filter(snapshot: Snapshot):
+    """Preserve the complete evaluation context of a fallible RE2 predicate.
+
+    There is no assumption that a stored or parameterized pattern compiles.
+    Both programs must read the same rows and evaluate the same expression
+    in the same order. Only column renaming and pruning above it may differ.
+    """
+    def partial(expr):
+        return expr.kind == "opaque" and expr.fingerprint.startswith(RE2_FILTER_PREFIX)
+
+    if not any(map(partial, snapshot_expressions(snapshot))):
+        return None
+
+    def reject():
+        raise VerificationError("dynamic RE2 requires an unchanged filter directly on a complete row read")
+
+    graph = snapshot.stage_graph
+    if snapshot.plan.subplans or (graph is not None and (
+            len(graph.stages) != 1 or graph.edges or graph.stages[0].source_storage != "row")):
+        reject()
+    nodes = snapshot.plan.node_map()
+    node = nodes[snapshot.plan.root]
+    output = snapshot.plan.output
+    while isinstance(node, Project):
+        if node.logical_window or any(
+                c.expression.kind != "column" or c.error_on_null or c.require_total or c.require_at_most_one is not None
+                for c in node.columns):
+            reject()
+        names = {c.output: c.expression.column for c in node.columns}
+        output = tuple(names[name] for name in output)
+        node = nodes[node.input]
+    if not isinstance(node, Filter):
+        reject()
+    scan = nodes[node.input]
+    if (not isinstance(scan, Scan) or scan.storage != "row" or scan.pushed_limit is not None
+            or scan.predicate is not None or scan.open_error is not None or snapshot.table_map()[scan.table].derived_from):
+        reject()
+
+    pending = [node.predicate]
+    while pending:
+        expr = pending.pop()
+        if expr.kind in {"and", "or", "not"}:
+            pending.extend(expr.args)
+        elif not (partial(expr) and len(expr.args) == 2 and expr.args[1].kind in {"parameter", "column"}
+                  and all(_total_probe_expression(arg) for arg in expr.args)):
+            reject()
+    # Do not sort conjuncts or discard the configuration argument. The
+    # fingerprint includes the operation and captured language version.
+    return replace(scan, id="source"), node.predicate, output
+
+
 def _validate_pair(before: Snapshot, after: Snapshot, row_bound: RowBound,
                    parameters: dict[str, ValueType] | None = None) -> ValidatedPair:
     """Check one pair against the already admitted domain of the query."""
@@ -202,6 +253,8 @@ def _validate_pair(before: Snapshot, after: Snapshot, row_bound: RowBound,
     _check_interface(before, after, parameters)
     pair = ValidatedPlan(before), ValidatedPlan(after)
     _check_columns(*pair)
+    if _partial_filter(before) != _partial_filter(after):
+        raise VerificationError("dynamic RE2 filter, inputs, language version or output changed")
     return pair
 
 
@@ -322,4 +375,8 @@ def admit_bundle(pairs: tuple[SnapshotPair, ...], row_bound: RowBound) -> Valida
     validate_domain(row_bound, tables)
     parameters: dict[str, ValueType] = {}
     roots = tuple(_validate_pair(before, after, row_bound, parameters) for before, after in pairs)
+    # A shared failure could mask a difference in a different result.
+    # Do not drop a partial slot when checking a buffered tuple.
+    if len(roots) > 1 and any(_partial_filter(left.snapshot) is not None for left, _ in roots):
+        raise VerificationError("dynamic RE2 currently requires a single buffered result")
     return ValidatedBundle(tables, roots)
