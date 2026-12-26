@@ -260,39 +260,40 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
     fold_deviation = before_evaluation and before.semantic_mode is not None and any(
         t.distinct and t.function == "stddev_samp" for side in (before, after)
         for n in side.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)
+
+    def signatures(rules, label_pair, left_symbols, right_symbols):
+        # Input facts contain interned symbols. Recollect them for every
+        # labelling, including the final exact self-join comparison. Only
+        # the initial plan may introduce premises for the other side.
+        inputs = InitialInputs(group_limit=initial_group_limit, exact_averages=exact_avg_inputs,
+                               include_deviation=exact_moment_inputs, bounded_concats=bounded_concat_inputs)
+        left = result_signature(
+            before, left_symbols, before_evaluation=before_evaluation, row_bound=row_bound, schemas=schemas[0],
+            premises=inputs if conditional else RecordedInputs(), rules=replace(rules, scan_labels=label_pair[0]),
+        )
+        right = result_signature(
+            after, right_symbols, before_evaluation=before_evaluation, row_bound=row_bound, schemas=schemas[1],
+            premises=inputs.freeze() if conditional else RecordedInputs(), rules=replace(rules, scan_labels=label_pair[1]),
+        )
+        return left, right
+
     try:
         for fold_distinct in _distinct_strategies(before, after, before_evaluation):
+            rules = RewriteRules(fold_distinct=fold_distinct, fold_deviation=fold_deviation,
+                                 match_scalar_errors=match_scalar_errors)
             for label_pair in strategies:
-                rules = RewriteRules(fold_distinct=fold_distinct, fold_deviation=fold_deviation,
-                                     match_scalar_errors=match_scalar_errors)
-
-                def signature(side, premises=RecordedInputs()):
-                    return result_signature(
-                        (before, after)[side], intern, before_evaluation=before_evaluation,
-                        row_bound=row_bound, schemas=schemas[side], premises=premises,
-                        rules=replace(rules, scan_labels=label_pair[side]),
-                    )
-
-                if conditional:
-                    inputs = InitialInputs(group_limit=initial_group_limit, exact_averages=exact_avg_inputs,
-                                           include_deviation=exact_moment_inputs, bounded_concats=bounded_concat_inputs)
-                    left = signature(0, inputs)
-                    right = signature(1, inputs.freeze())
-                else:
-                    left, right = signature(0), signature(1)
+                left, right = signatures(rules, label_pair, intern, intern)
                 if left == right:
                     return left.observation
         # A self-join may read a single shared scan through several ports.
         # The unlabelled signature numbers each independent row occurrence.
         if before_evaluation and not preserve_scan_order and any(
                 k[0] == "scan" and k[2][1] > 0 for k in identifiers):
-            def unlabelled_signature(side, symbols):
-                return result_signature(
-                    (before, after)[side], symbols, before_evaluation=True, row_bound=row_bound, schemas=schemas[side],
-                    rules=RewriteRules(fold_distinct=True, match_scalar_errors=match_scalar_errors),
-                )
+            def unlabelled_pair(left_symbols, right_symbols):
+                rules = RewriteRules(fold_distinct=True, match_scalar_errors=match_scalar_errors)
+                return signatures(rules, (None, None), left_symbols, right_symbols)
 
-            matched = match_scan_occurrences(unlabelled_signature)
+            matched = match_scan_occurrences(unlabelled_pair)
             if matched is not None:
                 return matched.observation
     except OutsideAlgebra:

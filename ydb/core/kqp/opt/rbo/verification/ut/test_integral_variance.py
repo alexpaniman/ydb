@@ -14,7 +14,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.integral_variance import (
     _rounded_sqrt, deviation_profile, sequential_sample_deviation, stable_variance_domain,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Column, Expr, Filter, Project, Projection, ScanColumn, SnapshotError, VarianceStateType, parse_snapshot,
+    Column, Expr, Filter, Join, Project, Projection, ScanColumn, SnapshotError, VarianceStateType, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database, Evaluator, Relation, Row
@@ -293,6 +293,44 @@ class IntegralVarianceTest(unittest.TestCase):
             for x in (value, math.nextafter(value, 0), math.nextafter(value, math.inf), 1.5*value):
                 self.assertEqual(_rounded_sqrt(x), math.sqrt(x))
         self.assertEqual(_rounded_sqrt(0.0), 0.0)
+
+    def test_conditional_self_join_rechecks_the_permuted_inputs(self):
+        raw = snapshot("Int64", True, grouped=True, binary64=True)
+        trait = raw["plan"]["nodes"][-1]["aggregates"][0]
+        trait.update(function="stddev_samp", state=asdict(VarianceStateType("Int64", True)))
+        original = parse_snapshot(raw)
+        scan, group = original.plan.nodes
+
+        def arm(label, value):
+            alias = Project(label, group.id, (
+                Projection(label + ".k", Expr("column", column="k")),
+                Projection(label + ".sd", Expr("column", column=trait["output"])),
+            ), True)
+            condition = Expr("eq", (Expr("column", column=label + ".k"),
+                                    Expr("literal", result_type="Int64", value=value, nullable=False)))
+            return alias, Filter(label + ".filter", alias.id, condition)
+
+        def plan(order, second=5, keys=group.keys):
+            left = arm("left", 4)
+            right = arm("right", second)
+            join = Join("product", *(name + ".filter" for name in order), "cross", (),
+                        Expr("literal", result_type="Bool", value=True, nullable=False))
+            nodes = (scan, replace(group, keys=keys), *left, *right, join)
+            roots = replace(original.plan, nodes=nodes, root=join.id, output=("left.sd", "right.sd"))
+            return ValidatedPlan(replace(original, plan=roots))
+
+        initial = plan(("left", "right"))
+
+        def check(candidate, conditional=True):
+            return proven_observation(initial.snapshot, candidate.snapshot, before_evaluation=True,
+                                      schemas=(initial.schemas, candidate.schemas), row_bound=10**18,
+                                      preserve_scan_order=False, exact_moment_inputs=conditional)
+
+        order = ("right", "left")
+        self.assertIsNone(check(plan(order), conditional=False))
+        self.assertEqual(check(plan(order)), "bag")
+        self.assertIsNone(check(plan(order, second=6)))
+        self.assertIsNone(check(plan(order, keys=("k", "v"))))
 
     def test_conditional_proof_matches_the_function_argument_keys_and_bag(self):
         raw = snapshot("Int64", True, grouped=True, binary64=True)

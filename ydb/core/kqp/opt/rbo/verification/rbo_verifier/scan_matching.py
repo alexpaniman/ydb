@@ -66,7 +66,7 @@ def scan_labels_for_aliases(before, after):
     return labels
 
 
-def match_scan_occurrences(signature) -> ResultSignature | None:
+def match_scan_occurrences(signature_pair) -> ResultSignature | None:
     """Propose a bijection for reordered self-joins, then check both exact signatures."""
     class Symbol(int):
         pass
@@ -86,8 +86,7 @@ def match_scan_occurrences(signature) -> ResultSignature | None:
         return indices[key]
 
     observations = []
-    for side in (0, 1):
-        result = signature(side, record)
+    for result in signature_pair(record, record):
         # Literal limits cannot identify a scan. The final exact comparison
         # still checks them together with every other part of the signature.
         observations.append(
@@ -175,5 +174,5 @@ def match_scan_occurrences(signature) -> ResultSignature | None:
             key = keys[rename[indices[key]]]
         return intern(key)
 
-    left = signature(0, intern)
-    return left if left == signature(1, renamed) else None
+    left, right = signature_pair(intern, renamed)
+    return left if left == right else None

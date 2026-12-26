@@ -1369,6 +1369,12 @@ inlines a shared subtree, surviving aliases in its first copy can suggest
 labels for subsequent copies. The verifier composes ordered column renames
 once and reuses their field mapping. Each visit still binds an independent row.
 
+Conditional proofs collect the initial plan's group and reduction assumptions
+again for each proposed pairing. The permuted comparison uses only facts
+recorded in its own symbol table. Changing a grouping key or a predicate
+can invalidate the comparison even if the output column labels still match.
+[The variance tests](ut/test_integral_variance.py) cover both mutations.
+
 An unused membership marker can leave one plan with more visits to a
 table. Scan matching permutes the union of occurrence names on both sides.
 An extra visit can disappear from the result signature only through a
