@@ -10,13 +10,13 @@ from .snapshot_reader import binary64_literal_bits
 from .ir import BINARY64_SEMANTIC_MODE, SnapshotError
 from .list_parameters import decode_lists
 from .problem import Problem
-from .database import WitnessCell, WitnessRow
+from .database import WitnessRow
 from .scalar import Value
 from .string_order import MAX_STRING_BYTES
 from .types import BOOL, DOUBLE, STRING_TYPES, valid_numeric_payload
 
 
-def _checked_payload(cell: Value | WitnessCell, value: Any, label: str, *, binary64: bool) -> str | int | bool | None:
+def _checked_payload(cell: Value, value: Any, label: str, *, binary64: bool) -> str | int | bool | None:
     """Validate a non-symbolic input before adding any constraints to the script."""
     if value is None:
         if cell.is_null == smt.FALSE:
@@ -150,7 +150,7 @@ def term_value(term: smt.Term, values: Mapping[str, bool | int | str]) -> bool |
     raise SolverError(f"cannot decode non-constant witness term {term.render()}")
 
 
-def _decode_cell(cell: Value | WitnessCell, values: Mapping[str, bool | int | str],
+def _decode_cell(cell: Value, values: Mapping[str, bool | int | str],
                  literals: Mapping[int, str], *, binary64_bits: bool = False) -> Any:
     if term_value(cell.is_null, values):
         return None

@@ -6,13 +6,11 @@ from dataclasses import replace
 from itertools import combinations, combinations_with_replacement, product
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.admission import union_catalog
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    SnapshotError, UniqueKey, parse_snapshot, validate_snapshot)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.admission import check_catalogs, union_catalog
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.database import Database, _packed_unique_key
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.admission import check_catalogs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import VerificationError
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError, UniqueKey, parse_snapshot, validate_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.replay.model import primary_key, ReplayError
 if __package__:
     from .test_join import SOLVER
@@ -62,6 +60,25 @@ def ground(term, bindings):
 
 
 class UniqueConstraintTest(unittest.TestCase):
+    def test_witness_and_evaluator_share_immutable_base_cells(self):
+        db = Database(parse_snapshot(document()), 2, smt.Script())
+        for row, witness in zip(db.relations["T"].rows, db.witness["T"], strict=True):
+            self.assertIs(witness.present, row.present)
+            self.assertIs(witness.cells, row.values)
+            self.assertEqual(set(witness.cells), {"pk", "u", "v"})
+            with self.assertRaises(TypeError):
+                row.values["pk"] = row.values["v"]
+        with self.assertRaises(TypeError):
+            db.witness["T"] = ()
+
+    def test_packed_constraint_has_an_explicit_empty_case(self):
+        script = smt.Script()
+        key = UniqueKey(("pk",), False)
+        self.assertEqual(_packed_unique_key(script, key, ()), smt.TRUE)
+        for invalid in (0, -1, True):
+            with self.assertRaisesRegex(ValueError, "capacity must be positive"):
+                _packed_unique_key(script, key, (), invalid)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_decimal_absolute_sum_counts_nonnull_present_rows_without_cancellation(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import bound_json, resolve_table_bounds

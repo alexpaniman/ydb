@@ -364,14 +364,8 @@ class Evaluator:
                 rows = []
                 for probe in probes.rows:
                     for row in target.rows:
-                        equal = []
-                        for key in node.keys:
-                            left, right = probe.values[key.input], row.values[key.source]
-                            equal.append(smt.or_(
-                                smt.and_(left.is_null, right.is_null),
-                                smt.and_(smt.not_(left.is_null), smt.not_(right.is_null),
-                                         smt.eq(left.value, right.value)),
-                            ))
+                        equal = (self.scalar.not_distinct(probe.values[key.input], row.values[key.source])
+                                 for key in node.keys)
                         rows.append(Row(
                             smt.and_(probe.present, row.present, *equal),
                             {column.output: row.values[column.source] for column in node.columns},
