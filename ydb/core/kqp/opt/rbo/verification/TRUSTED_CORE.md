@@ -4687,6 +4687,14 @@ per-key row caps. It retains the user's other bounds and runs the
 structural proof again on every original routed result slot. A failure
 in any slot prevents reporting the restricted proof.
 
+A terminal LIMIT on the outer query can follow a repeatable scalar
+lookup, including a keyless aggregate or the ordered selection below.
+The [slice check](rbo_verifier/subquery_congruence.py) starts at one
+unordered scan and follows total row-wise operations to the scalar use.
+A single result per invocation preserves that bag. The proof still has
+to match all projected values, an optional sort and the outer slice.
+A cap below the scalar use cannot be moved by this argument.
+
 An ordered LIMIT 1 with a literal offset also supplies at most one row.
 To share it across equal parameter tuples, the scalar can copy an
 integral ORDER BY key. Every peer then supplies the same value, including

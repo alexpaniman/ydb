@@ -1625,7 +1625,7 @@ def _singleton_forms(validated, sub, row_bound, *, enclosing=None):
     if not bag_consumer(consumer):
         return
     if (not bag_observed_nodes(validated, nodes, bag_roots=roots).get(consumer.id)
-            and (isinstance(nodes[sub.root], Limit) or not _terminal_lookup_slice(snapshot, nodes, consumer))):
+            and not _terminal_lookup_slice(snapshot, nodes, consumer)):
         return
     outer = consumer.input
     parameters = sub.dependencies
@@ -1717,7 +1717,8 @@ def _singleton_forms(validated, sub, row_bound, *, enclosing=None):
 def _repeatable_scalar_lookup(validated, sub, consumer, row_bound):
     nodes = validated.snapshot.plan.node_map()
     if (len(validated.snapshot.plan.subplans) != 1 or not bag_consumer(consumer)
-            or not bag_observed_nodes(validated, nodes).get(consumer.id)
+            or not (bag_observed_nodes(validated, nodes).get(consumer.id)
+                    or _terminal_lookup_slice(validated.snapshot, nodes, consumer))
             or not _closed_probe_input(consumer.input, nodes, {})
             or any(isinstance(nodes[i], UnionAll) and nodes[i].ordered
                    for i in _plan_descendants(nodes, consumer.input))):

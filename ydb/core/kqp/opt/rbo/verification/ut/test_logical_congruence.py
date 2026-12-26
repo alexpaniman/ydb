@@ -4054,6 +4054,24 @@ class LogicalCongruenceTest(unittest.TestCase):
             self.assertIsNone(problem.proof_method)
             self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "COUNTEREXAMPLE")
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_repeated_scalar_group_preserves_a_terminal_slice(self):
+        plan = parse_snapshot(_correlated_scalar_snapshot("count"))
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        take = Limit("page", plan.plan.root, one, None, "undefined")
+        before = replace(plan, plan=replace(plan.plan, nodes=(*plan.plan.nodes, take), root=take.id))
+        left = ValidatedPlan(before)
+        after, = grouped_scalar_lookups(left, 10**18)
+        for size in (1, 0):
+            changed = replace(take, count=replace(one, value=size))
+            nodes = tuple(changed if n.id == take.id else n for n in after.plan.nodes)
+            candidate = replace(after, plan=replace(after.plan, nodes=nodes))
+            self.assertEqual(subquery_observation(left, candidate, ValidatedPlan(candidate).schemas, 10**18)
+                             is not None, size == 1)
+            problem = build_logical_kernel_problem_for_tests(before, candidate, 2, 5000)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status,
+                             "VERIFIED_BOUNDED" if size else "COUNTEREXAMPLE")
+
     def test_grouped_lookup_projection_requires_a_repeatable_outer_input_and_scalar(self):
         raw = _correlated_scalar_snapshot("sum")
         raw["schema"]["tables"][1]["columns"][1]["type"] = "Decimal(34,2)"

@@ -254,6 +254,22 @@ class LateralExpansionTest(unittest.TestCase):
                                                                     observation_snapshot=wrong, structural_only=True))
                 self.assertEqual(explicit(wrong, form.snapshot, bound), "COUNTEREXAMPLE")
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_terminal_limit_preserves_only_a_repeatable_scalar_slice(self):
+        def page(snapshot):
+            take = Limit("page", snapshot.plan.root, number(1), None, "undefined")
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes, take), root=take.id))
+
+        source = page(scalar_payload(offset=1))
+        forms = list(singleton_scalar_lookups(ValidatedPlan(source), 10**18))
+        self.assertTrue(forms)
+        bound = TableRowBounds(2, {"L": 1})
+        direct = forms[-1].snapshot
+        self.assertEqual(explicit(source, direct, bound), "VERIFIED_BOUNDED")
+        wrong = page(scalar_payload(offset=1, ascending=False))
+        self.assertEqual(explicit(wrong, direct, bound), "COUNTEREXAMPLE")
+        self.assertFalse(list(singleton_scalar_lookups(ValidatedPlan(page(scalar_slice(payload=True))), 10**18)))
+
     def test_never_share_arbitrary_peer_payloads_or_cardinality_errors(self):
         # Two invocations with the same a can choose different x among
         # peers of y. A shared lookup would couple those two choices.
