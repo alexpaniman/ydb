@@ -11,13 +11,13 @@ import textwrap
 from dataclasses import dataclass, fields
 from typing import get_args
 
-from . import decimal, ir, operations, types
+from . import construction, decimal, ir, join, operations, types
 from .list_parameters import LIST_TYPES
 from .methods import Method, ReportMethod, WitnessMethod
 from .stages import TASKS
 
 
-TOPICS = ("verdicts", "methods", "types", "expressions", "nodes")
+TOPICS = ("verdicts", "methods", "types", "expressions", "nodes", "limits")
 OVERVIEW = """Offline verifier reference
 
   --explain verdicts       What each result says about the two plans
@@ -25,9 +25,10 @@ OVERVIEW = """Offline verifier reference
   --explain types          Scalar representations and permitted uses
   --explain expressions    Expression kinds, arities and named text operations
   --explain nodes          Plan nodes, subplans, joins, aggregates and stage connections
+  --explain limits         Model restrictions and explicit construction budgets
 
 Look up one name directly, for example --explain logical_keyed_scalar_congruence,
---explain UNKNOWN, --explain 'Decimal(7,2)' or --explain window_frame_sum.
+--explain UNKNOWN, --explain 'Decimal(7,2)', --explain window_frame_sum or --explain full.
 Read the status and input bounds before interpreting any nested proof method."""
 
 VERDICTS = {
@@ -56,13 +57,21 @@ class Table:
     note: str
     headers: tuple[str, ...]
     rows: tuple[tuple[str, ...], ...]
+    sources: tuple[str, ...] = ()
+
+    def description(self, markdown: bool) -> str:
+        if not self.sources:
+            return self.note
+        files = (f"rbo_verifier/{module}.py" for module in self.sources)
+        paths = (f"[{path}](../{path})" if markdown else path for path in files)
+        return self.note + " See " + " and ".join(paths) + "."
 
     def render(self, markdown: bool) -> str:
         if markdown:
             def cells(row):
                 return "| " + " | ".join(row) + " |"
 
-            lines = [f"## {self.title}", "", self.note, "", cells(self.headers), cells(["---"] * len(self.headers))]
+            lines = [f"## {self.title}", "", self.description(True), "", cells(self.headers), cells(["---"] * len(self.headers))]
             for row in self.rows:
                 # The document lives under contracts/. Link every checker to its implementation.
                 items = list(row)
@@ -72,7 +81,13 @@ class Table:
                     items[pos] = f"[{row[pos]}](../{row[pos]})"
                 lines.append(cells(items))
             return "\n".join(lines)
-        lines = [self.title, textwrap.fill(self.note, 96), ""]
+        lines = [self.title, textwrap.fill(self.description(False), 96), ""]
+        if self.headers[0] == "IR class":
+            for name, path, names, meaning in self.rows:
+                lines.append(f"{name}    {path}")
+                lines.append(textwrap.fill(meaning, 96, initial_indent="  ", subsequent_indent="  "))
+                lines.append(textwrap.fill(f"Fields  {names}", 96, initial_indent="  ", subsequent_indent="          "))
+            return "\n".join(lines)
         if self.headers[0] in ("Code", "Status"):
             for row in self.rows:
                 lines.append("    ".join(row[:-1]))
@@ -146,6 +161,7 @@ def _expressions():
         ("Group", "Arity", "Result", "Kinds"),
         tuple((s.group, s.arity, "declared" if s.declares_result else "inferred", _names(s.kinds))
               for s in operations.SIGNATURES),
+        sources=("expression_types", "scalar"),
     )
     calls = operations.TEXT_ARITIES
     yield Table(
@@ -153,7 +169,63 @@ def _expressions():
         f"{len(calls)} operations use text_call. A recognized name alone cannot authorize an arbitrary signature.",
         ("Arity", "Names"),
         tuple((str(n), _names(k for k in calls if calls[k] == n)) for n in sorted(set(calls.values()))),
+        sources=("operations", "scalar"),
     )
+
+
+# Descriptions are keyed by actual IR classes. Adding a node to a union
+# without describing its semantics fails reference generation.
+_NODE_GUIDE = {
+    ir.EmptySource: ("relation", "Emit one row with no columns. This lets a scalar query run without a table."),
+    ir.Scan: ("relation", "Read shared input slots. Apply the predicate and expose only the requested columns."),
+    ir.PointLookup: ("relation", "Match each probe on the complete physical key. Two NULL key parts match."),
+    ir.Project: ("project_evaluation", "Evaluate output columns and errors per row. Windows may require the whole input."),
+    ir.Filter: ("relation", "Keep each occurrence whose predicate is TRUE. Both FALSE and NULL discard it."),
+    ir.OuterBind: ("relation", "Attach a captured outer value to every row of one invocation."),
+    ir.LateralApply: ("relation", "Invoke the right input once per present left row with its own local choices."),
+    ir.Limit: ("limit", "Select a slice. An optional scalar guard checks for a second row."),
+    ir.Sort: ("sorting", "Order by the declared keys and NULL policy. Ties can have multiple legal orders."),
+    ir.Aggregate: ("aggregate_evaluation", "Group matching keys, including NULL peers. Apply reductions or combine states."),
+    ir.Join: ("join", "Use the join kind to emit matching pairs and individual occurrences from each input."),
+    ir.UnionAll: ("relation", "Append all occurrences with the declared column mapping. Preserve duplicates."),
+    ir.ScalarSubplan: ("subplan_evaluation", "Return NULL for no rows. A demanded second row raises a cardinality error."),
+    ir.ExistsSubplan: ("subplan_evaluation", "Test for a present matching row. The result is a non-nullable Boolean."),
+    ir.InSubplan: ("subplan_evaluation", "Test membership. A match wins over any unknown comparison."),
+}
+
+_AGGREGATE_GUIDE = {
+    "avg": "Check the sum, count and final division under the selected numeric semantics.",
+    "count": "Count contributing rows. COUNT(*) also includes rows with NULL fields.",
+    "distinct": "Return a grouping-key alias from DistinctAll.",
+    "max": "Select the greatest contributing value.",
+    "min": "Select the least contributing value.",
+    "some": "Take the first non-NULL input in the common visitation order.",
+    "stddev_samp": "Use the binary64 sample deviation state with mean, count and squared deviations.",
+    "sum": "Reduce contributing values with the selected type and overflow rules.",
+}
+
+_CONNECTION_GUIDE = {
+    "map": "Pass each partition to the corresponding task.",
+    "stream_lookup": "Pass each probe partition to the corresponding lookup task.",
+    "broadcast": "Give every consumer task the gathered producer rows.",
+    "hash_shuffle": "Route each row to one task using its declared hash keys.",
+    "union_all": "Gather to one task or assign producer partitions to parallel consumers.",
+    "merge": "Merge ordered streams into one sequence, preserving each input order.",
+}
+
+
+def _node_row(node):
+    module, meaning = _NODE_GUIDE[node]
+    names = ", ".join(field.name for field in fields(node))
+    return node.__name__, f"rbo_verifier/{module}.py", names, meaning
+
+
+def _join_row(name):
+    layout = join.shape(name)
+    left, right = layout.payloads
+    retention = {None: "-", "semi": "matched", "anti": "unmatched", "outer": "unmatched"}
+    return (name, "yes" if layout.pairs else "no", retention[layout.left], retention[layout.right],
+            left.value, right.value)
 
 
 def _nodes():
@@ -163,21 +235,73 @@ def _nodes():
         (ir.Subplan, "Logical subplans",
          "Consumers bind a value to an outer row. Eliminate all subplans before the physical stage graph."),
     ):
-        yield Table(title, note, ("IR class", "Fields"),
-                    tuple((node.__name__, ", ".join(field.name for field in fields(node))) for node in get_args(union)))
+        yield Table(title, note, ("IR class", "Source", "Fields", "Interpretation"),
+                    tuple(map(_node_row, get_args(union))))
+    yield Table(
+        "Join rows",
+        "A pair needs two present rows and a TRUE condition. Each side can also emit its own row once, "
+        "according to whether any pair matched. NULL extension changes the opposite side's columns.",
+        ("Kind", "Pairs", "Left alone", "Right alone", "Left output", "Right output"),
+        tuple(map(_join_row, join.SHAPES)),
+        sources=("join", "plan_schema"),
+    )
+    yield Table(
+        "Aggregate functions",
+        "The state column names the required IR descriptor. Admission checks input types, nullability, "
+        "distinctness, phases and state flow separately.",
+        ("Function", "State", "Interpretation"),
+        tuple((name, ir.AGGREGATE_STATES[name].__name__ if name in ir.AGGREGATE_STATES else "-", _AGGREGATE_GUIDE[name])
+              for name in sorted(ir.AGGREGATE_FUNCTIONS)),
+        sources=("aggregate_types", "aggregate"),
+    )
     yield Table(
         "Operator settings",
-        "Admission also checks phases, state descriptors, demand, dataflow and storage restrictions.",
+        "Only applicable settings are legal on each operator.",
         ("Setting", "Names"),
-        (("Join", _names(ir.JOIN_KINDS)), ("Aggregate", _names(ir.AGGREGATE_FUNCTIONS)),
-         ("State required", _names(ir.AGGREGATE_STATES)), ("Phase", _names(ir.OPERATOR_PHASES)),
-         ("Hash function", _names(ir.HASH_FUNCTIONS))),
+        (("Phase", _names(ir.OPERATOR_PHASES)), ("Hash function", _names(ir.HASH_FUNCTIONS))),
     )
     yield Table(
         "Stage connections",
         f"At most {TASKS} tasks per stage. Every stream occurrence has a producer port and a consumer slot.",
-        ("Kind", "Required settings"),
-        tuple((name, _names(settings)) for name, settings in ir.STAGE_CONNECTION_FIELDS.items()),
+        ("Kind", "Required settings", "Routing"),
+        tuple((name, _names(settings), _CONNECTION_GUIDE[name])
+              for name, settings in ir.STAGE_CONNECTION_FIELDS.items()),
+        sources=("stage_validation", "stages"),
+    )
+
+
+def _limits():
+    yield Table(
+        "Model and admission limits",
+        "Selected restrictions on accepted plans. Shape, type and dataflow checks still apply.",
+        ("Scope", "Restriction"),
+        (
+            ("Stage", f"At most {TASKS} tasks."),
+            ("Snapshot expression", f"At most {ir.MAX_EXPR_NODES} nodes and depth {ir.MAX_EXPR_DEPTH}."),
+            ("Static IN", f"At most {ir.MAX_STATIC_IN_ITEMS} entries."),
+            ("Decimal", f"Maximum precision {decimal.MAX_PRECISION}."),
+            ("Ranking", f"At most {ir.MAX_WINDOW_RANKS_PER_PROJECT} per Project and "
+                        f"{ir.MAX_WINDOW_RANKS_PER_SNAPSHOT} per snapshot."),
+            ("Whole partitions", f"At most {ir.MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT} window leaves."),
+            ("TPC-DS Q51 ROWS", f"Exactly {ir.MAX_WINDOW_ROWS_PER_SNAPSHOT} leaves in "
+                               f"{ir.MAX_WINDOW_ROWS_PROJECTS_PER_SNAPSHOT} Projects in this specialized encoding."),
+        ),
+    )
+    yield Table(
+        "Explicit construction budgets",
+        "These limits bound the work of individual encodings. A structural proof can cover a larger database. "
+        "Reaching a budget requires another method or an inconclusive result. It never shrinks the reported domain.",
+        ("Resource", "Limit"),
+        (
+            ("Candidate rows", str(construction.MAX_RELATION_ROWS)),
+            ("Candidate row pairs", str(construction.MAX_RELATION_ROW_PAIRS)),
+            ("Execution alternatives", str(construction.MAX_OUTCOME_ALTERNATIVES)),
+            ("Enumerated sequence rows", str(construction.MAX_ENUMERATED_SEQUENCE_ROWS)),
+            ("Sorting network comparators", str(construction.MAX_SORT_NETWORK_COMPARATORS)),
+            ("Sorting network key columns", str(construction.MAX_SORT_NETWORK_KEY_COLUMNS)),
+            ("Sorting network payload cells", str(construction.MAX_SORT_NETWORK_PAYLOAD_CELLS)),
+        ),
+        sources=("construction",),
     )
 
 
@@ -189,7 +313,9 @@ def _tables(topic: str):
             ("Status", "Interpretation"), tuple(VERDICTS.items()),
         )
     else:
-        yield from {"methods": _methods, "types": _types, "expressions": _expressions, "nodes": _nodes}[topic]()
+        tables = {"methods": _methods, "types": _types, "expressions": _expressions,
+                  "nodes": _nodes, "limits": _limits}
+        yield from tables[topic]()
 
 
 def _describe_type(name: str) -> str:
@@ -213,6 +339,25 @@ def _describe_type(name: str) -> str:
     return "\n".join(lines)
 
 
+def _operator_details(topic: str):
+    """Match IR classes and corresponding lower-case names, including ambiguous union_all."""
+    aliases = {"logical_window": "Project"}
+    for node in _NODE_GUIDE:
+        name = node.__name__
+        alias = "".join("_" + c.lower() if c.isupper() else c for c in name).lstrip("_")
+        aliases[alias] = name
+    aliases.update(dict.fromkeys(ir.OPERATOR_PHASES, "Phase"))
+    aliases.update(dict.fromkeys(ir.HASH_FUNCTIONS, "Hash function"))
+    names = {topic, aliases.get(topic)}
+    for table in _nodes():
+        for row in table.rows:
+            if row[0] in names:
+                lines = [table.title, *(f"{key}  {value}" for key, value in zip(table.headers, row, strict=True))]
+                if "Source" not in table.headers:
+                    lines.append(textwrap.fill(table.description(False), 96))
+                yield "\n".join(lines)
+
+
 def describe(topic: str | None) -> str:
     if topic is None:
         return OVERVIEW
@@ -234,12 +379,14 @@ def describe(topic: str | None) -> str:
                 "Check overloads and scopes in rbo_verifier/expression_types.py.")
     if topic in operations.TEXT_ARITIES:
         return f"{topic}\nNamed text_call with arity {operations.TEXT_ARITIES[topic]}."
+    if details := tuple(_operator_details(topic)):
+        return "\n\n".join(details)
     raise ValueError(f"unrecognized topic or name {topic!r}. Available topics include {_names(TOPICS)}.")
 
 
 def explain(arguments) -> int:
     parser = argparse.ArgumentParser(description="Look up verifier contracts offline.")
-    parser.add_argument("name", nargs="?", help="topic, method code, verdict, type or expression")
+    parser.add_argument("name", nargs="?", help="topic, method code, verdict, type, expression, operator or connection")
     options = parser.parse_args(arguments)
     try:
         print(describe(options.name))

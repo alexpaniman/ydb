@@ -17,7 +17,15 @@ v=ydb/core/kqp/opt/rbo/verification
 PYTHONPATH="$v" python3 -m rbo_verifier --explain
 PYTHONPATH="$v" python3 -m rbo_verifier --explain logical_keyed_scalar_congruence
 PYTHONPATH="$v" python3 -m rbo_verifier --explain types
+PYTHONPATH="$v" python3 -m rbo_verifier --explain full
+PYTHONPATH="$v" python3 -m rbo_verifier --explain limits
 ```
+
+Use `--explain nodes` to see which rows and columns each join kind emits,
+which aggregates require a state descriptor, and how stage connections
+route rows. Look up one operator with `--explain Project`, `--explain avg`
+or `--explain hash_shuffle`. The construction budgets in `--explain limits`
+apply to individual encodings. A structural proof can cover a larger database.
 
 The default checks equality of the sets of possible outcomes. For binary64
 arithmetic, look at the fields in a successful verdict.

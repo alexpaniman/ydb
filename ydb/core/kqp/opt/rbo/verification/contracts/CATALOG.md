@@ -138,7 +138,7 @@ Type identity matters even when two payloads have the same SMT sort.
 
 ## Canonical expression kinds
 
-116 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability.
+116 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/expression_types.py](../rbo_verifier/expression_types.py) and [rbo_verifier/scalar.py](../rbo_verifier/scalar.py).
 
 | Group | Arity | Result | Kinds |
 | --- | --- | --- | --- |
@@ -171,7 +171,7 @@ Type identity matters even when two payloads have the same SMT sort.
 
 ## Named text calls
 
-32 operations use text_call. A recognized name alone cannot authorize an arbitrary signature.
+32 operations use text_call. A recognized name alone cannot authorize an arbitrary signature. See [rbo_verifier/operations.py](../rbo_verifier/operations.py) and [rbo_verifier/scalar.py](../rbo_verifier/scalar.py).
 
 | Arity | Names |
 | --- | --- |
@@ -183,52 +183,109 @@ Type identity matters even when two payloads have the same SMT sort.
 
 Logical windows are projects with window expressions. Column order and output names are observable.
 
-| IR class | Fields |
-| --- | --- |
-| `EmptySource` | id |
-| `Scan` | id, table, columns, predicate, pushed_limit, predicate_columns, storage |
-| `PointLookup` | id, input, table, keys, columns |
-| `Project` | id, input, columns, ordered, logical_window |
-| `Filter` | id, input, predicate |
-| `OuterBind` | id, input, dependency, type, nullable, output |
-| `LateralApply` | id, left, right, bindings |
-| `Limit` | id, input, count, offset, phase, ensure_at_most_one |
-| `Sort` | id, input, order, limit, phase |
-| `Aggregate` | id, input, keys, aggregates, phase, distinct_all |
-| `Join` | id, left, right, kind, keys, predicate |
-| `UnionAll` | id, inputs, output, ordered |
+| IR class | Source | Fields | Interpretation |
+| --- | --- | --- | --- |
+| `EmptySource` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id | Emit one row with no columns. This lets a scalar query run without a table. |
+| `Scan` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, table, columns, predicate, pushed_limit, predicate_columns, storage | Read shared input slots. Apply the predicate and expose only the requested columns. |
+| `PointLookup` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, input, table, keys, columns | Match each probe on the complete physical key. Two NULL key parts match. |
+| `Project` | [rbo_verifier/project_evaluation.py](../rbo_verifier/project_evaluation.py) | id, input, columns, ordered, logical_window | Evaluate output columns and errors per row. Windows may require the whole input. |
+| `Filter` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, input, predicate | Keep each occurrence whose predicate is TRUE. Both FALSE and NULL discard it. |
+| `OuterBind` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, input, dependency, type, nullable, output | Attach a captured outer value to every row of one invocation. |
+| `LateralApply` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, left, right, bindings | Invoke the right input once per present left row with its own local choices. |
+| `Limit` | [rbo_verifier/limit.py](../rbo_verifier/limit.py) | id, input, count, offset, phase, ensure_at_most_one | Select a slice. An optional scalar guard checks for a second row. |
+| `Sort` | [rbo_verifier/sorting.py](../rbo_verifier/sorting.py) | id, input, order, limit, phase | Order by the declared keys and NULL policy. Ties can have multiple legal orders. |
+| `Aggregate` | [rbo_verifier/aggregate_evaluation.py](../rbo_verifier/aggregate_evaluation.py) | id, input, keys, aggregates, phase, distinct_all | Group matching keys, including NULL peers. Apply reductions or combine states. |
+| `Join` | [rbo_verifier/join.py](../rbo_verifier/join.py) | id, left, right, kind, keys, predicate | Use the join kind to emit matching pairs and individual occurrences from each input. |
+| `UnionAll` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, inputs, output, ordered | Append all occurrences with the declared column mapping. Preserve duplicates. |
 
 ## Logical subplans
 
 Consumers bind a value to an outer row. Eliminate all subplans before the physical stage graph.
 
-| IR class | Fields |
-| --- | --- |
-| `ScalarSubplan` | binding, root, output, consumers, dependencies |
-| `ExistsSubplan` | binding, root, predicate, dependencies, consumers, bound_body |
-| `InSubplan` | binding, root, lookup, output, consumers, nullable, dependencies, predicate, element, bound_body |
+| IR class | Source | Fields | Interpretation |
+| --- | --- | --- | --- |
+| `ScalarSubplan` | [rbo_verifier/subplan_evaluation.py](../rbo_verifier/subplan_evaluation.py) | binding, root, output, consumers, dependencies | Return NULL for no rows. A demanded second row raises a cardinality error. |
+| `ExistsSubplan` | [rbo_verifier/subplan_evaluation.py](../rbo_verifier/subplan_evaluation.py) | binding, root, predicate, dependencies, consumers, bound_body | Test for a present matching row. The result is a non-nullable Boolean. |
+| `InSubplan` | [rbo_verifier/subplan_evaluation.py](../rbo_verifier/subplan_evaluation.py) | binding, root, lookup, output, consumers, nullable, dependencies, predicate, element, bound_body | Test membership. A match wins over any unknown comparison. |
+
+## Join rows
+
+A pair needs two present rows and a TRUE condition. Each side can also emit its own row once, according to whether any pair matched. NULL extension changes the opposite side's columns. See [rbo_verifier/join.py](../rbo_verifier/join.py) and [rbo_verifier/plan_schema.py](../rbo_verifier/plan_schema.py).
+
+| Kind | Pairs | Left alone | Right alone | Left output | Right output |
+| --- | --- | --- | --- | --- | --- |
+| `cross` | yes | - | - | original columns | original columns |
+| `inner` | yes | - | - | original columns | original columns |
+| `left` | yes | unmatched | - | original columns | nullable columns |
+| `right` | yes | - | unmatched | nullable columns | original columns |
+| `full` | yes | unmatched | unmatched | nullable columns | nullable columns |
+| `left_semi` | no | matched | - | original columns | no columns |
+| `right_semi` | no | - | matched | no columns | original columns |
+| `left_anti` | no | unmatched | - | original columns | no columns |
+| `right_anti` | no | - | unmatched | no columns | original columns |
+| `exclusion` | no | unmatched | unmatched | nullable columns | nullable columns |
+
+## Aggregate functions
+
+The state column names the required IR descriptor. Admission checks input types, nullability, distinctness, phases and state flow separately. See [rbo_verifier/aggregate_types.py](../rbo_verifier/aggregate_types.py) and [rbo_verifier/aggregate.py](../rbo_verifier/aggregate.py).
+
+| Function | State | Interpretation |
+| --- | --- | --- |
+| `avg` | AverageStateType | Check the sum, count and final division under the selected numeric semantics. |
+| `count` | - | Count contributing rows. COUNT(*) also includes rows with NULL fields. |
+| `distinct` | - | Return a grouping-key alias from DistinctAll. |
+| `max` | - | Select the greatest contributing value. |
+| `min` | - | Select the least contributing value. |
+| `some` | - | Take the first non-NULL input in the common visitation order. |
+| `stddev_samp` | VarianceStateType | Use the binary64 sample deviation state with mean, count and squared deviations. |
+| `sum` | - | Reduce contributing values with the selected type and overflow rules. |
 
 ## Operator settings
 
-Admission also checks phases, state descriptors, demand, dataflow and storage restrictions.
+Only applicable settings are legal on each operator.
 
 | Setting | Names |
 | --- | --- |
-| `Join` | cross, exclusion, full, inner, left, left_anti, left_semi, right, right_anti, right_semi |
-| `Aggregate` | avg, count, distinct, max, min, some, stddev_samp, sum |
-| `State required` | avg, stddev_samp |
 | `Phase` | final, intermediate, undefined |
 | `Hash function` | ColumnShardHashV1, HashV1, HashV2 |
 
 ## Stage connections
 
-At most 2 tasks per stage. Every stream occurrence has a producer port and a consumer slot.
+At most 2 tasks per stage. Every stream occurrence has a producer port and a consumer slot. See [rbo_verifier/stage_validation.py](../rbo_verifier/stage_validation.py) and [rbo_verifier/stages.py](../rbo_verifier/stages.py).
 
-| Kind | Required settings |
+| Kind | Required settings | Routing |
+| --- | --- | --- |
+| `map` | - | Pass each partition to the corresponding task. |
+| `stream_lookup` | - | Pass each probe partition to the corresponding lookup task. |
+| `broadcast` | - | Give every consumer task the gathered producer rows. |
+| `hash_shuffle` | hash_function, keys, use_spilling | Route each row to one task using its declared hash keys. |
+| `union_all` | parallel | Gather to one task or assign producer partitions to parallel consumers. |
+| `merge` | order | Merge ordered streams into one sequence, preserving each input order. |
+
+## Model and admission limits
+
+Selected restrictions on accepted plans. Shape, type and dataflow checks still apply.
+
+| Scope | Restriction |
 | --- | --- |
-| `map` | - |
-| `stream_lookup` | - |
-| `broadcast` | - |
-| `hash_shuffle` | hash_function, keys, use_spilling |
-| `union_all` | parallel |
-| `merge` | order |
+| `Stage` | At most 2 tasks. |
+| `Snapshot expression` | At most 1024 nodes and depth 128. |
+| `Static IN` | At most 512 entries. |
+| `Decimal` | Maximum precision 35. |
+| `Ranking` | At most 2 per Project and 6 per snapshot. |
+| `Whole partitions` | At most 3 window leaves. |
+| `TPC-DS Q51 ROWS` | Exactly 4 leaves in 3 Projects in this specialized encoding. |
+
+## Explicit construction budgets
+
+These limits bound the work of individual encodings. A structural proof can cover a larger database. Reaching a budget requires another method or an inconclusive result. It never shrinks the reported domain. See [rbo_verifier/construction.py](../rbo_verifier/construction.py).
+
+| Resource | Limit |
+| --- | --- |
+| `Candidate rows` | 4096 |
+| `Candidate row pairs` | 16384 |
+| `Execution alternatives` | 256 |
+| `Enumerated sequence rows` | 3 |
+| `Sorting network comparators` | 32768 |
+| `Sorting network key columns` | 64 |
+| `Sorting network payload cells` | 131072 |

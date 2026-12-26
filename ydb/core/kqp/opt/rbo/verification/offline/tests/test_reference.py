@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import get_args
 from unittest.mock import patch
 
-from rbo_verifier import cli, decimal, ir, operations, reference, types
+from rbo_verifier import cli, construction, decimal, ir, operations, reference, types
 from rbo_verifier.list_parameters import LIST_TYPES
 from rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from rbo_verifier.problem import ResultStatus
@@ -50,6 +50,29 @@ class ReferenceTest(unittest.TestCase):
             self.assertIn(node.__name__, nodes)
         for tag in ir.JOIN_KINDS | ir.AGGREGATE_FUNCTIONS | ir.STAGE_CONNECTION_KINDS:
             self.assertIn(tag, nodes)
+
+    def test_operator_help_covers_the_admitted_grammar_and_points_to_source(self):
+        nodes = {*get_args(ir.PlanNode), *get_args(ir.Subplan)}
+        self.assertEqual(nodes, set(reference._NODE_GUIDE))
+        self.assertEqual(ir.AGGREGATE_FUNCTIONS, set(reference._AGGREGATE_GUIDE))
+        self.assertEqual(ir.STAGE_CONNECTION_KINDS, set(reference._CONNECTION_GUIDE))
+        for node in nodes:
+            details = reference.describe(node.__name__)
+            source, meaning = reference._NODE_GUIDE[node]
+            self.assertIn(meaning, details)
+            self.assertIn(source + ".py", details)
+            self.assertTrue((ROOT / "rbo_verifier" / (source + ".py")).is_file())
+        tags = ir.JOIN_KINDS | ir.AGGREGATE_FUNCTIONS | ir.STAGE_CONNECTION_KINDS | ir.HASH_FUNCTIONS | ir.OPERATOR_PHASES
+        for tag in tags:
+            with self.subTest(tag=tag):
+                self.assertIn(tag, reference.describe(tag))
+        self.assertIn("AverageStateType", reference.describe("avg"))
+        self.assertIn("Left output  nullable columns", reference.describe("full"))
+        self.assertIn("Right output  no columns", reference.describe("left_semi"))
+        self.assertIn("Relational nodes", reference.describe("union_all"))
+        self.assertIn("Stage connections", reference.describe("union_all"))
+        self.assertIn("project_evaluation.py", reference.describe("logical_window"))
+        self.assertIn(str(construction.MAX_RELATION_ROWS), reference.describe("limits"))
 
     def test_cli_explanations_never_start_a_comparison(self):
         with patch.object(cli, "run", side_effect=AssertionError("unexpected comparison")):
