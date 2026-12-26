@@ -7,8 +7,12 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Limit, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, Table,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.native_context import ArchiveProof, NativeContextCheck
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_lifting import bag_shape, ordered_shape
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_problem, build_transformation_pair_problem, solve
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
+    VerificationError, build_problem, build_transformation_pair_problem, solve,
+)
 from .test_join import SOLVER
 
 
@@ -231,9 +235,61 @@ class RowLiftingTest(unittest.TestCase):
 
     def test_native_identity_still_proves_both_observations(self):
         pair = plan(("filter",))
+        proof = ArchiveProof(Method.ARCHIVE_IDENTITY, "a", "a")
+        check = NativeContextCheck(pair, pair, "a", "a", lambda: proof)
         for suffix in (("distinct",), (1,), ("group", 2)):
             problem = build_transformation_pair_problem(
                 pair, pair, 10**18, 5000, observation_snapshot=plan(suffix),
-                native_context_prover=lambda: "native_archive_identity")
+                native_context_prover=check)
             self.assertEqual(problem.proof_method, "native_archive_identity")
             self.assertEqual(problem.observation_kind, "bag_and_sequence")
+
+
+class NativeContextProofTest(unittest.TestCase):
+    def setUp(self):
+        self.before = plan(("filter",))
+        self.after = plan(("filter",), kind="gte")
+        self.anchor = plan(("distinct",))
+
+    def build(self, check):
+        return build_transformation_pair_problem(
+            self.before, self.after, 2, 5000, observation_snapshot=self.anchor, native_context_prover=check)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_a_method_name_cannot_prove_changed_filters_equal(self):
+        result = solve(self.build(None), SOLVER, timeout_ms=5000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(result.witness["items"][0]["x"], 10)
+        for method in (Method.ARCHIVE_IDENTITY, Method.NATIVE_EXPRESSION):
+            with self.subTest(method=method):
+                def callback():
+                    return method.code
+
+                with self.assertRaisesRegex(VerificationError, "NativeContextCheck"):
+                    self.build(callback)
+                with self.assertRaisesRegex(VerificationError, "ArchiveProof"):
+                    self.build(NativeContextCheck(self.before, self.after, "a", "b", callback))
+
+    def test_foreign_pair_is_rejected_before_consulting_the_adapter(self):
+        def unreachable():
+            self.fail("attempted to reuse a check for other snapshots")
+
+        for left, right in ((self.before, self.before), (self.after, self.before), (replace(self.before), self.after)):
+            with self.assertRaisesRegex(VerificationError, "different snapshots"):
+                self.build(NativeContextCheck(left, right, "a", "b", unreachable))
+
+    def test_the_evidence_must_match_both_archives_in_order(self):
+        for digests in (("x", "b"), ("a", "y"), ("b", "a")):
+            proof = ArchiveProof(Method.NATIVE_EXPRESSION, *digests)
+            with self.assertRaisesRegex(VerificationError, "different archive bytes"):
+                self.build(NativeContextCheck(self.before, self.after, "a", "b", lambda: proof))
+        for method in (Method.ARCHIVE_IDENTITY, Method.NATIVE_EXPRESSION):
+            proof = ArchiveProof(method, "a", "a")
+            with self.assertRaisesRegex(VerificationError, "identical archives"):
+                self.build(NativeContextCheck(self.before, self.after, "a", "a", lambda: proof))
+
+    def test_only_the_two_native_checks_can_produce_archive_evidence(self):
+        for args in ((Method.BAG, "a", "a"), (Method.ARCHIVE_IDENTITY, "a", "b"),
+                     (Method.NATIVE_EXPRESSION, "", "b"), (Method.ARCHIVE_IDENTITY, None, None)):
+            with self.subTest(args=args), self.assertRaises(VerificationError):
+                ArchiveProof(*args)

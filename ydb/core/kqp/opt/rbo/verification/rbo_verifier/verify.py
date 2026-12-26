@@ -17,6 +17,7 @@ from .ir import (
 )
 from .logical_proofs import LogicalComparison
 from .methods import Method
+from .native_context import NativeContextCheck
 from .outcomes import FamilyMismatch, Side
 from .problem import (
     Problem, Result, certified_problem, discharged_mismatch, discharged_problem, outcome_equality_metadata,
@@ -100,7 +101,7 @@ class _Request:
     observers: _Observers = _Observers()
     ordered: bool | None = None  # None defers to the Initial observation.
     physical: bool = False
-    native_prover: Callable[[], str | None] | None = None
+    native_prover: NativeContextCheck | None = None
 
     @property
     def originals(self) -> tuple[Snapshot, Snapshot]:
@@ -187,7 +188,7 @@ def build_transformation_pair_problem(
     *,
     observation_snapshot: Snapshot | ResultObservation,
     boundary_observer: BoundaryObserver | None = None,
-    native_context_prover: Callable[[], str | None] | None = None,
+    native_context_prover: NativeContextCheck | None = None,
     required_native_context: str | None = None,
     native_boundaries: tuple[NativeContextBoundary, ...] = (),
     structural_only: bool = False,
@@ -204,6 +205,8 @@ def build_transformation_pair_problem(
     if the caller needs to perform a separate check before row evaluation.
     With explicit_rows, keep the same observation and admission checks and
     evaluate both original plans without plan-level proof shortcuts.
+    A native_context_prover must be bound to the exact snapshots returned
+    by the adapter. Only the adapter can check the original archive details.
     """
     if isinstance(before, NativeWindowProgram) or isinstance(after, NativeWindowProgram):
         validate_domain(row_bound, before.tables)
@@ -225,7 +228,12 @@ def build_transformation_pair_problem(
     strategy = _Strategy.select(structural_only, explicit_rows)
     if explicit_rows or boundary_observer is not None:
         native_context_prover = None
-    if required_native_context is not None and native_context_prover is None:
+        native_boundaries = ()
+    if native_context_prover is not None:
+        if not isinstance(native_context_prover, NativeContextCheck):
+            raise VerificationError("a native proof requires a NativeContextCheck for this pair")
+        native_context_prover.require_pair(before, after)
+    if required_native_context is not None and native_context_prover is None and not native_boundaries:
         raise VerificationError(f"native boundary requires a contextual proof: {required_native_context}")
 
     # A thin interface fixes the observation. A full initial plan can
@@ -244,7 +252,7 @@ def build_transformation_pair_problem(
         else:
             anchor, ordered = original, None
 
-    if native_context_prover is not None and (required_native_context is not None or anchor is not None):
+    if required_native_context is not None or (native_context_prover is not None and anchor is not None):
         # Contextual equality proves both observations. Try it before computing
         # the order of a separate anchor. Context-only IR must stop on a miss.
         kind = "bag_and_sequence" if ordered is None else ("sequence" if ordered else "bag")
@@ -488,10 +496,7 @@ def _same_native_shape(before, after):
 
 
 def _native_context_problem(before, after, row_bound, timeout_ms, prover, observation, boundaries=()):
-    # Native callbacks cannot select an unrelated checker by its report code.
-    allowed = (Method.ARCHIVE_IDENTITY, Method.NATIVE_EXPRESSION)
-    code = prover() if _same_native_shape(before, after) else None
-    method = next((rule for rule in allowed if rule.code == code), None)
+    method = prover() if prover is not None and _same_native_shape(before, after) else None
     if method is None:
         from . import grouped_join
         if not boundaries or not grouped_join.matches(before, after, boundaries, row_bound):

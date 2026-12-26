@@ -87,6 +87,14 @@ predates a change to the [normalized plan](inspector/plan.py), regenerate
 the trace on the original witness before replaying it. Compare the source
 archives separately using their raw byte hashes.
 
+Normally the Python builders need only typed snapshots. Some native
+rewrites retain choices visible only to the adapter. For those checks
+the driver binds a [NativeContextCheck](rbo_verifier/native_context.py)
+to the two loaded snapshots. A trusted adapter returns an `ArchiveProof`
+with both hashes in comparison order, or `None` if it cannot prove the
+rewrite. Returning a method name or reusing a check for another pair
+is an error. See the [native proof rules](TRUSTED_CORE.md#native-archive-evidence).
+
 ## Follow one comparison
 
 ```text

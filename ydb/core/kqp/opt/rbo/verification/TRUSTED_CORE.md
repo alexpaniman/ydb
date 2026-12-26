@@ -4819,6 +4819,25 @@ arm and preserves the multiplicity of each occurrence. Checked or
 choice-dependent arms are outside this rule. The [negative test](ut/test_lateral_expansion.py)
 switches a single arm from a parameter to an inner column of the same type.
 
+### Native archive evidence
+
+The [native adapter](native_adapter/constant_context.py) can establish
+equality under both bag and sequence observation. Identical archive bytes
+denote the same set of executions, even when the program can fail or
+choose among several orders. For distinct bytes the adapter checks the
+native context, including operator properties, binding scopes and expression
+sharing. For instance, replacing `7 + 3` by `10` in a filter requires
+equal typed values at a value operand. A changed join algorithm or NULL
+comparison cannot be justified by this fold.
+
+The [driver](rbo_verifier/driver.py) binds the check to the loaded pair
+before any normalization. The [evidence check](rbo_verifier/native_context.py)
+requires both hashes in order and the corresponding snapshots. The loader
+and expression checker remain trusted. The binding protects against a stale
+result or a miswired callback. In the [negative test](ut/test_row_lifting.py)
+the plans have the same topology, yet `x > 10` and `x >= 10` differ on
+`x = 10`. Neither a proof label nor evidence for another pair suffices.
+
 ### Unstaged CBO joins
 
 The native archive records the assigned properties and preserves the

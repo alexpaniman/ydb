@@ -109,11 +109,11 @@ EXAMPLES = MappingProxyType({
         "test_logical_concat_through_filter_reordering_and_top_requires_each_input_tuple",
     ),
     Method.ARCHIVE_IDENTITY.code: Example(
-        "Unstaged CBO joins", "native_adapter.tests.test_adapter",
-        "test_explicit_rows_cannot_erase_a_required_native_context",
+        "Native archive evidence", "ut.test_row_lifting",
+        "test_native_identity_still_proves_both_observations",
     ),
     Method.NATIVE_EXPRESSION.code: Example(
-        "Unstaged CBO joins", "native_adapter.tests.test_adapter",
+        "Native archive evidence", "native_adapter.tests.test_adapter",
         "test_unstaged_join_context_requires_a_native_certificate",
     ),
     Method.GROUPED_JOIN.code: Example(

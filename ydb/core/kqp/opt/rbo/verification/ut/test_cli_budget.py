@@ -56,6 +56,22 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
             self.assertFalse(path.exists())
             solve.assert_not_called()
 
+    def test_invalid_archive_hashes_cannot_establish_a_common_anchor(self):
+        args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
+                "--solver", "unused"]
+        for role in ("before", "after", "anchor"):
+            for digest in (None, "", 7):
+                def load(path):
+                    return object(), digest if path.name == role else path.name
+
+                with self.subTest(role=role, digest=digest), mock.patch.object(
+                        driver, "build_transformation_pair_problem") as build:
+                    code, verdict = cli.run(args, native_loader=load)
+                    self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
+                    self.assertIn("native archive hash", verdict["reason"])
+                    self.assertNotIn("native_structure_sha256", verdict)
+                    build.assert_not_called()
+
     def test_capture_metadata_cannot_change_a_verdict(self):
         args = ["--capture", "report", "--solver", "unused"]
         identity = {"native_capture_sha256": "report", "native_structure_sha256": [{"before": "a", "after": "b"}]}

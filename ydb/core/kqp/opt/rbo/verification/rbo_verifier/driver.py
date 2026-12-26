@@ -30,6 +30,7 @@ from .ir import (
     load_snapshot, parse_snapshot_bytes,
 )
 from .methods import Method, ReportMethod
+from .native_context import NativeContextCheck
 from .native_pair import (
     explicit_pair, load_native_pair, partition_expansion, replay_scalar_products, replay_windows,
 )
@@ -91,7 +92,7 @@ class _Comparison:
     native_loader: Callable | None
     digests: dict[str, str] | None
     boundaries: tuple[NativeContextBoundary, ...]
-    context_prover: Callable[[], str | None] | None
+    context_prover: NativeContextCheck | None
     required_context: str | None
 
     @property
@@ -170,14 +171,18 @@ def _load(options, metadata, native_loader, capture_loader, observation_loader, 
             observation = observation.observation
         if isinstance(observation, ResultObservation):
             metadata["observation_source"] = "native_terminal_sort"
-        if observation is not None and context_prover is not None:
-            prover = partial(context_prover, options.before, options.after, digests)
         metadata["native_structure_sha256"] = digests
         boundaries = tuple(plan for plan in (before, after) if isinstance(plan, NativeContextBoundary))
         if boundaries and not options.diagnostic_transformation_pair:
             raise VerificationError("a context-only boundary requires a native transformation pair")
         before = before.snapshot if isinstance(before, NativeContextBoundary) else before
         after = after.snapshot if isinstance(after, NativeContextBoundary) else after
+        if (observation is not None and context_prover is not None
+                and not isinstance(before, NativeWindowProgram) and not isinstance(after, NativeWindowProgram)):
+            prover = NativeContextCheck(
+                before, after, digests["before"], digests["after"],
+                partial(context_prover, options.before, options.after, dict(digests)),
+            )
         pairs = ((before, after),)
     else:
         try:

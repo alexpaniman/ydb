@@ -196,7 +196,7 @@ class GroupedJoinReplayTest(unittest.TestCase):
         before = Lowerer(left).run(parsed=True)
         boundary = Lowerer(right).run(parsed=True, allow_native_context=True)
         return build_transformation_pair_problem(
-            before, boundary.snapshot, bound, observation_snapshot=before, native_context_prover=lambda: None,
+            before, boundary.snapshot, bound, observation_snapshot=before,
             required_native_context=native_context_requirement(boundary, bound), native_boundaries=(boundary,), **options)
 
     def test_exact_same_reduction_can_be_replayed_before_both_join_algorithms(self):

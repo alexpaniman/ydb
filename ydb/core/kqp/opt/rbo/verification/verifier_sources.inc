@@ -67,6 +67,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/method_examples.py
     rbo_verifier/methods.py
     rbo_verifier/moment_examples.py
+    rbo_verifier/native_context.py
     rbo_verifier/native_pair.py
     rbo_verifier/observation.py
     rbo_verifier/operations.py

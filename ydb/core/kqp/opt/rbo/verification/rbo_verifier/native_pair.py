@@ -32,7 +32,10 @@ def load_native_pair(before, after, observation, native_loader, observation_load
         if path not in snapshots:
             loader = observation_loader if role == "observation" and observation_loader else native_loader
             snapshots[path] = loader(path)
-        digests[role] = snapshots[path][1]
+        digest = snapshots[path][1]
+        if not isinstance(digest, str) or not digest:
+            raise SnapshotError(f"missing native archive hash for {role}")
+        digests[role] = digest
     # A whole-partition window can become a join that the ordinary decoder
     # already understands. Obtain the same proof representation on both sides
     # and pin any second reading to the bytes from the first.

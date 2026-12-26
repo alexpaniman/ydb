@@ -1,6 +1,7 @@
 """Prove a local constant fold in its original native evaluation context."""
 
 from rbo_verifier.methods import Method
+from rbo_verifier.native_context import ArchiveProof
 from rbo_verifier import smt
 from rbo_verifier.expression_types import infer_expression
 from rbo_verifier.snapshot_reader import parse_expression
@@ -233,18 +234,18 @@ def proves_constant_context(left, right):
     return not (changed_rows or retyped) or reannotation.checked_pair(left, right, retyped)
 
 
-def check_files(left, right, digests):
+def check_files(left, right, digests) -> ArchiveProof | None:
     # The native loader already hashed and validated the complete bytes for
     # both snapshots. Comparing their possible outcomes is reflexive even if
     # the common program is partial, unordered, or contains choices.
     if digests["before"] == digests["after"]:
-        return Method.ARCHIVE_IDENTITY.code
+        return ArchiveProof(Method.ARCHIVE_IDENTITY, digests["before"], digests["after"])
     try:
         checks = MemberChecks()
         archives = [load_archive(path, with_digest=True, share_types=True, checks=checks) for path in (left, right)]
         if ([digest for _, digest in archives] == [digests["before"], digests["after"]]
                 and proves_constant_context(archives[0][0], archives[1][0])):
-            return Method.NATIVE_EXPRESSION.code
+            return ArchiveProof(Method.NATIVE_EXPRESSION, archives[0][1], archives[1][1])
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
     return None
