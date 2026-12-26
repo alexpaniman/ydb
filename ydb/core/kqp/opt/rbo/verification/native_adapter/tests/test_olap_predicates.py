@@ -99,6 +99,27 @@ class PredicateTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "AsStruct"):
             Lowerer(f.raw).scalar(call, None, {})
 
+    def test_storage_double_and_integer_promotions_follow_kernel_descriptors(self):
+        f = Fixture(nullable=True)
+        u = Calls(f)
+        f.scope["1"] = ("Double", True)
+        comparison = u.list(u.atom("lt"), u.atom("1"), f.literal(5), f.descriptor("Bool", True))
+        result = _storage_filter(f, comparison)
+        self.assertEqual(result["left"], {"kind": "column", "column": "1"})
+        self.assertEqual(result["right"]["kind"], "cast_double")
+        self.assertEqual(result["right"]["source_type"], "Int32")
+
+        f.scope["1"] = ("Int64", True)
+        for kind in ("Int64", "Int32"):
+            value = u.list(u.atom("%"), u.atom("1"), f.literal(4), f.descriptor(kind, True))
+            comparison = u.list(u.atom("lt"), value, f.literal(5), f.descriptor("Bool", True))
+            if kind == "Int32":
+                with self.assertRaisesRegex(AdapterError, "descriptor disagrees"):
+                    _storage_filter(f, comparison)
+            else:
+                result = _storage_filter(f, comparison)["left"]
+                self.assertEqual((result["kind"], result["type"], result["nullable"]), ("rem", "Int64", True))
+
     def test_single_precision_arithmetic_keeps_its_own_identity(self):
         f = Fixture(nullable=True)
         u = Calls(f)

@@ -20,7 +20,7 @@ _ASCII_KERNELS = {
 }
 
 
-_TYPES = STRING_TYPES | INTEGER_TYPES | {"Bool", *DATE_TIME_BOUNDS}
+_TYPES = STRING_TYPES | INTEGER_TYPES | {"Bool", "Double", *DATE_TIME_BOUNDS}
 _FLOATS = {"Float", "Double"}
 _LITERAL_TYPES = _TYPES | _FLOATS
 _COMPARISONS = {"eq": "==", "neq": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
@@ -35,11 +35,13 @@ def _call(name, *args):
 
 def _binary(name, left, right):
     types = {left.type, right.type}
+    same_sign = types <= INTEGER_TYPES and left.type.startswith("Uint") == right.type.startswith("Uint")
     if name in _COMPARISONS:
         # The YQL kernels compare String and Utf8 by bytes. Integer
         # comparisons here require both operands to have the same sign.
-        require(len(types) == 1 or types <= STRING_TYPES or types <= _FLOATS or temporal_peers(left.type, right.type) or
-                (types <= INTEGER_TYPES and left.type.startswith("Uint") == right.type.startswith("Uint")),
+        mixed_double = "Double" in types and types <= INTEGER_TYPES | {"Double"}
+        require(len(types) == 1 or types <= STRING_TYPES or types <= _FLOATS or temporal_peers(left.type, right.type)
+                or mixed_double or same_sign,
                 "unsupported OLAP comparison types")
         return _call(_COMPARISONS[name], left, right)
     if name in _TEXT:
@@ -49,11 +51,12 @@ def _binary(name, left, right):
         require(left.signature == ("Bool", True) and right.signature == ("Bool", False)
                 and right.expression["kind"] == "literal", "invalid OLAP Boolean coalesce")
         return _call("Coalesce", left, right)
-    integral = len(types) == 1 and types <= INTEGER_TYPES
+    # AddYqlKernelBinaryFunc selects the ordinary MiniKQL overload.
+    # Check its result descriptor, including optional integer remainders.
     floating = types <= INTEGER_TYPES | _FLOATS and not types.isdisjoint(_FLOATS)
     if name in {"+", "-"} and types <= DATE_TIME_BOUNDS.keys():
         return _call(name, left, right)  # The scalar handler checks the temporal overload.
-    require(name in {"+", "-", "*", "/", "%"} and (integral or floating), "unsupported OLAP binary predicate")
+    require(name in {"+", "-", "*", "/", "%"} and (same_sign or floating), "unsupported OLAP binary predicate")
     return _call(name, left, right)
 
 
@@ -71,9 +74,9 @@ def _total(expr):
     if kind in _ARITHMETIC:
         # A bad integer divisor and out-of-domain time arithmetic yield NULL.
         temporal = kind in {"add", "sub"} and expr["type"] in DATE_TIME_BOUNDS
-        if not temporal and expr["type"] not in INTEGER_TYPES:
+        if not temporal and expr["type"] not in INTEGER_TYPES | {"Double"}:
             return False
-    elif kind not in {"null", "column", "bound", "utf8_bytes", "if_present", "if", *TEMPORAL_CASTS,
+    elif kind not in {"null", "column", "bound", "utf8_bytes", "if_present", "if", "cast_double", *TEMPORAL_CASTS,
                       "eq", "lt", "gt", "lte", "gte", "and", "or", "not", "exists"}:
         return False
     return all(_total(value) for value in expr.values() if isinstance(value, dict)) and all(
@@ -131,6 +134,8 @@ def olap_predicates(reader, node, schema, row, body, flow_type):
         name = reader.atom(root)
         require(name in schema and schema[name][0] in _TYPES,
                 "unsupported OLAP unary predicate or column" if unary else "unsupported OLAP kernel column")
+        if schema[name][0] == "Double":
+            reader.uses_binary64 = True
         return Scalar({"kind": "column", "column": name}, *schema[name])
 
     def literal(root):
