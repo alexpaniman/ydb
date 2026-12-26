@@ -46,8 +46,10 @@ check returns `UNKNOWN`. Replay never issues a bounded proof.
 The [script](../rbo_verifier/smt.py) records when a caller adds constraints
 after the [builder](../rbo_verifier/problem.py) marks the comparison.
 `solve` rejects that script. `query_solver` still answers the restricted
-question with a raw solver status. Adding a trace alias preserves every
-valuation because the alias is fresh and equal to an existing term.
+question with a raw solver status. Trace aliases and List membership
+observations use `define-fun` over earlier declarations. They add no
+assertions. A forward reference fails to parse instead of creating a
+cycle of constraints.
 Sealing the string universe only realizes the already registered domains.
 Text limits become constraints when the string ranks are assigned. A late
 limit, literal or quantified choice changes the scope. A structural proof

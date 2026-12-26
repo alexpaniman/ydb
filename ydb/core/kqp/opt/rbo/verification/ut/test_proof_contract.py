@@ -259,11 +259,43 @@ class ProofDomainTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_observing_the_same_script_twice_keeps_the_original_domain(self):
         problem = verify.build_problem(_snapshot(), _snapshot(staged=True), 2)
-        problem.script.model_alias("present", problem.witness["A"][0].present)
+        assertions = problem.script.assertions
+        present = problem.script.model_alias("present", problem.witness["A"][0].present)
+        absent = problem.script.model_alias("absent", smt.not_(present))
+        self.assertEqual(problem.script.assertions, assertions)
         for _ in range(2):
-            problem.formula()
+            self.assertIn(f"(define-fun {absent.atom} () Bool (not {present.atom}))", problem.formula())
             self.assertFalse(problem.script.restricted)
             self.assertEqual(verify.solve(problem, SOLVER, timeout_ms=5000).status, "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_trace_definition_reads_the_same_sat_model(self):
+        script = smt.Script()
+        source = script.fresh_constant("source", smt.INT)
+        problem = one_query(script, smt.eq(source, smt.ONE))
+        value = script.model_alias("increment", smt.add(source, smt.ONE))
+        flag = script.model_alias("greater", smt.lt(source, value))
+        query = verify.query_solver(problem, SOLVER, (source, value, flag), 5000)
+        self.assertEqual(query.status, "sat")
+        self.assertEqual(query.values, {source.atom: 1, value.atom: 2, flag.atom: True})
+        self.assertEqual(len(script.assertions), 1)
+        self.assertEqual(verify.solve(problem, SOLVER, timeout_ms=5000).status, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_trace_definition_can_never_constrain_a_future_symbol(self):
+        # A name copied from another script used to be able to create
+        # x = y, y = NOT x. That could turn SAT into a proof.
+        problem = one_query(smt.Script(), smt.TRUE)
+        other = smt.Script()
+        other.fresh_constant("unused", smt.BOOL)
+        future = other.fresh_constant("future", smt.BOOL)
+        before = problem.script.assertions
+        left = problem.script.model_alias("first", future)
+        right = problem.script.model_alias("second", smt.not_(left))
+        self.assertEqual(future, right)
+        self.assertEqual(problem.script.assertions, before)
+        with self.assertRaises(verify.SolverError):
+            verify.solve(problem, SOLVER, timeout_ms=5000)
 
     def test_materializing_a_certified_catalog_keeps_prior_restrictions(self):
         source = _snapshot()

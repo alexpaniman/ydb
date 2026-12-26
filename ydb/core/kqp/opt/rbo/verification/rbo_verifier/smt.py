@@ -1481,15 +1481,18 @@ class Script:
         self._global_assertions.append(guarded)
 
     def model_alias(self, hint: str, term: Term) -> Term:
-        """Name a term for get-value without restricting the old variables."""
-        alias = self.fresh_constant(hint, term.sort)
+        """A read-only definition can observe earlier declarations only.
+
+        Equalities between fresh constants can form a cycle if a term
+        references a future name. SMT-LIB checks a definition at the point
+        it appears, so a forward reference cannot become a constraint.
+        """
+        name = f"v_{self._next_symbol}"
+        alias = symbol(name, term.sort)
         if _depends_on(term, {_symbol_key(alias)}):
             raise SmtError("a model alias cannot depend on itself")
-        # A fresh variable has exactly one extension at each valuation.
-        # Keep the equality outside the replaceable comparison predicate.
-        definition = eq(alias, term)
-        self._ordinary_assertions.append(definition)
-        self._assertions.append(definition)
+        self._next_symbol += 1
+        self._declarations.append(DefinitionDeclaration(name, (), term.sort, term, hint))
         return alias
 
     def string_atom(self, value: str) -> Term:
