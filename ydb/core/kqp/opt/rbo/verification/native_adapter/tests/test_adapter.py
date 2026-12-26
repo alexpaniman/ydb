@@ -728,6 +728,18 @@ class AdapterTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "nullability"):
             lower(f.raw)
 
+    def test_typed_union_cannot_invent_a_missing_integer_cast(self):
+        f = Fixture(nullable=True)
+        f.scope["1"] = "Int64", True
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Int64"
+        f.raw = f.drop_filter()
+        f.raw["operators"][1]["type"] = row_type(f.scope)
+        columns = [{"output": "0", "inputs": ["0", "1"]}]
+        f.wrap("UnionAll", {"0": ("Int32", True)}, {"columns": columns, "ordered": False}, extra_inputs=["o2"])
+        f.raw["operators"][0]["fields"]["columns"] = [{"id": "0", "label_hex": hx("key")}]
+        with self.assertRaisesRegex(SnapshotError, "input 1 is Int32, input 2 is Int64"):
+            lower(f.raw)
+
     def test_terminal_observation_preserves_parameters_and_result_types(self):
         f = Fixture(nullable=True)
         param = f.call("Parameter", [f.expr("Atom", "$p"), f.descriptor("Bool")], data_type("Bool"))

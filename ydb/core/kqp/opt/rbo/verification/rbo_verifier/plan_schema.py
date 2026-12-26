@@ -479,8 +479,12 @@ def _union(node: UnionAll, input_schemas: Sequence[Mapping[str, Column]]) -> dic
             if input_name not in input_schema:
                 _fail(f"node {node.id!r}", f"union column {input_name!r} is not available")
             inputs.append(input_schema[input_name])
-        if len({column.type for column in inputs}) != 1:
-            _fail(f"node {node.id!r}", f"union output {output_name!r} has mismatched types")
+        # A union mapping only renames columns. Integer promotion, for
+        # example, must already be represented by an explicit input cast.
+        for index, column in enumerate(inputs[1:], 2):
+            if column.type != inputs[0].type:
+                _fail(f"node {node.id!r}", f"union output {output_name!r} has mismatched types "
+                      f"(input 1 is {inputs[0].type}, input {index} is {column.type})")
         result[output_name] = Column(
             output_name,
             inputs[0].type,
