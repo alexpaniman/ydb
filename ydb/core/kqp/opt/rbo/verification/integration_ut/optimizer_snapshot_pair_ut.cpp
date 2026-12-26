@@ -915,6 +915,30 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         }
     }
 
+    Y_UNIT_TEST(RealHostKeepsTheSlotOfAZeroColumnResult) {
+        TKikimrRunner kikimr;
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto created = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/EmptyProjection` (
+                a Int64 NOT NULL, b Int64, c Int64, d Int64, PRIMARY KEY(a)
+            ) WITH (STORE = COLUMN);
+        )").GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+
+        const TString query = R"(--!syntax_v1
+            SELECT DISTINCT * WITHOUT a, b, c, d FROM `/Root/EmptyProjection` AS t
+            GROUP BY t.a, t.b, t.c, t.d;
+        )";
+        const auto plans = CaptureBoundaries(kikimr, query, true);
+        for (const auto& boundary : plans) {
+            UNIT_ASSERT_VALUES_EQUAL(boundary.ResultCount, 1);
+            UNIT_ASSERT(boundary.ResultOrdinal);
+            UNIT_ASSERT_VALUES_EQUAL(*boundary.ResultOrdinal, 0);
+        }
+        const auto verdict = BuildVerificationProblem(plans.front(), plans.back(), 10'000, false, query, true);
+        UNIT_ASSERT_VALUES_EQUAL(verdict["status"].GetStringSafe(), "VERIFIED_BOUNDED");
+    }
+
     Y_UNIT_TEST(RealHostVerifiesNativeWholePartitionDecimalWindows) {
         TKikimrRunner kikimr;
         auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();

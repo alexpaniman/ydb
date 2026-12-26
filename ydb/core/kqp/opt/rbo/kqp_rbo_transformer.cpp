@@ -76,9 +76,11 @@ public:
         THashSet<ui32> seen;
         TVector<ui32> ordinals;
         for (const auto& root : roots) {
+            // A SELECT can return rows of Struct<>. Its ResultIndex still
+            // identifies a slot. The adapter checks the typed projection.
             if (!root || root->PlanProps.WithEffects || root->PlanProps.WithReturning ||
                 !root->PlanProps.ResultIndex || *root->PlanProps.ResultIndex >= roots.size() ||
-                root->GetColumns().Items().empty() || !seen.insert(*root->PlanProps.ResultIndex).second) {
+                !seen.insert(*root->PlanProps.ResultIndex).second) {
                 return;
             }
             ordinals.push_back(*root->PlanProps.ResultIndex);
@@ -931,7 +933,7 @@ IGraphTransformer::TStatus TKqpNewRBOTransformer::ContinueOptimizations(TExprNod
     output = RBO.Optimize(Roots, rboCtx, onCheckpoint, RestoredFromSnapshot, resultSlotSink ? &*resultSlotSink : nullptr);
     traceOutput.Flush();
     // Prefix capture stops before producing an executable physical plan.
-    if (!output) {
+    if (semanticSnapshotSink && !output) {
         return TStatus::Error;
     }
     const bool enableCompilerOptimizations = KqpCtx.Config->GetEnableCompilerOptimizations();
