@@ -733,6 +733,18 @@ check still shares the IR, scalar encoding, row evaluator and solver
 protocol. Mutate the rewrite as a negative control and check that the
 result can change.
 
+### Composing a proof chain
+
+The [chain checker](rbo_verifier/cli.py) uses transitivity. For a fixed
+database and parameter assignment, each adjacent pair must have equal
+outcomes under the original observation. The checker pins the plan bytes,
+including the observation, and requires compatible parameter declarations,
+the same bounds and the same restrictions throughout. A link that needs
+matched choices limits the chain to equality of outcome sets. Every link
+must prove its claim. A difference on one link can disappear on a later
+link, so an endpoint witness needs a direct comparison. The
+[chain tests](ut/test_cli_budget.py) vary the observation, domain and bytes.
+
 ### Where to add a structural proof
 
 [LogicalComparison](rbo_verifier/logical_proofs.py) keeps the original
@@ -1319,6 +1331,16 @@ smaller than the bound on its entire input. These arithmetic checks allow
 independent visit orders. The [single-scan proof](#matching-one-scan)
 checks visit order separately on both plans together.
 
+### Logical bag signatures
+
+The [logical algebra](rbo_verifier/logical_algebra.py) describes a result
+by six [signature fields](rbo_verifier/logical_terms.py). The input factors
+account for multiplicity, the predicates restrict which combinations
+survive, and the output terms describe the returned tuple. The comparison
+must also preserve scalar failures, required order and the final slice.
+Comparing only the output expressions would miss extra occurrences and
+errors on rows that never reach the result.
+
 The logical congruence proof gives each scan occurrence an independent row
 variable. For reordered self-joins, [scan matching](rbo_verifier/scan_matching.py)
 can use the occurrences' contributions to result columns and predicates
@@ -1336,6 +1358,8 @@ An extra visit can disappear from the result signature only through a
 separate proof. For example, a left join on all the keys of a DISTINCT
 lookup contributes exactly one row per probe. Without DISTINCT, duplicate
 matches could multiply the output and the same proof fails.
+
+### Replaying shared subtrees
 
 The [shared subtree proof](rbo_verifier/shared_subtrees.py) follows
 each copy in the expanded graph to its actual consumers. Every copy must
@@ -1532,9 +1556,25 @@ slot language only when both sides can produce a tuple. Binary64 mode also
 compares error against success across all enabled schedule pairs. The
 shared-choice audit rejects dependent result roots before this factorization.
 
+### Using a common failure across buffered results
+
+Suppose one result returns a scalar over all of table A. If A has two
+rows, the scalar must fail. After proving this slot equivalent at the
+requested bound, the [bundle checker](rbo_verifier/bundle.py) can check
+the other slots with at most one row in A. Every larger input already
+forces an error on both sides. A filter, a limit or a consumer that could
+skip the scalar invalidates this argument. It also depends on observing
+the complete buffered response. The [example](ut/test_physical_congruence.py)
+uses a second slot that computes an average.
+
+### Searching for a scalar failure
+
 The scalar-cardinality diagnostic for a buffered capture asks for simultaneous
 Initial success and a reachable Final guard on the same input. It excludes
-other modeled domain failures.
+other modeled domain failures. The [diagnostic](native_adapter/scalar_diagnostic.py)
+can return `NO_CANDIDATE` without SMT when every guarded slot has a
+cardinality bound that rules out failure or a matching mandatory Initial
+error. This leaves differences in the successful rows unchecked.
 
 For a logical pair, `find-scalar-input` compares two hypotheses on the same
 symbolic database. For each side, let E be the original error predicate,
@@ -1602,6 +1642,8 @@ The physical proof places every partition on one task and matches the input
 bag, partition, peer order, argument and window occurrence. A repeated visit
 to a shared running Window requires the row evaluator. Prefix SUM also
 requires enough Decimal headroom for every subset of the input.
+
+### Matching scalar errors inside membership tests
 
 A closed IN set may be built by a filter that compares an unfiltered table
 column directly with a scalar from the same table. If the scalar returns two
@@ -1793,6 +1835,15 @@ duplicates and respect the key's NULL policy. Stop collecting fixed
 values before choosing among multiple matching rows. The [small-bag
 tests](ut/test_row_cardinality.py) enumerate nullable keys, duplicate
 values and an independent input that doubles each match.
+
+### Expanding a top sort
+
+A logical TopSort with a count can represent a private full sort followed
+by an ordered limit with the same count and no offset. The expanded form
+must preserve the keys, direction and NULL placement. Two consumers of a
+shared prefix see the same tied row. Two independent prefixes can pick
+different rows. The [tests](ut/test_projection_congruence.py) compare both
+cases against the explicit evaluator.
 
 The [layout proof](rbo_verifier/projection_congruence.py) preserves a
 TopSort on potentially failing payloads. Expanding it to Sort and Limit
@@ -2891,7 +2942,7 @@ checked column or a different join route prevents this inference.
    On the first fetch it enters `FetchingBuild`. It must reach the end of
    that stream before probing. An empty probe cannot suppress a checked
    value sent by the build stage.
-3. [Projection evaluation](rbo_verifier/relation.py) tests the required
+3. [Projection evaluation](rbo_verifier/project_evaluation.py) tests the required
    Uint64 count on each present routed input in its own outcome. A count
    above one contributes a query error. Every other guard retains its own
    totality obligation. The buffered comparison includes errors from all
@@ -3259,6 +3310,8 @@ the structural proof nor explicit row SMT assumes that such a read
 occurred. When reporting an unconsumed error, the large-bound diagnostic
 rechecks the order and both interval endpoints on the original plans.
 
+#### Keeping every unresolved scalar guard
+
 For `logical_guarded_congruence`, retain the exclusions. Each
 [`ScalarGuard`](rbo_verifier/outcomes.py) identifies a side, a logical
 producer when one exists, and a single remaining condition. Physical
@@ -3571,6 +3624,8 @@ fields are present. A further group key can still split the group.
 The [tests](native_adapter/tests/test_keyed_scalar.py) remove grouping
 on each side independently. Equal duplicate rows then cause a scalar
 error on the side without grouping.
+
+#### Comparing scalar timing hypotheses
 
 [The timing checker](native_adapter/scalar_timing.py) compares two logical
 plans under one fixed assumption about checked COUNT/MIN projections.
@@ -4653,6 +4708,17 @@ combine distinct invocations and multiply COUNT. The [row-model tests](ut/test_l
 exercise this failure, a changed HAVING predicate, shadowed columns and
 the different empty-input behavior of a global COUNT.
 
+#### Removing a DISTINCT lookup domain
+
+Consider a lookup restricted to the distinct keys of an outer table.
+Each requested key has exactly one entry in that domain. The
+[domain proof](rbo_verifier/dependent_domain.py) traces every key back to
+the probe and reconstructs it from a mandatory equality inside the
+lookup, preserving the original NULL test. Dropping the domain can add
+unrequested groups. No operator can mix them with a requested group,
+no additional group can fail and the probe must discard them all.
+The [tests](ut/test_dependent_domain.py) change each of these premises.
+
 For a row-valued dependent join with a total filter and projections, the
 verifier can evaluate the body over the product of the original outer bag
 and a repeatable inner bag. Each matching inner occurrence contributes a
@@ -4844,6 +4910,8 @@ identifies one partner fixes its entire payload even if the other input
 has duplicates. This implication stops at an outer join since unmatched
 rows acquire NULLs. Integer division of total operands is a total
 optional expression here. A zero divisor or signed overflow yields NULL.
+
+#### Counting ordered window rows
 
 When a joined count feeds further count windows, the
 [window proof](native_adapter/window_partition.py) checks the selected

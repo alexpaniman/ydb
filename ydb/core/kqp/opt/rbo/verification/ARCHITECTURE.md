@@ -31,6 +31,11 @@ python3 -m rbo_verifier --explain if_present
 python3 -m rbo_verifier --explain expressions
 ```
 
+A method lookup gives the source file, the section of
+[the proof guide](TRUSTED_CORE.md) that explains the argument, and a
+command to run a focused regression test. The test illustrates a rule
+or a premise. To check a particular rewrite, compare the original plans.
+
 For example, the ClickBench Q1 early-pruning pair at two rows reports
 `VERIFIED_BOUNDED`, `bag` and `logical_bag_congruence`. Adding `--explicit-rows`
 to the same command proves the same observation by `smt`. This checks the

@@ -2,7 +2,9 @@
 
 Start with [the proof path](../ARCHITECTURE.md) and [the theorem](THEOREM.md). These tables describe the semantic IR. The [native adapter](../native_adapter/README.md) checks which captured YQL programs can be lowered to it.
 
-Look up a name with `python3 -m rbo_verifier --explain NAME`. Regenerate this file from the verification directory with `python3 -m rbo_verifier.reference > contracts/CATALOG.md`.
+Look up a name with `python3 -m rbo_verifier --explain NAME`. Each method code links to the argument for the rule. Its lookup prints a command to run one test of the rule or a required premise.
+
+Regenerate this file from the verification directory with `python3 -m rbo_verifier.reference > contracts/CATALOG.md`.
 
 ## Verdicts
 
@@ -33,37 +35,37 @@ A reduction may leave SMT or domain obligations. Only the enclosing verdict esta
 
 | Code | Source | What it checks |
 | --- | --- | --- |
-| `logical_bag_congruence` | [rbo_verifier/logical_proofs.py](../rbo_verifier/logical_proofs.py) | Match relational inputs, output multiplicities and any required order, including observable errors. |
-| `logical_projection_congruence` | [rbo_verifier/projection_congruence.py](../rbo_verifier/projection_congruence.py) | Trace result fields through projections and check that dropping fields preserves demand and ordering. |
-| `logical_sort_limit_congruence` | [rbo_verifier/projection_congruence.py](../rbo_verifier/projection_congruence.py) | Match ordering and the returned interval after expanding the top sort. |
-| `logical_union_reassociation` | [rbo_verifier/projection_congruence.py](../rbo_verifier/projection_congruence.py) | Reassociate UNION ALL inputs while preserving duplicate rows and the observed layout. |
-| `logical_shared_subtree_congruence` | [rbo_verifier/shared_subtrees.py](../rbo_verifier/shared_subtrees.py) | Compare shared subplans in their enclosing contexts, preserving correlated choices. |
-| `logical_domain_congruence` | [rbo_verifier/dependent_domain.py](../rbo_verifier/dependent_domain.py) | Check when a dependent lookup domain can be removed without changing results. |
-| `logical_checked_filter_congruence` | [rbo_verifier/subquery_congruence.py](../rbo_verifier/subquery_congruence.py) | Pair scalar checks with their filter gates and the rows demanded by the enclosing limit. |
-| `logical_membership_scalar_congruence` | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) | Match membership tests and which failing scalar lookups reach them. |
-| `logical_keyed_scalar_congruence` | [rbo_verifier/keyed_scalar.py](../rbo_verifier/keyed_scalar.py) | Match correlated lookups per key, including empty and multiple matches. |
-| `logical_global_scalar_congruence` | [rbo_verifier/global_scalar.py](../rbo_verifier/global_scalar.py) | Match uncorrelated scalar values and when their cardinality errors are visible. |
-| `logical_returned_scalars` | [rbo_verifier/returned_scalars.py](../rbo_verifier/returned_scalars.py) | Preserve scalar lookups demanded by returned rows, including pages. |
-| `logical_subquery_group_congruence` | [rbo_verifier/subquery_congruence.py](../rbo_verifier/subquery_congruence.py) | Compare Boolean subqueries with grouped forms, including empty groups and NULLs. |
-| `logical_guarded_congruence` | [rbo_verifier/logical_proofs.py](../rbo_verifier/logical_proofs.py) | Match results inside the modeled domain. The solver must still rule out every reachable exclusion. |
-| `logical_scan_reduction` | [rbo_verifier/logical_congruence.py](../rbo_verifier/logical_congruence.py) | Match Decimal reductions on the same scan inputs under the declared bounds. |
-| `logical_reduction_projection` | [rbo_verifier/reduction_projection.py](../rbo_verifier/reduction_projection.py) | Prove the joint result and required order of the indicated fields without matching reduction schedules. |
-| `logical_lookup_reduction` | [rbo_verifier/lookup_reduction.py](../rbo_verifier/lookup_reduction.py) | Check a lookup transformation against the rows contributing to each reduction. |
-| `logical_key_average` | [rbo_verifier/key_average.py](../rbo_verifier/key_average.py) | Check the identity for an average whose argument is fixed by the group key. |
-| `logical_product_reduction` | [rbo_verifier/product_reduction.py](../rbo_verifier/product_reduction.py) | Match aggregate inputs and multiplicities across product rewrites. |
-| `logical_split_aggregate_congruence` | [rbo_verifier/split_aggregate.py](../rbo_verifier/split_aggregate.py) | Match direct and split reductions, checking the state, grouping and allowed schedules. |
-| `logical_checked_concat_congruence` | [rbo_verifier/logical_proofs.py](../rbo_verifier/logical_proofs.py) | Match checked concatenations and prove that the rewrite preserves observable failures. |
-| `native_archive_identity` | [native_adapter/constant_context.py](../native_adapter/constant_context.py) | Match the retained native programs including implementation choices. |
-| `native_expression_congruence` | [native_adapter/constant_context.py](../native_adapter/constant_context.py) | Match the native contexts after checked expression simplifications. |
-| `native_grouped_join_congruence` | [rbo_verifier/grouped_join.py](../rbo_verifier/grouped_join.py) | Match a grouped join with its retained native implementation under the input bounds. |
-| `native_window_congruence` | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) | Match all window steps and the original ordered result interface. |
-| `native_window_count_order` | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) | Match the window count pipeline after checking assignment and the Uint64 count bound. |
-| `native_partition_expansion` | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) | Check partition keys, kernels and accumulator bounds for the expanded window. |
-| `native_scalar_product_pruning` | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) | Check the remaining partition reductions after pruning a scalar product. |
-| `physical_plan_congruence` | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) | Match a staged endpoint to its logical plan, checking routing, local limits and ordering. |
-| `buffered_scalar_cardinality` | [rbo_verifier/bundle.py](../rbo_verifier/bundle.py) | Use a common scalar failure to mask all buffered slots outside a tighter table cap. |
-| `single_row_bag_smt` | [rbo_verifier/row_lifting.py](../rbo_verifier/row_lifting.py) | Compare a singleton by SMT after proving that bag equality lifts to the requested bound. |
-| `single_row_ordered_smt` | [rbo_verifier/row_lifting.py](../rbo_verifier/row_lifting.py) | Compare a singleton by SMT after checking the common order, slice and row-local computation. |
+| [`logical_bag_congruence`](../TRUSTED_CORE.md#logical-bag-signatures) | [rbo_verifier/logical_proofs.py](../rbo_verifier/logical_proofs.py) [test](../ut/test_logical_congruence.py) | Match relational inputs, output multiplicities and any required order, including observable errors. |
+| [`logical_projection_congruence`](../TRUSTED_CORE.md#auditing-predicate-and-lookup-proofs) | [rbo_verifier/projection_congruence.py](../rbo_verifier/projection_congruence.py) [test](../ut/test_projection_congruence.py) | Trace result fields through projections and check that dropping fields preserves demand and ordering. |
+| [`logical_sort_limit_congruence`](../TRUSTED_CORE.md#expanding-a-top-sort) | [rbo_verifier/projection_congruence.py](../rbo_verifier/projection_congruence.py) [test](../ut/test_projection_congruence.py) | Match ordering and the returned interval after expanding the top sort. |
+| [`logical_union_reassociation`](../TRUSTED_CORE.md#reassociating-logical-union-all) | [rbo_verifier/projection_congruence.py](../rbo_verifier/projection_congruence.py) [test](../ut/test_projection_congruence.py) | Reassociate UNION ALL inputs while preserving duplicate rows and the observed layout. |
+| [`logical_shared_subtree_congruence`](../TRUSTED_CORE.md#replaying-shared-subtrees) | [rbo_verifier/shared_subtrees.py](../rbo_verifier/shared_subtrees.py) [test](../ut/test_shared_subtrees.py) | Compare shared subplans in their enclosing contexts, preserving correlated choices. |
+| [`logical_domain_congruence`](../TRUSTED_CORE.md#removing-a-distinct-lookup-domain) | [rbo_verifier/dependent_domain.py](../rbo_verifier/dependent_domain.py) [test](../ut/test_dependent_domain.py) | Check when a dependent lookup domain can be removed without changing results. |
+| [`logical_checked_filter_congruence`](../TRUSTED_CORE.md#checking-join-order-under-a-scalar-filter) | [rbo_verifier/subquery_congruence.py](../rbo_verifier/subquery_congruence.py) [test](../native_adapter/tests/test_scalar_demand.py) | Pair scalar checks with their filter gates and the rows demanded by the enclosing limit. |
+| [`logical_membership_scalar_congruence`](../TRUSTED_CORE.md#matching-scalar-errors-inside-membership-tests) | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) [test](../ut/test_physical_congruence.py) | Match membership tests and which failing scalar lookups reach them. |
+| [`logical_keyed_scalar_congruence`](../TRUSTED_CORE.md#unread-groups-in-a-correlated-scalar) | [rbo_verifier/keyed_scalar.py](../rbo_verifier/keyed_scalar.py) [test](../native_adapter/tests/test_keyed_scalar.py) | Match correlated lookups per key, including empty and multiple matches. |
+| [`logical_global_scalar_congruence`](../TRUSTED_CORE.md#bounding-the-rows-needed-for-an-unread-global-scalar) | [rbo_verifier/global_scalar.py](../rbo_verifier/global_scalar.py) [test](../native_adapter/tests/test_scalar_demand.py) | Match uncorrelated scalar values and when their cardinality errors are visible. |
+| [`logical_returned_scalars`](../TRUSTED_CORE.md#several-scalars-in-one-result-row) | [rbo_verifier/returned_scalars.py](../rbo_verifier/returned_scalars.py) [test](../native_adapter/tests/test_returned_scalars.py) | Preserve scalar lookups demanded by returned rows, including pages. |
+| [`logical_subquery_group_congruence`](../TRUSTED_CORE.md#correlated-aggregate-and-existence-predicates) | [rbo_verifier/subquery_congruence.py](../rbo_verifier/subquery_congruence.py) [test](../ut/test_logical_congruence.py) | Compare Boolean subqueries with grouped forms, including empty groups and NULLs. |
+| [`logical_guarded_congruence`](../TRUSTED_CORE.md#keeping-every-unresolved-scalar-guard) | [rbo_verifier/logical_proofs.py](../rbo_verifier/logical_proofs.py) [test](../ut/test_physical_congruence.py) | Match results inside the modeled domain. The solver must still rule out every reachable exclusion. |
+| [`logical_scan_reduction`](../TRUSTED_CORE.md#matching-one-scan) | [rbo_verifier/logical_congruence.py](../rbo_verifier/logical_congruence.py) [test](../native_adapter/tests/test_group_csv.py) | Match Decimal reductions on the same scan inputs under the declared bounds. |
+| [`logical_reduction_projection`](../TRUSTED_CORE.md#outputs-independent-of-rounding) | [rbo_verifier/reduction_projection.py](../rbo_verifier/reduction_projection.py) [test](../ut/test_logical_congruence.py) | Prove the joint result and required order of the indicated fields without matching reduction schedules. |
+| [`logical_lookup_reduction`](../TRUSTED_CORE.md#matching-visits-through-logical-lookups) | [rbo_verifier/lookup_reduction.py](../rbo_verifier/lookup_reduction.py) [test](../ut/test_lookup_reduction.py) | Check a lookup transformation against the rows contributing to each reduction. |
+| [`logical_key_average`](../TRUSTED_CORE.md#averaging-a-grouping-key) | [rbo_verifier/key_average.py](../rbo_verifier/key_average.py) [test](../ut/test_key_average.py) | Check the identity for an average whose argument is fixed by the group key. |
+| [`logical_product_reduction`](../TRUSTED_CORE.md#filtered-products-feeding-logical-aggregates) | [rbo_verifier/product_reduction.py](../rbo_verifier/product_reduction.py) [test](../ut/test_product_reduction.py) | Match aggregate inputs and multiplicities across product rewrites. |
+| [`logical_split_aggregate_congruence`](../TRUSTED_CORE.md#logical-aggregates-split-across-union-all) | [rbo_verifier/split_aggregate.py](../rbo_verifier/split_aggregate.py) [test](../ut/test_logical_congruence.py) | Match direct and split reductions, checking the state, grouping and allowed schedules. |
+| [`logical_checked_concat_congruence`](../TRUSTED_CORE.md#concatenation-in-a-logical-result) | [rbo_verifier/logical_proofs.py](../rbo_verifier/logical_proofs.py) [test](../ut/test_checked_concat.py) | Match checked concatenations and prove that the rewrite preserves observable failures. |
+| [`native_archive_identity`](../TRUSTED_CORE.md#unstaged-cbo-joins) | [native_adapter/constant_context.py](../native_adapter/constant_context.py) [test](../native_adapter/tests/test_adapter.py) | Match the retained native programs including implementation choices. |
+| [`native_expression_congruence`](../TRUSTED_CORE.md#unstaged-cbo-joins) | [native_adapter/constant_context.py](../native_adapter/constant_context.py) [test](../native_adapter/tests/test_adapter.py) | Match the native contexts after checked expression simplifications. |
+| [`native_grouped_join_congruence`](../TRUSTED_CORE.md#unstaged-cbo-joins) | [rbo_verifier/grouped_join.py](../rbo_verifier/grouped_join.py) [test](../native_adapter/tests/test_window_context.py) | Match a grouped join with its retained native implementation under the input bounds. |
+| [`native_window_congruence`](../TRUSTED_CORE.md#identical-logical-window-operations) | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) [test](../native_adapter/tests/test_window_context.py) | Match all window steps and the original ordered result interface. |
+| [`native_window_count_order`](../TRUSTED_CORE.md#counting-ordered-window-rows) | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) [test](../native_adapter/tests/test_window_context.py) | Match the window count pipeline after checking assignment and the Uint64 count bound. |
+| [`native_partition_expansion`](../TRUSTED_CORE.md#whole-partition-expansion) | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) [test](../native_adapter/tests/test_window_context.py) | Check partition keys, kernels and accumulator bounds for the expanded window. |
+| [`native_scalar_product_pruning`](../TRUSTED_CORE.md#whole-partition-expansion) | [rbo_verifier/window_proof.py](../rbo_verifier/window_proof.py) [test](../native_adapter/tests/test_window_context.py) | Check the remaining partition reductions after pruning a scalar product. |
+| [`physical_plan_congruence`](../TRUSTED_CORE.md#routed-native-aggregate-endpoints) | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) [test](../ut/test_logical_reductions.py) | Match a staged endpoint to its logical plan, checking routing, local limits and ordering. |
+| [`buffered_scalar_cardinality`](../TRUSTED_CORE.md#using-a-common-failure-across-buffered-results) | [rbo_verifier/bundle.py](../rbo_verifier/bundle.py) [test](../ut/test_physical_congruence.py) | Use a common scalar failure to mask all buffered slots outside a tighter table cap. |
+| [`single_row_bag_smt`](../TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit) | [rbo_verifier/row_lifting.py](../rbo_verifier/row_lifting.py) [test](../ut/test_row_lifting.py) | Compare a singleton by SMT after proving that bag equality lifts to the requested bound. |
+| [`single_row_ordered_smt`](../TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit) | [rbo_verifier/row_lifting.py](../rbo_verifier/row_lifting.py) [test](../ut/test_row_lifting.py) | Compare a singleton by SMT after checking the common order, slice and row-local computation. |
 
 ## Solver, composition and diagnostics
 
@@ -71,17 +73,17 @@ Read the enclosing status, conditions and output positions. A diagnostic can est
 
 | Code | Source | What it checks |
 | --- | --- | --- |
-| `smt` | [rbo_verifier/solver.py](../rbo_verifier/solver.py) | Exclude a mismatch by SMT. An in-domain result still leaves the reported exclusions open. |
-| `native_pair_chain` | [rbo_verifier/cli.py](../rbo_verifier/cli.py) | Compose verified adjacent pairs with the same observation, bounds and assumptions. |
-| `logical_group_input_congruence` | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) | Match the complete input bags of visible groups whose AVG arguments are grouping keys. |
-| `joint_reduction_congruence` | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) | Match aggregate inputs assuming the same joint choices of reduction schedules on both sides. |
-| `logical_shared_input_replay` | [rbo_verifier/shared_subtrees.py](../rbo_verifier/shared_subtrees.py) | Replay a shared input at every copy. This proves inclusion only in the reported direction. |
-| `physical_reduction_projection` | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) | Prove the reported output positions after checking the physical fold. Other positions remain open. |
-| `keyed_scalar_demand_congruence` | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) | Match per-key scalar demand under the reported error timing assumption. |
-| `scalar_demand_congruence` | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) | Match scalar demand under the reported error timing assumption. |
-| `scalar_timing_smt` | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) | Use SMT to rule out mismatches under the reported error timing assumption. |
-| `scalar_guard_cardinality` | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) | Rule out a scalar error candidate by bounding lookup multiplicity. Other differences remain possible. |
-| `scalar_guard_matches_initial_error` | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) | Match scalar guards to initial errors. This only rules out this family of candidates. |
+| [`smt`](../TRUSTED_CORE.md#following-an-explicit-comparison) | [rbo_verifier/solver.py](../rbo_verifier/solver.py) [test](../ut/test_proof_contract.py) | Exclude a mismatch by SMT. An in-domain result still leaves the reported exclusions open. |
+| [`native_pair_chain`](../TRUSTED_CORE.md#composing-a-proof-chain) | [rbo_verifier/cli.py](../rbo_verifier/cli.py) [test](../ut/test_cli_budget.py) | Compose verified adjacent pairs with the same observation, bounds and assumptions. |
+| [`logical_group_input_congruence`](../TRUSTED_CORE.md#matching-logical-reduction-schedules) | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) [test](../native_adapter/tests/test_group_csv.py) | Match the complete input bags of visible groups whose AVG arguments are grouping keys. |
+| [`joint_reduction_congruence`](../TRUSTED_CORE.md#matching-logical-reduction-schedules) | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) [test](../native_adapter/tests/test_group_csv.py) | Match aggregate inputs assuming the same joint choices of reduction schedules on both sides. |
+| [`logical_shared_input_replay`](../TRUSTED_CORE.md#replaying-shared-subtrees) | [rbo_verifier/shared_subtrees.py](../rbo_verifier/shared_subtrees.py) [test](../ut/test_shared_subtrees.py) | Replay a shared input at every copy. This proves inclusion only in the reported direction. |
+| [`physical_reduction_projection`](../TRUSTED_CORE.md#outputs-independent-of-rounding) | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) [test](../ut/test_endpoint_probe.py) | Prove the reported output positions after checking the physical fold. Other positions remain open. |
+| [`keyed_scalar_demand_congruence`](../TRUSTED_CORE.md#comparing-scalar-timing-hypotheses) | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) [test](../native_adapter/tests/test_keyed_scalar.py) | Match per-key scalar demand under the reported error timing assumption. |
+| [`scalar_demand_congruence`](../TRUSTED_CORE.md#comparing-scalar-timing-hypotheses) | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) [test](../native_adapter/tests/test_scalar_demand.py) | Match scalar demand under the reported error timing assumption. |
+| [`scalar_timing_smt`](../TRUSTED_CORE.md#comparing-scalar-timing-hypotheses) | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) [test](../native_adapter/tests/test_scalar_demand.py) | Use SMT to rule out mismatches under the reported error timing assumption. |
+| [`scalar_guard_cardinality`](../TRUSTED_CORE.md#searching-for-a-scalar-failure) | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) [test](../native_adapter/tests/test_scalar_demand.py) | Rule out a scalar error candidate by bounding lookup multiplicity. Other differences remain possible. |
+| [`scalar_guard_matches_initial_error`](../TRUSTED_CORE.md#searching-for-a-scalar-failure) | [rbo_verifier/physical_congruence.py](../rbo_verifier/physical_congruence.py) [test](../ut/test_physical_congruence.py) | Match scalar guards to initial errors. This only rules out this family of candidates. |
 
 ## Witness replay
 
@@ -89,9 +91,9 @@ Replay fixes the decoded inputs and leaves the remaining admissible choices free
 
 | Code | Source | What it checks |
 | --- | --- | --- |
-| `function_independent` | [rbo_verifier/replay.py](../rbo_verifier/replay.py) | Rule out agreement and domain exclusions for every admitted function interpretation on the same input. |
-| `disjoint_outcomes` | [rbo_verifier/replay.py](../rbo_verifier/replay.py) | Rule out any common outcome and domain exclusions on this input with binary64 operations left abstract. |
-| `binary64_ground_replay` | [rbo_verifier/replay.py](../rbo_verifier/replay.py) | Rule out agreement and exclusions using independently evaluated binary64 operations on concrete arguments. |
+| [`function_independent`](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions) | [rbo_verifier/replay.py](../rbo_verifier/replay.py) [test](../ut/test_string_proof.py) | Rule out agreement and domain exclusions for every admitted function interpretation on the same input. |
+| [`disjoint_outcomes`](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions) | [rbo_verifier/replay.py](../rbo_verifier/replay.py) [test](../ut/test_schedule_proofs.py) | Rule out any common outcome and domain exclusions on this input with binary64 operations left abstract. |
+| [`binary64_ground_replay`](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions) | [rbo_verifier/replay.py](../rbo_verifier/replay.py) [test](../ut/test_schedule_proofs.py) | Rule out agreement and exclusions using independently evaluated binary64 operations on concrete arguments. |
 
 ## Conditional comparisons
 

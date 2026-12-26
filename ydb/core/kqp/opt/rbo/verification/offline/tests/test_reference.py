@@ -1,5 +1,6 @@
 """The offline manual must describe the checker that ships with it."""
 
+import ast
 import io
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -11,6 +12,7 @@ from rbo_verifier import bounds, cli, construction, decimal, input_options, ir, 
 from rbo_verifier.conditions import INPUT_CHECKS, Condition
 from rbo_verifier.expression_types import TYPE_HANDLERS
 from rbo_verifier.list_parameters import LIST_TYPES
+from rbo_verifier.method_examples import EXAMPLES
 from rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from rbo_verifier.problem import ResultStatus
 from rbo_verifier.scalar import VALUE_HANDLERS
@@ -79,6 +81,26 @@ class ReferenceTest(unittest.TestCase):
         for status in get_args(ResultStatus):
             self.assertIn(status, reference.describe(status))
         self.assertIn("only in the reported direction", reference.describe(ReportMethod.SHARED_REPLAY.code))
+
+    def test_every_method_points_to_an_argument_and_one_existing_test(self):
+        codes = [entry.code for entry in (*Method, *ReportMethod, *WitnessMethod)]
+        self.assertCountEqual(codes, EXAMPLES.keys())
+        guide = (ROOT / "TRUSTED_CORE.md").read_text(encoding="utf-8")
+        headings = [line.lstrip("#").strip() for line in guide.splitlines() if line.startswith("#")]
+        catalog = reference.markdown()
+        tests = {}
+        for code, example in EXAMPLES.items():
+            with self.subTest(method=code):
+                self.assertEqual(headings.count(example.heading), 1)
+                self.assertRegex(example.heading, "^[a-zA-Z0-9 -]+$")
+                self.assertIn(f"(../TRUSTED_CORE.md#{example.anchor})", catalog)
+                self.assertIn(f"[test](../{example.path})", catalog)
+                self.assertIn(example.command, reference.describe(code))
+                if example.path not in tests:
+                    tree = ast.parse((ROOT / example.path).read_text(encoding="utf-8"))
+                    tests[example.path] = [item.name for cls in tree.body if isinstance(cls, ast.ClassDef)
+                                           for item in cls.body if isinstance(item, ast.FunctionDef)]
+                self.assertEqual(tests[example.path].count(example.test), 1)
 
     def test_type_and_expression_lookups_use_the_live_grammar(self):
         for name in (*types.FIXED_SCALAR_TYPES, *LIST_TYPES, types.VOID, *decimal.TYPES):

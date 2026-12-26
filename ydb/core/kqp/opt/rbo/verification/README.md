@@ -24,6 +24,9 @@ PYTHONPATH="$v" python3 -m rbo_verifier --explain full
 PYTHONPATH="$v" python3 -m rbo_verifier --explain limits
 ```
 
+A method lookup points to the checker, the reasoning in
+[the proof guide](TRUSTED_CORE.md) and a command to run one regression test
+from the verification directory with `RBO_Z3` set.
 An expression lookup names the functions that check its type and encode
 its value. See [the IfPresent example](ARCHITECTURE.md#follow-an-expression-through-both-checks).
 Use `--explain nodes` to see which rows and columns each join kind emits,

@@ -16,6 +16,7 @@ from .conditions import Condition
 from .expression_types import TYPE_HANDLERS
 from .input_options import RESTRICTIONS
 from .list_parameters import LIST_TYPES
+from .method_examples import EXAMPLES
 from .methods import Method, ReportMethod, WitnessMethod
 from .scalar import VALUE_HANDLERS
 from .stages import TASKS
@@ -89,6 +90,10 @@ class Table:
                 if "Source" in self.headers:
                     pos = self.headers.index("Source")
                     items[pos] = f"[{row[pos]}](../{row[pos]})"
+                    if self.headers[0] == "Code":
+                        example = EXAMPLES[row[0]]
+                        items[0] = f"[{items[0]}](../TRUSTED_CORE.md#{example.anchor})"
+                        items[pos] += f" [test](../{example.path})"
                 lines.append(cells(items))
             return "\n".join(lines)
         lines = [self.title, textwrap.fill(self.description(False), 96), ""]
@@ -466,7 +471,10 @@ def describe(topic: str | None) -> str:
     for table in _methods():
         for code, source, claim in table.rows:
             if topic == code:
-                return f"{code}\n{claim}\n\n{table.title}\n{table.note}\nSource  {source}"
+                example = EXAMPLES[code]
+                return (f"{code}\n{claim}\n\n{table.title}\n{table.note}\nSource  {source}\n"
+                        f"Review  TRUSTED_CORE.md  {example.heading}\nExample  {example.path}\n\n"
+                        f"From the verification directory with RBO_Z3 set\n{example.command}")
     if types.is_scalar_type(topic) or topic == types.VOID:
         return _describe_type(topic)
     if topic in LIST_TYPES:
@@ -501,6 +509,8 @@ def markdown() -> str:
         "These tables describe the semantic IR. The [native adapter](../native_adapter/README.md) "
         "checks which captured YQL programs can be lowered to it.",
         "Look up a name with `python3 -m rbo_verifier --explain NAME`. "
+        "Each method code links to the argument for the rule. Its lookup prints a command to run "
+        "one test of the rule or a required premise.",
         "Regenerate this file from the verification directory with "
         "`python3 -m rbo_verifier.reference > contracts/CATALOG.md`.",
     ]
