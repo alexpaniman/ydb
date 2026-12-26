@@ -20,6 +20,42 @@ from .test_join import SOLVER
 
 
 class LoweredPlanDiagnosticsTest(unittest.TestCase):
+    @staticmethod
+    def _changed_capture(_):
+        from .test_row_lifting import plan, staged_distinct
+
+        pair = plan(("filter", "distinct", 2)), staged_distinct(threshold=12)
+        hashes = {"native_capture_sha256": "report", "native_structure_sha256": [{"before": "a", "after": "b"}]}
+        return (pair,), hashes
+
+    def test_solver_failure_retains_the_request_without_claiming_a_proof(self):
+        with tempfile.TemporaryDirectory() as work:
+            for restrictions in ([], ["--table-rows", "items=3"]):
+                with self.subTest(restrictions=restrictions):
+                    args = ["--capture", "report", "--solver", str(Path(work) / "missing"), *restrictions]
+                    code, verdict = cli.run(args, native_capture_loader=self._changed_capture)
+                    self.assertEqual((code, verdict["status"]), (2, "SOLVER_ERROR"))
+                    self.assertEqual(verdict["native_capture_sha256"], "report")
+                    self.assertEqual(verdict["row_bound"], 2)
+                    if restrictions:
+                        self.assertEqual(verdict["table_row_bounds"], {"items": 2})
+                    self.assertNotIn("proof_method", verdict)
+                    self.assertNotIn("solver_row_bound", verdict)
+
+    def test_unwritable_formula_is_a_cli_error_before_solving(self):
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(driver, "solve") as solve:
+            path = Path(work) / "missing" / "query.smt2"
+            args = ["--capture", "report", "--emit-smt", str(path), "--solver", "unused"]
+            code, verdict = cli.run(args, native_capture_loader=self._changed_capture)
+            self.assertEqual((code, verdict["status"]), (2, "INVALID_ARGUMENT"))
+            self.assertEqual(verdict["row_bound"], 2)
+            self.assertEqual(verdict["native_capture_sha256"], "report")
+            self.assertIn("--emit-smt", verdict["reason"])
+            self.assertIn(str(path), verdict["reason"])
+            self.assertNotIn("proof_method", verdict)
+            self.assertFalse(path.exists())
+            solve.assert_not_called()
+
     def test_capture_metadata_cannot_change_a_verdict(self):
         args = ["--capture", "report", "--solver", "unused"]
         identity = {"native_capture_sha256": "report", "native_structure_sha256": [{"before": "a", "after": "b"}]}
@@ -35,11 +71,7 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_witness_requires_the_same_admitted_capture_at_both_bounds(self):
-        from .test_row_lifting import plan, staged_distinct
-
-        pair = plan(("filter", "distinct", 2)), staged_distinct(threshold=12)
-        hashes = {"native_capture_sha256": "report", "native_structure_sha256": [{"before": "a", "after": "b"}]}
-        loader = mock.Mock(side_effect=[ConstructionTimeout("expired while reading"), ((pair,), hashes)])
+        loader = mock.Mock(side_effect=[ConstructionTimeout("expired while reading"), self._changed_capture(None)])
         code, report = cli.run(["--capture", "report", "--solver", str(SOLVER), "--row-bounds", "2", "20"],
                                native_capture_loader=loader)
         small, large = report["results"]

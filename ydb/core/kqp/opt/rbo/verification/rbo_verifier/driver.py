@@ -72,8 +72,8 @@ def _capture_identity(pairs, hashes):
     return {"native_capture_sha256": capture, "native_structure_sha256": [dict(slot) for slot in slots]}
 
 
-class _InvalidInputBounds(ValueError):
-    """The CLI restrictions cannot be applied to this input catalog."""
+class _InvalidRequest(ValueError):
+    """A CLI argument cannot be applied to this comparison."""
 
 
 _Plan = Snapshot | NativeWindowProgram
@@ -198,7 +198,7 @@ def _load(options, metadata, native_loader, capture_loader, observation_loader, 
         try:
             bound = resolve_input_bounds(options, union_catalog(pairs))
         except ValueError as error:
-            raise _InvalidInputBounds(str(error)) from error
+            raise _InvalidRequest(str(error)) from error
         metadata.update(bound_json(bound))
     required = None
     for boundary in boundaries:
@@ -468,25 +468,28 @@ def _check_sample(request: _Comparison, attempt: _WitnessSearch, solver_ms: int)
 
 
 def _finish(
-    request: _Comparison, problem: Problem, solver_ms: int, metadata, started, chain_failure, native_function_example,
+    request: _Comparison, problem: Problem, solver_ms: int, started, chain_failure, native_function_example,
 ) -> tuple[int, dict]:
     """Only this path can prove the direct comparison over its original domain."""
     options = request.options
+    # Keep evidence out of the input metadata. A solver exception must
+    # retain the admitted domain without inheriting the attempted proof.
+    details = {}
     if problem.observation_kind is not None:
-        metadata["observation_kind"] = problem.observation_kind
+        details["observation_kind"] = problem.observation_kind
     if problem.proof_method is not None:
-        metadata["proof_method"] = problem.proof_method
+        details["proof_method"] = problem.proof_method
     if problem.solver_row_bound is not None:
-        metadata["solver_row_bound"] = problem.solver_row_bound
+        details["solver_row_bound"] = problem.solver_row_bound
     if options.solver is None:
-        return 0, {"status": "FORMULA_EMITTED", "row_bound": options.rows, "task_bound": TASKS,
+        return 0, {**details, "status": "FORMULA_EMITTED", "row_bound": options.rows, "task_bound": TASKS,
                    **problem.formula_metadata()}
 
     result = solve(problem, options.solver, request.bound, solver_ms)
     verdict = result.to_json()
     if result.status == "UNKNOWN":
         if problem.method is Method.GUARDED:
-            metadata.pop("proof_method", None)
+            details.pop("proof_method", None)
         if chain_failure is not None:
             verdict["chain_stopped"] = chain_failure
         if (problem.model.abstract_udf and not problem.soundness_exclusions
@@ -502,7 +505,7 @@ def _finish(
                         verdict["conditional_counterexample"] = example
         _explain_unknown(request, problem, solver_ms, started, verdict)
     elif result.status == "VERIFIED_BOUNDED" and problem.method is None and (request.native or options.explicit_rows):
-        metadata["proof_method"] = ReportMethod.SMT.code
+        details["proof_method"] = ReportMethod.SMT.code
     if request.observer is not None:
         try:
             verdict["nonempty_output_diagnostic"] = diagnose_nonempty_outputs(
@@ -512,7 +515,8 @@ def _finish(
             # Even an unexpected diagnostic failure must leave the completed
             # equivalence verdict and exit code intact.
             verdict["nonempty_output_diagnostic"] = {"status": "ERROR", "reason": str(error)}
-    return {"VERIFIED_BOUNDED": 0, "COUNTEREXAMPLE": 1, "UNKNOWN": 2}[result.status], verdict
+    code = {"VERIFIED_BOUNDED": 0, "COUNTEREXAMPLE": 1, "UNKNOWN": 2}[result.status]
+    return code, {**verdict, **details}
 
 
 def _explain_unknown(request: _Comparison, problem: Problem, solver_ms: int, started: float, verdict: dict) -> None:
@@ -550,7 +554,11 @@ def _run(
                 raise VerificationError("a diagnostic cannot be exported as a comparison")
             formula = attempt.formula()
     if options.emit_smt is not None:
-        options.emit_smt.write_text(formula, encoding="utf-8")
+        try:
+            options.emit_smt.write_text(formula, encoding="utf-8")
+        except (OSError, ValueError) as error:
+            reason = error.strerror if isinstance(error, OSError) and error.strerror else str(error)
+            raise _InvalidRequest(f"cannot write --emit-smt to {options.emit_smt}: {reason}") from error
         del formula
 
     # Try the supplied links before either solver query. A failed link
@@ -581,7 +589,7 @@ def _run(
                     raise
     if isinstance(attempt, _WitnessSearch):
         return _check_sample(request, attempt, solver_ms)
-    return _finish(request, attempt, solver_ms, metadata, started, chain_failure, native_function_example)
+    return _finish(request, attempt, solver_ms, started, chain_failure, native_function_example)
 
 
 def check(options, native_loader, native_capture_loader, comparison_scope, native_observation_loader=None,
@@ -616,8 +624,7 @@ def check(options, native_loader, native_capture_loader, comparison_scope, nativ
             # Release the failed renderer's frames and accumulated DAG
             # before allocating the verdict under the same process limit.
             error.__traceback__ = None
-            metadata.pop("proof_method", None)
-            metadata.pop("solver_row_bound", None)
+            request = lookup = None
             failure = {"phase": "memory", "reason": "verifier ran out of memory"}
         else:
             failure = {"phase": "construction", "reason": str(error),
@@ -626,8 +633,11 @@ def check(options, native_loader, native_capture_loader, comparison_scope, nativ
             "status": "UNKNOWN", **failure, "row_bound": options.rows, "task_bound": TASKS,
             **unresolved_restrictions(options, metadata),
         }, comparison_scope, metadata)
-    except (DeadlineUnavailable, _InvalidInputBounds) as error:
-        return 2, scoped({"status": "INVALID_ARGUMENT", "reason": str(error)}, comparison_scope)
+    except (DeadlineUnavailable, _InvalidRequest) as error:
+        verdict = {"status": "INVALID_ARGUMENT", "reason": str(error)}
+        if request is not None:
+            verdict["row_bound"] = options.rows
+        return 2, scoped(verdict, comparison_scope, metadata)
     except (SchemaMismatch, ObservationSchemaMismatch) as error:
         if isinstance(error, SchemaMismatch):
             code = 1
@@ -654,10 +664,11 @@ def check(options, native_loader, native_capture_loader, comparison_scope, nativ
             except (ValueError, SolverError, ConstructionTimeout, MemoryError):
                 pass  # An interrupted recheck cannot support a restriction.
         retain = requested_fields(options) or "native_structure_sha256" in metadata
-        return 2, scoped({"status": "UNSUPPORTED", "reason": str(error)}, comparison_scope, metadata if retain else None)
+        verdict = {"status": "UNSUPPORTED", "reason": str(error)}
+        return 2, scoped(verdict, comparison_scope, metadata if retain else None)
     except SolverError as error:
-        return 2, scoped({"status": "SOLVER_ERROR", "reason": str(error)}, comparison_scope,
-                         metadata if requested_fields(options) else None)
+        verdict = {"status": "SOLVER_ERROR", "reason": str(error), "row_bound": options.rows}
+        return 2, scoped(verdict, comparison_scope, metadata)
 
 
 def scoped(
