@@ -62,8 +62,8 @@ class DistinctDeviationTest(unittest.TestCase):
                     left, right, direct, 10**18, Condition.MOMENT)
                 self.assertTrue(check.proved)
                 self.assertEqual(check.inputs, [{"argument": "v", "keys": list(group.keys), "type": "Int64",
-                                          "node": group.id, "input": scan.id, "function": "stddev_samp",
-                                          "distinct": True}])
+                                                 "node": group.id, "input": scan.id, "function": "stddev_samp",
+                                                 "distinct": True}])
             self.assertFalse(verify_logical_inputs(direct, wrong, direct, 2, Condition.AVERAGE).proved)
             self.assertFalse(verify_logical_inputs(direct, wrong, direct, 3, Condition.MOMENT).proved)
 

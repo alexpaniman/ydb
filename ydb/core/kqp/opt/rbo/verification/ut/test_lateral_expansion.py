@@ -235,7 +235,7 @@ class LateralExpansionTest(unittest.TestCase):
 
         wrong = replace(target, plan=replace(target.plan, nodes=tuple(map(wrong_field, target.plan.nodes))))
         self.assertIsNone(build_transformation_pair_problem(source, wrong, 10**18, observation_snapshot=source,
-                                                             structural_only=True))
+                                                            structural_only=True))
         self.assertEqual(explicit(source, wrong), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
@@ -251,7 +251,7 @@ class LateralExpansionTest(unittest.TestCase):
                 self.assertEqual(explicit(before, form.snapshot, bound), "VERIFIED_BOUNDED")
                 wrong = scalar_slice(offset=offset, ascending=False)
                 self.assertIsNone(build_transformation_pair_problem(wrong, form.snapshot, 10**18,
-                                                                     observation_snapshot=wrong, structural_only=True))
+                                                                    observation_snapshot=wrong, structural_only=True))
                 self.assertEqual(explicit(wrong, form.snapshot, bound), "COUNTEREXAMPLE")
 
     def test_never_share_arbitrary_peer_payloads_or_cardinality_errors(self):
@@ -278,7 +278,7 @@ class LateralExpansionTest(unittest.TestCase):
                 self.assertEqual(proof.proof_method, "logical_bag_congruence")
                 wrong = scalar_payload(offset=offset, ascending=False)
                 self.assertIsNone(build_transformation_pair_problem(wrong, direct, 10**18,
-                                                                     observation_snapshot=wrong, structural_only=True))
+                                                                    observation_snapshot=wrong, structural_only=True))
                 self.assertEqual(explicit(wrong, direct, bound), "COUNTEREXAMPLE")
 
         for ambiguous in (scalar_payload(key=("y", "z")), scalar_payload(nulls_distinct=True)):
@@ -290,7 +290,7 @@ class LateralExpansionTest(unittest.TestCase):
         direct = list(singleton_scalar_lookups(ValidatedPlan(scalar_payload()), 10**18))[-1].snapshot
         wrong = replace(direct, tables=source.tables)
         self.assertIsNone(build_transformation_pair_problem(source, wrong, 10**18,
-                                                             observation_snapshot=source, structural_only=True))
+                                                            observation_snapshot=source, structural_only=True))
         bound = TableRowBounds(2, {}, {
             ("L", "a"): (0, 0), ("L", "b"): (0, 0),
             ("S", "x"): (0, 0), ("S", "y"): (0, 0), ("S", "z"): (0, 1),
@@ -316,7 +316,7 @@ class LateralExpansionTest(unittest.TestCase):
         wrong = replace(shared, plan=replace(shared.plan, nodes=nodes))
         self.assertNotEqual(wrong, shared)
         self.assertIsNone(build_transformation_pair_problem(source, wrong, 10**18, observation_snapshot=source,
-                                                             structural_only=True))
+                                                            structural_only=True))
         bound = TableRowBounds(2, {}, {("L", "a"): (0, 0), ("S", "y"): (1, 1), ("S", "x"): (0, 1)})
         self.assertEqual(explicit(source, wrong, bound), "COUNTEREXAMPLE")
 
@@ -368,7 +368,7 @@ class LateralExpansionTest(unittest.TestCase):
             with self.subTest(**options):
                 wrong = sliced_lookup(window=True, **options)
                 self.assertIsNone(build_transformation_pair_problem(before, wrong, 10**18, observation_snapshot=before,
-                                                                     structural_only=True))
+                                                                    structural_only=True))
                 # A missing partition key needs two left rows. A different
                 # order or slice needs two candidates in one invocation.
                 cap = {"S": 1} if "partition" in options else {"L": 1}
@@ -393,7 +393,7 @@ class LateralExpansionTest(unittest.TestCase):
     def test_numbering_must_fit_the_partition(self):
         before, after = sliced_lookup(), sliced_lookup(window=True)
         self.assertIsNone(build_transformation_pair_problem(before, after, 1 << 64, observation_snapshot=before,
-                                                             structural_only=True))
+                                                            structural_only=True))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_count_and_having_keep_invocations_separate(self):
@@ -410,7 +410,7 @@ class LateralExpansionTest(unittest.TestCase):
                       if isinstance(n, Filter) and n.predicate.kind == "gt" else n for n in after.plan.nodes)
         wrong = replace(after, plan=replace(after.plan, nodes=nodes))
         self.assertIsNone(build_transformation_pair_problem(before, wrong, 10**18, observation_snapshot=before,
-                                                             structural_only=True))
+                                                            structural_only=True))
         self.assertEqual(explicit(before, wrong), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")

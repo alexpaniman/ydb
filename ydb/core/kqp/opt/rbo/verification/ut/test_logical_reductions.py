@@ -84,7 +84,7 @@ class LogicalReductionTest(unittest.TestCase):
         left = reduction("some", repeated=True)
         right = reduction("some")
         right["plan"]["nodes"].append(dict(id="copy", op="project", input="aggregate", ordered=False,
-            columns=[dict(output=name, expression=dict(kind="column", column="v")) for name in ("v", "w")]))
+                                           columns=[dict(output=name, expression=dict(kind="column", column="v")) for name in ("v", "w")]))
         right["plan"].update(root="copy", output=["v", "w"])
         self.assertEqual(self.solve(left, right, 2), "unsat")
 
@@ -103,8 +103,8 @@ class LogicalReductionTest(unittest.TestCase):
         for companion in ("count", "sum", "min", "max"):
             left, right = mixed(companion, repeated=True), mixed(companion)
             right["plan"]["nodes"].append(dict(id="copy", op="project", input="aggregate", ordered=False,
-                columns=[dict(output=name, expression=dict(kind="column", column=source))
-                         for name, source in (("v", "v"), ("w", "v"), ("m", "m"))]))
+                                               columns=[dict(output=name, expression=dict(kind="column", column=source))
+                                                        for name, source in (("v", "v"), ("w", "v"), ("m", "m"))]))
             right["plan"].update(root="copy", output=["v", "w", "m"])
             self.assertEqual(self.solve(left, right, 2), "unsat")
             left["plan"]["nodes"][-1]["aggregates"][1]["function"] = "min"

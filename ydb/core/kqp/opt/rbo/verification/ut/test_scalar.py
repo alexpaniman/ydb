@@ -2019,6 +2019,7 @@ class ScalarExtremaTest(unittest.TestCase):
     def test_double_extrema_are_exact_away_from_nan_and_opposite_zeros(self):
         for kind, expected in (("least", -math.inf), ("greatest", 3.0)):
             encoder = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
+
             def operation(x, y):
                 args = tuple(_literal("Double", floating.exact_bits(v).atom) for v in (x, y))
                 return Expr(kind, args, result_type="Double", nullable=False)
@@ -2106,6 +2107,7 @@ class Binary64ScalarTest(unittest.TestCase):
 
     def test_finite_in_uses_numeric_equality_and_rejects_nonliteral_sets(self):
         columns = {"x": Column("x", "Double", True), "y": Column("y", "Double", False)}
+
         def membership(item):
             return Expr("in", args=(Expr("column", column="x"), item))
         expr = membership(_literal("Double", 0))

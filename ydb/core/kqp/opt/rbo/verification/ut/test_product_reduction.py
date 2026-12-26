@@ -244,7 +244,7 @@ class ProductReductionTest(unittest.TestCase):
             for bound, expected in (((1 << 32) - 1, "bag"), (1 << 32, None)):
                 self.assertEqual(product_reduction_observation(ValidatedPlan(a), ValidatedPlan(b), bound), expected)
             self.assertIsNone(build_transformation_pair_problem(a, b, 1 << 32, observation_snapshot=a,
-                                                               structural_only=True))
+                                                                structural_only=True))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_left_lookup_can_reverse_the_order_of_matches(self):

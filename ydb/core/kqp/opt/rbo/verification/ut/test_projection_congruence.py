@@ -618,7 +618,7 @@ class ProjectionCongruenceTest(unittest.TestCase):
             candidate = self.plan((s, replace(ordered, limit=cap), replace(take, offset=two, count=one)), ("n",))
             for observer in (None, lambda *_: None):
                 p = build_transformation_pair_problem(original, candidate, 3, 5000,
-                    observation_snapshot=original, boundary_observer=observer)
+                                                      observation_snapshot=original, boundary_observer=observer)
                 self.assertEqual(solve(p, SOLVER, 3, 5000).status, expected)
 
     def test_pruned_scan_preserves_storage_predicate_and_each_result_source(self):

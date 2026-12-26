@@ -30,7 +30,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database, WitnessRow
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
-from ydb.core.kqp.opt.rbo.verification.ut.test_analysis import _snapshot
+from .test_analysis import _snapshot
 from .test_join import SOLVER
 
 

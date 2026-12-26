@@ -84,7 +84,7 @@ class DoubleSplitTest(unittest.TestCase):
                                    source_type="Double", argument_type="Int64", distinct="avg")
         sides = tuple(map(ValidatedPlan, pair))
         for column, maximum, expected in (("x", 100000000, [0, 1]), ("k", 100000000, [0]),
-                                         ("x", 1000000000, [0])):
+                                          ("x", 1000000000, [0])):
             limits = TableRowBounds(10**18, {}, integer_ranges={("t", column): (0, maximum)})
             self.assertEqual(independent_projection(sides, limits, (), require_all=False), expected)
             self.assertIsNone(independent_projection(sides, limits, (), require_all=True))
@@ -165,7 +165,7 @@ class DoubleSplitTest(unittest.TestCase):
             self.assertEqual(check.prove_projection()["positions"], expected)
             key, n, m = columns
             swapped = _change(b, "checked", columns=(key, replace(n, expression=m.expression),
-                                                       replace(m, expression=n.expression)))
+                                                     replace(m, expression=n.expression)))
             wider = _change(b, "pairs", keys=("k", "x", "v"))
             for changed in (swapped, wider):
                 self.assertIsNone(logical_reductions(a, changed, a, 10**18).schedule_proof())
@@ -283,7 +283,7 @@ class DoubleSplitTest(unittest.TestCase):
         expected = kernel.div(total, kernel.from_integer(smt.int_value(3), "Uint64"))
         for merge in (smt.ZERO, smt.ONE):
             result = aggregate.binary64_total(mean, (left, absent, right), (smt.TRUE, smt.FALSE, smt.TRUE),
-                                               kernel, (merge,), phase="final")
+                                              kernel, (merge,), phase="final")
             self.assertEqual((result.is_null, result.value, result.binary64_state), (smt.FALSE, expected.bits, None))
         with self.assertRaises(RelationError):
             aggregate.binary64_total(mean, (_value(0),), (smt.TRUE,), kernel, (), phase="final")

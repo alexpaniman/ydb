@@ -113,7 +113,7 @@ class DoubleDistinctTest(unittest.TestCase):
             group = plan.plan.nodes[-1]
             for triple in product(PAYLOADS, repeat=3):
                 rows = tuple(Row(smt.TRUE, {"k": Value("Int32", smt.FALSE, smt.int_value(i % 2)),
-                                             "v": _value(bits)}) for i, bits in enumerate(triple))
+                                            "v": _value(bits)}) for i, bits in enumerate(triple))
                 result = evaluator.aggregates.reduce(group, Relation(plan.tables[0].columns, rows))
                 observed = [row.values["avg"].value.atom for row in result.rows if row.present == smt.TRUE]
                 expected = [len(set(map(_class, values)) - {None}) for values in
@@ -183,7 +183,7 @@ class DoubleDistinctTest(unittest.TestCase):
     def test_only_fold_when_every_returned_payload_is_fixed(self):
         for op in ("count", "min", "max", "sum", "avg", "stddev_samp"):
             for predicate, value, reverse in (("eq", 2., True), ("eq", -0., False), ("lt", 0., True),
-                                               ("gte", 0., False), ("lte", -1., False), ("gt", -1., False)):
+                                              ("gte", 0., False), ("lte", -1., False), ("gt", -1., False)):
                 direct = _filtered(_direct(op), predicate, value, reverse=reverse)
                 a, b = ValidatedPlan(direct), ValidatedPlan(_expand(direct))
                 safe = (op == "count" or predicate == "eq" and value != 0.

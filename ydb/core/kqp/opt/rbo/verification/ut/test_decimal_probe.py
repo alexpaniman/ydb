@@ -1,7 +1,6 @@
 """Recheck proposed Decimal limits on two grouped arms and an independent subtotal."""
 
 import unittest
-from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal_probe
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds

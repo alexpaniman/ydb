@@ -8,7 +8,7 @@ import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
-    aggregate, analysis, floating, relation, shared_subtrees, smt, verify,
+    aggregate, analysis, floating, relation, shared_subtrees, smt,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr, Limit, Plan, Project, Projection, SnapshotError, UnionAll, UnionInput, parse_snapshot,

@@ -121,10 +121,12 @@ class CardinalityProjectionObligationTest(unittest.TestCase):
             if not guarded:
                 del nodes[1]["columns"][0]["require_at_most_one"]
             nodes[1]["columns"].extend(dict(output=k, expression=_column(k)) for k in ("v", "n"))
+            aggregates = [
+                dict(common, function="count", input="w", output="n", type="Uint64"),
+                dict(common, function="min", input="w", output="minimum", type="Int32"),
+            ]
             nodes.insert(1, dict(id="grouped", op="aggregate", phase="undefined", distinct_all=False,
-                input="scan", keys=["v"], aggregates=[
-                    dict(common, function="count", input="w", output="n", type="Uint64"),
-                    dict(common, function="min", input="w", output="minimum", type="Int32")]))
+                                 input="scan", keys=["v"], aggregates=aggregates))
             nodes.append(dict(id="probe", op="scan", table="T", columns=[dict(source="v", output="x")]))
             if empty:
                 nodes.append(dict(id="empty", op="filter", input="probe", predicate=_literal("Bool", False)))
