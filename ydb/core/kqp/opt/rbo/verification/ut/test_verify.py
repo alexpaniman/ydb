@@ -3681,19 +3681,23 @@ class BundleContractTest(unittest.TestCase):
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_witness_error_direction_requires_all_enabled_schedules(self):
-        for condition, expected in (("forced", "after"), ("mixed", None), ("disabled", None), ("quantified", None)):
+        # Small choice sets are expanded. For larger sets the diagnostic
+        # must refute the opposite direction on the same quantified input.
+        for count, condition in product((2, 3), ("forced", "mixed", "disabled")):
             script = smt.Script()
             local = script.fresh_constant("choice", smt.INT)
             chosen = smt.eq(local, smt.ONE)
             enabled = {"mixed": smt.TRUE, "disabled": smt.FALSE}.get(condition, chosen)
-            choice = relation_model.BoundedChoice(local, 3 if condition == "quantified" else 2)
+            choice = relation_model.BoundedChoice(local, count)
             passed = self._family([0])
             failed = replace(passed.outcomes[0], choices=(choice,), enabled=enabled, error=chosen)
             right = relation_model.RelationFamily((failed, replace(passed.outcomes[0], enabled=smt.FALSE)))
             mismatch = relation_model.bundle_mismatch(((passed, right),), ScalarEncoder(script))
             problem = assemble_problem(script, {}, mismatch, [], row_bound=2)
             result = solve(problem, SOLVER, 2, 5000)
-            self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", expected), condition)
+            with self.subTest(count=count, condition=condition):
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                self.assertEqual(result.witness_error_side, "after" if condition == "forced" else None)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_error_direction_uses_the_witness_model_and_all_buffered_slots(self):
