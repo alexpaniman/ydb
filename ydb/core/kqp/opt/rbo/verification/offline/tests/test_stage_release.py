@@ -1,7 +1,7 @@
 import os
 import unittest
 
-from benchmark_ut.check_stage_release import _replay_statuses
+from benchmark_ut.check_stage_release import ADDITIONAL_PROOFS, _replay_statuses, expected_outcomes
 from offline.corpus import OfflineError
 from rbo_verifier.ir import (
     Column, Expr, Filter, Plan, ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput, Table,
@@ -9,6 +9,19 @@ from rbo_verifier.ir import (
 
 
 class StageReplayTest(unittest.TestCase):
+    def test_current_baseline_requires_q17_and_keeps_v1_replayable(self):
+        case = "tpcds-q17-r0-s0-push-filters-before-inlining"
+        reference = {name: {"status": "UNKNOWN", "bound": "2"} for name in ADDITIONAL_PROOFS}
+        reference["unresolved"] = {"status": "UNKNOWN"}
+        reference["witness"] = {"status": "COUNTEREXAMPLE"}
+        current = expected_outcomes(reference, "current")
+        self.assertEqual(current[case], {"status": "VERIFIED_BOUNDED", "bound": "2"})
+        self.assertEqual(expected_outcomes(reference, "v1")[case]["status"], "UNKNOWN")
+        self.assertEqual(current["unresolved"], reference["unresolved"])
+        self.assertEqual(current["witness"], reference["witness"])
+        with self.assertRaisesRegex(OfflineError, "expected a v1 gap"):
+            expected_outcomes(dict(reference, **{case: reference["witness"]}), "current")
+
     @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires Z3")
     def test_error_direction_depends_on_the_saved_rows(self):
         table = Table("T", (Column("k", "Int64", False), Column("v", "String", True)), ())

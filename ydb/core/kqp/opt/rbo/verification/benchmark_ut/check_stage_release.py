@@ -22,11 +22,27 @@ REFERENCE_SHA256 = "28d81c6d594c7d23d4e1ee549452575b639927f0df245134008f5a1830b8
 ADDITIONAL_PROOFS = frozenset({
     "tpcds-q6-r0-s0-logical-rewrites-i",
     "tpcds-q14-r1-s1-inline-in-exists-subplans",
+    "tpcds-q17-r0-s0-push-filters-before-inlining",
     "tpcds-q54-r0-s0-logical-rewrites-i",
     "tpcds-q58-r0-s0-inline-in-exists-subplans",
     "tpcds-q58-r0-s0-inline-scalar-subplans",
     "tpcds-q58-r0-s0-logical-rewrites-i",
 })
+
+
+def expected_outcomes(reference, baseline):
+    """Keep the original release rows intact when checking later proofs."""
+    if baseline == "v1":
+        return reference
+    if baseline != "current":
+        raise OfflineError(f"unknown stage baseline: {baseline}")
+    expected = reference.copy()
+    for case_id in ADDITIONAL_PROOFS:
+        original = reference.get(case_id)
+        if original is None or original["status"] != "UNKNOWN":
+            raise OfflineError(f"expected a v1 gap for {case_id}")
+        expected[case_id] = dict(original, status="VERIFIED_BOUNDED")
+    return expected
 
 
 def check_verdict(case, reference, receipt):
@@ -106,13 +122,7 @@ def check_release(corpus, runs, *, baseline="v1", replay_solver=None):
         expected = {row["id"]: row for row in csv.DictReader(stream, delimiter="\t")}
     if cases.keys() != expected.keys():
         raise OfflineError("reference and corpus cases differ")
-    if baseline == "current":
-        for case_id in ADDITIONAL_PROOFS:
-            if expected.get(case_id, {}).get("status") != "UNKNOWN":
-                raise OfflineError(f"expected a v1 gap for {case_id}")
-            expected[case_id]["status"] = "VERIFIED_BOUNDED"
-    elif baseline != "v1":
-        raise OfflineError(f"unknown stage baseline: {baseline}")
+    expected = expected_outcomes(expected, baseline)
 
     receipts = {}
     identity = None

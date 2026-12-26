@@ -4167,8 +4167,8 @@ The expected exit code from `offline run` is 1 because three cases differ
 and some are inconclusive. The checker returns 0 for an exact match.
 Use `--baseline current` for the latest verifier. For historical replay,
 the default `--baseline v1` requires all eleven original gaps to stay
-inconclusive. It reports six new proofs as differences, one each for
-TPC-DS Q6, Q14 and Q54 and three for Q58.
+inconclusive. It reports seven new proofs as differences, one each for
+TPC-DS Q6, Q14, Q17 and Q54 and three for Q58.
 It accepts one complete run or disjoint runs covering the full set with
 the same settings, verifier, Python and solver. It checks case identities,
 the original observation and both plan hashes, bounds and verdicts. Every
