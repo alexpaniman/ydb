@@ -6,9 +6,10 @@ import sys
 def main(args):
     if args[:1] == ["--native-condition"]:
         import argparse
-        from native_adapter.cli import INPUT_CHECKS, main as native
+        from native_adapter.cli import main as native
+        from rbo_verifier.conditions import INPUT_CHECKS
         parser = argparse.ArgumentParser(description="Recheck the input condition named in a verdict.")
-        parser.add_argument("command", choices=INPUT_CHECKS)
+        parser.add_argument("command", choices=tuple(INPUT_CHECKS))
         parser.add_argument("options", nargs=argparse.REMAINDER)
         check = parser.parse_args(args[1:])
         return native([check.command, *check.options])

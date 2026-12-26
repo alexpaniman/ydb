@@ -25,6 +25,7 @@ or look up a name locally. These commands do not start a solver.
 ```bash
 python3 -m rbo_verifier --explain logical_bag_congruence
 python3 -m rbo_verifier --explain witnesses
+python3 -m rbo_verifier --explain integral_avg_final_mean_v2
 python3 -m rbo_verifier --explain 'Decimal(7,2)'
 python3 -m rbo_verifier --explain if_present
 python3 -m rbo_verifier --explain expressions

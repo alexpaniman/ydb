@@ -8,6 +8,7 @@ from typing import get_args
 from unittest.mock import patch
 
 from rbo_verifier import bounds, cli, construction, decimal, input_options, ir, operations, reference, types
+from rbo_verifier.conditions import INPUT_CHECKS, Condition
 from rbo_verifier.expression_types import TYPE_HANDLERS
 from rbo_verifier.list_parameters import LIST_TYPES
 from rbo_verifier.methods import Method, ReportMethod, WitnessMethod
@@ -20,6 +21,24 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ReferenceTest(unittest.TestCase):
+    def test_conditional_commands_explain_their_actual_premises(self):
+        self.assertEqual(len(INPUT_CHECKS), len(Condition))
+        guide = " ".join(reference.describe("conditions").split())
+        for name, check in INPUT_CHECKS.items():
+            with self.subTest(name=name):
+                self.assertIn(name, guide)
+                self.assertIn(check.premise, guide)
+                details = reference.describe(name)
+                self.assertIn(check.premise, details)
+                self.assertIn(f"python3 -m native_adapter {name} --help", details)
+                self.assertEqual("Logical pair" in details, check.accepts_pair)
+                self.assertEqual("Buffered capture" in details, check.accepts_capture)
+                for key in (*check.contracts, *reference._condition_fields(check)):
+                    self.assertIn(key, details)
+                    self.assertIn(name, reference.describe(key))
+        self.assertFalse(Condition.SCALAR.accepts_pair)
+        self.assertFalse(Condition.SCHEDULE.accepts_capture)
+
     def test_input_restrictions_reach_both_the_checker_and_the_report(self):
         table = ir.Table("T", (ir.Column("k", "Int32", False), ir.Column("x", "Int64", True),
                                ir.Column("t", "String", True), ir.Column("d", "Decimal(7,2)", False)), ())

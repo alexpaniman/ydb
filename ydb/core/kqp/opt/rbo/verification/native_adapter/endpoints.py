@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 
+from rbo_verifier.conditions import Condition
 from rbo_verifier.methods import Method
 from rbo_verifier.ir import SnapshotError
 
@@ -60,41 +61,37 @@ def _source_failure(checked, command, size_only):
     if any(t[count] > t["row_bound"] for t in checked["tables"]):
         return ("source CSV size cannot establish the declared table bound" if size_only else
                 "source CSV row count exceeds the declared table bound")
-    if command == "verify-concat-inputs":
+    if command is Condition.CONCAT:
         return "source CSV cannot establish the concat byte limit"
-    if command == "verify-group-bound":
+    if command is Condition.GROUP:
         return "source CSV group size estimate exceeds --max-group-rows"
-    if command == "verify-scalar-lookups":
+    if command is Condition.SCALAR:
         return "source CSV cannot establish at most one row per scalar lookup"
     failed = next(c for c in checked["checks"] if not c["satisfied"])
     return f"source CSV cannot establish reduction stability for {failed.get('function', 'avg')} at {failed['node']}"
 
 
-def check_input_condition(arguments, load_endpoint, command, load_logical):
+def check_input_condition(arguments, load_endpoint, command: Condition, load_logical):
     from functools import partial
     from rbo_verifier.bounds import bound_json
-    from rbo_verifier.integral_average import AVG_INPUT_CONDITION
-    from rbo_verifier.integral_variance import DEVIATION_INPUT_CONDITION
     from rbo_verifier.admission import union_catalog
     from rbo_verifier.bundle import verify_average_inputs, verify_concat_inputs, verify_group_bound, verify_scalar_lookup_bound
     from rbo_verifier.deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
     from rbo_verifier.input_options import COLUMN_RESTRICTIONS, add_input_restrictions, requested_fields, resolve_input_bounds
     from rbo_verifier.stages import TASKS
 
-    group_rows = command == "verify-group-bound"
-    moments = command in {"verify-avg-inputs", "verify-moment-inputs"}
-    concat = command == "verify-concat-inputs"
-    pair_or_capture = group_rows or moments or concat
-    schedules = command == "verify-reduction-schedules"
-    parser = argparse.ArgumentParser(description=(
-        "Compare possible logical results assuming the same joint reduction schedules on matched input tuples."
-        if schedules else "Check a rewrite subject to the reported input conditions"))
+    group_rows = command is Condition.GROUP
+    moments = command.moments
+    concat = command is Condition.CONCAT
+    pair_or_capture = command.accepts_pair and command.accepts_capture
+    schedules = command is Condition.SCHEDULE
+    parser = argparse.ArgumentParser(description=command.premise)
     if schedules:
         parser.set_defaults(capture=None)
     else:
         parser.add_argument("--capture", type=Path, required=not pair_or_capture, help="complete Final capture manifest")
     parser.add_argument("--rows", type=int, default=2)
-    if pair_or_capture or schedules:
+    if command.accepts_pair:
         parser.add_argument("before", nargs="?", type=Path, help="logical before archive defining the inputs")
         parser.add_argument("after", nargs="?", type=Path, help="logical after archive")
         parser.add_argument("--observation", type=Path, help="original logical Initial archive required for a pair")
@@ -104,7 +101,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
         parser.add_argument("--source-text-null-marker", default="\\N", help="exact spelling of a NULL text field in a source export")
     if group_rows or moments:
         parser.add_argument("--source-query-timeout-ms", type=int, default=30000, help="deadline for source join indexes and group counts")
-    source_check = pair_or_capture or command == "verify-scalar-lookups"
+    source_check = command.accepts_capture
     if source_check:
         parser.add_argument("--source-utf8-csv", nargs=2, action="append", default=[], metavar=("TABLE", "FILE"),
                             help="check the required source fields in a complete plain UTF-8 table export (repeatable for shards)")
@@ -117,21 +114,16 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
     options = parser.parse_args(arguments)
     logical = options.capture is None
     scope = "logical_pair_with_before_" if logical else "buffered_results_with_initial_"
-    if command == "verify-scalar-lookups":
-        report = {"scope": "buffered_results_with_initial_scalar_lookup_limit", "max_initial_scalar_rows": 1}
-    elif command == "verify-avg-inputs":
-        report = {"scope": scope + "avg_inputs", "input_condition": AVG_INPUT_CONDITION}
-    elif command == "verify-moment-inputs":
-        report = {"scope": scope + "moment_inputs", "input_conditions": {
-            "avg": AVG_INPUT_CONDITION, "stddev_samp": DEVIATION_INPUT_CONDITION}}
-    elif schedules:
+    if schedules:
         from rbo_verifier.conditional_proofs import reduction_schedule_condition
         report = reduction_schedule_condition()
-    elif concat:
-        report = {"scope": scope + "concat_inputs", "input_condition": "concat_row_bytes_v1"}
-    else:
+    elif group_rows:
         report = {"scope": scope + "group_limit"}
         report["max_before_group_rows" if logical else "max_initial_group_rows"] = options.max_group_rows
+    else:
+        suffix = {Condition.SCALAR: "scalar_lookup_limit", Condition.AVERAGE: "avg_inputs",
+                  Condition.MOMENT: "moment_inputs", Condition.CONCAT: "concat_inputs"}[command]
+        report = {"scope": scope + suffix, **command.input_metadata()}
     report.update(row_bound=options.rows, task_bound=TASKS)
     try:
         if logical:
@@ -158,7 +150,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                 report.update(metadata)
             catalog = union_catalog(pairs)
             bound = resolve_input_bounds(options, catalog)
-            if command == "verify-scalar-lookups" and options.source_utf8_csv:
+            if command is Condition.SCALAR and options.source_utf8_csv:
                 from .source_csv import source_paths
                 shards = source_paths(options.source_utf8_csv, catalog, set(), "--source-utf8-csv")
                 # A valid raw shard has at least one separator byte per data
@@ -187,36 +179,34 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                 if concat:
                     from rbo_verifier.conditional_proofs import verify_logical_concat_inputs
                     proved, inputs, kind, mode = verify_logical_concat_inputs(before, after, observation, bound)
-                    key = "concat_inputs"
                 else:
                     from rbo_verifier.conditional_proofs import verify_logical_aggregate_inputs
-                    deviation = command == "verify-moment-inputs"
+                    deviation = command is Condition.MOMENT
                     proved, inputs, kind, mode = verify_logical_aggregate_inputs(
                         before, after, observation, bound, group_limit=options.max_group_rows if group_rows else None,
                         include_deviation=deviation)
-                    key = "aggregates" if group_rows else ("moment_inputs" if deviation else "average_inputs")
                 if mode is not None:
                     report["semantic_mode"] = mode
-                report["before_" + key] = inputs
+                report[command.pair_field] = inputs
                 if not proved:
                     condition = "concat byte limit" if concat else "aggregate condition"
                     report["reason"] = f"logical congruence could not establish {kind} equality under the reported {condition}"
                 # Source checks consume the left plan of each pair. The
                 # observation anchor supplies no group or histogram facts.
-                premise = None if group_rows else "initial_" + key
-                slots = [{"result_ordinal": 0, "proved": proved, "initial_" + key: inputs}]
-            elif command == "verify-avg-inputs":
+                premise = None if group_rows else command.initial_field
+                slots = [{"result_ordinal": 0, "proved": proved, command.initial_field: inputs}]
+            elif command is Condition.AVERAGE:
                 slots = verify_average_inputs(pairs, bound)
-                premise = "initial_average_inputs"
-            elif command == "verify-moment-inputs":
+                premise = command.initial_field
+            elif command is Condition.MOMENT:
                 slots = verify_average_inputs(pairs, bound, include_deviation=True)
-                premise = "initial_moment_inputs"
-            elif command == "verify-scalar-lookups":
+                premise = command.initial_field
+            elif command is Condition.SCALAR:
                 slots = verify_scalar_lookup_bound(pairs, bound)
-                premise = "initial_scalar_lookups"
+                premise = command.initial_field
             elif concat:
                 slots = verify_concat_inputs(pairs, bound)
-                premise = "initial_concat_inputs"
+                premise = command.initial_field
             else:
                 slots = verify_group_bound(pairs, bound, options.max_group_rows)
                 premise = None
@@ -239,7 +229,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                 from .moment_csv import check_moment_files
                 checked = check_moment_files(options.source_utf8_csv, slots, pairs, catalog, bound, options.csv_delimiter,
                                              options.source_query_timeout_ms, premise, options.source_text_null_marker)
-            elif command == "verify-scalar-lookups":
+            elif command is Condition.SCALAR:
                 from .scalar_csv import check_scalar_files
                 checked = check_scalar_files(options.source_utf8_csv, slots, pairs, catalog, bound, options.csv_delimiter)
             else:

@@ -16,6 +16,7 @@ from .admission import admit_bundle, admit_pair, validate_transformation
 from .aggregate_inputs import aggregate_groups, moment_requirements
 from .analysis import ValidatedPlan, analyze_validated
 from .bounds import RowBound, as_table_bounds, validate_group_limit
+from .conditions import CONCAT_INPUT_CONDITION, DOUBLE_SCHEDULES, REDUCTION_SCHEDULES
 from .errors import VerificationError
 from .ir import (
     Aggregate, ExistsSubplan, Expr, Project, Projection, ResultObservation, SnapshotError, _plan_descendants,
@@ -175,7 +176,7 @@ def concat_limit_diagnostic(before, after, observation, row_bound):
         "reason": "cannot prove every Concat input fits the byte limit or is evaluated before rows are discarded",
         "conditional_proof": {
             "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": Method.CHECKED_CONCAT.code,
-            "input_condition": "concat_row_bytes_v1", "before_concat_inputs": inputs,
+            "input_condition": CONCAT_INPUT_CONDITION, "before_concat_inputs": inputs,
         },
     }
 
@@ -328,7 +329,7 @@ def reduction_schedule_condition(sites=()):
     scope = "logical_pair_with_matching_reduction_schedules"
     if sites and "double_group_traits" in sites[0]:
         return {
-            "scope": scope, "schedule_condition": "joint_double_reduction_schedules_v1",
+            "scope": scope, "schedule_condition": DOUBLE_SCHEDULES,
             "assumption": "For each input the plans admit the same nonempty set of joint choices "
                           "across all groups and traits. Match DISTINCT representatives, ordered "
                           "reduction trees over contributing values after expanding partial states, "
@@ -337,7 +338,7 @@ def reduction_schedule_condition(sites=()):
             "claim": "Equality of possible results under this assumption. Independent runs can differ.",
         }
     return {
-        "scope": scope, "schedule_condition": "joint_reduction_schedules_v1",
+        "scope": scope, "schedule_condition": REDUCTION_SCHEDULES,
         "assumption": "Both plans allow the same joint visits, flushes and merges on matched input tuples. "
                       "All traits share each visit and use deterministic state transitions. "
                       "All consumers share a site's result.",

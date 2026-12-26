@@ -12,8 +12,7 @@ from .methods import Method
 from . import average_limits, bundle, conditional_proofs, decimal_probe
 from .aggregate_inputs import moment_requirements
 from .bounds import KeyRowBound, as_table_bounds, at_most_rows
-from .integral_average import AVG_INPUT_CONDITION
-from .integral_variance import DEVIATION_INPUT_CONDITION
+from .conditions import Condition
 from .ir import Filter, Project, ScalarSubplan, Scan
 from .moment_examples import compact_scan_example, initial_rounding_example
 from .restricted_proof import with_replay_bounds
@@ -153,16 +152,16 @@ def _restrictions(pairs, bound):
     def prove(candidate):
         return _prove_restriction(pairs, limits, candidate)
 
-    def conditional(reason, slots, premise, command, **conditions):
+    def conditional(reason, slots, check: Condition):
         # A slot with no new premises must itself have proved unconditionally.
-        if not all(s["proved"] for s in slots) or not any(s[premise] for s in slots):
+        if not all(s["proved"] for s in slots) or not any(s[check.initial_field] for s in slots):
             return None
         return {
             **unknown(reason),
             "conditional_proof": {
                 **Result("VERIFIED_BOUNDED_CONDITIONAL", bound, input_semantic_mode=mode).to_json(),
-                "proof_method": Method.PHYSICAL.code, "command": command,
-                "results": slots, **conditions,
+                "proof_method": Method.PHYSICAL.code, "command": check.command,
+                "results": slots, **check.input_metadata(),
             },
         }
 
@@ -181,15 +180,9 @@ def _restrictions(pairs, bound):
     if moments:
         deviation = any(m["function"] == "stddev_samp" for m in moments)
         slots = bundle.verify_average_inputs(pairs, bound, include_deviation=deviation)
-        if deviation:
-            report = conditional(
-                "cannot rule out rounding changes in integral aggregate reductions",
-                slots, "initial_moment_inputs", "verify-moment-inputs",
-                input_conditions={"avg": AVG_INPUT_CONDITION, "stddev_samp": DEVIATION_INPUT_CONDITION})
-        else:
-            report = conditional(
-                "cannot rule out order-dependent rounding of integral AVG",
-                slots, "initial_average_inputs", "verify-avg-inputs", input_condition=AVG_INPUT_CONDITION)
+        reason = ("cannot rule out rounding changes in integral aggregate reductions" if deviation else
+                  "cannot rule out order-dependent rounding of integral AVG")
+        report = conditional(reason, slots, Condition.MOMENT if deviation else Condition.AVERAGE)
         if report:
             if len(initial) == 1:
                 for label, candidate in _moment_candidates(initial[0], moments, limits):
@@ -222,8 +215,7 @@ def _restrictions(pairs, bound):
             }
         report = conditional(
             "cannot rule out a scalar lookup returning multiple rows",
-            bundle.verify_scalar_lookup_bound(pairs, bound), "initial_scalar_lookups",
-            "verify-scalar-lookups", max_initial_scalar_rows=1)
+            bundle.verify_scalar_lookup_bound(pairs, bound), Condition.SCALAR)
         if report:
             return report
         if proof := restricted_lookup_proof(pairs, limits):
@@ -237,7 +229,7 @@ def _restrictions(pairs, bound):
         slots = bundle.verify_concat_inputs(pairs, bound)
         report = conditional(
             "cannot rule out a Concat result exceeding the byte limit",
-            slots, "initial_concat_inputs", "verify-concat-inputs", input_condition="concat_row_bytes_v1")
+            slots, Condition.CONCAT)
         if report:
             terms = (term for slot in slots for term in slot["initial_concat_inputs"])
             if proof := prove(conditional_proofs.concat_limits(terms, limits)):

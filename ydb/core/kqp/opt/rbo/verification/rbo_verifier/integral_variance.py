@@ -6,12 +6,10 @@ from itertools import combinations_with_replacement, product
 from math import isqrt, ldexp
 from operator import itemgetter
 
+from .conditions import DEVIATION_INPUT_CONDITION
 from .group_cardinality import exact_constant_variance
 from .integral_average import rounded_integer
 from .types import INTEGER_TYPES, integer_bounds
-
-
-DEVIATION_INPUT_CONDITION = "integral_sample_deviation_v1"
 
 
 def integral_deviation_input(trait, *, allow_distinct=False):

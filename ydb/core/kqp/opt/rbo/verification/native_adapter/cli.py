@@ -6,14 +6,10 @@ import json
 from pathlib import Path
 import sys
 
+from rbo_verifier.conditions import INPUT_CHECKS
+
 from .archive import AdapterError, MemberChecks, archive_digest, load_archive, require
 from .lower import Lowerer, SCOPE, lower
-
-
-INPUT_CHECKS = (
-    "verify-group-bound", "verify-scalar-lookups", "verify-avg-inputs",
-    "verify-moment-inputs", "verify-concat-inputs", "verify-reduction-schedules",
-)
 
 
 def load_for_verification(path, *, endpoint=False, observation=False, allow_native_context=False, assumed_udfs=None,
@@ -83,7 +79,10 @@ def main(arguments=None):
     if arguments and arguments[0] in INPUT_CHECKS:
         from functools import partial
         from .endpoints import check_input_condition
-        return check_input_condition(arguments[1:], partial(load_for_verification, endpoint=True), arguments[0], load_for_verification)
+        return check_input_condition(
+            arguments[1:], partial(load_for_verification, endpoint=True),
+            INPUT_CHECKS[arguments[0]], load_for_verification,
+        )
     if arguments[:1] == ["inventory"]:
         from .inventory import main as inventory
         return inventory(arguments[1:])
@@ -122,13 +121,9 @@ def main(arguments=None):
     commands.add_parser("verify", help="compare two native archives under the original logical observation")
     commands.add_parser("verify-endpoint", help="compare a logical initial archive with a routed final archive")
     commands.add_parser("verify-source-tables", help="prove captured endpoints using measured source table bounds shared across queries")
-    commands.add_parser("verify-group-bound", help="prove a logical pair or endpoints with a row limit per input group")
-    commands.add_parser("verify-scalar-lookups", help="prove endpoints when each reported Initial scalar lookup returns at most one row")
-    commands.add_parser("verify-avg-inputs", help="prove a logical pair or endpoints subject to integral AVG inputs")
-    commands.add_parser("verify-reduction-schedules", help="compare possible logical results under matching reduction schedules")
+    for check in INPUT_CHECKS.values():
+        commands.add_parser(check.command, help=check.premise)
     commands.add_parser("verify-scalar-timing", help="compare logical results under a specified scalar demand hypothesis")
-    commands.add_parser("verify-concat-inputs", help="prove a logical pair or endpoints subject to the Concat input byte lengths")
-    commands.add_parser("verify-moment-inputs", help="prove a logical pair or endpoints subject to integral AVG and STDDEV_SAMPLE inputs")
     avg = commands.add_parser("check-avg-group", help="check the input condition for one integral AVG group")
     deviation = commands.add_parser("check-stddev-group", help="check the input condition for one integral STDDEV_SAMPLE group")
     for profile in (avg, deviation):

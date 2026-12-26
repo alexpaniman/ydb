@@ -3,10 +3,8 @@
 from collections import Counter
 from itertools import product
 
+from .conditions import AVG_INPUT_CONDITION
 from .types import INTEGER_TYPES, integer_bounds
-
-
-AVG_INPUT_CONDITION = "integral_avg_final_mean_v2"
 
 
 def integral_average_input(trait, *, allow_distinct=False):

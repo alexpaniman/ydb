@@ -12,6 +12,7 @@ from dataclasses import dataclass, fields
 from typing import get_args
 
 from . import construction, decimal, ir, join, operations, types
+from .conditions import Condition
 from .expression_types import TYPE_HANDLERS
 from .input_options import RESTRICTIONS
 from .list_parameters import LIST_TYPES
@@ -21,11 +22,12 @@ from .stages import TASKS
 from .witness_policy import WitnessCheck
 
 
-TOPICS = ("verdicts", "methods", "witnesses", "types", "expressions", "nodes", "limits")
+TOPICS = ("verdicts", "methods", "conditions", "witnesses", "types", "expressions", "nodes", "limits")
 OVERVIEW = """Offline verifier reference
 
   --explain verdicts       What each result says about the two plans
   --explain methods        Proof rules, solver checks, diagnostics and witness replay
+  --explain conditions     Extra premises, eligible plans and the fields to inspect
   --explain witnesses      What a satisfying solver model can establish
   --explain types          Scalar representations and permitted uses
   --explain expressions    Expression kinds, arities, type rules and SMT encoders
@@ -68,8 +70,9 @@ class Table:
         if not self.sources:
             return self.note
         files = (f"rbo_verifier/{module}.py" for module in self.sources)
-        paths = (f"[{path}](../{path})" if markdown else path for path in files)
-        return self.note + " See " + " and ".join(paths) + "."
+        paths = [f"[{path}](../{path})" if markdown else path for path in files]
+        sources = paths[0] if len(paths) == 1 else ", ".join(paths[:-1]) + " and " + paths[-1]
+        return self.note + " See " + sources + "."
 
     def render(self, markdown: bool) -> str:
         if markdown:
@@ -94,6 +97,14 @@ class Table:
                 lines.append(f"{name}    {path}")
                 lines.append(textwrap.fill(meaning, 96, initial_indent="  ", subsequent_indent="  "))
                 lines.append(textwrap.fill(f"Fields  {names}", 96, initial_indent="  ", subsequent_indent="          "))
+            return "\n".join(lines)
+        if self.headers[0] == "Command":
+            for name, pair, capture, contracts, premise in self.rows:
+                lines.append(name)
+                lines.append(textwrap.fill(premise, 96, initial_indent="  ", subsequent_indent="  "))
+                for label, value in zip(self.headers[1:4], (pair, capture, contracts), strict=True):
+                    if value != "-":
+                        lines.append(f"  {label}  {value}")
             return "\n".join(lines)
         if self.headers[0] in ("Code", "Status"):
             for row in self.rows:
@@ -129,6 +140,42 @@ def _methods():
     ):
         yield Table(title, note, ("Code", "Source", "What it checks"),
                     tuple((entry.code, _checker(entry), entry.claim) for entry in group))
+
+
+def _condition_fields(check: Condition) -> tuple[str, ...]:
+    fields = []
+    if check.accepts_pair:
+        fields.append(check.pair_field)
+    if check.accepts_capture:
+        fields.append(check.initial_field)
+    return tuple(fields)
+
+
+def _conditions():
+    yield Table(
+        "Conditional comparisons",
+        "Run these commands with python3 -m native_adapter. A pair needs the original observation. "
+        "A capture covers every result slot. Read the status before using any conditional conclusion.",
+        ("Command", "Pair field", "Capture field", "Contracts", "Extra premise"),
+        tuple((c.command, c.pair_field if c.accepts_pair else "-", c.initial_field if c.accepts_capture else "-",
+               ", ".join(c.contracts) or "-", c.premise) for c in Condition),
+        ("conditions", "conditional_proofs", "bundle"),
+    )
+
+
+def _condition_details(name: str):
+    for check in Condition:
+        if name not in (check.command, *check.contracts, *_condition_fields(check)):
+            continue
+        lines = [check.command, check.premise]
+        if check.contracts:
+            lines.append("Contracts  " + ", ".join(check.contracts))
+        if check.accepts_pair:
+            lines.append(f"Logical pair  {check.pair_field}")
+        if check.accepts_capture:
+            lines.append(f"Buffered capture  {check.initial_field} for each result")
+        lines.append(f"Usage  python3 -m native_adapter {check.command} --help")
+        yield "\n".join(lines)
 
 
 def _type_row(name: str) -> tuple[str, ...]:
@@ -355,8 +402,8 @@ def _tables(topic: str):
             ("Status", "Interpretation"), tuple(VERDICTS.items()),
         )
     else:
-        tables = {"methods": _methods, "witnesses": _witnesses, "types": _types, "expressions": _expressions,
-                  "nodes": _nodes, "limits": _limits}
+        tables = {"methods": _methods, "conditions": _conditions, "witnesses": _witnesses, "types": _types,
+                  "expressions": _expressions, "nodes": _nodes, "limits": _limits}
         yield from tables[topic]()
 
 
@@ -412,6 +459,8 @@ def describe(topic: str | None) -> str:
         return "\n\n".join(table.render(False) for table in _tables(topic))
     if topic in VERDICTS:
         return f"{topic}\n{VERDICTS[topic]}"
+    if checks := tuple(_condition_details(topic)):
+        return "\n\n".join(checks)
     if topic in WitnessCheck.__members__:
         return f"{topic}\n{WitnessCheck[topic].value}\n\nSource  rbo_verifier/witness_policy.py"
     for table in _methods():
@@ -436,7 +485,7 @@ def describe(topic: str | None) -> str:
 
 def explain(arguments) -> int:
     parser = argparse.ArgumentParser(description="Look up verifier contracts offline.")
-    parser.add_argument("name", nargs="?", help="topic, method code, verdict, type, expression, operator or connection")
+    parser.add_argument("name", nargs="?", help="topic, method, condition, verdict, type, expression, operator or connection")
     options = parser.parse_args(arguments)
     try:
         print(describe(options.name))

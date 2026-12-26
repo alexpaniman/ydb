@@ -92,6 +92,19 @@ Replay fixes the decoded inputs and leaves the remaining admissible choices free
 | `disjoint_outcomes` | [rbo_verifier/replay.py](../rbo_verifier/replay.py) | Rule out any common outcome and domain exclusions on this input with binary64 operations left abstract. |
 | `binary64_ground_replay` | [rbo_verifier/replay.py](../rbo_verifier/replay.py) | Rule out agreement and exclusions using independently evaluated binary64 operations on concrete arguments. |
 
+## Conditional comparisons
+
+Run these commands with python3 -m native_adapter. A pair needs the original observation. A capture covers every result slot. Read the status before using any conditional conclusion. See [rbo_verifier/conditions.py](../rbo_verifier/conditions.py), [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) and [rbo_verifier/bundle.py](../rbo_verifier/bundle.py).
+
+| Command | Pair field | Capture field | Contracts | Extra premise |
+| --- | --- | --- | --- | --- |
+| `verify-group-bound` | before_aggregates | initial_aggregates | - | Each reported input group has at most --max-group-rows rows. |
+| `verify-scalar-lookups` | - | initial_scalar_lookups | - | Each reported Initial scalar lookup returns at most one row. |
+| `verify-avg-inputs` | before_average_inputs | initial_average_inputs | integral_avg_final_mean_v2 | Each reported integral AVG group satisfies the input check for an order-independent final mean. |
+| `verify-moment-inputs` | before_moment_inputs | initial_moment_inputs | integral_avg_final_mean_v2, integral_sample_deviation_v1 | Each reported integral AVG and sample standard deviation group passes its stability check. |
+| `verify-concat-inputs` | before_concat_inputs | initial_concat_inputs | concat_row_bytes_v1 | Each reported Concat input row fits the byte limit including literals and repeated arguments. |
+| `verify-reduction-schedules` | matched_reductions | - | joint_reduction_schedules_v1, joint_double_reduction_schedules_v1 | Both plans admit the same joint choices for all matched reductions and uses. |
+
 ## When a model establishes a counterexample
 
 A model suggesting a difference must satisfy the input domain. Missing replay evidence leaves the comparison inconclusive. See [rbo_verifier/witness_policy.py](../rbo_verifier/witness_policy.py) and [rbo_verifier/replay.py](../rbo_verifier/replay.py).
