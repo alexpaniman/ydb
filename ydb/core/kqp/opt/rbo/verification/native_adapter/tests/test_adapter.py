@@ -448,7 +448,46 @@ class LogicalSumTest(unittest.TestCase):
                 lower(f.raw)
 
 
+def empty_result():
+    f = Fixture()
+    rows = f.call("KqpOpMap", [], row_type({}))
+    fields = f.expr("List")
+    annotation = {**row_type({}), "text": "List<Struct<>>"}
+    result = f.call("KqpOpRoot", [rows, fields], annotation)
+    root = f.raw["operators"][0]
+    root["fields"]["columns"] = []
+    root["expressions"][0]["root"] = result
+    return f
+
+
 class AdapterTest(unittest.TestCase):
+    def test_empty_struct_result_needs_an_explicit_empty_root(self):
+        f = empty_result()
+        projected = lower(f.raw)["plan"]
+        self.assertEqual(projected["output"], ["unit[]"])
+        root, = (node for node in projected["nodes"] if node["id"] == projected["root"])
+        column, = root["columns"]
+        self.assertEqual(column["expression"], {"kind": "literal", "type": "Bool", "value": True})
+        for case in ("missing", "hint", "label", "value", "type", "call"):
+            with self.subTest(case=case), self.assertRaises(AdapterError):
+                bad = copy.deepcopy(f.raw)
+                root = bad["operators"][0]
+                result = bad["expressions"][-1]
+                if case == "missing":
+                    root["expressions"][0]["root"] = None
+                elif case == "hint":
+                    root["fields"]["query_columns_hex"] = [hx("k")]
+                elif case == "label":
+                    bad["expressions"][-2]["children"] = [result["children"][0]]
+                elif case == "value":
+                    result["type"]["item"] = struct_type(f.scope)
+                elif case == "type":
+                    result["type"]["text"] = "List<Struct<x:Int32>>"
+                else:
+                    result["content_hex"] = hx("Unrelated")
+                lower(bad)
+
+
     def test_logical_average_of_stored_double_preserves_the_payload_input(self):
         for nullable in (False, True):
             f = Fixture(nullable=nullable)
@@ -2490,6 +2529,21 @@ def solve_pair(before, after):
 class SolverTest(unittest.TestCase):
     def verdict(self, before, after):
         return solve_pair(before, after).status
+
+    def test_empty_struct_result_still_observes_row_multiplicity(self):
+        f = empty_result()
+        self.assertEqual(self.verdict(f.raw, f.raw), "VERIFIED_BOUNDED")
+        self.assertEqual(self.verdict(f.raw, f.drop_filter()), "COUNTEREXAMPLE")
+        # LIMIT 1 keeps the same empty/nonempty bit on every database.
+        # Only a second surviving row can distinguish the two queries.
+        full = copy.deepcopy(f.raw)
+
+        def count(n):
+            return f.lambda_(lambda _: f.call("Uint64", [f.expr("Atom", str(n))], None), None)
+
+        f.wrap("Limit", f.scope, {"phase": "Undefined"},
+               [{"role": "count", "root": count(1)}, {"role": "offset", "root": count(0)}])
+        self.assertEqual(self.verdict(full, f.raw), "COUNTEREXAMPLE")
 
     def test_large_aggregate_can_use_a_small_witness_with_the_original_input_limits(self):
         f = Fixture()

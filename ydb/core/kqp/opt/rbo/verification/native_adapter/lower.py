@@ -722,6 +722,18 @@ class Lowerer:
             require(column_type(node["type"], output, self.carriers) == result.signature, "lambda result annotation differs from body")
         return result
 
+    def _check_empty_result(self, source_root, hints):
+        """Distinguish a real zero-column result from a missing output map."""
+        require(source_root is not None and not hints, "empty projection needs a typed zero-column Root")
+        root = self.archive.expressions[source_root]
+        self.safe(root)
+        require(root["kind"] == "Callable" and unhex(root["content_hex"]) == "KqpOpRoot"
+                and len(root["children"]) == 2 and row_type(root["type"]) == {}
+                and root["type"]["text"] == "List<Struct<>>", "expected an empty Struct result")
+        columns = self.archive.expressions[root["children"][1]]
+        self.safe(columns)
+        require(columns["kind"] == "List" and not columns["children"], "expected an empty native result list")
+
     def roles(self, node, required):
         result = {item["role"]: item["root"] for item in node["expressions"]}
         require(result.keys() == set(required), f"unexpected expression roles for {node['kind']}")
@@ -1278,7 +1290,7 @@ class Lowerer:
         elif kind == "Root":
             require(node_id == self.raw["root"], "nested Root is unsupported")
             keys(fields, {"columns", "query_columns_hex"})
-            self.roles(node, {"source_root"})
+            roles = self.roles(node, {"source_root"})
             require(node["type"] is None, "unexpected Root annotation requires review")
             # QueryColumns are original-label hints; the native ordered Columns
             # map is the actual output projection. Preserve both in the archive.
@@ -1293,7 +1305,12 @@ class Lowerer:
                 output = f"result[{index}]:{label}"
                 schema[output] = source[item["id"]]
                 columns.append({"output": output, "expression": {"kind": "column", "column": item["id"]}})
-            require(columns, "root output must not be empty")
+            if not columns:
+                self._check_empty_result(roles["source_root"], fields["query_columns_hex"])
+                # Every occurrence of () becomes one occurrence of (true).
+                # The private name cannot collide with any result[index]:label.
+                schema["unit[]"] = ("Bool", False)
+                columns.append({"output": "unit[]", "expression": {"kind": "literal", "type": "Bool", "value": True}})
             semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": True}
         elif kind == "CBOTree":
             self.roles(node, set())

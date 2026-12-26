@@ -1109,6 +1109,14 @@ before relying on a conditional result. The adjacent-event importer checks
 prefix histories and Initial bytes. Mutation checks exercise the implementation
 and never grant a proof of the original optimizer event.
 
+A native query such as `SELECT DISTINCT * WITHOUT a, b` can return a
+bag of empty structs. [Lowering](native_adapter/lower.py) accepts zero
+output columns only with a typed `KqpOpRoot`, an explicitly empty field list
+and no label hints. It encodes each empty tuple as one `TRUE` in the
+reserved field `unit[]`. Every real field has a `result[index]:` prefix.
+This encoding preserves multiplicity, including the distinction between
+one and two rows [tested with LIMIT 1](native_adapter/tests/test_adapter.py).
+
 The logical evaluator admits direct DISTINCT on integer SUM, MIN and MAX.
 For each group and argument column it selects only the first present,
 non-NULL occurrence of each value. The mask belongs to that argument.
