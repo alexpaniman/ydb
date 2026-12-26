@@ -10,7 +10,7 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_evaluation import FloatingSchedule
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_reduction_schedules
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import logical_reductions
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.double_reductions import match_double_groups
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, SnapshotError, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
@@ -82,11 +82,11 @@ class DoubleDistinctTest(unittest.TestCase):
             direct = _direct(op, grouped=True)
             expanded = _expand(direct)
             for a, b in ((direct, expanded), (expanded, direct)):
-                sites, _, _, visible = verify_logical_reduction_schedules(a, b, direct, 10**18)
-                site, = sites
+                check = logical_reductions(a, b, direct, 10**18)
+                site, = check.schedule_proof()["matched_reductions"]
                 trait, = site["double_group_traits"]
                 self.assertEqual((trait["function"], trait["distinct"]), (op, True))
-                self.assertEqual(visible["positions"], [0])
+                self.assertEqual(check.prove_projection()["positions"], [0])
                 self.assertIsNone(build_transformation_pair_problem(
                     a, b, 10**18, observation_snapshot=direct, structural_only=True))
                 groups = match_double_groups(ValidatedPlan(a), ValidatedPlan(b), 1)

@@ -91,7 +91,7 @@ class Method(_Entry):
     )
     REDUCTION_PROJECTION = (
         "logical_reduction_projection", "reduction_projection",
-        "Prove every observed field independently while preserving the joint result and required order.",
+        "Prove the joint result and required order of the indicated fields without matching reduction schedules.",
     )
     LOOKUP_REDUCTION = (
         "logical_lookup_reduction", "lookup_reduction",

@@ -4039,6 +4039,11 @@ or subsequent key can be inferred from this argument. Rank comparisons
 with a separate arithmetic obligation cannot be discarded.
 
 The original columns and positions are in `schedule_independent_projection`.
+The [schedule comparison](rbo_verifier/conditional_proofs.py) checks this
+projection before assuming matching choices. For `ORDER BY k, AVG(x)` on
+the same groups the two plans may agree on the ordered `k` values alone.
+With `ORDER BY AVG(x), k`, different rounded means may reorder the keys.
+Only the separate conditional proof can rely on matching those means.
 The ordinary verifier requires all positions to survive before issuing
 a full proof. The [tests](native_adapter/tests/test_group_csv.py) cover
 one-sided pruning, scalar errors, changed counts, aliases, HAVING,

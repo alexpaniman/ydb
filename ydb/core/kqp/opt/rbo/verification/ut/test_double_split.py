@@ -9,7 +9,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, floating, 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.average_limits import double_group_proof
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_reduction_schedules
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import logical_reductions
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import RelationError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr, Filter, Project, Projection, SnapshotError, UniqueKey, parse_snapshot,
@@ -127,11 +127,12 @@ class DoubleSplitTest(unittest.TestCase):
             for rows in (exact + 1, 10**18):
                 self.assertIsNone(build_transformation_pair_problem(
                     a, b, rows, observation_snapshot=pair[0], structural_only=True))
-                sites, _, _, visible = verify_logical_reduction_schedules(a, b, pair[0], rows)
-                self.assertEqual(visible["positions"], [0, 1])
-                self.assertEqual([(t["function"], t["distinct"]) for t in sites[0]["double_group_traits"]],
+                check = logical_reductions(a, b, pair[0], rows)
+                self.assertEqual(check.prove_projection()["positions"], [0, 1])
+                site, = check.schedule_proof()["matched_reductions"]
+                self.assertEqual([(t["function"], t["distinct"]) for t in site["double_group_traits"]],
                                  [("count", True), ("avg", False)])
-            self.assertFalse(verify_logical_reduction_schedules(a, b, pair[0], 1 << 64)[0])
+            self.assertIsNone(logical_reductions(a, b, pair[0], 1 << 64).schedule_proof())
 
     def test_mixed_averages_require_stable_inputs_on_both_arms(self):
         for grouped in (False, True):
@@ -142,12 +143,12 @@ class DoubleSplitTest(unittest.TestCase):
                 checked = tuple(map(ValidatedPlan, (a, b)))
                 self.assertEqual(split_aggregate_observation(*checked, 2), "bag")
                 self.assertIsNone(split_aggregate_observation(*checked, 3))
-                sites, _, _, visible = verify_logical_reduction_schedules(a, b, sides[0], 3)
-                self.assertTrue(sites)
-                self.assertEqual(visible["positions"], [0, 1] if grouped else [0])
+                check = logical_reductions(a, b, sides[0], 3)
+                self.assertIsNotNone(check.schedule_proof())
+                self.assertEqual(check.prove_projection()["positions"], [0, 1] if grouped else [0])
             self.assertIsNone(split_aggregate_observation(*map(ValidatedPlan, pair), 2))
             changed = _restrict(pair[1], 4., columns=("x",))
-            self.assertFalse(verify_logical_reduction_schedules(sides[0], changed, sides[0], 3)[0])
+            self.assertIsNone(logical_reductions(sides[0], changed, sides[0], 3).schedule_proof())
 
     def test_distinct_integer_width_and_group_result_aliases(self):
         for kind, expected in (("Int16", [0, 1]), ("Int64", [0])):
@@ -159,24 +160,25 @@ class DoubleSplitTest(unittest.TestCase):
             a = _append(a, Project("outputs", a.plan.root, columns, True), names)
             b = _change(b, "checked", columns=columns)
             b = replace(b, plan=replace(b.plan, output=names))
-            sites, _, _, visible = verify_logical_reduction_schedules(a, b, a, 10**18)
-            self.assertTrue(sites)
-            self.assertEqual(visible["positions"], expected)
+            check = logical_reductions(a, b, a, 10**18)
+            self.assertIsNotNone(check.schedule_proof())
+            self.assertEqual(check.prove_projection()["positions"], expected)
             key, n, m = columns
             swapped = _change(b, "checked", columns=(key, replace(n, expression=m.expression),
                                                        replace(m, expression=n.expression)))
             wider = _change(b, "pairs", keys=("k", "x", "v"))
             for changed in (swapped, wider):
-                self.assertFalse(verify_logical_reduction_schedules(a, changed, a, 10**18)[0])
+                self.assertIsNone(logical_reductions(a, changed, a, 10**18).schedule_proof())
 
     def test_partial_result_and_joint_schedules_are_separate_from_a_full_proof(self):
         pair = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double")
         for (a, b), expected in ((pair, ("group", "merged")), (pair[::-1], ("merged", "group"))):
-            sites, kind, _, visible = verify_logical_reduction_schedules(a, b, pair[0], 2)
-            self.assertEqual(kind, "bag")
+            check = logical_reductions(a, b, pair[0], 2)
+            self.assertEqual(check.observation, "bag")
+            visible = check.prove_projection()
             self.assertEqual(visible["positions"], [0, 1])
             self.assertEqual(visible["columns"], ["k", "n"])
-            site, = sites
+            site, = check.schedule_proof()["matched_reductions"]
             self.assertEqual((site["before"], site["after"]), expected)
             self.assertEqual([(t["function"], t["distinct"]) for t in site["double_group_traits"]],
                              [("count", True), ("avg", False)])
@@ -227,9 +229,9 @@ class DoubleSplitTest(unittest.TestCase):
             a, b = [_append(s, having, ("key",)) for s in named]
             proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
             self.assertEqual(proof is not None, expected)
-            sites, _, _, visible = verify_logical_reduction_schedules(a, b, a, 10**18)
-            self.assertTrue(sites)
-            self.assertEqual(visible is not None, expected)
+            check = logical_reductions(a, b, a, 10**18)
+            self.assertIsNotNone(check.schedule_proof())
+            self.assertEqual(check.prove_projection() is not None, expected)
 
     def test_tied_extrema_support_direct_comparisons_but_arithmetic_can_reveal_zero_sign(self):
         x = Expr("column", column="extreme")
@@ -257,9 +259,9 @@ class DoubleSplitTest(unittest.TestCase):
         a, b = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double", distinct="min")
         wrong_key = _change(b, "pairs", keys=("k", "x", "v"))
         for left, right in ((a, wrong_key), (_restrict(a), _restrict(b, 4.))):
-            sites, _, _, visible = verify_logical_reduction_schedules(left, right, left, 2)
-            self.assertFalse(sites)
-            self.assertIsNone(visible)
+            check = logical_reductions(left, right, left, 2)
+            self.assertIsNone(check.schedule_proof())
+            self.assertIsNone(check.prove_projection())
 
     def test_partial_averages_add_sums_and_counts_before_division(self):
         mean, = parse_snapshot(double_average()).plan.nodes[-1].aggregates

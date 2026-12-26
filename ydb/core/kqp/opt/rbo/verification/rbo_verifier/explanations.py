@@ -56,12 +56,24 @@ def optional_output_comparison(options, pair, observation, bound, started):
 
 def explain_reductions(report, inputs, observation, bound):
     """Keep projections, one-way proofs and schedule assumptions separate from the verdict."""
-    from .conditional_proofs import explain_logical_reductions
+    from .conditional_proofs import logical_reductions
+    from .reduction_projection import has_reduction
+    from .shared_subtrees import shared_input_inclusion
 
     if report.get("status") != "UNKNOWN":
         return
     try:
-        explain_logical_reductions(report, *inputs, observation, bound)
+        check = logical_reductions(*inputs, observation, bound)
+        if not has_reduction((check.left, check.right)):
+            return
+        # Commit each fact to its own field before the next optional check.
+        # No proof helper receives the verdict it is explaining.
+        if inclusion := shared_input_inclusion(check.left, check.right, check.ordered, bound):
+            report["outcome_inclusion"] = inclusion
+        if projection := check.prove_projection():
+            report["schedule_independent_projection"] = projection
+        if "conditional_proof" not in report and (proof := check.schedule_proof()):
+            report["conditional_proof"] = proof
     except (ValueError, RecursionError, ConstructionTimeout, MemoryError):
         return
 

@@ -266,8 +266,12 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         report = {"status": "UNKNOWN", "reason": "unresolved"}
         with patch("rbo_verifier.conditional_proofs._matched_reductions", side_effect=ConstructionTimeout) as check:
             explain_reductions(report, (self.before, self.after), self.before, 2)
-        check.assert_called_once()
-        self.assertEqual(report.pop("schedule_independent_projection")["columns"], ["k"])
+            standalone = self.check("verify-reduction-schedules", *self.args, "--rows", "2", status="UNKNOWN")
+        self.assertEqual(check.call_count, 2)
+        projection = report.pop("schedule_independent_projection")
+        self.assertEqual(projection["columns"], ["k"])
+        self.assertEqual(standalone["schedule_independent_projection"], projection)
+        self.assertNotIn("matched_reductions", standalone)
         self.assertEqual(report, {"status": "UNKNOWN", "reason": "unresolved"})
 
     def test_schedules_and_projections_require_the_same_sorted_page(self):
@@ -939,26 +943,38 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                 self.assertNotIn("schedule_independent_projection", report)
 
     def test_schedule_match_on_a_union_ordered_by_a_rounded_mean(self):
+        from rbo_verifier.conditional_proofs import logical_reduction_projection
         from rbo_verifier.explanations import explain_reductions
         from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
 
-        def form(side):
+        def form(side, order):
             names = ("k", "mean")
             group = replace(side.plan.node_map()["g"], aggregates=self.group.aggregates[:1])
             other = replace(group, id="other")
             union = UnionAll("both", (UnionInput(group.id, names), UnionInput(other.id, names)), names, False)
-            order = (SortOrder("mean", True, True, BINARY64_ORDER_COMPARISON), SortOrder("k", True, True))
             sort = replace(self.sort, input=union.id, order=order)
             return replace(side, plan=Plan((*side.plan.nodes[:-2], group, other, union, sort), sort.id, names, ()))
 
-        a, b = form(self.before), form(self.after)
-        self.plans.update(before=a, after=b, anchor=a)
-        standalone = self.check("verify-reduction-schedules", *self.args, "--rows", "7")
-        report = {"status": "UNKNOWN"}
-        explain_reductions(report, (a, b), a, 7)
-        self.assertNotIn("schedule_independent_projection", report)
-        self.assertEqual(report["status"], "UNKNOWN")
-        self.assertEqual(report["conditional_proof"]["matched_reductions"], standalone["matched_reductions"])
+        key = SortOrder("k", True, True)
+        mean = SortOrder("mean", True, True, BINARY64_ORDER_COMPARISON)
+        for order in ((mean, key), (key, mean)):
+            with self.subTest(order=order):
+                a, b = form(self.before, order), form(self.after, order)
+                self.plans.update(before=a, after=b, anchor=a)
+                standalone = self.check("verify-reduction-schedules", *self.args, "--rows", "7")
+                report = {"status": "UNKNOWN"}
+                explain_reductions(report, (a, b), a, 7)
+                self.assertEqual(report["status"], "UNKNOWN")
+                proof = report["conditional_proof"]
+                self.assertEqual(proof, {k: standalone[k] for k in proof})
+                # Without matching means, only a leading k fixes the k sequence.
+                visible = logical_reduction_projection(a, b, a, 7)
+                if order[0] == key:
+                    self.assertEqual(visible["columns"], ["k"])
+                else:
+                    self.assertIsNone(visible)
+                for result in (standalone, report):
+                    self.assertEqual(result.get("schedule_independent_projection"), visible)
 
     def test_rounding_in_a_tie_breaker_preserves_only_the_leading_keys(self):
         from rbo_verifier.conditional_proofs import logical_reduction_projection

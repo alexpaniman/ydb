@@ -6,7 +6,7 @@ import argparse
 import json
 import re
 
-from rbo_verifier.methods import Method, ReportMethod
+from rbo_verifier.methods import Method
 from rbo_verifier.ir import SnapshotError
 
 from .archive import array, load_json_artifact, require, uint
@@ -170,18 +170,18 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                 bound = replace(bound, caps=caps)
             report.update(bound_json(bound))
             if schedules:
-                from rbo_verifier.conditional_proofs import verify_logical_reduction_schedules
-                sites, kind, mode, projection = verify_logical_reduction_schedules(before, after, observation, bound)
-                if projection is not None:
+                from rbo_verifier.conditional_proofs import logical_reductions
+
+                check = logical_reductions(before, after, observation, bound)
+                if projection := check.prove_projection():
                     report["schedule_independent_projection"] = projection
-                if mode is not None:
-                    report["input_semantic_mode"] = mode
-                if sites:
-                    report["matched_reductions"] = sites
-                    report.update(reduction_schedule_condition(sites))
-                else:
-                    report["reason"] = f"could not match joint reduction inputs, sharing and {kind} observations"
-                slots = [{"proved": bool(sites)}]
+                schedule_proof = check.schedule_proof()
+                if schedule_proof is None:
+                    if check.left.snapshot.semantic_mode is not None:
+                        report["input_semantic_mode"] = check.left.snapshot.semantic_mode
+                    report["reason"] = (f"could not match joint reduction inputs, sharing and "
+                                        f"{check.observation} observations")
+                slots = [{"proved": schedule_proof is not None}]
                 premise = None
             elif logical:
                 if concat:
@@ -260,11 +260,13 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                               scope="logical_pair_with_csv_source_tables" if logical else "buffered_results_with_csv_source_tables")
     except (ValueError, OSError, RecursionError, ConstructionTimeout, DeadlineUnavailable) as error:
         report.update(status="UNKNOWN", reason=str(error))
-    if logical and report["status"] != "UNKNOWN":
+    if schedules and report["status"] != "UNKNOWN":
+        report.update(schedule_proof)
+    elif logical and report["status"] != "UNKNOWN":
         if "semantic_mode" in report:
             from rbo_verifier.verify import outcome_equality_metadata
             report.update(outcome_equality_metadata(report.pop("semantic_mode")))
-        method = ReportMethod.REDUCTION_SCHEDULES.code if schedules else Method.BAG.code
+        method = Method.BAG.code
         if concat and report["before_concat_inputs"]:
             method = Method.CHECKED_CONCAT.code
         report.update(proof_method=method, observation_kind=kind)

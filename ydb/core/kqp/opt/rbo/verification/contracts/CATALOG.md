@@ -47,7 +47,7 @@ A reduction may leave SMT or domain obligations. Only the enclosing verdict esta
 | `logical_subquery_group_congruence` | [rbo_verifier/subquery_congruence.py](../rbo_verifier/subquery_congruence.py) | Compare Boolean subqueries with grouped forms, including empty groups and NULLs. |
 | `logical_guarded_congruence` | [rbo_verifier/logical_proofs.py](../rbo_verifier/logical_proofs.py) | Match results inside the modeled domain. The solver must still rule out every reachable exclusion. |
 | `logical_scan_reduction` | [rbo_verifier/logical_congruence.py](../rbo_verifier/logical_congruence.py) | Match Decimal reductions on the same scan inputs under the declared bounds. |
-| `logical_reduction_projection` | [rbo_verifier/reduction_projection.py](../rbo_verifier/reduction_projection.py) | Prove every observed field independently while preserving the joint result and required order. |
+| `logical_reduction_projection` | [rbo_verifier/reduction_projection.py](../rbo_verifier/reduction_projection.py) | Prove the joint result and required order of the indicated fields without matching reduction schedules. |
 | `logical_lookup_reduction` | [rbo_verifier/lookup_reduction.py](../rbo_verifier/lookup_reduction.py) | Check a lookup transformation against the rows contributing to each reduction. |
 | `logical_key_average` | [rbo_verifier/key_average.py](../rbo_verifier/key_average.py) | Check the identity for an average whose argument is fixed by the group key. |
 | `logical_product_reduction` | [rbo_verifier/product_reduction.py](../rbo_verifier/product_reduction.py) | Match aggregate inputs and multiplicities across product rewrites. |
