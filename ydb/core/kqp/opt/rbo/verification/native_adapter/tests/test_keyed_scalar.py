@@ -567,10 +567,31 @@ class BroadcastScalarTest(unittest.TestCase):
             self.assertEqual(verify.solve(explicit, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
 
     def test_window_does_not_export_its_sort_order(self):
-        _, b = numbered_lookup()
+        a, b = numbered_lookup()
+        # The downstream COUNT and MIN publish a fresh bag on both tasks.
+        # Neither the grouped lookup nor the result inherits the ROW_NUMBER order.
+        sequences = {}
+
+        def observe(scope, node, family):
+            if node in {"partial", "group", "use"}:
+                sequences.setdefault(node, []).append(family.sequence)
+
+        problem = verify.build_problem(replace(a, unordered_result=False), replace(b, unordered_result=False),
+                                       2, 5000, explicit_rows=True, after_node_observer=observe)
+        self.assertEqual(sequences, {n: [False, False] for n in ("partial", "group", "use")})
+        self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+
+        # Exposing the same window directly still needs a fresh result sort.
+        nodes = b.plan.node_map()
+        window = nodes["window"]
+        source, stage = b.stage_graph.stages[1:3]
+        output = replace(stage, nodes=(window.id,), outputs=(StageOutput(0, window.id),))
+        graph = StageGraph(stage.id, (source, output), b.stage_graph.edges[:1])
+        plan = Plan((nodes["lookup"], nodes["body"], window), window.id, ("rn",), ())
+        direct = replace(b, plan=plan, stage_graph=graph)
+        ValidatedPlan(direct)
         with self.assertRaisesRegex(SnapshotError, "fresh result sort or bag observation"):
-            ValidatedPlan(replace(b, unordered_result=False))
-        window = b.plan.node_map()["window"]
+            ValidatedPlan(replace(direct, unordered_result=False))
         *copies, number = window.columns
         tied = replace(number.expression, order_by=())
         ValidatedPlan(change(b, window.id, columns=(*copies, replace(number, expression=tied))))
