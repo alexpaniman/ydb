@@ -116,7 +116,7 @@ class Lowerer:
         self.execution = self.raw.get("execution") if endpoint else None
         self.unstaged_filtered_reads = set()
         self.parameter_tables = {}
-        self.parameter_scans = {}
+        self.external_sources = {}
         self.unstaged_joins = set()
         self.unstaged_obligation = None
         self.stage_expansions = {}
@@ -900,10 +900,12 @@ class Lowerer:
                     source["columns"].append(string(column))
             return {"op": "union_all", "inputs": inputs, "output": output, "ordered": boolean(fields["ordered"])}
         if kind == "EmptySource":
-            if node["id"] in self.parameter_scans:
-                return self.parameter_scans[node["id"]]
+            if node["id"] in self.external_sources:
+                return self.external_sources[node["id"]]
             keys(fields, set())
             roles = self.roles(node, {"input"})
+            if self.execution is not None and roles["input"] is not None:
+                return table_parameters.lower_source(self, node, row_type)
             require(not schema and roles["input"] is None, "external EmptySource input is unsupported")
             return {"op": "empty_source"}
         phases = {"Undefined": "undefined", "Intermediate": "intermediate", "Final": "final"}
@@ -1078,7 +1080,7 @@ class Lowerer:
         self.reachable.add(node_id)
         kind = node["kind"]
         if self.execution is None:
-            logical = node["complete"] or node_id in self.unstaged_filtered_reads or node_id in self.parameter_scans
+            logical = node["complete"] or node_id in self.unstaged_filtered_reads or node_id in self.external_sources
             require(node["stage_id"] is None and (node_id in self.unstaged_joins or
                     logical and not node["physical_properties_present"]),
                     "incomplete or physically assigned operator")
@@ -1407,10 +1409,7 @@ class Lowerer:
                 require(incomplete, "incomplete logical capture without an identified operator")
                 for node in incomplete:
                     if node["kind"] == "EmptySource":
-                        name, table, scan = table_parameters.lower_source(self, node, row_type)
-                        require(self.parameter_tables.setdefault(name, table) == table,
-                                f"inconsistent AS_TABLE declarations for {name}")
-                        self.parameter_scans[node["id"]] = scan
+                        self.external_sources[node["id"]] = table_parameters.lower_source(self, node, row_type)
                         continue
                     if node["kind"] == "Join" and "unstaged_properties" in node and not self.endpoint:
                         self.unstaged_joins.add(node["id"])

@@ -108,6 +108,38 @@ class TableParameterTest(unittest.TestCase):
                 with self.assertRaises(AdapterError):
                     lower(f.raw)
 
+    def _empty_list(self):
+        f = source(nullable=True)
+        value = f.expressions[-1]
+        value["content_hex"] = hx("List")
+        value["children"] = value["children"][1:]
+        return f
+
+    def test_empty_list_requires_the_exact_row_descriptor_and_no_items(self):
+        for mutation in ("item", "name", "annotation"):
+            f = self._empty_list()
+            value = f.expressions[-1]
+            if mutation == "item":
+                value["children"].append(value["children"][0])
+            elif mutation == "name":
+                f.raw["registry"][1]["column_hex"] = hx("missing")
+            else:
+                value["type"]["item"]["items"].pop()
+            with self.subTest(mutation=mutation), self.assertRaises(AdapterError):
+                lower(f.raw)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_typed_empty_list_is_not_a_singleton_empty_struct(self):
+        raw = lower(self._empty_list().drop_filter())
+        empty = parse_snapshot(raw)
+        self.assertFalse(empty.tables)
+        predicate, = [node["predicate"] for node in raw["plan"]["nodes"] if node["op"] == "filter"]
+        self.assertFalse(predicate["value"])
+        predicate["value"] = True
+        one = parse_snapshot(raw)
+        p = build_transformation_pair_problem(empty, one, 1, 5000, observation_snapshot=empty, explicit_rows=True)
+        self.assertEqual(solve(p, SOLVER, 1, 5000).status, "COUNTEREXAMPLE")
+
     def test_row_list_cannot_also_supply_a_scalar(self):
         f = source()
         scalar = f.call("Parameter", [f.expr("Atom", "$rows"), f.descriptor("Int32")],

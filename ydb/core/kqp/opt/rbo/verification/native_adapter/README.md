@@ -1113,6 +1113,12 @@ the same array. The logical comparison observes bags unless the query
 asks for ordering. This support excludes arbitrary list expressions and
 physical stage inputs.
 
+A constant empty list is a separate case. The logical and staged readers
+recognize a typed `List` with its row descriptor and zero items, as in a
+folded `LIMIT 0`. They check the output names and types and emit zero
+rows. A native `EmptySource` without any input still emits the single
+empty tuple used by a query such as `SELECT 1`.
+
 ### Read a function-independent witness
 
 When a counterexample has `"witness_method": "function_independent"`, the
