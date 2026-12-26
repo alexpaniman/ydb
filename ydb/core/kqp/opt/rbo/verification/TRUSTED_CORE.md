@@ -4525,6 +4525,19 @@ comparison among present rows produces UNKNOWN. An empty bag produces
 FALSE even for a NULL lookup. A Boolean binding can collapse UNKNOWN to
 FALSE only at its validated positive filter use.
 
+A [mark join](rbo_verifier/subquery_congruence.py) can express a correlated
+predicate over a repeatable, total inner bag. The proof enumerates the
+distinct outer parameters used by the predicate and computes eligible
+inner rows for each tuple. It then attaches one Boolean to each original
+occurrence. Parameter identity matches two NULLs. A membership test uses
+ordinary equality between the needle and each eligible value, so a NULL
+element can still produce UNKNOWN. An empty comparison tuple tests
+existence. A required binding gets a required Boolean again before use.
+The [tests](ut/test_mark_join.py) change each comparison independently.
+The check also admits an unordered scan followed by a terminal slice
+when the entire projection, order and slice match. It excludes a prefix
+inside either input that could change the set of parameters or candidates.
+
 For a positive filter the prover can recognize the corresponding left
 semijoin over a dependent join. It checks that the domain groups exact
 column copies from the same outer input, that every parameter is attached

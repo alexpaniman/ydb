@@ -28,7 +28,7 @@ _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 def subquery_observation(before, after, after_schemas, row_bound):
     """Compare an equivalent relational form under the total bag algebra."""
-    for form in chain(grouped_scalar_lookups(before, row_bound), restricted_membership(before),
+    for form in chain(domain_mark_probes(before), grouped_scalar_lookups(before, row_bound), restricted_membership(before),
                       domain_exists_probes(before, inner_keys=True), domain_exists_probes(before),
                       membership_values(before, row_bound, inner_keys=True),
                       membership_values(before, row_bound)):
@@ -1231,6 +1231,70 @@ def _false_on_missing(optional):
     return Expr("if_present", branches, result_type=BOOL, nullable=False)
 
 
+def _boolean_consumer(validated, nodes, consumer):
+    # A total Boolean lookup is single-valued even for a missing group.
+    # An unordered scan can thus feed a terminal slice after this consumer.
+    return (isinstance(consumer, (Filter, Project)) and bag_consumer(consumer)
+            and (bag_observed_nodes(validated, nodes).get(consumer.id)
+                 or _terminal_lookup_slice(validated.snapshot, nodes, consumer)))
+
+
+def domain_mark_probes(validated):
+    """Derive a mark over each distinct tuple used by a correlated predicate.
+
+    The needle is a comparison key, not an extra restriction on the group.
+    Include it in the domain only if the predicate itself uses its value.
+    """
+    snapshot = validated.snapshot
+    plan = snapshot.plan
+    if snapshot.stage_graph or snapshot.semantic_mode or len(plan.subplans) != 1:
+        return
+    sub, = plan.subplans
+    if (not isinstance(sub, (InSubplan, ExistsSubplan)) or sub.bound_body or len(sub.consumers) != 1
+            or sub.predicate is None or not _total_probe_expression(sub.predicate)):
+        return
+    nodes = plan.node_map()
+    consumer = nodes[sub.consumers[0]]
+    sites = set(sub.consumers)
+    if (not _boolean_consumer(validated, nodes, consumer)
+            or not _closed_boolean_input(validated, consumer.input, nodes, sites)
+            or not _closed_boolean_input(validated, sub.root, nodes, sites)):
+        return
+    outer = validated.schemas[consumer.input]
+    used = expression_columns(sub.predicate)
+    parameters = tuple(k for k in sub.dependencies if k in used)
+    if (not parameters or not set(parameters).isdisjoint(validated.schemas[sub.root])
+            or any(outer[k].type not in INTEGER_TYPES | STRING_TYPES for k in parameters)):
+        return
+    mark_keys = ()
+    if isinstance(sub, InSubplan):
+        if (sub.element is not None or sub.lookup.type != sub.output.type
+                or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES
+                or not sub.nullable and (sub.lookup.nullable or sub.output.nullable)):
+            return
+        mark_keys = (JoinKey(sub.lookup.column, sub.output.column),)
+
+    fresh = fresh_names(validated)
+    names = {k: fresh("parameter") for k in parameters}
+    steps = _matching_parameters(validated, sub, outer, names, fresh, inner_keys=False)
+    # Reattach NULL parameter tuples by identity. Only the comparison of
+    # a needle with an eligible element can contribute SQL UNKNOWN.
+    groups = tuple(JoinKey(k, v, outer[k].nullable) for k, v in names.items())
+    optional = isinstance(sub, InSubplan) and sub.nullable
+    flag = sub.binding if optional else fresh("flag")
+    mark = MarkJoin(fresh("mark"), consumer.input, steps[-1].id, groups, mark_keys, flag)
+    steps.append(mark)
+    if not optional:
+        # The physical mark column is Optional<Bool> even for EXISTS.
+        # Restore the binding's required type before substituting its uses.
+        fields = tuple(copy_column(k, k) for k in outer)
+        value = _false_on_missing(Expr("column", column=flag))
+        steps.append(Project(fresh("probe"), mark.id, (*fields, Projection(sub.binding, value)), False))
+    steps.append(replace(consumer, input=steps[-1].id))
+    candidate = nodes | {n.id: n for n in steps}
+    yield _inlined_probe(validated, sub, candidate, fresh, drop_binding=isinstance(consumer, Filter))
+
+
 def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domain_input=None):
     """Compute SQL membership as a marker per match and NULL evidence per parameter tuple."""
     snapshot = validated.snapshot
@@ -1247,8 +1311,7 @@ def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domai
     nodes = plan.node_map()
     consumer = nodes[sub.consumers[0]]
     sites = {c for s in plan.subplans for c in s.consumers}
-    if (not isinstance(consumer, (Filter, Project)) or not bag_consumer(consumer)
-            or not bag_observed_nodes(validated, nodes)[consumer.id]
+    if (not _boolean_consumer(validated, nodes, consumer)
             or not _closed_boolean_input(validated, consumer.input, nodes, sites)
             or not _closed_boolean_input(validated, sub.root, nodes, sites)):
         return
@@ -1371,8 +1434,7 @@ def domain_exists_probes(validated, sub=None, *, inner_keys=False):
         return
     nodes = plan.node_map()
     consumer = nodes[sub.consumers[0]]
-    if (not isinstance(consumer, (Filter, Project)) or not bag_consumer(consumer)
-            or not bag_observed_nodes(validated, nodes).get(consumer.id)):
+    if not _boolean_consumer(validated, nodes, consumer):
         return
     sites = {c for s in plan.subplans for c in s.consumers}
     if not (_closed_boolean_input(validated, consumer.input, nodes, sites) and _closed_boolean_input(validated, sub.root, nodes, sites)):

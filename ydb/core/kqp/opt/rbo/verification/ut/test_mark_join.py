@@ -7,10 +7,12 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Column, JoinKey, MarkJoin, Plan, Scan, ScanColumn, Snapshot, SnapshotError, Table,
+    Column, ExistsSubplan, Expr, InSubplan, JoinKey, Limit, MarkJoin, Plan, Project, Projection, Scan, ScanColumn,
+    Snapshot, SnapshotError, SubplanOutput, Table,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Relation, Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import domain_mark_probes, subquery_observation
 
 from .test_join import SOLVER, _evaluator
 
@@ -76,6 +78,48 @@ class MarkJoinTest(unittest.TestCase):
                 result = evaluator._mark_join(node, left, relation("R", right))
                 self.assertEqual([r.values["hit"] for r in result.rows],
                                  [Value("Bool", smt.FALSE, smt.bool_value(v)) for v in expected])
+
+    @unittest.skipUnless(SOLVER, "Z3 is required")
+    def test_domain_mark_preserves_null_groups_and_nullable_results_before_a_limit(self):
+        def col(name):
+            return Expr("column", column=name)
+
+        base = snapshot()
+        left, right, _ = base.plan.nodes
+        output = Project("result", left.id, (Projection("match", col("call")), Projection("probe", col("Lx"))), True)
+        cap = Expr("literal", result_type="Uint64", nullable=False, value=2)
+        limit = Limit("take", output.id, cap, None, "undefined")
+        predicate = Expr("eq", (col("Lg"), col("Rg")), null_safe=True)
+        for sub in (ExistsSubplan("call", right.id, predicate, ("Lg",), (output.id,)),
+                    InSubplan("call", right.id, SubplanOutput("Lx", "Int64", True), SubplanOutput("Rx", "Int64", True),
+                              (output.id,), True, ("Lg", "Lx"), predicate)):
+            plan = Plan((left, right, output, limit), limit.id, ("match", "probe"), (sub,))
+            before = replace(base, plan=plan)
+            validated = ValidatedPlan(before)
+            form, = domain_mark_probes(validated)
+            mark, = (n for n in form.plan.nodes if isinstance(n, MarkJoin))
+            key, = mark.keys
+            self.assertEqual(key.left, "Lg")
+            self.assertTrue(key.equal_nulls)
+            # Ignore a NULL parameter, or leave out the element comparison.
+            changes = [replace(mark, keys=(replace(key, equal_nulls=False),))]
+            if mark.mark_keys:
+                changes.append(replace(mark, mark_keys=()))
+            for variant in (mark, *changes):
+                with self.subTest(call=type(sub).__name__, variant=variant):
+                    nodes = tuple(variant if n == mark else n for n in form.plan.nodes)
+                    candidate = replace(form, plan=replace(form.plan, nodes=nodes))
+                    proved = subquery_observation(validated, candidate, ValidatedPlan(candidate).schemas, 10**18)
+                    self.assertEqual(proved, "bag" if variant == mark else None)
+                    direct = verify.build_logical_kernel_problem_for_tests(before, candidate, 2, 5000)
+                    self.assertIsNone(direct.proof_method)
+                    status = verify.solve(direct, SOLVER, 2, 5000).status
+                    self.assertEqual(status, "VERIFIED_BOUNDED" if variant == mark else "COUNTEREXAMPLE")
+
+            # A limit in the domain itself can choose a different subset.
+            prefix = replace(limit, id="pick", input=left.id, count=replace(cap, value=1))
+            partial = replace(plan, nodes=(left, right, prefix, replace(output, input=prefix.id), limit))
+            self.assertFalse(list(domain_mark_probes(ValidatedPlan(replace(base, plan=partial)))))
 
     def test_requires_fresh_output_and_separate_valid_key_lists(self):
         good = snapshot()
