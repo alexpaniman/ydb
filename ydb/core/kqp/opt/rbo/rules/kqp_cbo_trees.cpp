@@ -432,8 +432,7 @@ TIntrusivePtr<IOperator> ConvertOptimizedTree(
             joinKeys.Add({leftKey, rightKey, join->LeftJoinKeys[i].EqualNulls});
         }
 
-        // Build the selected preparation only on the winner. Group by the
-        // complete ON key, including keys restored by AddMissingConditions.
+        // Group by the same ON keys used to price this preparation.
         if (join->Preparation == EJoinPreparation::DistinctRightKeys) {
             TOrderedIUs<> keys(joinKeys.Right().begin(), joinKeys.Right().end());
             auto distinct = MakeIntrusive<TOpAggregate>(std::move(rightArg), TAggregationIUs{}, std::move(keys),

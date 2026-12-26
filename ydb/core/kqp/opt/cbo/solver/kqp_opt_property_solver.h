@@ -21,6 +21,7 @@ class TPropertyJoinSolver {
     using TGraph = TJoinHypergraph<TNodeSet>;
     using TEdge = typename TGraph::TEdge;
     using TOrientation = typename TJoinCut<TNodeSet>::TOrientation;
+    using TIndex = typename TJoinCut<TNodeSet>::TIndex;
     using TFrontier = TJoinFrontier<TProperties...>;
     using TEntry = typename TFrontier::TEntry;
     using TStates = typename TFrontier::TStates;
@@ -43,14 +44,14 @@ class TPropertyJoinSolver {
 
     struct TGroup {
         TFrontier Plans;
-        TDynBitMap Incident;
+        TIndex Index;
     };
 
     struct TJoinContext {
         TFrontier& Output;
+        const TJoinKeys& Keys;
         THints Hints;
         bool Root;
-        TJoinKeys Keys;
         std::optional<double> FilterSelectivity;
     };
 
@@ -96,7 +97,7 @@ public:
             for (TSetBitsIt<TNodeSet> bits(e.Left | e.Right); bits.HasNext();) {
                 TNodeSet leaf;
                 leaf.set(bits.Next());
-                Memo_.at(leaf).Incident.Set(i);
+                Memo_.at(leaf).Index.Incident.Set(i);
             }
         }
 
@@ -129,33 +130,30 @@ private:
         CheckTimeout();
         const auto& first = Memo_.at(a);
         const auto& second = Memo_.at(b);
-        const TJoinCut inputs(Graph_, a, b, first.Incident, second.Incident);
-        if (!inputs.Forward && !inputs.Reverse) {
+        const TJoinCut cut(Graph_, a, b, first.Index, second.Index);
+        if (!cut.IsValid()) {
             return;
         }
         const auto set = a | b;
         auto& output = Memo_[set];
+        const auto keys = cut.SearchKeys(first.Index, second.Index);
         if (output.Plans.Empty()) {
-            output.Incident = first.Incident | second.Incident;
+            output.Index = TIndex::Combine(first.Index, second.Index, keys);
         }
-        const TJoinContext cut{output.Plans, GetHints(set), set == Root_, TJoinKeys(inputs), inputs.FilterSelectivity()};
-        // DPHyp orders the pair by vertex ID. Prefer the original edge
-        // direction when both orders are legal so cost ties stay stable.
-        const bool flip = !inputs.Forward || (inputs.Reverse && inputs.Edges.front()->IsReversed);
-        const auto forward = inputs.Orient(flip);
-        const auto reverse = inputs.Orient(!flip);
-        const auto& left = flip ? second.Plans : first.Plans;
-        const auto& right = flip ? first.Plans : second.Plans;
+        const TJoinContext context{output.Plans, keys, GetHints(set), set == Root_, cut.FilterSelectivity()};
+        const auto inputs = cut.Preferred();
+        const auto& left = inputs.Flipped ? second.Plans : first.Plans;
+        const auto& right = inputs.Flipped ? first.Plans : second.Plans;
 
         // JoinType forces a direct algorithm, bypassing applicability checks.
         // The cut, including JoinOrder, determines the legal orientations.
         auto consider = [&](auto choice) {
-            TryImplementation(cut, left, right, forward, choice);
-            if (inputs.Forward && inputs.Reverse) {
-                TryImplementation(cut, right, left, reverse, choice);
+            TryImplementation(context, left, right, inputs, choice);
+            if (cut.CanSwap()) {
+                TryImplementation(context, right, left, inputs.Swapped(), choice);
             }
         };
-        if (auto* hint = cut.Hints.Algorithm) {
+        if (auto* hint = context.Hints.Algorithm) {
             hint->Applied = true;
             consider(hint->Algo);
             return;
@@ -163,7 +161,7 @@ private:
         for (auto algo : AllJoinAlgos) {
             consider(algo);
         }
-        for (auto implementation : Provider_.AdditionalJoinImplementations(forward.Edge().JoinKind)) {
+        for (auto implementation : Provider_.AdditionalJoinImplementations(inputs.PrimaryEdge().JoinKind)) {
             consider(implementation);
         }
     }
@@ -173,30 +171,30 @@ private:
     // for x may be redundant for y. If Bind supplies no rule, this branch
     // stops before we form any pairs.
     template <class TChoice, class... TRules>
-    Y_FORCE_INLINE void TryImplementation(const TJoinContext& cut, const TFrontier& left, const TFrontier& right,
+    Y_FORCE_INLINE void TryImplementation(const TJoinContext& context, const TFrontier& left, const TFrontier& right,
                                           const TOrientation& inputs, TChoice choice, const TRules&... rules) {
         const TJoinImplementation impl{choice};
         if constexpr (sizeof...(rules) < sizeof...(TProperties)) {
             using TProperty = std::tuple_element_t<sizeof...(rules), decltype(Properties_)>;
             const auto& property = std::get<TProperty>(Properties_);
             property.Bind(inputs, impl, [&](const CJoinRule<typename TProperty::TState> auto& rule) {
-                TryImplementation(cut, left, right, inputs, choice, rules..., rule);
+                TryImplementation(context, left, right, inputs, choice, rules..., rule);
             });
         } else {
-            const auto& edge = inputs.Edge();
-            const auto& lhsKeys = inputs.Flipped ? cut.Keys.Right : cut.Keys.Left;
-            const auto& rhsKeys = inputs.Flipped ? cut.Keys.Left : cut.Keys.Right;
+            const auto& edge = inputs.PrimaryEdge();
+            const auto& lhsKeys = inputs.Flipped ? context.Keys.Right : context.Keys.Left;
+            const auto& rhsKeys = inputs.Flipped ? context.Keys.Left : context.Keys.Right;
             auto visit = [&](const TEntry& lhs, const TEntry& rhs) {
                 auto combine = [&](const TOptimizerStatistics& l, const TOptimizerStatistics& r) {
                     auto cost = [&](const TJoinActions& actions) {
-                        Cost(cut, lhs, rhs, edge, impl, {l, lhsKeys}, {r, rhsKeys}, actions, rules...);
+                        Cost(context, lhs, rhs, edge, impl, {l, lhsKeys}, {r, rhsKeys}, actions, rules...);
                     };
                     const TJoinActions actions{.Alternative = lhs.Alternative || rhs.Alternative};
                     TStates::ForEachChoice(lhs.States, rhs.States, actions, cost, rules...);
                 };
                 // Keep the provider callback out of the direct algorithm loop.
                 if constexpr (std::same_as<TChoice, EJoinAlgoType>) {
-                    if (cut.Hints.Algorithm ||
+                    if (context.Hints.Algorithm ||
                         Provider_.IsJoinApplicable(lhs.Plan, rhs.Plan, lhsKeys, rhsKeys, impl.Algo, edge.JoinKind)) {
                         combine(lhs.Plan->Stats, rhs.Plan->Stats);
                     }
@@ -217,16 +215,16 @@ private:
     // only the input estimates. Bind sees the implementation so each property
     // can account for any layout the preparation destroys or supplies.
     template <class... TRules>
-    Y_FORCE_INLINE void Cost(const TJoinContext& cut, const TEntry& lhs, const TEntry& rhs, const TEdge& edge,
+    Y_FORCE_INLINE void Cost(const TJoinContext& context, const TEntry& lhs, const TEntry& rhs, const TEdge& edge,
                              TJoinImplementation impl, TCostInput left, TCostInput right, const TJoinActions& actions,
                              const TRules&... rules) {
         if constexpr (sizeof...(rules) != 0) {
             CheckTimeout();
         }
-        const auto filter = cut.FilterSelectivity;
+        const auto filter = context.FilterSelectivity;
         auto stats = Provider_.ComputeJoinStatsV2(left.Stats, right.Stats, left.Keys, right.Keys, impl.Algo,
-            edge.JoinKind, filter ? nullptr : cut.Hints.Rows, actions.ShuffleLeft.has_value(),
-            actions.ShuffleRight.has_value(), filter ? nullptr : cut.Hints.Bytes);
+            edge.JoinKind, filter ? nullptr : context.Hints.Rows, actions.ShuffleLeft(),
+            actions.ShuffleRight(), filter ? nullptr : context.Hints.Bytes);
 
         // If a join produces 40 rows and a residual filter passes 10%, charge
         // the join for 40 rows and let its parent see 4. Apply hints to the
@@ -238,17 +236,17 @@ private:
             stats.Nrows *= *filter;
             stats.ByteSize *= *filter;
             stats.Selectivity *= *filter;
-            cut.Hints.Apply(stats);
+            context.Hints.Apply(stats);
         }
         // Each property sees all actions, including work requested by other
         // properties that may affect what this join preserves.
         TStates states{rules.Deliver(stats, lhs.States.template Get<TProperties>(),
                                      rhs.States.template Get<TProperties>(), actions)...};
         auto make = [&] {
-            // Allocate a node only when the plan enters the frontier.
-            // AddMissingConditions fills in the other predicates on the winner.
+            // Allocate only on admission. The winner reconstructs its cut
+            // after search, so candidates need no key vectors.
             auto node = std::make_shared<TJoinOptimizerNodeInternal>(std::move(stats), lhs.Plan, rhs.Plan,
-                edge.LeftJoinKeys, edge.RightJoinKeys, edge.JoinKind, impl, edge.LeftAny, edge.RightAny);
+                edge.JoinKind, impl, edge.LeftAny, edge.RightAny);
             if (filter) {
                 node->StatsBeforeFilter = std::make_shared<TOptimizerStatistics>(node->Stats);
                 node->StatsBeforeFilter->Nrows = rows;
@@ -258,7 +256,7 @@ private:
             actions.Apply(*node);
             return node;
         };
-        cut.Output.Insert(stats.Cost, actions.Alternative, std::move(states), cut.Root, make,
+        context.Output.Insert(stats.Cost, actions.Alternative, std::move(states), context.Root, make,
             std::get<TProperties>(Properties_)...);
     }
 

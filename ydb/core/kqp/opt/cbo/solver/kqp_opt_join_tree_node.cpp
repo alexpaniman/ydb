@@ -28,31 +28,19 @@ bool HaveSameKeyType(const TRelOptimizerNode& left, const TJoinColumn& lhs,
     return leftType && rightType && IsSameAnnotation(RemoveOptionality(*leftType), RemoveOptionality(*rightType));
 }
 
-std::shared_ptr<TJoinOptimizerNode> TJoinOptimizerNodeInternal::Materialize(
-    const std::shared_ptr<IBaseOptimizerNode>& left,
-    const std::shared_ptr<IBaseOptimizerNode>& right,
-    const TFDStorage* orderings
-) {
-    auto join = std::make_shared<TJoinOptimizerNode>(
-        left, right, LeftJoinKeys, RightJoinKeys, JoinType, Implementation.Algo, LeftAny, RightAny
-    );
-    join->Stats = std::move(Stats);
-    join->Preparation = Implementation.Preparation;
-    join->StatsBeforeFilter = std::move(StatsBeforeFilter);
-
-    auto shuffleBy = [&](i64 key, const TVector<TJoinColumn>& joinKeys) -> TVector<TJoinColumn> {
-        if (key == DontShuffle || (Implementation.Algo != EJoinAlgoType::GraceJoin && Implementation.Algo != EJoinAlgoType::ReverseBlockJoin)) {
-            return {};
-        }
-        if (key == NoOrdering || !orderings) {
-            return joinKeys;
-        }
-        return orderings->GetInterestingOrderingsColumnNamesByIdx(key);
-    };
-
-    join->ShuffleLeftSideBy = shuffleBy(ShuffleLeftSideByOrderingIdx, LeftJoinKeys);
-    join->ShuffleRightSideBy = shuffleBy(ShuffleRightSideByOrderingIdx, RightJoinKeys);
-    return join;
+void TJoinOptimizerNodeInternal::Print(std::stringstream& stream, int ntabs) {
+    const std::string indent(3 * ntabs, ' ');
+    stream << indent << ToString(JoinType) << "," << ToString(Implementation.Algo);
+    if (Implementation.Preparation != EJoinPreparation::None) {
+        stream << "," << ToString(Implementation.Preparation);
+    }
+    stream << "\n";
+    if (Exchange) {
+        stream << indent << "  Shuffle edge " << Exchange->Edge << " (left=" << Exchange->Left
+               << ", right=" << Exchange->Right << ")\n";
+    }
+    LeftArg->Print(stream, ntabs + 1);
+    RightArg->Print(stream, ntabs + 1);
 }
 
 } // namespace NKikimr::NKqp
