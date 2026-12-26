@@ -161,6 +161,32 @@ class TextFunctionTest(unittest.TestCase):
             self.assertEqual(result.status, "COUNTEREXAMPLE")
             self.assertEqual(result.witness["T"][0]["x"], "2001-01-12")
 
+    def test_utf8_bytes_commutes_with_optional_lift(self):
+        def lift(value, kind):
+            absent = Expr("null", result_type=kind, nullable=True)
+            return Expr("if", (_literal(True, "Bool"), value, absent), result_type=kind, nullable=True)
+
+        def as_bytes(value, nullable):
+            return Expr("utf8_bytes", (value,), result_type="String", nullable=nullable)
+
+        table = Table("T", (Column("x", "Utf8", False), Column("y", "Utf8", False)), ())
+        scan = Scan("s", "T", tuple(ScanColumn(c.name, c.name) for c in table.columns), None, None)
+
+        def plan(text):
+            project = Project("p", "s", (Projection("out", text),), False)
+            return Snapshot((table,), Plan((scan, project), "p", ("out",), ()), unordered_result=True)
+
+        x = Expr("column", column="x")
+        before = plan(lift(as_bytes(x, False), "String"))
+        for source in (x, Expr("column", column="y")):
+            after = plan(as_bytes(lift(source, "Utf8"), True))
+            proof = build_transformation_pair_problem(before, after, 10**18, 5000,
+                                                      observation_snapshot=before, structural_only=True)
+            self.assertEqual(proof is not None, source == x)
+            raw = build_logical_kernel_problem_for_tests(before, after, 1, 5000)
+            self.assertEqual(solve(raw, SOLVER, 1, 5000).status,
+                             "VERIFIED_BOUNDED" if source == x else "COUNTEREXAMPLE")
+
     def test_like_conjunction_can_replay_a_row_matching_both_patterns(self):
         text = Expr("utf8_bytes", (Expr("column", column="y"),), result_type="String", nullable=True)
 
@@ -419,6 +445,7 @@ class TextFunctionTest(unittest.TestCase):
 
     def test_concat_replay_keeps_the_overflow_exclusion(self):
         x, y = Expr("column", column="x"), Expr("column", column="y")
+
         def name(sep):
             prefix = _text_call("Concat", x, _literal(sep))
             return _text_call("Concat", prefix, y, nullable=True)

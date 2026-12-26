@@ -1593,10 +1593,15 @@ class AdapterTest(unittest.TestCase):
         guarded = {"kind": "if_present", "optional": col, "present": body, "missing": {"kind": "null", "type": "Date"},
                    "type": "Date", "nullable": True}
         expected = {"kind": "text_call", "name": "ParseDate", "args": [col], "type": "Date", "nullable": True}
-        self.assertEqual(storage_predicate(guarded, {"day": ("Utf8", True)}), expected)
-        self.assertEqual(storage_predicate({**body, "args": [col]}, {"day": ("String", False)}), expected)
-        changed = {**guarded, "missing": {"kind": "literal", "type": "Date", "value": 0}}
-        self.assertEqual(storage_predicate(changed, {"day": ("Utf8", True)}), changed)
+        for call in (body, {**expected, "args": body["args"]}):
+            guarded["present"] = call
+            self.assertEqual(storage_predicate(guarded, {"day": ("Utf8", True)}), expected)
+            self.assertEqual(storage_predicate({**call, "args": [col]}, {"day": ("String", False)}), expected)
+            for changed in (
+                {**guarded, "missing": {"kind": "literal", "type": "Date", "value": 0}},
+                {**guarded, "present": {**call, "args": [{"kind": "bound", "depth": 1}]}},
+            ):
+                self.assertEqual(storage_predicate(changed, {"day": ("Utf8", True)}), changed)
 
     def test_native_final_capture_requires_complete_result_mapping(self):
         from native_adapter.endpoints import load_capture

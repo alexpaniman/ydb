@@ -236,7 +236,14 @@ class LogicalTerms:
                     return self.call(TRUE if matches else FALSE, ())
         if expr.kind == "eq":
             args = tuple(sorted(args))
-        key = self.intern(("call", replace(expr, args=()), args))
+        # Utf8 -> String forwards the bytes and the NULL flag. The
+        # validator checks the static nullability against the source, but
+        # lifting a value to Optional before or after this operation gives
+        # the same result. Keep the operation and its actual argument.
+        head = replace(expr, args=())
+        if expr.kind == "utf8_bytes":
+            head = replace(head, nullable=True)
+        key = self.intern(("call", head, args))
         self.conditions.record_test(key, expr, args)
         if expr.kind in {"add", "sub", "mul"} and expr.result_type in INTEGER_TYPES:
             left, right = (self.integral_divisors.get(a, 1) for a in args)

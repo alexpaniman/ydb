@@ -561,12 +561,17 @@ def _like(value, columns):
 def _parse_date(value, columns):
     guarded = value.get("kind") == "if_present"
     body = value.get("present") if guarded else value
-    if not isinstance(body, dict) or body.get("fingerprint") != "yql-string-date-safe-cast-v1":
+    if not isinstance(body, dict):
         return None
     args = body.get("args")
-    if (not isinstance(args, list) or len(args) != 1
-            or body != {"kind": "opaque", "fingerprint": "yql-string-date-safe-cast-v1", "args": args,
-                        "type": "Date", "nullable": True}):
+    if not isinstance(args, list) or len(args) != 1:
+        return None
+    # The direct exporter now names the same nullable parse that older
+    # snapshots encoded as a typed opaque call. In either form NULL input
+    # propagates. Only remove the exact guard binding this argument.
+    signature = {"args": args, "type": "Date", "nullable": True}
+    if body not in (dict(signature, kind="opaque", fingerprint="yql-string-date-safe-cast-v1"),
+                    dict(signature, kind="text_call", name="ParseDate")):
         return None
     source = value.get("optional") if guarded else args[0]
     if not isinstance(source, dict) or set(source) != {"kind", "column"} or source["kind"] != "column":
