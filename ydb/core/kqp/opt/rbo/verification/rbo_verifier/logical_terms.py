@@ -434,6 +434,17 @@ class LogicalTerms:
             return args[1]
         return self.call(expr, args, input_schema)
 
+    def presence_test(self, field):
+        """Canonical positive IS NOT NULL condition on a column.
+
+        For reflexive slot types, Exists(x) and x = x keep exactly the same
+        rows. In a projection or under NOT, FALSE and UNKNOWN can be
+        distinguished. A present Decimal NaN does not equal itself.
+        """
+        if self.conditions.equality_types.get(field) in TRANSITIVE_TYPES:
+            return self.call(Expr("eq"), (field, field))
+        return self.call(Expr("exists"), (field,))
+
     def conjuncts(self, expr, columns, positive=True):
         # A filter observes SQL TRUE. In negative positions it needs SQL FALSE,
         # which still excludes UNKNOWN. A Boolean default can be elided only
@@ -508,6 +519,10 @@ class LogicalTerms:
             return frozenset((self.markers[value],))
         if positive and self.conditions.literals.get(value) == TRUE:
             return frozenset()
+        if positive and expr.kind == "exists" and expr.args[0].kind == "column":
+            field = columns[expr.args[0].column]
+            if field not in self.markers:
+                return frozenset((self.presence_test(field),))
         if positive:
             predicate = value
         elif (inverse := self.conditions.integer_complement(value)) is not None:

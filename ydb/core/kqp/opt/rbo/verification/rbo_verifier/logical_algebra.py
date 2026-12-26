@@ -646,7 +646,7 @@ class _Algebra:
                 value = inputs[c.expression.column]
                 if (not self.before_evaluation or not c.require_total or
                         (value not in self.counts.required_values
-                         and self.terms.call(Expr("exists"), (value,)) not in source.predicates)):
+                         and self.terms.presence_test(value) not in source.predicates)):
                     raise OutsideAlgebra
             if (c.require_at_most_one is not None and (node.input, c.require_at_most_one) not in self.singleton_counts
                     and self.terms.integral_magnitudes.get(inputs[c.require_at_most_one], 2) > 1):

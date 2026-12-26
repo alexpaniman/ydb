@@ -1245,6 +1245,31 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assert_agrees_with_rows(selected(Expr("not", (coalesced,))), selected(Expr("lte", args)), "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_positive_presence_matches_only_reflexive_filter_equality(self):
+        x = Expr("column", column="x")
+        exists = Expr("exists", (x,))
+        same = Expr("eq", (x, x))
+
+        def selected(predicate, dtype="Int32"):
+            table = Table("items", (Column("x", dtype, True),), ())
+            scan = Scan("s", table.name, (ScanColumn("x", "x"),), None, None)
+            return Snapshot((table,), Plan((scan, Filter("f", "s", predicate)), "f", ("x",), ()))
+
+        def check(before, after, expected):
+            proof = proven_observation(before, after, before_evaluation=True, row_bound=10**18,
+                                       schemas=(ValidatedPlan(before).schemas, ValidatedPlan(after).schemas),
+                                       preserve_scan_order=False)
+            self.assertEqual(proof is not None, expected)
+            problem = build_logical_kernel_problem_for_tests(before, after, 1, 3000)
+            self.assertEqual(solve(problem, SOLVER, 1, 3000).status,
+                             "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
+
+        check(selected(exists), selected(same), True)
+        check(selected(Expr("not", (exists,))), selected(Expr("not", (same,))), False)
+        check(selected(exists), selected(replace(same, null_safe=True)), False)
+        check(selected(exists, "Decimal(8,2)"), selected(same, "Decimal(8,2)"), False)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_self_comparison_needs_required_reflexive_results(self):
         table = Table("items", (Column("x", "Int32", False), Column("y", "Int32", False)), ())
         scan = Scan("s", table.name, (ScanColumn("x", "x"), ScanColumn("y", "y")), None, None)

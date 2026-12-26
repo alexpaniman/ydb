@@ -2199,6 +2199,16 @@ and a fifth of the remaining budget. The main deadline keeps running.
 The [protocol tests](ut/test_solver.py) include a difference that requires
 two rows, a timeout and an unresolved model exclusion.
 
+### Presence checks in filters
+
+[Predicate normalization](rbo_verifier/logical_terms.py) gives a positive
+`Exists(x)` test and ordinary `x = x` the same condition for column types
+with reflexive equality. Both keep every present value. For NULL, the
+former returns FALSE and the latter UNKNOWN, so the equivalence holds
+only at a test for TRUE. [Negative cases](ut/test_logical_congruence.py)
+cover NOT, null-safe equality and Decimal NaN. A checked Unwrap can rely
+on this condition only if it holds on its producer's input.
+
 ### Null-equal join keys
 
 A side-explicit join key may carry `equal_nulls: true`; absence retains ordinary
