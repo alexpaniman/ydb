@@ -1,5 +1,6 @@
 """Equivalent subquery forms using the lookup keys of eligible outer rows."""
 
+from collections import Counter
 from dataclasses import replace
 from itertools import chain, count
 
@@ -7,7 +8,7 @@ from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
     Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, MarkJoin, OuterBind, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
-    _plan_descendants, _total_probe_expression, expression_columns, query_parameters, snapshot_expressions,
+    _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs, query_parameters, snapshot_expressions,
 )
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, is_decimal_type, key_matches_itself
 from .logical_congruence import input_cardinality_bound, proven_observation, required_filter_columns
@@ -19,7 +20,7 @@ from .lateral_expansion import (
 )
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names,
-    grouped_aggregate, is_key_only_group, is_scalar_group, projection_chain, subquery_form,
+    grouped_aggregate, is_key_only_group, is_scalar_group, null_on_empty_group, projection_chain, subquery_form,
 )
 
 
@@ -76,6 +77,15 @@ def correlated_bag_observation(before, after, row_bound):
                                   schemas=(grouped.schemas, target.schemas), preserve_scan_order=False) is not None:
                 return "bag"
         elif target is not None and subquery_observation(before, target.snapshot, target.schemas, row_bound) is not None:
+            return "bag"
+    direct = _grouped_lateral_lookups(before, row_bound, direct=True)
+    if direct is not None:
+        # Projection congruence keeps any surrounding scalar errors at
+        # their original sites. The bag algebra instead checks totality.
+        if projected_observation(direct, after, require_layout_change=False) is not None:
+            return "bag"
+        if proven_observation(direct.snapshot, after.snapshot, before_evaluation=True, row_bound=row_bound,
+                              schemas=(direct.schemas, after.schemas), preserve_scan_order=False) is not None:
             return "bag"
     # EXISTS under OR can leave several correlated TRUE markers. Unlike
     # scalar probes, each one only needs the set of keys with a match.
@@ -176,6 +186,23 @@ def _inner_group_key(predicate, local, inner_schema, outer_type, *, allow_null_s
             return None
         common = key
     return common
+
+
+def _presence_filter(selected, keys):
+    """Expose the NULL test left by substituting a reflexive parameter key.
+
+    Both callers have checked the key types and totality of the filter.
+    Only a positive conjunct observes FALSE and NULL in the same way.
+    Leave null-safe comparisons and expressions inside NOT/OR untouched.
+    """
+    rest, checks = [], []
+    for term in _conjuncts(selected.predicate):
+        if (term.kind == "eq" and not term.null_safe and term.args[0] == term.args[1]
+                and term.args[0].kind == "column" and term.args[0].column in keys):
+            checks.append(Expr("exists", term.args[:1]))
+        else:
+            rest.append(term)
+    return replace(selected, predicate=_and(rest + checks)) if checks else selected
 
 
 def _lookup_bindings(nodes, where, parameters):
@@ -788,7 +815,51 @@ def folded_boolean_probes(before, after, row_bound):
             continue
 
 
-def _grouped_lateral_lookup(apply, nodes, schemas, fresh, stable_group):
+def _direct_group_result(grouped, projects, outputs, fresh):
+    """Carry the group keys through the scalar computation on matching rows."""
+    if not null_on_empty_group(grouped, projects, outputs):
+        return None
+    fields = tuple(copy_column(k, k) for k in grouped.keys)
+    steps = [grouped]
+    for node in projects:
+        steps.append(replace(node, id=fresh("value"), input=steps[-1].id, columns=node.columns + fields))
+    return steps
+
+
+def _direct_lateral_group(attach, apply, nodes, schemas, grouped, parameters, projects, fresh):
+    """Fuse the domain and its consumer only if every probe has exactly one tuple."""
+    domain = nodes[apply.left]
+    if (attach.predicate != _TRUE or not is_key_only_group(domain)
+            or set(domain.keys) != parameters.keys() or len(attach.keys) != len(parameters)
+            or {k.right for k in attach.keys} != parameters.keys()):
+        return None
+    outer, probes = copy_origins(nodes[attach.left], nodes, schemas)
+    base, fields = copy_origins(nodes[domain.input], nodes, schemas)
+    if outer != base:
+        return None
+    bindings = {}
+    for key in attach.keys:
+        slot = schemas[attach.left][key.left]
+        if (fields[key.right] != probes[key.left]
+                or not key_matches_itself(slot.type, slot.nullable, equal_nulls=key.equal_nulls)):
+            return None
+        bindings[key.right] = key.left
+
+    # Every field exposed by Apply, including hidden fields, must agree
+    # when the grouped input is empty. Preserve the domain key on a miss
+    # by copying the original probe value instead of the padded NULL.
+    payload = schemas[apply.id].keys() - parameters.keys()
+    steps = _direct_group_result(grouped, projects, payload, fresh)
+    if steps is None:
+        return None
+    match = tuple(replace(k, right=parameters[k.right]) for k in attach.keys)
+    steps.append(replace(attach, id=fresh("lookup"), right=steps[-1].id, keys=match))
+    outputs = tuple(copy_column(k, bindings.get(k, k)) for k in schemas[attach.id])
+    steps.append(Project(attach.id, steps[-1].id, outputs, False))
+    return steps
+
+
+def _grouped_lateral_lookup(apply, nodes, schemas, fresh, stable_group, attach=None):
     """Replace per-row scalar aggregation by a lookup in the grouped inner bag."""
     from .projection_congruence import _total_at_site
     outputs, group = projection_chain(nodes, nodes[apply.right])
@@ -832,11 +903,18 @@ def _grouped_lateral_lookup(apply, nodes, schemas, fresh, stable_group):
                                      (replace(p, id=fresh("values")) for p in inputs), inner_schema, inner.id,
                                      dict(zip(local, source_keys)), keys, fresh)
     grouped = grouped_aggregate(replace(group, id=fresh("by_key")), steps[-1].id, keys, schemas[group.input])
-    steps.extend(restore_lateral_groups(apply, schemas, grouped, zip(params, keys), outputs, fresh))
+    if attach is not None:
+        direct = _direct_lateral_group(attach, apply, nodes, schemas, grouped, dict(zip(params, keys)), outputs, fresh)
+        if not direct:
+            return None
+        steps[0] = _presence_filter(steps[0], source_keys)
+        steps.extend(direct)
+    else:
+        steps.extend(restore_lateral_groups(apply, schemas, grouped, zip(params, keys), outputs, fresh))
     return steps, grouped.id
 
 
-def _grouped_lateral_lookups(validated, row_bound):
+def _grouped_lateral_lookups(validated, row_bound, *, direct=False):
     from .projection_congruence import _total_at_site
     snapshot = validated.snapshot
     if (snapshot.stage_graph or snapshot.semantic_mode or not any(isinstance(n, LateralApply) for n in snapshot.plan.nodes)
@@ -857,15 +935,24 @@ def _grouped_lateral_lookups(validated, row_bound):
     # move across the lookup, changing when that call is evaluated.
     members = snapshot.plan.subplans
     consumers = {c for s in members for c in s.consumers}
+    attachments = {}
+    if direct:
+        uses = Counter(child for n in nodes.values() for child in plan_node_inputs(n))
+        uses.update(s.root for s in members)
+        attachments = {n.right: n for n in nodes.values() if isinstance(n, Join) and n.kind == "left"
+                       and uses[n.right] == 1 and n.id not in consumers}
     for key, node in nodes.items():
         if isinstance(node, LateralApply):
             if consumers and not consumers.isdisjoint(_plan_descendants(nodes, node.right)):
                 return None
-            change = _grouped_lateral_lookup(node, nodes, context.schemas, fresh, stable)
+            attach = attachments.get(key)
+            if direct and attach is None:
+                continue
+            change = _grouped_lateral_lookup(node, nodes, context.schemas, fresh, stable, attach)
             if change is not None:
                 steps, group = change
                 rewritten.update((n.id, n) for n in steps)
-                groups[key] = group
+                groups[attach.id if attach else key] = group
     if not groups:
         return None
     try:
@@ -877,9 +964,9 @@ def _grouped_lateral_lookups(validated, row_bound):
         # Prove totality and visitation independence on the entire new input.
         normalized = analyze_validated(form)
         stable = order_independent_groups(normalized, row_bound, 4 * len(form.schemas))
-        # Each restored lookup retains the original Apply ID and produces
-        # one row per left row. Check every consumer here, where the bag
-        # algebra can bound downstream aggregates using the lookup's keys.
+        # Check consumers of the replacement site (the Apply or its
+        # enclosing left join). Each lookup returns one row per probe.
+        # This lets the bag proof bound downstream aggregates by key.
         safe = bag_observed_nodes(form, normalized.nodes, stable_group=stable, total=_total_at_site,
                                   bag_roots=(s.root for s in members))
         if all(safe.get(key) and g in form.schemas and stable(g) for key, g in groups.items()):
@@ -944,6 +1031,7 @@ def _distinct_lateral_probe(join, nodes, schemas, fresh):
     # requested by the domain cannot match the left side of this join.
     matches = Filter(fresh("matches"), inner.id, _bind_inner(where.predicate, keys))
     if isinstance(join, MarkJoin):
+        matches = _presence_filter(matches, keys.values())
         lookup = {d: keys[k] for k, d in local.items()}
         probes = tuple(replace(k, right=lookup[k.right]) for k in join.keys)
         return matches, replace(join, right=matches.id, keys=probes)
@@ -1873,6 +1961,27 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
     common.extend(_filtered_parameter_rows(where, input_projects, schemas[inner.id], source,
                                            dict(zip(local_columns, carried)), inner_keys, fresh))
     grouped = grouped_aggregate(group, common[-1].id, inner_keys, schemas[group.input])
+    output_projects = tuple(output_projects)
+    direct = None if use_parameters else _direct_group_result(grouped, output_projects, (sub.output.column,), fresh)
+    if direct:
+        # The parameter is an ordinary equality key in every disjunct.
+        # The rewritten predicate requires key = key, so no NULL key
+        # reaches this group. A miss already supplies the exact result.
+        fields = tuple(copy_column(k, k) for k in inner_keys)
+        summary = Project(fresh("summary"), direct[-1].id, fields + (copy_column(sub.binding, sub.output.column),), False)
+        match = tuple(JoinKey(d, k, schemas[outer.id][d].nullable) for d, k in zip(sub.dependencies, inner_keys))
+        attach = Join(fresh("attach"), outer.id, summary.id, "left", match, _TRUE)
+        selected = replace(consumer, input=attach.id)
+        candidate = nodes | {n.id: n for n in (*common, *direct, summary, attach, selected)}
+        keep = set(_plan_descendants(candidate, plan.root))
+        for descriptor in other_subplans:
+            keep.update(_plan_descendants(candidate, descriptor.root))
+        yield subquery_form(snapshot, candidate, keep, other_subplans)
+        if (not other_subplans and isinstance(consumer, Filter) and bag_consumer(consumer)
+                and sub.binding in required_filter_columns(consumer.predicate)):
+            candidate[attach.id] = replace(attach, kind="inner")
+            yield subquery_form(snapshot, candidate, keep, other_subplans)
+
     # Missing groups supply NULL for SUM, MIN, MAX and AVG, and zero for
     # COUNT. Restore these values before evaluating the scalar expression.
     lookup = Join(fresh("lookup"), domain.id, grouped.id, "left", tuple(JoinKey(d, k, True) for d, k in zip(domain_keys, inner_keys)), _TRUE)

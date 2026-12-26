@@ -2357,6 +2357,28 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_lateral_mark_rechecks_other_conjuncts_after_key_substitution(self):
+        _, middle = lateral_exists_pair(mark=True)
+        nodes = middle.plan.node_map()
+        where = nodes["where"]
+        value = Expr("column", column="inner.x")
+        extra = Expr("lt", (value, Expr("literal", result_type="Int64", value=5, nullable=False)))
+        nodes["where"] = replace(where, predicate=Expr("and", (where.predicate, extra)))
+        before = replace(middle, plan=replace(middle.plan, nodes=tuple(nodes.values())))
+        marker = nodes["lookup"]
+        keep = ("outer_scan", "inner_scan", "where", "lookup", "main_filter")
+        nodes["lookup"] = replace(marker, right="where", keys=(JoinKey("outer.x", "inner.x"),))
+        for test, expected in ((extra, "VERIFIED_BOUNDED"), (replace(extra, kind="gt"), "COUNTEREXAMPLE")):
+            predicate = Expr("and", (test, Expr("exists", (value,))))
+            nodes["where"] = replace(where, input="inner_scan", predicate=predicate)
+            after = replace(middle, plan=replace(middle.plan, nodes=tuple(nodes[k] for k in keep)))
+            proof = correlated_bag_observation(ValidatedPlan(before), ValidatedPlan(after), 10**18)
+            self.assertEqual(proof, "bag" if test == extra else None)
+            problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+            self.assertIsNone(problem.proof_method)
+            self.assertEqual(solve(problem, SOLVER, 2, 10000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_lateral_exists_mark_preserves_the_left_stream(self):
         before, middle = lateral_exists_pair(mark=True)
         self.assertEqual(correlated_bag_observation(ValidatedPlan(before), ValidatedPlan(middle), 10**18), "bag")
@@ -3723,6 +3745,66 @@ class LogicalCongruenceTest(unittest.TestCase):
         self.assertIs(expand_lateral_joins(shared), shared)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_removing_the_scalar_domain_requires_null_on_miss_and_exact_probe_keys(self):
+        def replace_node(plan, new):
+            nodes = tuple(new if node.id == new.id else node for node in plan.plan.nodes)
+            return replace(plan, plan=replace(plan.plan, nodes=nodes))
+
+        def shortcut(plan):
+            return _grouped_lateral_lookups(ValidatedPlan(plan), 10**18, direct=True)
+
+        def rows(lhs, rhs):
+            problem = build_logical_kernel_problem_for_tests(lhs, rhs, 2, 10000)
+            self.assertIsNone(problem.proof_method)
+            return solve(problem, SOLVER, 2, 10000).status
+
+        _, count = scalar_apply_pair(_correlated_scalar_snapshot("count"))
+        self.assertIsNone(shortcut(count))
+        _, before = scalar_apply_pair(_correlated_scalar_snapshot("sum"))
+        nodes = before.plan.node_map()
+        scalar = nodes["scalar_result"]
+        value, = scalar.columns
+        two = Expr("literal", result_type="Int64", value=2, nullable=False)
+        scaled = Expr("mul", (two, value.expression), result_type="Int64", nullable=True)
+        before = replace_node(before, replace(scalar, columns=(replace(value, expression=scaled),)))
+        # Even the domain field is observable for an unmatched outer row.
+        root = nodes[before.plan.root]
+        exposed = Projection("key", Expr("column", column="domain.k"))
+        before = replace_node(before, replace(root, columns=(*root.columns, exposed)))
+        before = replace(before, plan=replace(before.plan, output=(*before.plan.output, "key")))
+        direct = shortcut(before)
+        self.assertIsNotNone(direct)
+        self.assertEqual(sum(isinstance(n, Join) for n in direct.snapshot.plan.nodes), 1)
+        self.assertEqual(correlated_bag_observation(ValidatedPlan(before), direct, 10**18), "bag")
+        self.assertEqual(rows(before, direct.snapshot), "VERIFIED_BOUNDED")
+
+        attach = nodes["attach"]
+        wrong = replace(attach, keys=(replace(attach.keys[0], equal_nulls=False),))
+        changed = replace_node(before, wrong)
+        self.assertIsNone(shortcut(changed))
+        self.assertEqual(rows(changed, direct.snapshot), "VERIFIED_BOUNDED")
+        # A predicate or key derived from a different domain can drop a
+        # non-NULL match on the inner side of the final join.
+        self.assertIsNone(shortcut(replace_node(before, replace(attach, predicate=replace(attach.predicate, value=False)))))
+        domain = nodes["domain_names"]
+        doubled = replace(scaled, args=(two, domain.columns[0].expression))
+        altered = replace(domain, columns=(replace(domain.columns[0], expression=doubled),))
+        self.assertIsNone(shortcut(replace_node(before, altered)))
+
+        # COALESCE(SUM(...), 2) is 2 on an empty input. Moving it below
+        # a single left join would produce NULL for that same input.
+        coalesce = Expr("if_present", (value.expression, Expr("bound", depth=0), two), result_type="Int64", nullable=False)
+        changed = replace_node(before, replace(scalar, columns=(replace(value, expression=coalesce),)))
+        self.assertIsNone(shortcut(changed))
+        producer = next(p for p in direct.snapshot.plan.nodes
+                        if isinstance(p, Project) and any(c.expression == scaled for c in p.columns))
+        moved = replace(producer, columns=tuple(
+            replace(c, expression=coalesce) if c.expression == scaled else c for c in producer.columns))
+        wrong = replace_node(direct.snapshot, moved)
+        self.assertIsNone(correlated_bag_observation(ValidatedPlan(changed), ValidatedPlan(wrong), 10**18))
+        self.assertEqual(rows(changed, wrong), "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_grouped_inner_lookup_matches_lateral_aggregate_on_each_parameter_tuple(self):
         def cross_check(before, after, expected):
             problem = build_logical_kernel_problem_for_tests(before, after, 2, 20000)
@@ -4067,17 +4149,19 @@ class LogicalCongruenceTest(unittest.TestCase):
     def test_projected_scalar_aggregate_compares_returned_values_and_all_lookup_keys(self):
         for function in ("count", "sum", "avg"):
             before = parse_snapshot(_correlated_scalar_snapshot(function, composite=True))
-            after, = grouped_scalar_lookups(ValidatedPlan(before), 2)
-            problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
-            self.assertIsNone(problem.proof_method)
-            self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
-            attach = after.plan.node_map()[after.plan.node_map()[after.plan.root].input]
-            wrong = replace(attach, keys=attach.keys[:1])
-            nodes = tuple(wrong if n == attach else n for n in after.plan.nodes)
-            changed = replace(after, plan=replace(after.plan, nodes=nodes))
-            problem = build_logical_kernel_problem_for_tests(before, changed, 2, 10000)
-            self.assertIsNone(problem.proof_method)
-            self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "COUNTEREXAMPLE")
+            forms = list(grouped_scalar_lookups(ValidatedPlan(before), 2))
+            self.assertEqual(len(forms), 1 if function == "count" else 2)
+            for after in forms:
+                problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+                self.assertIsNone(problem.proof_method)
+                self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+                attach = after.plan.node_map()[after.plan.node_map()[after.plan.root].input]
+                wrong = replace(attach, keys=attach.keys[:1])
+                nodes = tuple(wrong if n == attach else n for n in after.plan.nodes)
+                changed = replace(after, plan=replace(after.plan, nodes=nodes))
+                problem = build_logical_kernel_problem_for_tests(before, changed, 2, 10000)
+                self.assertIsNone(problem.proof_method)
+                self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_repeated_scalar_group_preserves_a_terminal_slice(self):
@@ -4235,8 +4319,10 @@ class LogicalCongruenceTest(unittest.TestCase):
             self.assertTrue(candidates)
             for after in candidates:
                 self.assertEqual(verdict(before, after), "VERIFIED_BOUNDED")
-            after = candidates[0]
-            lookup = next(n for n in after.plan.nodes if isinstance(n, Join) and n.right == "scalar_aggregate")
+            # Damage the domain-restoring variant specifically. The direct
+            # NULL-on-miss lookup has no such intermediate join.
+            after, lookup = next((form, n) for form in candidates for n in form.plan.nodes
+                                 if isinstance(n, Join) and n.right == "scalar_aggregate")
             omitted_key = replace(lookup, keys=lookup.keys[:1])
             nodes = tuple(omitted_key if n == lookup else n for n in after.plan.nodes)
             self.assertEqual(verdict(before, replace(after, plan=replace(after.plan, nodes=nodes))), "COUNTEREXAMPLE")

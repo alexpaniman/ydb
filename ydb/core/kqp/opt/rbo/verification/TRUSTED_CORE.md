@@ -1742,6 +1742,8 @@ through copies to its comparison with a probe column.
   row, even on a miss. Multiple matches repeat the same test. A NULL
   test can skip only a total residual. The join must be private to the
   filter and the plan can have only one checked scalar for this change.
+  Using the checked value as a join key can require building a lookup
+  even with no probe rows. This case needs a separate demand argument.
 * If the first conjunct is a closed, non-null IN and the second is the
   checked equality, a left semijoin on the same probe column selects
   exactly the rows that reach the equality. The set cannot contain
@@ -4644,6 +4646,9 @@ closed, repeatable inner input.
 The prover can then collect matching keys directly from the inner rows.
 It substitutes the corresponding inner fields for the parameters and
 retains the full filter. In particular, `k = k` still rejects NULL.
+Only in a total positive filter conjunct can the prover spell that
+ordinary comparison as `Exists(k)`. It keeps all other conjuncts.
+A left mark join needs only the hit set and retains the probe stream.
 Extra inner keys cannot match any outer row. DISTINCT prevents multiple
 hits from duplicating an outer row, while duplicate probes each retain
 their own marker. The prover validates the new plan, checks the join
@@ -4832,6 +4837,22 @@ lookup, preserving the original NULL test. Dropping the domain can add
 unrequested groups. No operator can mix them with a requested group,
 no additional group can fail and the probe must discard them all.
 The [tests](ut/test_dependent_domain.py) change each of these premises.
+
+For a scalar aggregate a plain left join supplies NULL on a miss. The
+prover checks the entire scalar result on empty input before allowing
+this form. SUM, AVG, MIN and MAX return NULL, while COUNT returns zero.
+Column copies and strict arithmetic can propagate a known NULL.
+`COALESCE(SUM(v), 0)` must still return zero on a miss. Moving that
+computation below the join loses the default, as the
+[missing-group test](ut/test_logical_congruence.py) checks with Z3.
+
+If there is already a DISTINCT domain attached to the probe, the grouped
+lookup must be its only use. The domain and the probe must trace back
+to the same producer through column copies. All parameter keys must
+match themselves, including NULL when possible. A missing group keeps
+the probe's own key values. Every exposed payload field must be NULL.
+The verifier checks totality, order independence of the new groups and
+all consumers before comparing the two complete plans.
 
 For a row-valued dependent join with a total filter and projections, the
 verifier can evaluate the body over the product of the original outer bag

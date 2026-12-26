@@ -494,6 +494,14 @@ class EndpointCongruenceTest(unittest.TestCase):
             capped = replace(a, plan=replace(a.plan, nodes=(*a.plan.nodes, limit), root=limit.id))
             self.assertIsNone(checked_filter_observation(ValidatedPlan(a), ValidatedPlan(b), 2, (capped, b)))
         a, b = checked_filter_pair(False)
+        # A hash key may be materialized before the first probe. Testing
+        # the same equality on the rows of a cross join cannot justify it.
+        nodes = b.plan.node_map()
+        nodes["cross"] = replace(nodes["cross"], kind="inner", keys=(JoinKey("pv", "scalar"),))
+        nodes["join"] = replace(nodes["join"], left="cross")
+        del nodes["equal"]
+        keyed = replace(b, plan=replace(b.plan, nodes=tuple(nodes.values())))
+        self.assertIsNone(proof(a, keyed))
         inner = replace(a.plan.node_map()["join"], kind="inner")
         self.assertIsNone(proof(change(a, inner), change(b, replace(inner, left="equal"))))
 

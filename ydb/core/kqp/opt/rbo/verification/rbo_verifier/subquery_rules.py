@@ -134,6 +134,36 @@ def is_scalar_group(group):
                     and (t.function == "count" or t.output_nullable) for t in group.aggregates))
 
 
+def null_on_empty_group(group, projects, outputs):
+    """Can a single left join supply the complete scalar result on a miss?
+
+    is_scalar_group has checked the aggregate. Evaluate the empty case
+    separately because the grouped right side produces no row on a miss.
+    Only propagate NULL through total, strict arithmetic and aliases.
+    """
+    nulls = {t.output for t in group.aggregates if t.function != "count"}
+
+    def strict(expr):
+        if expr.kind == "column":
+            return expr.column in nulls
+        if expr.kind in {"literal", "null"}:
+            return expr.kind == "null"
+        if expr.kind == "if" and all(a.kind in {"literal", "null"} for a in expr.args):
+            # A typed optional literal, e.g. IF(true, 1.20, NULL).
+            return False
+        if expr.kind in {"add", "sub", "mul"}:
+            operands = [strict(a) for a in expr.args]
+            return None if None in operands else any(operands)
+        return None
+
+    for project in projects:
+        facts = {c.output: strict(c.expression) for c in project.columns}
+        if None in facts.values():
+            return False
+        nulls = {name for name, empty in facts.items() if empty}
+    return set(outputs) <= nulls
+
+
 def grouped_aggregate(group, source, keys, input_schema):
     # Each produced group is nonempty. The left join will restore the
     # scalar aggregate's missing-row result for keys with no input.
