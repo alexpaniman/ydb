@@ -302,15 +302,18 @@ class RuleTest(unittest.TestCase):
         for path in self.captures.glob("*/*/attempt.json"):
             record = read_json(path)
             a, b = record["boundaries"]
+
             def at(item, slot):
                 index = slot + (0 if item["boundary"] == "Initial" else 2)
                 return dict(item, root_count=2, result_count=2, root_ordinal=slot, result_ordinal=slot,
                             native_structure=f"native-structure-{index}.json")
+
             def write(target, *items, **kwargs):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 for item in items:
                     atomic_json(target.parent / item["native_structure"], Fixture().raw)
                 atomic_json(target, dict(record, boundaries=items, **kwargs))
+
             if b["boundary"] == "Final":
                 write(path, at(a, 0), at(a, 1), at(b, 0), at(b, 1))
             else:
@@ -395,11 +398,13 @@ class RuleTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_merge_independent_shards(self):
         self.ingest()
+
         def part(spec):
             output = self.root / spec.replace("/", "-")
             run_corpus(self.corpus, output, Path(SOLVER), verifier_root=Path(__file__).resolve().parents[2],
                        limits=Limits(), shard=spec)
             return output
+
         summary = report(self.corpus, [part("0/2"), part("1/2")])
         self.assertEqual(summary["counts"], {"VERIFIED_BOUNDED": 2})
         self.assertEqual(summary["not_run"], 0)
@@ -435,11 +440,13 @@ class RuleTest(unittest.TestCase):
         keys = select(self.corpus, rule="Change")
         self.assertEqual(keys, select(self.corpus, changed_only=True))
         self.assertEqual(len(load_corpus(self.corpus)["cases"]), 2)
+
         def run(name, **kwargs):
             path = self.root / name
             run_corpus(self.corpus, path, Path(SOLVER), verifier_root=Path(__file__).resolve().parents[2],
                        limits=Limits(), selected=keys, **kwargs)
             return path
+
         first = run("plain")
         summary = report(self.corpus, [first])
         self.assertEqual(summary["counts"], {"UNSUPPORTED": 1})
