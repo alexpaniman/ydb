@@ -7,7 +7,7 @@ the mismatch is already false. A lifted check retains its SMT mismatch.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cached_property
 from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
@@ -128,6 +128,10 @@ class Problem:
             object.__setattr__(self, "soundness_exclusion", MismatchBranch("bounded_model_domain", predicate))
         if self._scope is not None and self._scope.script is not self.script:
             raise VerificationError("the comparison scope belongs to a different SMT script")
+        if self.diagnostic_only and (self.semantic_mismatch is None or self.mismatch_branches is not None
+                                     or self.preferred_branches is not None or self.soundness_exclusions
+                                     or self.sufficient_proofs):
+            raise VerificationError("a diagnostic problem must contain exactly one predicate")
         if self.method is not None:
             if self.semantic_mismatch is None:
                 raise VerificationError("a proof method needs a bounded comparison")
@@ -180,8 +184,13 @@ class Problem:
 
     def probe(self, branch: MismatchBranch) -> Problem:
         """A temporary predicate on this database cannot inherit its proof."""
-        scope = _ProofScope(self.script, self.row_bound, diagnostic_only=True)
-        return replace(self, _scope=scope, semantic_mismatch=branch)
+        return Problem(
+            self.script, self.witness, semantic_mismatch=branch, semantic_mode=self.semantic_mode,
+            _scope=_ProofScope(self.script, self.row_bound, diagnostic_only=True),
+            parameters=self.parameters, list_parameters=self.list_parameters,
+            abstract_text=self.abstract_text, abstract_udf=self.abstract_udf,
+            abstract_integral_average=self.abstract_integral_average, omitted_text_error=self.omitted_text_error,
+        )
 
     def checked_bound(self, requested: RowBound | None) -> RowBound:
         """A caller may repeat the domain, never relabel the result."""
@@ -195,11 +204,20 @@ class Problem:
         return self.row_bound
 
     @property
-    def requires_replay(self) -> bool:
-        """A satisfying mismatch alone cannot establish a counterexample."""
-        return (self.omitted_text_error or self.abstract_text or self.abstract_udf
+    def _requires_nontext_replay(self) -> bool:
+        return (self.omitted_text_error or self.abstract_udf
                 or self.abstract_integral_average or self.semantic_mode is not None
                 or self.disjointness_blocker is not None)
+
+    @property
+    def requires_replay(self) -> bool:
+        """A satisfying mismatch alone cannot establish a counterexample."""
+        return self.abstract_text or self._requires_nontext_replay
+
+    @property
+    def can_confirm_scalar_input(self) -> bool:
+        """A diagnostic can recheck one scalar input with arbitrary text functions."""
+        return not self.list_parameters and not self._requires_nontext_replay
 
     @property
     def can_check_disjointness(self) -> bool:
@@ -240,6 +258,8 @@ class Problem:
         values: Iterable[smt.ModelValue] = (),
         timeout_ms: int | None = None,
     ) -> str:
+        if self.diagnostic_only:
+            return self.branch_formula(self.semantic_mismatch, values, timeout_ms)
         try:
             text = self.script.render(values, timeout_ms)
             if self.semantic_mode is not None and self.uses_structural_reduction:

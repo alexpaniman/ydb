@@ -94,7 +94,10 @@ class _ComparisonSolver:
                budget: SolverBudget | None = None, probe: bool = False) -> SolverQuery:
         if probe and branch is None:
             raise VerificationError("a probe needs its own predicate")
-        problem = self.problem.probe(branch) if probe else self.problem
+        # A witness probe changes what is asserted. Its model still
+        # describes this comparison, including the side that failed.
+        problem = self.problem
+        query = problem.probe(branch) if probe else problem
         # Abstract SAT needs independent replay, including the direction
         # of failure. Only request a concrete model for an exact comparison.
         requested = self.requested
@@ -103,7 +106,7 @@ class _ComparisonSolver:
         elif problem.script.bounded_text_inputs:
             requested = self._values_with_text_inputs
         return smt_process.query_obligation(
-            problem, self.solver, requested, budget or self.budget, branch, limit_ms,
+            query, self.solver, requested, budget or self.budget, branch, limit_ms,
             witness_errors=problem.witness_errors,
         )
 
@@ -270,8 +273,7 @@ def query_diagnostic_obligations(
     For a text abstraction the caller can require a second, universal
     check of a predicate on the proposed input under the same deadline.
     """
-    if confirm_input is not None and (not include_inputs or problem.list_parameters
-                                      or replace(problem, abstract_text=False).requires_replay):
+    if confirm_input is not None and (not include_inputs or not problem.can_confirm_scalar_input):
         raise VerificationError("expected a replayable diagnostic with scalar inputs")
 
     def requested(remaining):

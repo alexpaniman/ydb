@@ -523,6 +523,22 @@ class ProofEvidenceTest(unittest.TestCase):
             self.assertFalse(problem.unconditional_certificate)
             self.assertEqual(verify.solve(problem, SOLVER, timeout_ms=5000).status, expected)
 
+    def test_diagnostic_exports_only_its_own_predicate(self):
+        exclusion = MismatchBranch("guard", smt.FALSE, "may be unreachable")
+        full = assemble_problem(smt.Script(), {}, discharged_mismatch(Method.GUARDED), [exclusion],
+                                row_bound=10, method=Method.GUARDED, solver_row_bound=2)
+        check = MismatchBranch("reachable", smt.TRUE)
+        probe = full.probe(check)
+        self.assertEqual(list(probe.obligations()), [check])
+        self.assertIsNone(probe.solver_row_bound)
+        self.assertIn("(assert false)", full.formula())
+        self.assertIn("(assert true)", probe.formula())
+        self.assertEqual(probe.formula(), probe.branch_formula(check))
+        with self.assertRaisesRegex(verify.VerificationError, "does not belong"):
+            probe.branch_formula(exclusion)
+        with self.assertRaisesRegex(verify.VerificationError, "exactly one predicate"):
+            replace(probe, mismatch_branches=full.mismatch_branches)
+
     def test_diagnostics_cannot_issue_verdicts_even_when_their_formula_is_false(self):
         check = MismatchBranch("impossible_example", smt.FALSE)
         script = smt.Script()

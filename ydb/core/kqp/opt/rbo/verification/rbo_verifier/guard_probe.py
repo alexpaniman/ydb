@@ -31,8 +31,7 @@ class GuardProbe:
 def _scalar_sites_only(problem):
     # Text conversions can participate in a read decision. Recheck all
     # reported failures on the same input without fixing any call result.
-    replayable = (problem.abstract_text and not problem.list_parameters
-                  and not replace(problem, abstract_text=False).requires_replay)
+    replayable = problem.abstract_text and problem.can_confirm_scalar_input
     return ((not problem.requires_replay or replayable)
             and problem.soundness_exclusion is not None
             and any(b.predicate != smt.FALSE for b in problem.soundness_exclusions)
