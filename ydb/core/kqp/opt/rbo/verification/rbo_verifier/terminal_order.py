@@ -437,6 +437,7 @@ def complete_order_mismatch(terminals, families, scalar):
     rows = [r for r in source.rows if r.present != smt.FALSE]
     orders = [tuple(SortOrder(source.columns[i].name, asc, nulls) for i, asc, nulls in t.order)
               for t in terminals]
+
     def changes_order(a, b):
         x, y = (row_less(a, b, order) for order in orders)
         return smt.and_(a.present, b.present, smt.not_(smt.eq(x, y)))

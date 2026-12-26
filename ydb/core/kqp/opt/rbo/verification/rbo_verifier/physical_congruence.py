@@ -12,7 +12,8 @@ from .distinct_unwrap import common_success
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
-    _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, column_shard_routes, plan_node_inputs, snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
+    _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, column_shard_routes, plan_node_inputs,
+    snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .output_contract import padded_column
@@ -72,7 +73,7 @@ def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks):
     for group in nodes.values():
         if (not isinstance(group, Aggregate) or group.phase != "final" or group.keys or group.distinct_all
                 or not group.aggregates or any(t.function != "count" or t.distinct or t.unwrap or t.state
-                                              or schemas[group.input][t.input].nullable for t in group.aggregates)):
+                                               or schemas[group.input][t.input].nullable for t in group.aggregates)):
             continue
         prefix = nodes[group.input]
         if (not isinstance(prefix, Project) or prefix.logical_window

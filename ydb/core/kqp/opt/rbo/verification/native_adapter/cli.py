@@ -121,8 +121,8 @@ def main(arguments=None):
     commands.add_parser("verify", help="compare two native archives under the original logical observation")
     commands.add_parser("verify-endpoint", help="compare a logical initial archive with a routed final archive")
     commands.add_parser("verify-source-tables", help="prove captured endpoints using measured source table bounds shared across queries")
-    for check in INPUT_CHECKS.values():
-        commands.add_parser(check.command, help=check.premise)
+    for spec in INPUT_CHECKS.values():
+        commands.add_parser(spec.command, help=spec.premise)
     commands.add_parser("verify-scalar-timing", help="compare logical results under a specified scalar demand hypothesis")
     avg = commands.add_parser("check-avg-group", help="check the input condition for one integral AVG group")
     deviation = commands.add_parser("check-stddev-group", help="check the input condition for one integral STDDEV_SAMPLE group")
@@ -198,4 +198,3 @@ def main(arguments=None):
     except (AdapterError, OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         print(json.dumps({"status": "UNSUPPORTED_NATIVE_ADAPTATION", "reason": str(error)}, sort_keys=True), file=sys.stderr)
         return 2
-

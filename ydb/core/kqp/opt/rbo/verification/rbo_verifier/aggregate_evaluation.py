@@ -146,7 +146,7 @@ class AggregateEvaluator:
         """
         empty_double = floating.AverageState(floating.ZERO, smt.ZERO)
         empty_integer = IntegralAverageState(count=smt.ZERO, minimum=smt.ZERO, maximum=smt.ZERO,
-                                            count_bound=0, total=smt.ZERO, positive_total=smt.ZERO)
+                                             count_bound=0, total=smt.ZERO, positive_total=smt.ZERO)
         rows = []
         for row in relation.rows:
             values = dict(row.values)

@@ -362,7 +362,7 @@ def _limits():
                         f"{ir.MAX_WINDOW_RANKS_PER_SNAPSHOT} per snapshot."),
             ("Whole partitions", f"At most {ir.MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT} window leaves."),
             ("TPC-DS Q51 ROWS", f"Exactly {ir.MAX_WINDOW_ROWS_PER_SNAPSHOT} leaves in "
-                               f"{ir.MAX_WINDOW_ROWS_PROJECTS_PER_SNAPSHOT} Projects in this specialized encoding."),
+                                f"{ir.MAX_WINDOW_ROWS_PROJECTS_PER_SNAPSHOT} Projects in this specialized encoding."),
         ),
     )
     yield Table(

@@ -205,7 +205,7 @@ def _numbered_bag(project):
 
 
 def bag_observed_nodes(validated, nodes, *, checked_counts=False, stable_group=None, total=_total_probe_expression,
-                        bag_roots=(), allow_row_number=False, expand_lateral=False):
+                       bag_roots=(), allow_row_number=False, expand_lateral=False):
     # Every consumer of a replaced relation must tolerate a change in row
     # visitation. A single LIMIT, window or checked projection on any path
     # can expose it, including on a second use of a shared relation.

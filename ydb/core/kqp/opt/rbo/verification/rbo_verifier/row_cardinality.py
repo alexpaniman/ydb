@@ -150,8 +150,8 @@ class RowCardinality:
         # A group with keys (k, v, ...) retains k -> v when every
         # determinant is a key too. Keep this as a dependency, since a
         # NULL in k still exempts the row and other keys can vary.
-        for field, result in projected.items():
-            for determinant in self.determining_fields.get(field, ()):
+        for key, result in projected.items():
+            for determinant in self.determining_fields.get(key, ()):
                 if keys.issuperset(determinant):
                     columns = tuple(projected[k] for k in determinant)
                     if columns not in self.determining_fields[result]:
@@ -368,11 +368,11 @@ class RowCardinality:
         # Index its inputs so a newly fixed field can finish a composite key,
         # including a key reached through another dependency or join equality.
         dependents = defaultdict(list)
-        for field, alternatives in self.determining_fields.items():
+        for dependent, alternatives in self.determining_fields.items():
             for columns in alternatives:
                 if all(c in present for c in columns):
                     for column in columns:
-                        dependents[column].append((columns, field))
+                        dependents[column].append((columns, dependent))
 
         def fix(fields):
             pending = list(fields)

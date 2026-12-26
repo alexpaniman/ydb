@@ -7,11 +7,18 @@ partition and packing predicates below express independent runtime contracts.
 from enum import Enum, unique
 from types import MappingProxyType
 
-from . import decimal, regexp, smt
+from . import decimal, integer, regexp, smt
 from .integer import (
-    BIT_BINARY, BIT_OPERATIONS, BIT_SHIFTS, INTEGER_TYPES, bit_result, integer_arithmetic_type,
-    integer_bounds, integer_comparison_compatible, integer_width, ordinary_integer_comparison_compatible,
+    INTEGER_TYPES, integer_bounds, integer_comparison_compatible, ordinary_integer_comparison_compatible,
 )
+
+# Keep the type catalog as the public interface for integer rules.
+BIT_BINARY = integer.BIT_BINARY
+BIT_OPERATIONS = integer.BIT_OPERATIONS
+BIT_SHIFTS = integer.BIT_SHIFTS
+bit_result = integer.bit_result
+integer_arithmetic_type = integer.integer_arithmetic_type
+integer_width = integer.integer_width
 
 BOOL = "Bool"
 DATE = "Date"

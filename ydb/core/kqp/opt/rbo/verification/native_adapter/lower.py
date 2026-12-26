@@ -364,6 +364,7 @@ class Lowerer:
                 annotated = ("Bool", False)
             else:
                 require(name in {"Member", "SqlIn", "IfPresent"} or name in self.handlers, f"untyped {name} has no independent inference rule")
+
         def operand(child):
             return self.scalar(child, row_argument, scope, depth + 1, bindings, column_arguments,
                                allow_float=arithmetic or name in COMPARISON_CALLS)
@@ -628,6 +629,7 @@ class Lowerer:
             optional = self.archive.expressions[expression["children"][0]]
             self.safe(optional)
             item = f"Tuple<{decimal_states.sum_type(logical)},Uint64>"
+
             def descriptor_node(n, call, printed, arity):
                 return (n["kind"] == "Callable" and unhex(n["content_hex"]) == call and len(n["children"]) == arity
                         and n["type"] and n["type"]["kind"] == 9 and n["type"]["text"] == printed)
@@ -763,7 +765,7 @@ class Lowerer:
             self.roles(node, set())
             consumers = {c for d in self.subplans.descriptors.values() for c in d["consumers"]}
             result, wrappers = relational.dependent_join(node, self.nodes, self.schemas, self.archive.registry,
-                                                        consumers, self.internal_node)
+                                                         consumers, self.internal_node)
             self.templates.update(wrappers)
             return result
         if kind == "AddDependencies":
@@ -900,7 +902,8 @@ class Lowerer:
                                     and len(fields["traits"]) == 1,
                                     "DISTINCT variance needs one logical integer or Double reduction")
                         self.uses_binary64 = True
-                        semantic_trait.update(function="stddev_samp", state={"kind": "binary64_variance_v1",
+                        semantic_trait.update(function="stddev_samp", state={
+                            "kind": "binary64_variance_v1",
                             "source_type": source[0], "nullable": source[1], "mean_type": "Double",
                             "count_type": "Double", "m2_type": "Double"})
                     elif is_decimal_type(source[0]):
@@ -918,7 +921,8 @@ class Lowerer:
                                 (not trait["unwrap"] or (final_source and fields["keys"]))
                                 and not fields["distinct_all"], "unsupported AVG input or modifiers")
                         self.uses_binary64 = True
-                        semantic_trait["state"] = {"kind": "integral_double_v1", "source_type": source[0],
+                        semantic_trait["state"] = {
+                            "kind": "integral_double_v1", "source_type": source[0],
                             "sum_type": "Double", "count_type": "Uint64", "nullable": source[1],
                             "exact_when_count_at_most": 2}
                 traits.append(semantic_trait)

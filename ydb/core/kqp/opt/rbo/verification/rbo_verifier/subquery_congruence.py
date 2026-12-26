@@ -879,7 +879,7 @@ def _grouped_lateral_lookups(validated, row_bound):
         # one row per left row. Check every consumer here, where the bag
         # algebra can bound downstream aggregates using the lookup's keys.
         safe = bag_observed_nodes(form, normalized.nodes, stable_group=stable, total=_total_at_site,
-                                   bag_roots=(s.root for s in members))
+                                  bag_roots=(s.root for s in members))
         if all(safe.get(key) and g in form.schemas and stable(g) for key, g in groups.items()):
             return form
     except (AnalysisError, SnapshotError):

@@ -426,6 +426,6 @@ class NativeArchive:
         return {"status": "DIAGNOSTIC_ONLY", "logical_complete": self.raw["logical_complete"],
                 "operators": dict(sorted(Counter(n["kind"] for n in self.operators.values()).items())),
                 "callables": dict(sorted(Counter(unhex(n["content_hex"]) for n in self.expressions.values()
-                                                  if n["kind"] == "Callable").items())),
+                                                 if n["kind"] == "Callable").items())),
                 "incomplete_operators": [n["id"] for n in self.operators.values() if not n["complete"]],
                 "note": "Structural completeness and inspection establish no equivalence."}

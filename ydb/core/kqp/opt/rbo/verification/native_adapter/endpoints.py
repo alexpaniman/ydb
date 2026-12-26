@@ -271,7 +271,7 @@ def _verify(command: Condition, options, load_endpoint, load_logical, metadata: 
                 return {"status": status, "reason": reason + ", ".join(failed)}
             premise = "concat byte limit" if command is Condition.CONCAT else "aggregate condition"
             return {"status": status, "reason": f"logical congruence could not establish {logical.observation} "
-                                                 f"equality under the reported {premise}"}
+                                                f"equality under the reported {premise}"}
 
     # The source query has its own budget. A failure here leaves the
     # original domain and requirements visible without asserting a proof.

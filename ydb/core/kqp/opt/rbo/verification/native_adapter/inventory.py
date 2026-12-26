@@ -132,6 +132,7 @@ def compare(before, after, before_dispatch=None, after_dispatch=None):
         else:
             change = "retained"
         name, args, result = names[digest]
+
         def locations(counter):
             return [{"operator": op, "role": role, "parents": parents, "children": children,
                      "conditional_arms": guards, "count": count}

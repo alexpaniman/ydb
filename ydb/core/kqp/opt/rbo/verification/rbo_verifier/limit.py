@@ -187,7 +187,7 @@ def ordered_slice_bag(source: RelationFamily, order: tuple[SortOrder, ...],
         raise RelationError("ordered slice needs every output column in the sort key")
     ordering.require_order_columns(source.columns, order, "ordered slice")
     construction.require_row_pairs(sum(construction.unordered_pairs(live_row_count(o.relation))
-                                    for o in source.outcomes), "ordered slice")
+                                       for o in source.outcomes), "ordered slice")
 
     def select(relation):
         rows = [r for r in relation.rows if r.present != smt.FALSE]

@@ -30,8 +30,8 @@ def check_join(node, left, right, join_settings):
     require(fields["join_kind"] in {"Inner", "Left", "LeftSemi", "LeftOnly"} and fields["keys"],
             "unstaged join requires a supported equijoin")
     pairs = [(string(k["left"]), string(k["right"])) for k in fields["keys"]]
-    require(all(l in left and r in right and left[l][0] == right[r][0] and left[l][0] in INTEGER_TYPES | STRING_TYPES
-                for l, r in pairs), "unstaged join needs matching key representations")
+    require(all(lhs in left and rhs in right and left[lhs][0] == right[rhs][0] and left[lhs][0] in INTEGER_TYPES | STRING_TYPES
+                for lhs, rhs in pairs), "unstaged join needs matching key representations")
     if algorithm == _MAP_JOIN:
         # AssignStage broadcasts the right side. Each preserved left occurrence
         # is on one task, with all matching right payloads available there.

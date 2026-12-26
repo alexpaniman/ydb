@@ -358,11 +358,11 @@ class LogicalTerms:
             # Utf8 input can at most double its byte length.
             arg, = expr.args
             pure_text = not self.before_evaluation or all(self.text.bound(arg, columns, env, limits) <= MAX_STORED_TEXT_BYTES
-                                                     for env, limits in contexts)
+                                                          for env, limits in contexts)
         if expr.kind == "text_call" and expr.fingerprint == "Concat":
             # Before evaluation, every admitted result must fit the native ui32 length.
             pure_text = not self.before_evaluation or all(self.text.concat_fits(expr, columns, env, limits)
-                                                     for env, limits in contexts)
+                                                          for env, limits in contexts)
         # Validated opaque calls use one deterministic function per typed
         # fingerprint. The call signature retains all operands and their scope.
         if expr.kind not in PURE_OPERATIONS and not pure_text and expr.kind != "opaque":
@@ -469,8 +469,9 @@ class LogicalTerms:
                     self.counts.finite_key_domains[union] = (choices[0][0], sum(size for _, size in choices))
                 intervals = [self.conditions.integer_ranges[p] for part in terms for p in part if p in self.conditions.integer_ranges]
                 if len(intervals) == len(terms) and len({field for field, _, _ in intervals}) == 1:
-                    self.conditions.integer_ranges[union] = (intervals[0][0], min(low for _, low, _ in intervals),
-                                             max(high for _, _, high in intervals))
+                    self.conditions.integer_ranges[union] = (
+                        intervals[0][0], min(low for _, low, _ in intervals),
+                        max(high for _, _, high in intervals))
                     divisor = min(self.predicate_divisors.get(p, (None, 1))[1] for part in terms for p in part)
                     if divisor > 1:
                         self.predicate_divisors[union] = intervals[0][0], divisor

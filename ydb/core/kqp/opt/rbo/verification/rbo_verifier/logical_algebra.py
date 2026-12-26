@@ -428,7 +428,8 @@ class _Algebra:
             # Grouping may choose different payloads for the same key. The
             # exact-value bag algebra cannot substitute one for another.
             if self.schemas is not None and any(
-                    isinstance(n, Aggregate) and any(self.schemas[n.input][k].type == DOUBLE
+                    isinstance(n, Aggregate) and any(
+                        self.schemas[n.input][k].type == DOUBLE
                         for k in (*n.keys, *(t.input for t in n.aggregates if t.distinct)))
                     for n in self.nodes.values()):
                 raise OutsideAlgebra

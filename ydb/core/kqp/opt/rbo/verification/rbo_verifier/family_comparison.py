@@ -328,7 +328,7 @@ def bundle_mismatch(
             raise RelationError("bundle result schemas differ")
     for side in (0, 1):
         construction.require_rows(sum(max(len(o.relation.rows) for o in pair[side].outcomes) for pair in normalized),
-                               "result bundle")
+                                  "result bundle")
     if sum(len(left.outcomes) * len(right.outcomes) for left, right, _ in normalized) > MAX_OUTCOME_COMPARISONS:
         raise RelationError("result bundle outcome comparison exceeds the pair audit bound")
 
@@ -336,7 +336,7 @@ def bundle_mismatch(
         left, right, ordered = normalized[0]
         forward = outcome_equal_matrix(left, right, scalar, ordered)
         return language_mismatch(left.outcomes, right.outcomes, forward,
-                                  universal=scalar.binary64 is not None)
+                                 universal=scalar.binary64 is not None)
 
     def status(side):
         return ExecutionStatus.buffered(tuple(ExecutionStatus.of(pair[side].outcomes) for pair in normalized))
