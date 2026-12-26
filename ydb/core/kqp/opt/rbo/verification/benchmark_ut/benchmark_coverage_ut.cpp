@@ -1557,8 +1557,8 @@ Y_UNIT_TEST_SUITE(TRBOBenchmarkCoverage) {
         const auto tpchQueries = allQueries(22);
         const auto tpcdsFormulaQueries = allQueries(99);
         auto tpcdsProofQueries = tpcdsFormulaQueries;
-        // Three scalar-error witnesses and three pending obligations.
-        for (const ui32 query : {6, 14, 54, 17, 49, 51}) {
+        // Three scalar-error witnesses and one pending integral AVG proof.
+        for (const ui32 query : {6, 14, 17, 54}) {
             tpcdsProofQueries.erase(query);
         }
         UNIT_ASSERT_VALUES_EQUAL(policy.Suites.size(), 2);

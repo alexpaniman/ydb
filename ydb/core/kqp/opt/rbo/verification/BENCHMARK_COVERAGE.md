@@ -10,8 +10,8 @@ a newly measured corpus run.
 | Suite | Corpus | Prepare | Exact pair | Explicit entry | Formula | Proof |
 |---|---:|---:|---:|---:|---:|---:|
 | TPCH_YQL | 22 | 22 | 22 | 3 | 22 | 22 |
-| TPCDS_YQL | 99 | 99 | 99 | 8 | 99 | 93 |
-| Total | 121 | 121 | 121 | 11 | 121 | 115 |
+| TPCDS_YQL | 99 | 99 | 99 | 8 | 99 | 95 |
+| Total | 121 | 121 | 121 | 11 | 121 | 117 |
 <!-- coverage-policy:end -->
 
 The exact-pair floor is the union of supplemental pair, verifier-entry, and
@@ -33,9 +33,10 @@ A shared producer that needs channel spilling gets a second preparation in
 `generic-spilling` mode. The report retains the original error and the mode
 used. An explicitly requested query mode disables this retry.
 
-The proof floor excludes TPC-DS Q6, Q14 and Q54 (scalar error witnesses),
-Q17 (integral AVG rounding), and Q49 and Q51 (open proofs). All six
-queries remain in the formula and preparation checks.
+The proof floor excludes TPC-DS Q6, Q14 and Q54 (scalar error witnesses)
+and Q17 (integral AVG rounding). All four stay in the formula and preparation
+checks. The floor includes Q49 and Q51. Their proofs track non-null inputs
+through inner joins and preserve independent Window tie choices.
 
 ## Current offline results
 
