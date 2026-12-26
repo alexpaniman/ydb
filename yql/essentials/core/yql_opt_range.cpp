@@ -396,17 +396,6 @@ TExprNode::TPtr BuildNormalRangeLambdaRaw(TPositionHandle pos, const TTypeAnnota
                                                      BuildPlusInf(pos, keyType, ctx), ctx);
         body = ctx.NewCallable(pos, "RangeIntersect", {body, fullRangeWithoutNaNs});
     }
-    if ((op == "<" || op == "<=") && HasUncomparableNaNs(keyType)) {
-        // Storage puts NaN after every comparable value. Such an upper bound
-        // would admit ordinary values, while every SQL comparison to NaN is
-        // false. The self-comparison also handles a runtime parameter bound.
-        auto comparable = ctx.NewCallable(pos, "Coalesce", {
-            ctx.NewCallable(pos, "==", {key, key}),
-            ctx.NewCallable(pos, "Bool", {ctx.NewAtom(pos, "false")})});
-        body = ctx.NewCallable(pos, "If", {
-            std::move(comparable), body,
-            ctx.NewCallable(pos, "RangeEmpty", {ExpandType(pos, *keyType, ctx)})});
-    }
 
     return ctx.NewLambda(pos, ctx.NewArguments(pos, {key}), std::move(body));
 }
@@ -459,26 +448,13 @@ TExprNode::TPtr ExpandRangeFor(const TExprNode::TPtr& node, TExprContext& ctx) {
 
     TExprNode::TPtr result;
     if (op == "Exists" || op == "NotExists") {
-        if (keyType->GetKind() != ETypeAnnotationKind::Optional &&
-            keyType->GetKind() != ETypeAnnotationKind::Pg)
-        {
-            if (op == "NotExists") {
-                result = emptyRange;
-            } else {
-                // A required key always exists.  Do not exclude NaN from the
-                // resulting full range: NaN is a present value too.
-                const bool excludeNaN = false;
-                result = BuildRangeSingle(pos,
-                    BuildMinusInf(pos, keyType, ctx),
-                    BuildPlusInf(pos, keyType, ctx, excludeNaN), ctx);
-            }
-        } else {
-            result = ctx.Builder(pos)
-                .Apply(BuildNormalRangeLambdaRaw(pos, keyType, op, ctx))
-                    .With(0, value) // value is not actually used for Exists/NotExists
-                .Seal()
-                .Build();
-        }
+        // clang-format off
+        result = ctx.Builder(pos)
+            .Apply(BuildNormalRangeLambdaRaw(pos, keyType, op, ctx))
+                .With(0, value) // value is not actually used for Exists/NotExists
+            .Seal()
+            .Build();
+        // clang-format on
     } else if (op == "==" || op == "!=" || op == "===") {
         YQL_ENSURE(rangeForNullCast);
         // clang-format off

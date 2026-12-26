@@ -47,7 +47,6 @@ TIntrusivePtr<IOperator> TInlineSimpleInExistsSubplanRule::SimpleMatchAndApply(c
     size_t conjunctIdx;
 
     for (conjunctIdx = 0; conjunctIdx < conjuncts.size(); conjunctIdx++) {
-        negated = false;
         auto maybeSubplan = conjuncts[conjunctIdx].GetExpressionBody();
 
         bool conjunctNegated = false;

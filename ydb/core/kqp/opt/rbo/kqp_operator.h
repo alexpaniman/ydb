@@ -1209,11 +1209,6 @@ public:
     std::optional<TOrderedIUs<>> LeftShuffleBy;
     std::optional<TOrderedIUs<>> RightShuffleBy;
 
-    // Some synthetic Cross joins encode a right-before-left evaluation
-    // dependency. Relational rewrites may optimize either side independently,
-    // but must not commute or otherwise absorb this join.
-    bool PreserveInputOrder = false;
-
 protected:
     TIntrusivePtr<IOperator> CopyImpl(TInfoUnitRegistry& registry, TSubstitutions& renames) const override;
     void ComputeOutputIUs() override;

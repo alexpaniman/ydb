@@ -221,7 +221,7 @@ public:
         // pipelines are built by PrepareQueryInternal/PrepareNativeQuery after
         // query settings and the frontend choice are known; building them here
         // only creates a second, unused copy.
-        sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config, *typesCtx));
+        sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
     }
 
     TIntrusivePtr<TAsyncQueryResult> PrepareDataQuery(const TString& cluster, const TExprNode::TPtr& query,
@@ -435,7 +435,7 @@ private:
                 ui8 verbosity = TCompileTraceLevels::Phase) {
             return CreateCompileTraceTransformer(std::move(transformer), getTrace, verbosity, name);
         };
-        sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config, *typesCtx));
+        sessionCtx->SetInternalTypeAnnTransformer(CreateKqpTypeAnnotationTransformer(Cluster, sessionCtx->TablesPtr(), Config));
         // Build only the optimizer pipeline selected for this compilation.
         if (!Config->GetEnableCompilerOptimizations() || !Config->GetEnableNewRBO()) {
             TCompileTraceScope pipelineTrace(queryCtx->CompileTrace.Get(), TCompileTraceLevels::Step,

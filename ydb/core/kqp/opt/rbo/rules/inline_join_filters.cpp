@@ -1,5 +1,4 @@
 #include "kqp_rules_include.h"
-#include "decorrelation/dependent_join_pushdown.h"
 
 namespace {
 
@@ -108,7 +107,7 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
     // The inner join reads the left input again: a Replicate output gives it its own IDs,
     // so we can join on the same columns again without conflicts
     auto hub = TReplicate::Create(leftInput, join->Pos, props.InfoUnitRegistry);
-    TIntrusivePtr<IOperator> outerLeftInput = hub->AddOutput();
+    auto outerLeftInput = hub->AddOutput();
     auto innerLeftInput = hub->AddOutput();
     auto renameMap = innerLeftInput->GetRebindings();
     TIntrusivePtr<IOperator> innerRightInput = rightInput;
@@ -132,16 +131,12 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
     auto innerJoin = MakeIntrusive<TOpJoin>(innerLeftInput, innerRightInput, join->Pos, joinKind, innerJoinKeys);
     auto filterExpr = MakeConjunction(join->JoinFilters).ApplyRenames(renameMap);
 
-    TIntrusivePtr<IOperator> newFilter = MakeIntrusive<TOpFilter>(innerJoin, input->Pos, filterExpr);
+    auto newFilter = MakeIntrusive<TOpFilter>(innerJoin, input->Pos, filterExpr);
 
     TJoinIUs newJoinKeys;
     for (const auto & column : keyColumns.Items()) {
         newJoinKeys.Add(column, renameMap.At(column));
     }
-
-    // These keys identify the same left row in two Replicate ports; ordinary
-    // predicate equality would fail for a required Decimal NaN identity.
-    newJoinKeys = MakeNullSafeJoinKeys(outerLeftInput, newFilter, newJoinKeys, join->Pos, ctx, props);
 
     // Subplans called from the join filters now read the inner inputs.
     for (const auto call : join->GetSubplanIUs(props.Subplans)) {

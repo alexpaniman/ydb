@@ -236,27 +236,27 @@ Y_UNIT_TEST_SUITE(KqpRboWindowMapRules) {
     }
 }
 
-Y_UNIT_TEST_SUITE(KqpRboOrderSensitiveJoinRules) {
-    Y_UNIT_TEST(KeepsMarkedJoinOutsideCboWhileOptimizingBothSides) {
+Y_UNIT_TEST_SUITE(KqpRboJoinBoundaries) {
+    Y_UNIT_TEST(KeepsMarkJoinOutsideCboWhileOptimizingBothSides) {
         TRuleTestContext ctx;
         const auto pos = TPositionHandle();
         TBuildInitialCBOTreeRule buildCboTree;
 
+        const auto lhs = ctx.Column("l");
+        const auto rhs = ctx.Column("r");
+        const auto mark = ctx.Column("mark");
         auto markedJoin = MakeIntrusive<TOpJoin>(
-            ctx.Read({ctx.Column("k")}, NYql::EStorageType::RowStorage),
-            ctx.Read({ctx.Column("k")}, NYql::EStorageType::RowStorage),
-            pos,
-            "Cross",
-            TJoinIUs{});
-        markedJoin->PreserveInputOrder = true;
+            ctx.Read({lhs}, NYql::EStorageType::RowStorage),
+            ctx.Read({rhs}, NYql::EStorageType::RowStorage),
+            pos, TJoinIUs{}, TJoinIUs{{lhs, rhs}}, mark);
 
         const auto markedResult =
             buildCboTree.SimpleMatchAndApply(markedJoin, ctx.RboCtx, ctx.PlanProps);
         UNIT_ASSERT_VALUES_EQUAL(markedResult.Get(), markedJoin.Get());
 
-        auto makeCboSide = [&]() {
+        auto makeCboSide = [&](TInfoUnitId column) {
             auto join = MakeIntrusive<TOpJoin>(
-                ctx.Read({ctx.Column("k")}, NYql::EStorageType::RowStorage),
+                ctx.Read({column}, NYql::EStorageType::RowStorage),
                 ctx.Read({ctx.Column("k")}, NYql::EStorageType::RowStorage),
                 pos,
                 "Cross",
@@ -268,15 +268,10 @@ Y_UNIT_TEST_SUITE(KqpRboOrderSensitiveJoinRules) {
             return result;
         };
 
-        auto leftCboTree = makeCboSide();
-        auto rightCboTree = makeCboSide();
+        auto leftCboTree = makeCboSide(lhs);
+        auto rightCboTree = makeCboSide(rhs);
         auto markedJoinWithCboSides = MakeIntrusive<TOpJoin>(
-            leftCboTree,
-            rightCboTree,
-            pos,
-            "Cross",
-            TJoinIUs{});
-        markedJoinWithCboSides->PreserveInputOrder = true;
+            leftCboTree, rightCboTree, pos, TJoinIUs{}, TJoinIUs{{lhs, rhs}}, mark);
 
         TExpandCBOTreeRule expandCboTree;
         const auto expandedResult = expandCboTree.SimpleMatchAndApply(
@@ -295,28 +290,19 @@ Y_UNIT_TEST_SUITE(KqpRboOrderSensitiveJoinRules) {
             rightCboTree.Get());
     }
 
-    Y_UNIT_TEST(DoesNotConvertMarkedCrossJoinThroughFilterPushdown) {
+    Y_UNIT_TEST(KeepsFilterOverTheMarkAboveItsJoin) {
         TRuleTestContext ctx;
         const auto pos = TPositionHandle();
         const auto leftColumn = ctx.Column("left");
         const auto rightColumn = ctx.Column("right");
+        const auto mark = ctx.Column("mark");
 
         auto markedJoin = MakeIntrusive<TOpJoin>(
             ctx.Read({leftColumn}, NYql::EStorageType::RowStorage),
             ctx.Read({rightColumn}, NYql::EStorageType::RowStorage),
-            pos,
-            "Cross",
-            TJoinIUs{});
-        markedJoin->PreserveInputOrder = true;
-        auto equality = MakeBinaryPredicate(
-            "==",
-            MakeColumnAccess(leftColumn, pos, &ctx.ExprCtx, &ctx.PlanProps),
-            MakeColumnAccess(rightColumn, pos, &ctx.ExprCtx, &ctx.PlanProps));
-        auto filter = MakeIntrusive<TOpFilter>(
-            markedJoin,
-            pos,
-            equality);
-        TOpRoot root(filter, pos, {{leftColumn, "left"}, {rightColumn, "right"}});
+            pos, TJoinIUs{}, TJoinIUs{{leftColumn, rightColumn}}, mark);
+        auto filter = MakeIntrusive<TOpFilter>(markedJoin, pos, MakeUnaryCallable("Exists", ctx.Reference(mark)));
+        TOpRoot root(filter, pos, {{leftColumn, "left"}, {mark, "mark"}});
         root.ComputeParents();
         UNIT_ASSERT(markedJoin->Parents.size() == 1);
 
@@ -325,7 +311,8 @@ Y_UNIT_TEST_SUITE(KqpRboOrderSensitiveJoinRules) {
             pushFilter.SimpleMatchAndApply(filter, ctx.RboCtx, ctx.PlanProps);
 
         UNIT_ASSERT_VALUES_EQUAL(result.Get(), filter.Get());
-        UNIT_ASSERT_VALUES_EQUAL(markedJoin->JoinKind, "Cross");
+        UNIT_ASSERT_VALUES_EQUAL(markedJoin->JoinKind, "LeftMark");
+        UNIT_ASSERT(markedJoin->MarkOutput == mark);
         UNIT_ASSERT(markedJoin->JoinKeys.Items().empty());
     }
 

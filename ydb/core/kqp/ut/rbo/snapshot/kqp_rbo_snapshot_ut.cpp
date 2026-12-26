@@ -399,7 +399,7 @@ Y_UNIT_TEST_SUITE(KqpRboSnapshot) {
         NYql::TTypeAnnotationContext typeCtx;
         auto coreAnnotator = NYql::CreateExtCallableTypeAnnotationTransformer(typeCtx);
         auto dqAnnotator = NYql::NDq::CreateDqTypeAnnotationTransformer();
-        auto kqpAnnotator = NOpt::CreateKqpTypeAnnotationTransformer("cluster", tables, config, typeCtx);
+        auto kqpAnnotator = NOpt::CreateKqpTypeAnnotationTransformer("cluster", tables, config);
         const auto annotate = [&](const NYql::TExprNode::TPtr& input, NYql::TExprNode::TPtr& output, NYql::TExprContext& exprCtx) {
             if (kqpAnnotator->CanParse(*input)) {
                 return kqpAnnotator->Transform(input, output, exprCtx);

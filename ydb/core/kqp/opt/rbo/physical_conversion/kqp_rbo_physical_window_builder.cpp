@@ -350,14 +350,8 @@ TExprNode::TPtr TPhysicalWindowBuilder::BuildSumCastTarget(TInfoUnitId column) c
 
 TVector<TExprNode::TPtr> TPhysicalWindowBuilder::BuildSortKeys() const {
     TVector<TExprNode::TPtr> keys;
-    THashSet<ui32> seen;
 
     auto add = [&](ui32 index, bool ascending) {
-        // A partition key can also occur in ORDER BY. Later occurrences have
-        // no effect on lexicographic order, and WideSort requires unique keys.
-        if (!seen.insert(index).second) {
-            return;
-        }
         // clang-format off
         keys.push_back(Ctx.Builder(Pos)
             .List()
@@ -675,9 +669,7 @@ TExprNode::TPtr TPhysicalWindowBuilder::BuildChainLambda(bool update, bool flat)
     }
 
     const auto& sortElements = Window.GetSortElements().Items();
-    // Without ORDER BY every row in a partition is a peer. Rank and dense
-    // rank must keep their initial value instead of building an If with no condition.
-    auto sortKeyChanged = Ctx.NewCallable(Pos, "Bool", {Ctx.NewAtom(Pos, "false")});
+    TExprNode::TPtr sortKeyChanged;
     if (update && NeedsPeerKey) {
         TExprNode::TListType comparisons;
         for (ui32 k = 0; k < sortElements.size(); ++k) {

@@ -36,7 +36,7 @@ bool IsSortWithoutLimit(const IOperator& op) {
 } // anonymous namespace
 
 TRemoveRedundantSortsStage::TRemoveRedundantSortsStage(TString stageName)
-    : IRBOStage(std::move(stageName), ERBOStageTransformationMode::AtomicStageCommit, "Remove redundant sorts")
+    : IRBOStage(std::move(stageName))
 {
     Props = ERuleProperties::RequireParents;
 }

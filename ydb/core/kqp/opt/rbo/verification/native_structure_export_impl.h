@@ -774,7 +774,9 @@ private:
             case EOperator::Join: {
                 const auto& join = static_cast<const TOpJoin&>(source);
                 fields["join_kind"] = join.JoinKind;
-                fields["preserve_input_order"] = join.PreserveInputOrder;
+                // Keep the v1 field for older captures. Current RBO joins
+                // have no right-before-left execution marker.
+                fields["preserve_input_order"] = false;
                 if (join.MarkOutput || !join.MarkKeys.Items().empty()) {
                     fields["mark_keys"] = JoinKeys(join.MarkKeys);
                     fields["mark_output"] = join.MarkOutput

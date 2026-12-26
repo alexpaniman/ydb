@@ -501,10 +501,7 @@ void FillKeyRange(const TKqlKeyRange& range, NKqpProto::TKqpPhyKeyRange& rangePr
 
     FillKeyBound(range.From(), *rangeProto.MutableFrom());
     FillKeyBound(range.To(), *rangeProto.MutableTo());
-    // Equal exclusive bounds describe an empty range, never a point.
-    // Keep inclusive key prefixes marked: consumers also check full key length.
-    if (rangeProto.GetFrom().GetIsInclusive() && rangeProto.GetTo().GetIsInclusive() &&
-        rangeProto.GetFrom().SerializeAsString() == rangeProto.GetTo().SerializeAsString()) {
+    if (rangeProto.GetFrom().SerializeAsString() == rangeProto.GetTo().SerializeAsString()) {
         rangeProto.SetRangeIsPoint(true);
     }
 }

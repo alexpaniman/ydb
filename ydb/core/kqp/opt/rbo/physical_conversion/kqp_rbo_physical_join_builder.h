@@ -8,8 +8,7 @@ using namespace NYql::NNodes;
 using namespace NKikimr;
 using namespace NKikimr::NKqp;
 
-// Source, temporary column, key occurrence, target type, ordinary Decimal comparability.
-using TModifyKeysList = TVector<std::tuple<TCoAtom, TCoAtom, ui32, const TTypeAnnotationNode*, bool>>;
+using TModifyKeysList = TVector<std::tuple<TCoAtom, TCoAtom, ui32, const TTypeAnnotationNode*>>;
 enum EJoinSide { Right, Left, Both };
 
 class TPhysicalJoinBuilder: public TPhysicalBinaryOpBuilderWithParams {
