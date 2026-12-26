@@ -288,12 +288,14 @@ class NativeArchive:
         keys(raw, {"format", "version", "observation", "root", "catalog", "catalog_complete",
                    "logical_complete", "operators", "expressions", "registry", "subplans",
                    "stage_graph_present", "stage_graph", "pg_syntax", "with_effects", "with_returning"},
-             {"catalog_error", "unordered_result", "execution", "execution_error", "join_settings"})
+             {"catalog_error", "unordered_result", "execution", "execution_error", "join_settings", "language_version"})
         require(raw["format"] == "ydb-rbo-native-structure" and type(raw["version"]) is int and raw["version"] == 1,
                 "unsupported native archive format/version")
         require(raw["observation"] == "diagnostic_only", "native structures are diagnostic-only")
         for name in ("catalog_complete", "logical_complete", "stage_graph_present", "pg_syntax", "with_effects", "with_returning"):
             boolean(raw[name])
+        if "language_version" in raw:
+            require(uint(raw["language_version"]) < 1 << 32, "invalid YQL language version")
         if "unordered_result" in raw:
             boolean(raw["unordered_result"])
         if "execution" in raw:

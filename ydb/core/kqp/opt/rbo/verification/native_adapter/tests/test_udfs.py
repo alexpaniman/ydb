@@ -305,6 +305,42 @@ class UdfTest(unittest.TestCase):
                     return u.literal("Date", (expected - date(1970, 1, 1)).days)
                 self.assert_filter(f, parsed, literal)
 
+    def test_date_parser_offset_checks_version_and_converts_local_midnight_to_utc(self):
+        for text, day in (("2023-10-20 +0000", date(2023, 10, 20)), ("2024-03-01 +00:01", date(2024, 2, 29)),
+                          ("1970-01-02 +23", date(1970, 1, 1)), ("1970-01-01 +0001", None),
+                          ("1970-01-01 -2359", date(1970, 1, 1)), ("1970-01-01 +24", None),
+                          ("2023-10-20 +12:60", None), ("2106-01-01 +01", None)):
+            with self.subTest(text=text):
+                f = fixtures.Fixture()
+                f.raw["language_version"] = 202505
+                u = Calls(f)
+
+                def parsed(_):
+                    return u.parsed_date(u.literal("String", "%Y-%m-%d %z"), u.literal("String", text),
+                                         if_present=True)
+
+                def expected(_):
+                    if day is None:
+                        return f.call("Nothing", [u.desc("Date?")], u.annotation("Date?"))
+                    return u.literal("Date", (day - date(1970, 1, 1)).days)
+
+                self.assert_filter(f, parsed, expected)
+
+    def test_date_parser_needs_a_known_version_and_a_stateless_zone_scan(self):
+        for version, text, message in ((None, "+00", "captured YQL"), (202504, "+00", "captured YQL"),
+                                       (202603, "Z", "terminal numeric offset"), (True, "+00", "nonnegative integer"),
+                                       (1 << 32, "+00", "invalid YQL language version")):
+            with self.subTest(version=version, text=text):
+                f = fixtures.Fixture()
+                if version is not None:
+                    f.raw["language_version"] = version
+                u = Calls(f)
+                parsed = u.parsed_date(u.literal("String", "%Y-%m-%d %z"), u.literal("String", "2024-12-01 " + text))
+                root = f.lambda_(lambda _: f.call("Exists", [parsed], u.annotation("Bool")), u.annotation("Bool"))
+                f.raw["operators"][1]["expressions"][0]["root"] = root
+                with self.assertRaisesRegex(AdapterError, message):
+                    lower(f.raw)
+
     def test_numeric_date_parser_rejects_unreviewed_formats(self):
         for fmt in ("%Y-%m-%d%Z", "%Y%m%d%", "%Y%Y%m%d"):
             with self.subTest(fmt=fmt):

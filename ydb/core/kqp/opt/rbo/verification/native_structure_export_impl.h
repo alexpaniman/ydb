@@ -5,11 +5,11 @@
 
 class TNativeStructureExporter {
 public:
-    TNativeStructureExporter(TOpRoot& root, const NOpt::TKqpOptimizeContext& context,
-        const TSemanticSnapshotCatalogV1* catalog)
+    TNativeStructureExporter(TOpRoot& root, const TRBOContext& context, const TSemanticSnapshotCatalogV1* catalog)
         : Root(root)
-        , Context(context)
+        , Context(context.KqpCtx)
         , Catalog(catalog)
+        , LanguageVersion(context.TypeCtx.LangVer)
     {
     }
 
@@ -33,6 +33,7 @@ public:
         if (Root.PlanProps.UnorderedResult) {
             result["unordered_result"] = true;
         }
+        result["language_version"] = LanguageVersion;
         result["pg_syntax"] = Root.PlanProps.PgSyntax;
         result["with_effects"] = Root.PlanProps.WithEffects;
         result["with_returning"] = Root.PlanProps.WithReturning;
@@ -852,6 +853,7 @@ private:
     TOpRoot& Root;
     const NOpt::TKqpOptimizeContext& Context;
     const TSemanticSnapshotCatalogV1* Catalog;
+    const ui32 LanguageVersion;
     size_t Bytes = 0;
     size_t References = 0;
     size_t TypeNodes = 0;

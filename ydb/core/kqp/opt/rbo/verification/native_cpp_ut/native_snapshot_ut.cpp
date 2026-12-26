@@ -3147,6 +3147,7 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         const auto first = ExportNativeStructureSnapshotV1(root, f.Rbo, &catalog.Catalog);
         const auto raw = Parse(first);
         UNIT_ASSERT_VALUES_EQUAL(raw["format"].GetString(), "ydb-rbo-native-structure");
+        UNIT_ASSERT_VALUES_EQUAL(raw["language_version"].GetUIntegerSafe(), f.Types.LangVer);
         UNIT_ASSERT_VALUES_EQUAL(raw["observation"].GetString(), "diagnostic_only");
         UNIT_ASSERT(raw["logical_complete"].GetBoolean());
         bool foundCall = false, foundBytes = false;

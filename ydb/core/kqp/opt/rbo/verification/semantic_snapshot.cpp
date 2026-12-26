@@ -17,6 +17,7 @@
 #include <yql/essentials/ast/yql_type_string.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
+#include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/minikql/mkql_date_scaler.h>
 #include <yql/essentials/minikql/datetime/datetime.h>
 #include <yql/essentials/minikql/mkql_type_ops.h>
@@ -15410,7 +15411,7 @@ TSemanticSnapshotExportResult ExportNativeStructureSnapshotV1(
     TOpRoot& root, const TRBOContext& ctx, const TSemanticSnapshotCatalogV1* catalog)
 {
     return CatchUnsupported<TSemanticSnapshotExportResult>([&](auto& result) {
-        result.Json = TNativeStructureExporter(root, ctx.KqpCtx, catalog).Export();
+        result.Json = TNativeStructureExporter(root, ctx, catalog).Export();
     });
 }
 

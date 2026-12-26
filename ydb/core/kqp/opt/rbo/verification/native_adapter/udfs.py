@@ -22,25 +22,38 @@ TM = "Resource<'DateTime2.TM'>"
 EPOCH = date(1970, 1, 1)
 
 
-def _parsed_date(pattern, text):
+def _parsed_date(pattern, text, language_version):
     require(pattern.expression["kind"] == "literal", "DateTime2.Parse needs a constant format")
     fmt = pattern.expression["value"]
     parts = re.findall(r"%[\s\S]?|[^%]+", fmt)
     directives = sorted(token for token in parts if token.startswith("%") and token != "%%")
-    require(directives == ["%Y", "%d", "%m"], "DateTime2.Parse needs one numeric year, month and day")
     scans = {"%Y": "(?P<year>[0-9]{4})", "%m": "(?P<month>[0-9]{2})", "%d": "(?P<day>[0-9]{2})"}
+    if "%z" in directives:
+        require(language_version >= 202505, "DateTime2.Parse %z needs captured YQL 2025.05 or later")
+        # A terminal numeric offset always sets the parser's offset. The Z
+        # shortcut can retain a preceding offset on a reused parser instance.
+        require(parts[-1] == "%z" and text.expression["kind"] == "literal"
+                and not text.expression["value"].endswith("Z"), "expected a terminal numeric offset in a literal")
+        directives.remove("%z")
+        scans["%z"] = "(?P<offset>[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)"
+    require(directives == ["%Y", "%d", "%m"], "DateTime2.Parse needs one numeric year, month and day")
     if text.expression["kind"] == "literal":
         regex = "".join(scans.get(token, re.escape("%" if token == "%%" else token)) for token in parts)
         match = re.fullmatch(regex, text.expression["value"])
         if match is None:
             return Scalar({"kind": "null", "type": "Date"}, "Date", True)
-        fields = {k: int(v) for k, v in match.groupdict().items()}
+        fields = {k: int(match[k]) for k in ("year", "month", "day")}
         # Native TM stores the year in twelve bits. Keep wider years abstract.
         if fields["year"] < 4096:
             try:
                 day = (date(**fields) - EPOCH).days
             except ValueError:
                 day = -1
+            # TM validates the local date before subtracting the offset.
+            # At midnight only a positive offset changes the UTC day.
+            if "%z" in scans and 0 <= day < MAX_DATE:
+                offset = match["offset"].replace(":", "")
+                day -= int(offset) > 0
             if 0 <= day < MAX_DATE:
                 value = Scalar({"kind": "literal", "type": "Date", "value": day}, "Date", False)
                 return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [value])
@@ -570,7 +583,7 @@ class UdfCalls:
     def calendar_date(self, source, handler, missing=None, *, operand):
         name, first, second = self.calendar_operands(source, handler, missing)
         if name == "DateTime2.Parse":
-            return _parsed_date(operand(first), operand(second))
+            return _parsed_date(operand(first), operand(second), self.lowerer.raw.get("language_version", 0))
         day, amount = operand(first).expression, operand(second).expression
         require(day["kind"] == amount["kind"] == "literal", "calendar shifts require literal dates and offsets")
         original = EPOCH + timedelta(days=day["value"])
