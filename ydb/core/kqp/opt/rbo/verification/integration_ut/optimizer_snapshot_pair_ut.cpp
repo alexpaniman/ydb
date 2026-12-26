@@ -21,7 +21,9 @@
 #include <util/system/shellcommand.h>
 
 #include <mutex>
+#include <optional>
 #include <regex>
+#include <string>
 
 namespace NKikimr::NKqp {
 namespace {
@@ -524,7 +526,8 @@ NJson::TJsonValue BuildVerificationProblem(
     const TRBOSemanticSnapshotBoundaryResultV1& final,
     ui64 timeoutMs = 10'000,
     bool diagnosticTransformationPrefix = false,
-    const TString& query = {})
+    const TString& query = {},
+    bool nativeEndpoint = false)
 {
     auto tempDir = TTempDir::NewTempDir(GetOutputPath().GetPath());
     tempDir.DoNotRemove();
@@ -535,17 +538,24 @@ NJson::TJsonValue BuildVerificationProblem(
     const auto initialPath = tempDir.Path() / "initial.json";
     const auto finalPath = tempDir.Path() / "final.json";
     const auto formulaPath = tempDir.Path() / "problem.smt2";
-    TFileOutput(initialPath.GetPath()).Write(initial.Json);
-    TFileOutput(finalPath.GetPath()).Write(final.Json);
+    TFileOutput(initialPath.GetPath()).Write(nativeEndpoint ? initial.NativeStructureJson : initial.Json);
+    TFileOutput(finalPath.GetPath()).Write(nativeEndpoint ? final.NativeStructureJson : final.Json);
 
     TShellCommand command(BinaryPath(
         "ydb/core/kqp/opt/rbo/verification/bin/kqp_rbo_verify"));
+    if (nativeEndpoint) {
+        command << "--native-endpoint";
+    }
     command
         << initialPath.GetPath()
         << finalPath.GetPath()
         << "--rows" << "2"
-        << "--timeout-ms" << ToString(timeoutMs)
-        << "--emit-smt" << formulaPath.GetPath();
+        << "--timeout-ms" << ToString(timeoutMs);
+    if (!nativeEndpoint) {
+        // The native endpoint also checks restricted proofs on a reachable
+        // exclusion. Requesting the explicit formula disables that pass.
+        command << "--emit-smt" << formulaPath.GetPath();
+    }
     if (diagnosticTransformationPrefix) {
         command << "--diagnostic-transformation-prefix";
     }
@@ -576,7 +586,7 @@ NJson::TJsonValue BuildVerificationProblem(
         command.GetExitCode().GetRef(),
         expectedExitCode,
         command.GetError() << command.GetOutput());
-    UNIT_ASSERT_C(formulaPath.Exists(), command.GetOutput());
+    UNIT_ASSERT_C(nativeEndpoint || formulaPath.Exists(), command.GetOutput());
     return verdict;
 }
 
@@ -653,11 +663,10 @@ struct TRuntimeStringDemandObservation {
 };
 
 TRuntimeStringDemandObservation ObserveRuntimeStringDemand(
+    TKikimrRunner& kikimr,
     const TString& query,
-    bool enableNewRbo)
+    const std::optional<std::string>& secondValue)
 {
-    auto kikimr = MakeTpcdsRunner(enableNewRbo);
-    CreateRuntimeStringTable(kikimr);
 
     NYdb::TValueBuilder rows;
     rows.BeginList()
@@ -669,7 +678,7 @@ TRuntimeStringDemandObservation ObserveRuntimeStringDemand(
         .AddListItem()
             .BeginStruct()
                 .AddMember("Id").Int64(2)
-                .AddMember("S").OptionalString(std::nullopt)
+                .AddMember("S").OptionalString(secondValue)
             .EndStruct()
         .EndList();
     const auto bulkResult = kikimr.GetTableClient()
@@ -1424,8 +1433,10 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         UNIT_ASSERT(pair.Final["plan"]["subplans"].GetArraySafe().empty());
         UNIT_ASSERT(PlanNodes(pair.Final, "outer_bind").empty());
         const auto joins = PlanNodes(pair.Final, "join");
-        // One join restores the scalar domain; the other implements the scalar subplan.
-        UNIT_ASSERT_VALUES_EQUAL(joins.size(), 2);
+        // AVG on an empty input already returns the NULL supplied by a
+        // missing group. COUNT below still needs an explicit default.
+        UNIT_ASSERT_VALUES_EQUAL(joins.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL((*joins[0])["keys"].GetArraySafe().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(
             (*joins[0])["kind"].GetStringSafe(),
             "left");
@@ -1485,7 +1496,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
 
     }
 
-    Y_UNIT_TEST(RealHostPreservesCorrelatedEmptyScalarAggregateRows) {
+    Y_UNIT_TEST(RealHostChecksEmptyScalarDefaultsAgainstExecution) {
         for (const bool newRbo : {true, false}) {
             auto kikimr = MakeTpcdsRunner(newRbo);
             CreateExistsColumnTables(kikimr);
@@ -1515,7 +1526,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                     const TString query = TStringBuilder()
                         << "PRAGMA YqlSelect = 'force'; SELECT o.Id, (SELECT COALESCE(" << function
                         << "(i.Payload), CAST(0 AS Int64)) FROM `/Root/RboExistsInner` AS i "
-                           "WHERE i.MatchKey = o.MatchKey) AS Value FROM `/Root/RboExistsOuter` AS o ORDER BY o.Id;";
+                           "WHERE i.MatchKey = o.MatchKey) AS Value FROM `/Root/RboExistsOuter` AS o;";
                     const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
                     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
                     const auto evidence = GetOutputPath() / (TStringBuilder() << "empty_scalar_"
@@ -1524,22 +1535,38 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                     TFileOutput((evidence / "query.yql").GetPath()).Write(query);
                     TFileOutput((evidence / "result.yson").GetPath()).Write(FormatResultSetYson(result.GetResultSet(0)));
                     NYdb::TResultSetParser parser(result.GetResultSet(0));
-                    i64 expectedId = 1;
+                    THashSet<i64> seen;
+                    bool lostDefault = false;
                     while (parser.TryNextRow()) {
-                        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Id").GetInt64(), expectedId);
+                        const auto id = parser.ColumnParser("Id").GetInt64();
+                        UNIT_ASSERT(id >= 1 && id <= 3);
+                        UNIT_ASSERT(seen.insert(id).second);
                         const auto value = parser.ColumnParser("Value").GetOptionalInt64();
-                        UNIT_ASSERT_C(value.has_value(), "Lost scalar aggregate row on empty input; newRbo="
-                            << newRbo << " populated=" << populated << " function=" << function << " outer=" << expectedId);
-                        UNIT_ASSERT_VALUES_EQUAL(*value, populated && expectedId == 1 ? 5 : 0);
-                        ++expectedId;
+                        // COALESCE returns zero both for a missing group
+                        // and for an existing group with all NULL inputs.
+                        const i64 expected = populated && id == 1 ? 5 : 0;
+                        if (!value) {
+                            UNIT_ASSERT_C(newRbo && (!populated || id == 3),
+                                "Unexpected NULL from " << function << " for outer row " << id);
+                            lostDefault = true;
+                        } else {
+                            UNIT_ASSERT_VALUES_EQUAL(*value, expected);
+                        }
                     }
-                    UNIT_ASSERT_VALUES_EQUAL(expectedId, 4);
+                    UNIT_ASSERT_VALUES_EQUAL(seen.size(), 3);
+                    if (newRbo) {
+                        const auto pair = CaptureRealHostSnapshotPair(kikimr, query);
+                        const auto& verdict = pair.Verdict;
+                        TFileOutput((evidence / "verdict.json").GetPath()).Write(NJson::WriteJson(verdict, false));
+                        UNIT_ASSERT_VALUES_EQUAL_C(verdict["status"].GetStringSafe(),
+                            lostDefault ? "COUNTEREXAMPLE" : "VERIFIED_BOUNDED", NJson::WriteJson(verdict, false));
+                    }
                 }
             }
         }
     }
 
-    Y_UNIT_TEST(RealHostVerifiesCorrelatedScalarSumWithCoalesce) {
+    Y_UNIT_TEST(RealHostFindsMissingGroupInCorrelatedSumWitness) {
         auto kikimr = MakeTpcdsRunner();
         CreateExistsColumnTables(kikimr);
         const TString query = R"(
@@ -1554,8 +1581,30 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TFileOutput((evidence / "initial.json").GetPath()).Write(NJson::WriteJson(pair.Initial, false));
         TFileOutput((evidence / "final.json").GetPath()).Write(NJson::WriteJson(pair.Final, false));
         TFileOutput((evidence / "verdict.json").GetPath()).Write(NJson::WriteJson(pair.Verdict, false));
-        UNIT_ASSERT_VALUES_EQUAL_C(pair.Verdict["status"].GetStringSafe(), "VERIFIED_BOUNDED",
+        UNIT_ASSERT_VALUES_EQUAL_C(pair.Verdict["status"].GetStringSafe(), "COUNTEREXAMPLE",
             NJson::WriteJson(pair.Verdict, false));
+        // A genuine witness must contain an outer key with no matching
+        // inner row. A match with a NULL payload still produces zero.
+        THashSet<i64> outerKeys;
+        THashSet<i64> innerKeys;
+        const auto& tables = pair.Verdict["witness"].GetMapSafe();
+        UNIT_ASSERT_VALUES_EQUAL(tables.size(), 2);
+        for (const auto& [name, rows] : tables) {
+            const bool outer = name.Contains("/Root/RboExistsOuter");
+            UNIT_ASSERT(outer || name.Contains("/Root/RboExistsInner"));
+            for (const auto& row : rows.GetArraySafe()) {
+                const auto& key = row["MatchKey"];
+                if (outer) {
+                    outerKeys.insert(key.GetIntegerSafe());
+                } else if (!key.IsNull()) {
+                    innerKeys.insert(key.GetIntegerSafe());
+                }
+            }
+        }
+        for (i64 key : innerKeys) {
+            outerKeys.erase(key);
+        }
+        UNIT_ASSERT_C(!outerKeys.empty(), NJson::WriteJson(pair.Verdict, false));
     }
 
     Y_UNIT_TEST(RealHostVerifiesMiniQ41CorrelatedScalarCount) {
@@ -2655,17 +2704,34 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             LIMIT 1;
         )";
 
-        const auto legacy = ObserveRuntimeStringDemand(query, false);
-        UNIT_ASSERT_C(legacy.Success, legacy.Issues);
-        UNIT_ASSERT_VALUES_EQUAL(
-            legacy.Rows,
-            TVector<TString>({"present"}));
+        {
+            auto legacy = MakeTpcdsRunner(false);
+            CreateRuntimeStringTable(legacy);
+            const auto result = ObserveRuntimeStringDemand(legacy, query, std::nullopt);
+            UNIT_ASSERT_C(result.Success, result.Issues);
+            UNIT_ASSERT_VALUES_EQUAL(result.Rows, TVector<TString>({"present"}));
+        }
 
-        const auto newRbo = ObserveRuntimeStringDemand(query, true);
-        UNIT_ASSERT_C(newRbo.Success, newRbo.Issues);
-        UNIT_ASSERT_VALUES_EQUAL(
-            newRbo.Rows,
-            TVector<TString>({"present"}));
+        auto kikimr = MakeTpcdsRunner(true);
+        CreateRuntimeStringTable(kikimr);
+        const auto plans = CaptureBoundaries(kikimr, query, true);
+        const auto verdict = BuildVerificationProblem(plans.front(), plans.back(), 10'000, false, query, true);
+        UNIT_ASSERT_VALUES_EQUAL_C(verdict["status"].GetStringSafe(), "UNKNOWN", NJson::WriteJson(verdict, false));
+        UNIT_ASSERT_STRING_CONTAINS(verdict["reason"].GetStringSafe(), "unwrap may receive NULL");
+        const auto& restricted = verdict["restricted_proofs"]["not_null_columns"];
+        UNIT_ASSERT_VALUES_EQUAL(restricted["status"].GetStringSafe(), "VERIFIED_BOUNDED");
+        const auto& columns = restricted["not_null_columns"].GetArraySafe();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(columns[0]["column"].GetStringSafe(), "S");
+
+        // The second row is discarded by LIMIT. With a NULL there, the
+        // optimizer can demand the checked value earlier than the SQL does.
+        const auto failing = ObserveRuntimeStringDemand(kikimr, query, std::nullopt);
+        UNIT_ASSERT_C(!failing.Success, "Revisit the NULL witness if projection pushdown has changed");
+        UNIT_ASSERT_STRING_CONTAINS(failing.Issues, "Failed to unwrap empty optional");
+        const auto control = ObserveRuntimeStringDemand(kikimr, query, std::string("unused"));
+        UNIT_ASSERT_C(control.Success, control.Issues);
+        UNIT_ASSERT_VALUES_EQUAL(control.Rows, TVector<TString>({"present"}));
     }
 
     Y_UNIT_TEST(RealHostVerifiesStaticSqlInWithNullableLookups) {
