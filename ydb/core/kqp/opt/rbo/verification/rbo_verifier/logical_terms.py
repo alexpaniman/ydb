@@ -114,6 +114,7 @@ class LogicalTerms:
         self.sum_bound_terms: dict[int, tuple[int, ...]] = {}
 
         # Exact integer facts used in reduction order and rounding checks.
+        self.integer_widenings: dict[int, int] = {}
         self.integral_magnitudes: dict[int, int] = {}
         self.stored_integer_intervals: dict[int, tuple[int, int]] = {}
         self.integral_divisors: dict[int, int] = {}
@@ -198,7 +199,17 @@ class LogicalTerms:
 
         return total(source.columns[name], bound)
 
+    def comparison_pair(self, args):
+        # The type checker admits widening only if the entire integer domain
+        # and NULL bit survive. Integer comparisons use mathematical values.
+        # Keep the cast for arithmetic, routing, grouping and observed values.
+        if self.integer_widenings and all(self.conditions.equality_types.get(a) in INTEGER_TYPES for a in args):
+            return tuple(self.integer_widenings.get(a, a) for a in args)
+        return args
+
     def call(self, expr, args, input_schema=None):
+        if self.before_evaluation and expr.kind in {"eq", "lt", "lte", "gt", "gte"}:
+            args = self.comparison_pair(args)
         if expr.kind == "not" and args[0] in self.empty_count_tests:
             return self.empty_count_tests[args[0]]
         if self.count_presence and expr.kind in {"eq", "gt", "lt"} and not expr.null_safe:
@@ -244,6 +255,8 @@ class LogicalTerms:
         if expr.kind == "utf8_bytes":
             head = replace(head, nullable=True)
         key = self.intern(("call", head, args))
+        if self.before_evaluation and expr.kind == "widen_integral":
+            self.integer_widenings[key] = self.integer_widenings.get(args[0], args[0])
         self.conditions.record_test(key, expr, args)
         if expr.kind in {"add", "sub", "mul"} and expr.result_type in INTEGER_TYPES:
             left, right = (self.integral_divisors.get(a, 1) for a in args)
@@ -531,7 +544,7 @@ class LogicalTerms:
             self.counts.required_values.add(value)
             return value
         rows = self.normalize_equalities(replace(inner, predicates=inner.predicates | matches))
-        return self.intern(("nullable SQL membership", rows.bag(), pairs))
+        return self.intern(("nullable SQL membership", rows.bag(), tuple(self.comparison_pair(p) for p in pairs)))
 
     def exists(self, inner, matches):
         rows = self.normalize_equalities(replace(inner, predicates=inner.predicates | matches))

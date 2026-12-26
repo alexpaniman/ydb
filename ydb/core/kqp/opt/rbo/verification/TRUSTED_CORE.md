@@ -816,6 +816,14 @@ group, every input in the group must give the same answer. A global group
 can exist even on empty input, so it admits no such movement. At an outer
 join only the preserved side retains its original values on a miss.
 
+An integer comparison can use the original operand of a
+[`widen_integral` conversion](rbo_verifier/expression_types.py).
+Validation checks that the target covers every source value and preserves
+nullability. The comparison uses mathematical integers. The signature
+retains the cast for arithmetic and output, and the placement proof still
+checks the actual routed keys. A narrowing or signedness conversion that
+can lose a value cannot use this rule.
+
 The same conjunction can substitute equal keys in a negated ordinary
 equality. With `a = b` required, `a != 7` and `b != 7` are redundant
 copies of one test. The proof retains the positive equalities that

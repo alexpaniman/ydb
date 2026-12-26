@@ -890,6 +890,7 @@ class _Algebra:
                         return self.terms.call(Expr("eq"), pair)
                 # Like a null-safe filter, this fixes one side given
                 # the other without proving that either is non-NULL.
+                pair = self.terms.comparison_pair(pair)
                 key = self.intern(("not distinct", *sorted(pair)))
                 self.counts.null_safe_equalities[key] = pair
                 return key

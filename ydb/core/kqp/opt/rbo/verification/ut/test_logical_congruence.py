@@ -245,6 +245,36 @@ class LogicalCongruenceTest(unittest.TestCase):
             for other in (partial, filter_input(partial, "b", "k"), filter_input(partial, "b", "new_x", "gte")):
                 self.assertIsNone(split_aggregate_observation(ValidatedPlan(left), ValidatedPlan(other), 10**18))
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_integer_join_comparisons_ignore_only_lossless_widening(self):
+        for kind in ("inner", "full"):
+            base = _snapshot(kind, unique=False)
+            lhs, rhs = base.tables
+            left, right, join = base.plan.nodes
+            rhs = replace(rhs, columns=(Column("k", "Int32", True), Column("v", "Int32", True)))
+            right = replace(right, columns=(*right.columns, ScanColumn("v", "other")))
+            base = replace(base, tables=(lhs, rhs), plan=replace(base.plan, nodes=(left, right, join)))
+
+            def materialized(field, *, narrow=False):
+                expr = Expr("column", column=field)
+                if narrow:
+                    expr = Expr("cast_integral", (expr,), result_type="Int16", nullable=True)
+                wide = Expr("widen_integral", (expr,), result_type="Int64", nullable=True)
+                columns = (Projection("R.k", Expr("column", column="R.k")), Projection("key", wide))
+                keys = Project("keys", right.id, columns, True)
+                keyed = replace(join, right=keys.id, keys=(JoinKey("L.k", "key"),))
+                return replace(base, plan=replace(base.plan, nodes=(left, right, keys, keyed)))
+
+            for candidate, equal in ((materialized("R.k"), True), (materialized("other"), False),
+                                     (materialized("R.k", narrow=True), False)):
+                with self.subTest(kind=kind, expr=candidate.plan.nodes[-2].columns[-1]):
+                    schemas = ValidatedPlan(base).schemas, ValidatedPlan(candidate).schemas
+                    proof = proven_observation(base, candidate, before_evaluation=True, schemas=schemas, row_bound=10**18)
+                    self.assertEqual(proof, "bag" if equal else None)
+                    direct = build_logical_kernel_problem_for_tests(base, candidate, 2, 10000)
+                    verdict = solve(direct, SOLVER, 2, 10000)
+                    self.assertEqual(verdict.status, "VERIFIED_BOUNDED" if equal else "COUNTEREXAMPLE")
+
     def test_shared_scan_keeps_the_only_rounded_arm(self):
         for grouped in (False, True):
             for distinct in ("count", "sum", "min", "max"):
