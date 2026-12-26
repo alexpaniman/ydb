@@ -1423,6 +1423,43 @@ class AdapterTest(unittest.TestCase):
             with self.assertRaises(AdapterError):
                 lower(f.raw)
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_computed_unwrap_keeps_the_concat_and_its_null_obligation(self):
+        f = Fixture(nullable=True)
+        f.scope["1"] = "Utf8", True
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Utf8"
+        f.raw = f.drop_filter()
+        f.expressions = f.raw["expressions"]
+        f.raw["operators"][1]["type"] = row_type(f.scope)
+        suffix = f.call("Utf8", [f.expr("Atom", "!")], data_type("Utf8"))
+
+        def unwrap(row):
+            concat = f.call("Concat", [f.member(row, "1"), suffix], data_type("Utf8", True))
+            return f.call("Unwrap", [concat], data_type("Utf8"))
+
+        definition = f.lambda_(unwrap, data_type("Utf8"))
+        definitions = [{"output": "2", "expression": definition}]
+        node = f.wrap("Map", f.scope | {"2": ("Utf8", False)}, {"definitions": definitions, "need_to_push": False})
+        f.raw["operators"][0]["fields"]["columns"] = [{"id": "2", "label_hex": hx("checked")}]
+        adapter = Lowerer(f.raw)
+        raw = adapter.run()
+        nodes = {n["id"]: n for n in raw["plan"]["nodes"]}
+        check = nodes[node["id"]]
+        self.assertEqual(adapter.stage_expansions[node["id"]], [check["input"]])
+        computed = nodes[check["input"]]
+        self.assertEqual(computed["input"], node["children"][0])
+        self.assertEqual(computed["columns"][-1]["expression"]["name"], "Concat")
+        self.assertTrue(computed["columns"][-1]["expression"]["nullable"])
+        self.assertEqual(check["columns"][-1], {"output": "2", "expression": {"kind": "column", "column": "2"},
+                                                "error_on_null": True, "require_total": True})
+        snapshot = parse_snapshot(raw)
+        self.assertFalse(snapshot.output_schema()[0].nullable)
+        problem = build_transformation_pair_problem(snapshot, snapshot, 2, 5000,
+                                                    observation_snapshot=snapshot, explicit_rows=True)
+        result = solve(problem, SOLVER, 2, 5000)
+        self.assertEqual(result.status, "UNKNOWN")
+        self.assertIn("unwrap may receive NULL", result.reason)
+
     def test_null_safe_comparisons_reject_unmodeled_type_pairs(self):
         from native_adapter.scalars import Scalar
 

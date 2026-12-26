@@ -1135,8 +1135,13 @@ membership, NULL flags and DISTINCT tests still use the original values.
 [The concrete checks](ut/test_verify.py) include a selector that tests a
 wrapped value for zero, signed and unsigned overflow and a narrower modulus.
 
-The native adapter retains a totality obligation for integer Unwrap on a
-direct optional member. The storage interpreter checks the column named
+The native adapter retains a totality obligation for Unwrap on an
+optional member. For `Unwrap(Concat(...))` it first computes the nullable
+text on the same row, within the original Map's stage. The following
+projection checks that value for NULL. The byte-size obligation for
+Concat remains in force. A subplan call cannot move to this new operator.
+
+The storage interpreter checks the column named
 by the captured unary predicate. In `kqp_olap_compiler.cpp`, CompileExists
 emits IS_NULL for `empty` and inverts the result for `exists`.
 

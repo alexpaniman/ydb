@@ -686,13 +686,13 @@ class Lowerer:
                     == [(decimal_states.sum_type(logical), False), ("Uint64", False)], "invalid AVG tuple descriptor")
             result = Scalar({"kind": "null", "type": logical}, logical, True)
         elif (projection is not None and expression["kind"] == "Callable" and unhex(expression["content_hex"]) == "Unwrap"
-              and expression["children"] and unhex(self.archive.expressions[expression["children"][0]]["content_hex"]) == "Member"):
+              and expression["children"]
+              and unhex(self.archive.expressions[expression["children"][0]]["content_hex"]) in {"Member", "Concat"}):
             self.safe(expression)
             require(len(expression["children"]) in (1, 2), "Unwrap requires a value and optional literal message")
             value = self.scalar(expression["children"][0], argument["id"], scope)
-            require(value.expression["kind"] == "column" and value.nullable
-                    and (self.checked_unwrap_type(value.type) or self.explicit_rows and value.type == "Double"),
-                    "expected a supported direct nullable column for checked Unwrap")
+            require(value.nullable and (self.checked_unwrap_type(value.type) or self.explicit_rows and value.type == "Double"),
+                    "expected a supported nullable value for checked Unwrap")
             if len(expression["children"]) == 2:
                 message = self.scalar(expression["children"][1], argument["id"], scope)
                 require(message.expression["kind"] == "literal" and message.signature == ("String", False),
@@ -1033,6 +1033,29 @@ class Lowerer:
         return {**result, "op": "sort", "order": relational.sort_order(fields["order"], sources[0]),
                 "limit": self.count(roles["limit"], sources[0]) if kind == "TopSort" else None}
 
+    def _checked_inputs(self, node_id, child, columns, source, schema):
+        """Materialize computed Unwrap arguments in the same row and stage."""
+        values = []
+        intermediate = dict(source)
+        for column in columns:
+            if not column.get("error_on_null") or column["expression"]["kind"] == "column":
+                continue
+            # Map outputs are fresh and siblings see only the original row.
+            # Keep the optional value until the explicit check above it.
+            name = column["output"]
+            values.append({"output": name, "expression": column["expression"]})
+            intermediate[name] = (schema[name][0], True)
+            column["expression"] = {"kind": "column", "column": name}
+        if not values:
+            return child
+        require(all(node_id not in sub["consumers"] for sub in self.subplans.descriptors.values()),
+                "computed Unwrap cannot move a subplan call across its registered consumer")
+        copies = [relational.column(name, name) for name in source]
+        producer = self.internal_node({"op": "project", "ordered": True, "input": child,
+                                       "columns": copies + values}, intermediate)
+        self.stage_expansions[node_id] = [producer]
+        return producer
+
     def internal_node(self, semantic, schema):
         while True:
             node_id = f"internal_{self.next_internal}"
@@ -1286,7 +1309,8 @@ class Lowerer:
                     self.omitted_copies[node_id].keys().isdisjoint([s["binding"], s["result"], *s["tuple"], *s["dependencies"]])
                     for s in self.raw["subplans"]), "discarded Map field crosses a subplan boundary")
             require(columns, "empty Map projection is outside this adapter")
-            semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": self.endpoint}
+            child = self._checked_inputs(node_id, children[0], columns, source, schema)
+            semantic = {"id": node_id, "op": "project", "input": child, "columns": columns, "ordered": self.endpoint}
         elif kind == "Root":
             require(node_id == self.raw["root"], "nested Root is unsupported")
             keys(fields, {"columns", "query_columns_hex"})
