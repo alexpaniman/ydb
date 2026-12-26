@@ -14312,30 +14312,54 @@ private:
         if (!dynamic_cast<const TMapConnection*>(&edge->Connection())) {
             return false;
         }
-        const auto* child = join.GetChild(side).Get();
-        // A local Map appends definitions without moving rows. A scalar
-        // count check often sits between the final group and the join.
-        // Still require an actual shuffle into that group, never a guess
-        // about the placement of source rows.
-        if (child->GetKind() == EOperator::Map) {
-            const auto& map = static_cast<const TOpMap&>(*child);
-            child = map.GetInput().Get();
-            if (OperatorStage(map) != OperatorStage(*child)) {
+        // A Map edge preserves task indices, including through a second
+        // reduction over a broadcast join. Follow the driving input back
+        // to an explicit grouping shuffle. This only accounts for task
+        // placement. The verifier still checks the actual routing keys.
+        const auto* node = join.GetChild(side).Get();
+        for (size_t depth = 0; depth < NodeOrder.size(); ++depth) {
+            const TOpAggregate* group = nullptr;
+            switch (node->GetKind()) {
+                case EOperator::Map:
+                case EOperator::Filter:
+                    break;
+                case EOperator::Aggregate:
+                    group = &static_cast<const TOpAggregate&>(*node);
+                    if (group->IsDistinctAll() || group->GetKeyColumns().Items().empty() ||
+                        (group->GetAggregationPhase() != EOpPhase::Final &&
+                         group->GetAggregationPhase() != EOpPhase::Intermediate))
+                    {
+                        return false;
+                    }
+                    break;
+                case EOperator::Join: {
+                    const auto& kind = static_cast<const TOpJoin&>(*node).JoinKind;
+                    const auto* right = Root.PlanProps.GetStageInputEdge(*node, 1);
+                    if ((kind != "Inner" && kind != "Left" && kind != "Cross") ||
+                        !right || !dynamic_cast<const TBroadcastConnection*>(&right->Connection()))
+                    {
+                        return false;
+                    }
+                    break;
+                }
+                default:
+                    return false;
+            }
+            const auto* child = node->GetChild(0).Get();
+            const auto* upstream = Root.PlanProps.GetStageInputEdge(*node, 0);
+            if (!upstream) {
+                if (OperatorStage(*node) != OperatorStage(*child)) {
+                    return false;
+                }
+            } else if (const auto* shuffle = dynamic_cast<const TShuffleConnection*>(&upstream->Connection())) {
+                return group && group->GetAggregationPhase() == EOpPhase::Final &&
+                    !shuffle->Keys.Items().empty() && shuffle->Keys.Unordered().IsSubsetOf(group->GetKeyColumns().Unordered());
+            } else if (!dynamic_cast<const TMapConnection*>(&upstream->Connection())) {
                 return false;
             }
+            node = child;
         }
-        if (child->GetKind() != EOperator::Aggregate) {
-            return false;
-        }
-        const auto& group = static_cast<const TOpAggregate&>(*child);
-        if (group.IsDistinctAll() || group.GetAggregationPhase() != EOpPhase::Final) {
-            return false;
-        }
-        // Map preserves task indices. A final group retains its incoming
-        // partition when the grouping keys include every shuffle key.
-        const auto* upstream = Root.PlanProps.GetStageInputEdge(group, 0);
-        const auto* shuffle = upstream ? dynamic_cast<const TShuffleConnection*>(&upstream->Connection()) : nullptr;
-        return shuffle && !shuffle->Keys.Items().empty() && shuffle->Keys.Unordered().IsSubsetOf(group.GetKeyColumns().Unordered());
+        return false;
     }
 
     void IndexStageNodes() {
