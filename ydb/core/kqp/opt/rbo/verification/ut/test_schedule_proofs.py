@@ -14,7 +14,9 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import replay as replay_checks, smt_process, solver as verdicts, witness_search
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
+    replay as replay_checks, smt_process, solver as verdicts, witness_search,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, ordinal_proof, relation, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SortOrder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
@@ -52,6 +54,33 @@ def _problem(script, left, right, *, mode=None, excluded=False):
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class ScheduleProofTest(unittest.TestCase):
+    def test_replay_drops_a_hint_that_assigns_a_function_result(self):
+        # Replay has independent facts for 2, but no facts for 3. In
+        # both cases the hint selects a difference. Keeping the hint
+        # would wrongly certify the second trial too.
+        for value in (2, 3):
+            with self.subTest(value=value):
+                script = smt.Script()
+                mode = floating.SEMANTIC_MODE
+                encoder = Encoder(script, semantic_mode=mode)
+                kernel = encoder.binary64
+                bits = kernel.from_integer(smt.int_value(value), "Int64").bits
+                mismatch = relation.family_mismatch(_family(bits), _family(smt.ZERO), encoder)
+                model = ModelSemantics(semantic_mode=mode, binary64_primitives=kernel.primitives)
+                problem = assemble_problem(script, {}, mismatch, [], row_bound=1, model=model)
+                hint = smt.eq(bits, floating.exact_bits(value))
+                budget = smt_process.SolverBudget.start(5000)
+                with (patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as checks,
+                      patch.object(floating, "replay_facts", wraps=floating.replay_facts) as facts):
+                    result = replay_checks.confirm_witness(problem, SOLVER, (), budget, ground_hint=hint)
+                names = [call.args[4].name for call in checks.call_args_list]
+                self.assertEqual(names, ["single_double_input", "agreement_on_candidate"])
+                facts.assert_called_once_with(kernel.primitives)
+                if value == 2:
+                    self.assertEqual(result.phase, "binary64_ground_replay")
+                else:
+                    self.assertIsNone(result)
+
     def test_overlap_only_stops_witness_search_and_never_proves_equality(self):
         # Both plans can return zero. Only the left can also return one.
         script = smt.Script()

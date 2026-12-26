@@ -149,8 +149,12 @@ The method `disjoint_outcomes` allows arbitrary shared arithmetic
 functions. The method `binary64_ground_replay` requires agreement with
 [the sampled values](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
 and leaves all other calls unconstrained. Both methods check disjointness
-over every allowed interpretation. An unconfirmed abstract mismatch
-stays `UNKNOWN`. Omitting the mode preserves the default comparison and
+over every allowed interpretation. [Search hints](../rbo_verifier/witness_search.py)
+can select a function result or a schedule during discovery. Only the
+decoded input and, when requested, the independent
+[primitive facts](../rbo_verifier/floating.py) enter [replay](../rbo_verifier/replay.py).
+An unconfirmed abstract mismatch stays `UNKNOWN`.
+Omitting the mode preserves the default comparison and
 its existing admission rules.
 
 The [witness policy](../rbo_verifier/witness_policy.py) chooses the evidence

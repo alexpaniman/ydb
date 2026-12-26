@@ -7,7 +7,7 @@ from itertools import product
 from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
-    comparison_proofs, floating, relation as relation_model, smt, smt_process, solver, witness_search,
+    comparison_proofs, floating, relation as relation_model, replay, smt, smt_process, solver, witness_search,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import SolverError, VerificationError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
@@ -22,6 +22,17 @@ from .test_proof_contract import fewer_strategies, one_query
 
 
 class ModelProtocolTest(unittest.TestCase):
+    def test_replay_trial_cannot_supply_a_new_proof_assumption_or_certify_itself(self):
+        answer = smt_process.SolverQuery("sat", {})
+        for term in (smt.FALSE, smt.TRUE, 1):
+            with self.subTest(term=term), self.assertRaisesRegex(VerificationError, "assumptions"):
+                replay._Trial(answer, term)
+        with self.assertRaisesRegex(VerificationError, "raw model"):
+            replay._Trial(replace(answer, evidence=WitnessMethod.BINARY64_GROUND), True)
+        problem = one_query(smt.Script(), model=ModelSemantics(abstract_udf=True))
+        with self.assertRaisesRegex(VerificationError, "require binary64"):
+            replay.confirm_witness(problem, "unused", (), smt_process.SolverBudget.start(5000), ground_hint=smt.TRUE)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_bad_search_hints_cannot_manufacture_or_hide_a_witness(self):
         for mismatch, status in ((False, "VERIFIED_BOUNDED"), (True, "COUNTEREXAMPLE")):

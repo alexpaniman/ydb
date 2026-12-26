@@ -8,7 +8,7 @@ these hints, even when they happen to select a useful input.
 from __future__ import annotations
 
 from heapq import nsmallest
-from typing import Iterator
+from typing import Iterator, Mapping
 
 from . import floating, smt
 from .problem import Problem
@@ -59,6 +59,23 @@ def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
 
     return smt.and_(*(small(c) for rows in problem.witness.values() for row in rows for c in row.cells.values()),
                     *(small(c) for c in problem.parameters.values()))
+
+
+def finite_input(problem: Problem) -> smt.Term | None:
+    """Prefer finite bits if MIN or MAX could share a signed zero or NaN."""
+    if problem.model.binary64_primitives:
+        return None
+    if any(c.type == "Double" for rows in problem.witness.values() for row in rows for c in row.cells.values()):
+        return small_numeric(problem, include_zero=False)
+    return None
+
+
+def alternate(problem: Problem, values: Mapping[str, bool | int | str]) -> smt.Term:
+    """An absent row or a NULL payload cannot change the decoded database."""
+    visible = {cell.value: smt.and_(row.present, smt.not_(cell.is_null))
+               for rows in problem.witness.values() for row in rows for cell in row.cells.values()}
+    visible.update((cell.value, smt.not_(cell.is_null)) for cell in problem.parameters.values())
+    return problem.script.alternate_literal_comparison(problem.semantic_mismatch.predicate, values, visible=visible)
 
 
 def single_double(problem: Problem) -> smt.Term | None:
