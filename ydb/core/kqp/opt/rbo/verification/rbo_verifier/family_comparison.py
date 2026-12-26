@@ -13,7 +13,7 @@ from .comparison_proofs import FamilyComparison, compare_normalized
 from .errors import RelationError
 from .observation import outcome_equal_matrix, relations_equal
 from .outcomes import ExecutionStatus, FamilyMismatch, MAX_OUTCOME_COMPARISONS, MismatchBranch, language_mismatch
-from .rows import BoundedChoice, Outcome, Relation, RelationFamily, Row
+from .rows import Outcome, Relation, RelationFamily, Row
 from .scalar import Encoder as ScalarEncoder, Value, average_metadata_terms, decimal_sum_state_terms
 from .types import DOUBLE, is_scalar_type, smt_sort
 
@@ -89,13 +89,9 @@ def _bounded_choice_family(
 
     bounded: list[Outcome] = []
     for index, outcome in enumerate(family.outcomes):
-        carried: dict[smt.Term, BoundedChoice] = {}
+        carried = set()
         ranges: list[smt.Term] = []
         for choice in outcome.choices:
-            if choice.term in carried:
-                raise RelationError(
-                    f"{scope} outcome {index} carries a duplicate bounded choice"
-                )
             registered_bound = script.quantified_choice_bound(choice.term)
             if registered_bound != choice.bound:
                 raise RelationError(
@@ -103,7 +99,7 @@ def _bounded_choice_family(
                     f"{choice.term.atom!r} with bound {choice.bound}, "
                     f"but the SMT script registered {registered_bound}"
                 )
-            carried[choice.term] = choice
+            carried.add(choice.term)
             ranges.extend(choice.range_constraints())
 
         observable_terms = [outcome.enabled, outcome.error]

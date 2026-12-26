@@ -38,7 +38,7 @@ from .limit import limit_family, ordered_slice_bag, slice_can_avoid
 from .observation import bag_equal, compressed_rank, live_row_indices, relations_equal, sequence_equal
 from .outcomes import FamilyMismatch, MismatchBranch
 from .rows import (
-    BoundedChoice, NodeObserver, Occurrence, Outcome, PartitionFact, Relation, RelationFamily, Row,
+    BoundedChoice, Decisions, NodeObserver, Occurrence, Outcome, PartitionFact, Relation, RelationFamily, Row,
     combine_families, common_partition_facts, derived_occurrence, map_family, merge_choices, merge_decisions,
     single,
 )
@@ -130,7 +130,7 @@ class _SubplanPartial:
     cardinality_errors: tuple[smt.Term, ...]
     row_bindings: tuple[Mapping[str, Value], ...]
     correlated_errors: tuple[smt.Term, ...]
-    decisions: tuple[tuple[str, int], ...]
+    decisions: Decisions
     choices: tuple[BoundedChoice, ...]
 
 

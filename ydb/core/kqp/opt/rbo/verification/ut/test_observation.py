@@ -1,12 +1,17 @@
 """Compare the observable result of two executions against small concrete bags and lists."""
 
 from collections import Counter
+from dataclasses import replace
 from itertools import product
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, observation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Outcome, Relation, RelationFamily, Row, family_mismatch
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import RelationError
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.family_comparison import family_mismatch
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.rows import (
+    BoundedChoice, Outcome, PartitionFact, Relation, RelationFamily, Row, combine_families,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 
 
@@ -46,6 +51,47 @@ def languages(column, ordered):
             # A disabled execution and a successful empty answer are distinct.
             outcomes.append(Outcome(smt.FALSE, examples[()], smt.FALSE))
         yield answers, RelationFamily(tuple(outcomes))
+
+
+class ExecutionContractTest(unittest.TestCase):
+    def test_exact_boolean_guards(self):
+        with self.assertRaisesRegex(ValueError, "presence"):
+            Row(smt.ONE, {})
+        with self.assertRaisesRegex(ValueError, "partition"):
+            PartitionFact(smt.TRUE, 1)
+        for flag in ("sequence", "present_prefix"):
+            with self.assertRaisesRegex(ValueError, "Boolean"):
+                Relation((), (), **{flag: 0})
+
+    def test_no_outcome_can_change_the_result_interface(self):
+        first = Outcome(smt.TRUE, Relation((), ()), smt.FALSE)
+        with self.assertRaisesRegex(RelationError, "nonempty"):
+            RelationFamily(())
+        for other in (Relation((Column("k", "Int64", False),), ()), Relation((), (), sequence=True)):
+            with self.assertRaisesRegex(RelationError, "schema|sequence"):
+                RelationFamily((first, replace(first, relation=other, enabled=smt.FALSE)))
+
+    def test_duplicate_choices_cannot_disappear_in_a_product(self):
+        a = BoundedChoice(smt.symbol("a", smt.INT), 2)
+        source = Outcome(smt.TRUE, Relation((), ()), smt.FALSE)
+        for options in (
+            {"choices": (a, a)},
+            {"choices": (a, replace(a, bound=3))},
+            {"decisions": (("x", 0), ("x", 1))},
+            {"decisions": (("x", 1), ("x", 1))},
+            {"decisions": (("x", True),)},
+            {"decisions": (["x", 0],)},
+        ):
+            with self.subTest(options=options), self.assertRaises(RelationError):
+                replace(source, **options)
+
+        # Two consumers share the same two alternatives and the same
+        # symbolic choice. They cannot select independent alternatives.
+        family = RelationFamily(tuple(
+            replace(source, decisions=(("x", index),), choices=(a,)) for index in range(2)
+        ))
+        product = combine_families((family, family), lambda pair: pair[0])
+        self.assertEqual(product, family)
 
 
 class ObservationTest(unittest.TestCase):

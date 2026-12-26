@@ -143,7 +143,7 @@ class EndpointBagProbeTests(unittest.TestCase):
             replace(outcome, enabled=smt.symbol("enabled", smt.BOOL)),
             replace(outcome, error=smt.TRUE),
             replace(outcome, error=smt.symbol("error", smt.BOOL)),
-            replace(outcome, choices=(object(),)),
+            replace(outcome, choices=(rel.BoundedChoice(smt.symbol("choice", smt.INT), 2),)),
             replace(outcome, decisions=(("shared", 1),)),
             replace(outcome, relation=replace(outcome.relation, sequence=True)),
             replace(outcome, relation=replace(outcome.relation, order=())),

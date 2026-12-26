@@ -138,8 +138,6 @@ def _ordinal_sort_family(
                 merge_choices(source_outcome.choices, choices),
             )
         )
-    if not outcomes:
-        raise RelationError("sort produced no outcomes")
     return RelationFamily(tuple(outcomes))
 
 
@@ -194,8 +192,6 @@ def _unique_order_family(
                 source_outcome.choices,
             )
         )
-    if not outcomes:
-        raise RelationError("unique sort produced no outcomes")
     return RelationFamily(tuple(outcomes))
 
 
@@ -211,8 +207,6 @@ def _enumerated_sort_family(
         missing = [item.column for item in order if item.column not in columns]
         if missing:
             raise RelationError(f"sort columns are absent: {', '.join(missing)}")
-        if decision in dict(source_outcome.decisions):
-            raise RelationError(f"duplicate sort decision {decision!r}")
         for choice, permutation in enumerate(permutations(range(len(relation.rows)))):
             rows = tuple(relation.rows[index] for index in permutation)
             outcomes.append(
@@ -227,14 +221,10 @@ def _enumerated_sort_family(
                         task_partition_key=relation.task_partition_key,
                     ),
                     source_outcome.error,
-                    tuple(sorted(
-                        source_outcome.decisions + ((decision, choice),)
-                    )),
+                    source_outcome.decisions_with(decision, choice),
                     source_outcome.choices,
                 )
             )
-    if not outcomes:
-        raise RelationError("sort produced no outcomes")
     return RelationFamily(tuple(outcomes))
 
 
@@ -505,8 +495,6 @@ def merge_family(
                 merge_choices(source_outcome.choices, choices),
             )
         )
-    if not outcomes:
-        raise RelationError("merge produced no outcomes")
     return RelationFamily(tuple(outcomes))
 
 
@@ -519,8 +507,6 @@ def _enumerated_merge_family(
     outcomes: list[Outcome] = []
     for source_outcome in source.outcomes:
         relation = source_outcome.relation
-        if decision in dict(source_outcome.decisions):
-            raise RelationError(f"duplicate merge decision {decision!r}")
         producer_groups = groups
         if relation.ordinals is not None:
             if any(ordinal.operation != "int" for ordinal in relation.ordinals):
@@ -548,14 +534,10 @@ def _enumerated_merge_family(
                         task_partition_key=relation.task_partition_key,
                     ),
                     source_outcome.error,
-                    tuple(sorted(
-                        source_outcome.decisions + ((decision, choice),)
-                    )),
+                    source_outcome.decisions_with(decision, choice),
                     source_outcome.choices,
                 )
             )
-    if not outcomes:
-        raise RelationError("merge produced no outcomes")
     return RelationFamily(tuple(outcomes))
 
 

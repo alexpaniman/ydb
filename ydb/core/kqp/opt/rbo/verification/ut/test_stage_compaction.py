@@ -429,7 +429,7 @@ class StageCompactionTest(unittest.TestCase):
                     ),
                 },
                 self.OCCURRENCE,
-                frozenset((PartitionFact(route, task),)),
+                frozenset((PartitionFact(route, task == 1),)),
             )
             for task, (
                 carrier,

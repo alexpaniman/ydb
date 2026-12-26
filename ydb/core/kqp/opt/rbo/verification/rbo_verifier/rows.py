@@ -34,8 +34,8 @@ class PartitionFact:
     value: bool
 
     def __post_init__(self) -> None:
-        if self.term.sort != smt.BOOL:
-            raise ValueError("partition fact must use an SMT Boolean")
+        if self.term.sort != smt.BOOL or type(self.value) is not bool:
+            raise ValueError("partition fact must bind an SMT Boolean to a Boolean value")
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,9 +45,20 @@ class Row:
     occurrence: Occurrence | None = None
     partition_facts: frozenset[PartitionFact] = frozenset()
 
+    def __post_init__(self) -> None:
+        if self.present.sort != smt.BOOL:
+            raise ValueError("row presence must be an SMT Boolean")
+
 
 @dataclass(frozen=True, slots=True)
 class Relation:
+    """Slots and their interpretation as a bag or a sequence.
+
+    A sequence without ordinals follows slot order. Ordinals can also
+    describe local positions in the input groups of a merge. Such a
+    collection has no single result order until the merge runs.
+    """
+
     columns: tuple[Column, ...]
     rows: tuple[Row, ...]
     sequence: bool = False
@@ -61,6 +72,8 @@ class Relation:
 
     def __post_init__(self) -> None:
         construction.require_rows(len(self.rows), "relation")
+        if type(self.sequence) is not bool or type(self.present_prefix) is not bool:
+            raise ValueError("relation sequence and present-prefix flags must be Boolean")
         column_names = frozenset(column.name for column in self.columns)
         for name, key in (
             ("null-safe unique key", self.null_safe_unique_key),
@@ -116,14 +129,22 @@ class BoundedChoice:
         return smt.not_(smt.lt(self.term, smt.ZERO)), smt.lt(self.term, smt.int_value(self.bound))
 
 
+Decisions: TypeAlias = tuple[tuple[str, int], ...]
+
+
 @dataclass(frozen=True, slots=True)
 class Outcome:
-    """One enabled query observation and its correlated relational choices."""
+    """One possible execution, conditional on its enabled predicate.
+
+    Decisions name concrete alternatives selected by enumeration. Choices
+    are symbolic bounded integers. Each identity can occur once per
+    execution. Two consumers of a producer must agree on both kinds.
+    """
 
     enabled: smt.Term
     relation: Relation
     error: smt.Term
-    decisions: tuple[tuple[str, int], ...] = ()
+    decisions: Decisions = ()
     choices: tuple[BoundedChoice, ...] = ()
 
     def __post_init__(self) -> None:
@@ -131,31 +152,56 @@ class Outcome:
             raise ValueError("outcome enabled condition must be Boolean")
         if self.error.sort != smt.BOOL:
             raise ValueError("outcome error condition must be Boolean")
+        if not isinstance(self.decisions, tuple) or not isinstance(self.choices, tuple):
+            raise RelationError("outcome choices and decisions must be immutable tuples")
+        if self.decisions:
+            names = set()
+            for decision in self.decisions:
+                if not isinstance(decision, tuple) or len(decision) != 2:
+                    raise RelationError("an enumerated decision must be an immutable pair")
+                name, value = decision
+                if type(name) is not str or not name or type(value) is not int or value < 0:
+                    raise RelationError("an enumerated decision needs a name and a nonnegative index")
+                if name in names:
+                    raise RelationError(f"duplicate enumerated decision {name!r}")
+                names.add(name)
+        if self.choices:
+            if any(not isinstance(choice, BoundedChoice) for choice in self.choices):
+                raise RelationError("expected bounded choices")
+            if len({choice.term for choice in self.choices}) != len(self.choices):
+                raise RelationError("outcome carries a duplicate bounded choice")
+
+    def decisions_with(self, name: str, alternative: int) -> Decisions:
+        return tuple(sorted((*self.decisions, (name, alternative))))
 
 
 @dataclass(frozen=True, slots=True)
 class RelationFamily:
-    """All bags a plan may produce for one symbolic database."""
+    """Alternative executions with one result schema and order contract.
+
+    A disabled outcome represents an execution that cannot run. A successful
+    execution with zero live rows is still an observable result.
+    """
 
     outcomes: tuple[Outcome, ...]
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.outcomes, tuple) or not self.outcomes:
+            raise RelationError("relation family requires a nonempty tuple of outcomes")
+        first = self.outcomes[0].relation
+        for outcome in self.outcomes[1:]:
+            if outcome.relation.columns != first.columns:
+                raise RelationError("relation-family outcome schemas differ")
+            if outcome.relation.sequence != first.sequence:
+                raise RelationError("relation-family outcomes disagree on sequence semantics")
+
     @property
     def columns(self) -> tuple[Column, ...]:
-        if not self.outcomes:
-            raise RelationError("relation family has no outcomes")
-        columns = self.outcomes[0].relation.columns
-        if any(outcome.relation.columns != columns for outcome in self.outcomes[1:]):
-            raise RelationError("relation-family outcome schemas differ")
-        return columns
+        return self.outcomes[0].relation.columns
 
     @property
     def sequence(self) -> bool:
-        if not self.outcomes:
-            raise RelationError("relation family has no outcomes")
-        sequence = self.outcomes[0].relation.sequence
-        if any(outcome.relation.sequence != sequence for outcome in self.outcomes[1:]):
-            raise RelationError("relation-family outcomes disagree on sequence semantics")
-        return sequence
+        return self.outcomes[0].relation.sequence
 
     def certain(self) -> Relation:
         """Return the sole unconditional relation, primarily for diagnostics/tests."""
@@ -236,7 +282,7 @@ class _FamilyProduct:
     enabled: smt.Term = smt.TRUE
     relations: tuple[Relation, ...] = ()
     errors: tuple[smt.Term, ...] = ()
-    decisions: tuple[tuple[str, int], ...] = ()
+    decisions: Decisions = ()
     choices: tuple[BoundedChoice, ...] = ()
 
 
@@ -298,10 +344,7 @@ def combine_families(
     )
 
 
-def merge_decisions(
-    left: tuple[tuple[str, int], ...],
-    right: tuple[tuple[str, int], ...],
-) -> tuple[tuple[str, int], ...] | None:
+def merge_decisions(left: Decisions, right: Decisions) -> Decisions | None:
     merged = dict(left)
     for key, value in right:
         previous = merged.get(key)

@@ -419,8 +419,6 @@ def _unordered_limit_family(
         rows = source_outcome.relation.rows
         live_indices = live_row_indices(rows)
         live_count = len(live_indices)
-        if decision in dict(source_outcome.decisions):
-            raise RelationError(f"duplicate unordered-limit decision {decision!r}")
 
         totals_by_size: dict[int, list[int]] = {}
         for total in range(live_count + 1):
@@ -480,9 +478,7 @@ def _unordered_limit_family(
                         ),
                     ),
                     smt.TRUE,
-                    tuple(
-                        sorted(source_outcome.decisions + ((decision, 0),))
-                    ),
+                    source_outcome.decisions_with(decision, 0),
                     source_outcome.choices,
                 )
             )
@@ -522,9 +518,7 @@ def _unordered_limit_family(
                     )
                     for index, row in enumerate(rows)
                 )
-                decisions = tuple(
-                    sorted(source_outcome.decisions + ((decision, mask),))
-                )
+                decisions = source_outcome.decisions_with(decision, mask)
                 outcomes.append(
                     Outcome(
                         enabled,
@@ -543,8 +537,6 @@ def _unordered_limit_family(
                         source_outcome.choices,
                     )
                 )
-    if not outcomes:
-        raise RelationError("unordered limit produced no outcomes")
     return RelationFamily(tuple(outcomes))
 
 
@@ -676,8 +668,6 @@ def _symbolic_singleton_limit_family(
                 ),
             )
         )
-    if not outcomes:
-        raise RelationError("unordered singleton limit produced no outcomes")
     return RelationFamily(tuple(outcomes))
 
 
