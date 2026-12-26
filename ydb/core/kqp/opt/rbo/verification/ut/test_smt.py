@@ -9,7 +9,7 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt, smt_render
 
 
 SOLVER = (
@@ -171,7 +171,7 @@ class SmtTest(unittest.TestCase):
         self.assertTrue(cache.entries)
         with (
             mock.patch.object(smt, "_MIN_SCOPE_CACHE_DAG_NODES", 0),
-            mock.patch.object(smt, "_MAX_RENDERED_SCOPE_BYTES", 0),
+            mock.patch.object(smt_render, "_MAX_RENDERED_SCOPE_BYTES", 0),
         ):
             uncached, cache = exercise()
         self.assertEqual(cached, uncached)
@@ -181,21 +181,21 @@ class SmtTest(unittest.TestCase):
     def test_scope_cache_caps_bytes_and_entries_without_changing_rendered_terms(self):
         roots = [_structurally_repeated_successor_comparison(name)
                  for name in ("rbo_let_0", "rbo_let_1", "rbo_let_2")]
-        cache = smt._ScopeRenderCache()
-        with mock.patch.object(smt, "_MAX_RENDERED_SCOPE_ENTRIES", 1):
+        cache = smt_render.ScopeCache()
+        with mock.patch.object(smt_render, "_MAX_RENDERED_SCOPE_ENTRIES", 1):
             rendered = [cache.render(root) for root in roots]
             self.assertEqual(len(cache.entries), 1)
             self.assertIs(next(iter(cache.entries.values()))[0], roots[-1])
             self.assertEqual([cache.render(root) for root in roots], rendered)
         for limit in (0, 1, 256):
-            cache = smt._ScopeRenderCache()
-            with mock.patch.object(smt, "_MAX_RENDERED_SCOPE_BYTES", limit):
+            cache = smt_render.ScopeCache()
+            with mock.patch.object(smt_render, "_MAX_RENDERED_SCOPE_BYTES", limit):
                 self.assertEqual([cache.render(root) for root in roots], rendered)
                 self.assertLessEqual(cache.bytes, limit)
 
     @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
     def test_cached_quantifier_scopes_match_inline_semantics_with_shadowed_alias_names(self):
-        cache = smt._ScopeRenderCache()
+        cache = smt_render.ScopeCache()
         for name in ("rank", "rbo_let_0", "rbo_let_1"):
             bound = smt.symbol(name, smt.INT)
             successor = smt.add(bound, smt.ONE)
@@ -205,9 +205,9 @@ class SmtTest(unittest.TestCase):
             quantified = smt.and_(smt.exists((bound,), body), smt.not_(smt.forall((bound,), body)))
             shadowed = smt.forall((bound,), smt.or_(smt.lt(bound, smt.ZERO), quantified))
             for term in (quantified, shadowed, smt.not_(shadowed)):
-                context = smt._RenderContext((name,), cache)
+                context = smt_render.RenderContext((name,), cache)
                 context.reserve((term,))
-                rendered = smt._render_scope(term, context)
+                rendered = smt_render.render_scope(term, context)
                 formula = "(set-logic ALL)\n(assert (not (= " + term.render() + " " + rendered + ")))\n(check-sat)\n"
                 solved = subprocess.run((SOLVER, "-in"), input=formula, text=True,
                                         capture_output=True, check=False, timeout=15)
@@ -216,7 +216,7 @@ class SmtTest(unittest.TestCase):
 
     @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3")
     def test_cached_body_source_names_prevent_capture_by_an_outer_let(self):
-        cache = smt._ScopeRenderCache()
+        cache = smt_render.ScopeCache()
         free = smt.symbol("rbo_let_0", smt.INT)
         bound = smt.symbol("bound", smt.INT)
         body = smt.eq(smt.add(bound, free), bound)
@@ -226,10 +226,10 @@ class SmtTest(unittest.TestCase):
             _structurally_repeated_successor_comparison("other"),
             smt.forall((bound,), body),
         )
-        context = smt._RenderContext((), cache)
+        context = smt_render.RenderContext((), cache)
         context.reserve((term,))
         self.assertIn("rbo_let_0", context.reserved)
-        rendered = smt._render_scope(term, context)
+        rendered = smt_render.render_scope(term, context)
         formula = ("(set-logic ALL)\n(declare-fun rbo_let_0 () Int)\n"
                    "(declare-fun other () Int)\n(assert (not (= "
                    + term.render() + " " + rendered + ")))\n(check-sat)\n")
@@ -243,7 +243,7 @@ class SmtTest(unittest.TestCase):
         bound = smt.symbol("bound", smt.INT)
         body = _structurally_repeated_successor_comparison("bound")
         script.assert_obligation(smt.forall((bound,), body))
-        with mock.patch.object(smt._ScopeRenderCache, "render", side_effect=AssertionError("small scope cached")):
+        with mock.patch.object(smt_render.ScopeCache, "render", side_effect=AssertionError("small scope cached")):
             formula = script.render()
         self.assertIn("(forall", formula)
         self.assertFalse(script._scope_render_cache.entries)
@@ -289,7 +289,7 @@ class SmtTest(unittest.TestCase):
                 predicate = smt.or_(smt.lt(value, smt.ZERO), smt.lt(smt.ONE, value))
                 script.assert_obligation(predicate)
                 first = (script.render_branch(predicate) if explicit_first else script.render())
-                with mock.patch.object(smt, "_render_scope", side_effect=AssertionError("body rendered twice")):
+                with mock.patch.object(smt_render, "render_scope", side_effect=AssertionError("body rendered twice")):
                     self.assertEqual(script.render(), first)
                     self.assertEqual(script.render_branch(predicate), first)
                     model = script.render_branch(predicate, (value,), timeout_ms=7)
@@ -308,7 +308,7 @@ class SmtTest(unittest.TestCase):
         equal_copy = smt.Term(predicate.sort, predicate.operation, predicate.arguments, predicate.atom)
         self.assertIsNot(equal_copy, predicate)
         self.assertEqual(equal_copy, predicate)
-        with mock.patch.object(smt, "_render_scope", wraps=smt._render_scope) as render_scope:
+        with mock.patch.object(smt_render, "render_scope", wraps=smt_render.render_scope) as render_scope:
             self.assertEqual(script.render_branch(equal_copy), baseline)
             self.assertGreater(render_scope.call_count, 0)
         script.render_branch(predicate)
@@ -322,7 +322,7 @@ class SmtTest(unittest.TestCase):
         )
         for mutate in mutations:
             mutate()
-            with mock.patch.object(smt, "_render_scope", wraps=smt._render_scope) as render_scope:
+            with mock.patch.object(smt_render, "render_scope", wraps=smt_render.render_scope) as render_scope:
                 current = script.render_branch(predicate)
                 self.assertGreater(render_scope.call_count, 0)
             self.assertNotEqual(current, baseline)
@@ -1358,7 +1358,7 @@ class SmtTest(unittest.TestCase):
         # one spare slot must both retain structural sharing.
         for cap in (8, 9):
             with self.subTest(cap=cap), mock.patch.object(
-                smt,
+                smt_render,
                 "_MAX_STRUCTURAL_CSE_SCOPE_NODES",
                 cap,
             ):
@@ -1394,7 +1394,7 @@ class SmtTest(unittest.TestCase):
         # The quantifier is opaque in its one-node outer scope.  Its body has
         # ten identities, so cap nine exercises the identity-only fallback.
         with mock.patch.object(
-            smt,
+            smt_render,
             "_MAX_STRUCTURAL_CSE_SCOPE_NODES",
             9,
         ):
@@ -1409,7 +1409,7 @@ class SmtTest(unittest.TestCase):
         # The second child repeats first. Each compound is bound once and
         # both children must be visible to the parallel let's next level.
         term = smt.Term(smt.BOOL, "predicate", (parent, second, first, parent))
-        with mock.patch.object(smt, "_MAX_STRUCTURAL_CSE_SCOPE_NODES", 0):
+        with mock.patch.object(smt_render, "_MAX_STRUCTURAL_CSE_SCOPE_NODES", 0):
             self.assertEqual(
                 term.render_shared(),
                 "(let ((rbo_let_1 (+ rbo_let_0 1)) (rbo_let_2 (* rbo_let_0 rbo_let_0))) "
@@ -1461,7 +1461,7 @@ class SmtTest(unittest.TestCase):
         # The outer scope has eleven identities and falls back at cap ten;
         # the seven-node quantified body independently keeps structural CSE.
         with mock.patch.object(
-            smt,
+            smt_render,
             "_MAX_STRUCTURAL_CSE_SCOPE_NODES",
             10,
         ):
@@ -1853,7 +1853,7 @@ class SmtTest(unittest.TestCase):
         script.assert_term(smt.not_(smt.eq(actual, expected)))
 
         with mock.patch.object(
-            smt,
+            smt_render,
             "_MAX_STRUCTURAL_CSE_SCOPE_NODES",
             1,
         ):

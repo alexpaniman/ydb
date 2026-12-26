@@ -7,7 +7,7 @@ from itertools import product
 from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
-    comparison_proofs, floating, relation as relation_model, replay, smt, smt_process, solver, witness_search,
+    comparison_proofs, floating, relation as relation_model, replay, smt, smt_process, smt_render, solver, witness_search,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import SolverError, VerificationError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
@@ -469,7 +469,7 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertIs(script.assertions[-1], mismatch.counterexample)
         unsat = subprocess.CompletedProcess(["z3"], 0, "unsat\n", "")
         with (
-            mock.patch.object(smt, "_render_scope", side_effect=AssertionError("canonical body rebuilt")),
+            mock.patch.object(smt_render, "render_scope", side_effect=AssertionError("canonical body rebuilt")),
             mock.patch.object(smt_process, "run_solver", return_value=unsat) as run,
         ):
             query = solver.query_solver(problem, "z3")
