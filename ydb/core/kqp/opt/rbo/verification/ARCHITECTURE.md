@@ -24,6 +24,7 @@ or look up a name locally. These commands do not start a solver.
 
 ```bash
 python3 -m rbo_verifier --explain logical_bag_congruence
+python3 -m rbo_verifier --explain witnesses
 python3 -m rbo_verifier --explain 'Decimal(7,2)'
 python3 -m rbo_verifier --explain expressions
 ```
@@ -150,6 +151,15 @@ transcripts alone cannot reconstruct a proof. Review the checker and the
 | A search probe returns UNSAT | The probe failed to find a difference. A proof needs the full mismatch or a checked cover of every branch. |
 | A mismatch depends on an abstract function | Use the model to propose input rows and parameters. Replay leaves interpretations free except for independently established facts. Without confirmation the result stays `UNKNOWN`. |
 | A fixed input gives no difference | `replay_input` returns `WITNESS_NOT_REPRODUCED`. A constrained comparison cannot establish a claim about all inputs. |
+
+For a SAT result, start with the [witness requirements](rbo_verifier/witness_policy.py).
+The evaluator records the abstractions used by this particular comparison.
+The [solver](rbo_verifier/solver.py) and [replay](rbo_verifier/replay.py)
+read the same requirement. For example, an uninterpreted function can
+return different model values on two different arguments. To report a
+counterexample, replay must show that changing the function cannot make the
+plans agree on the decoded input. If an omitted result could mask the
+difference with an error, even that check is insufficient.
 
 A partial projection, an inclusion in one direction or a proof under an extra
 schedule assumption can appear inside an inconclusive report. Read the

@@ -411,7 +411,7 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
                 attempt["reason"] = query.reason
             if query.status != "sat":
                 continue
-            if problem.abstract_udf or problem.abstract_text:
+            if problem.model.abstract_udf or problem.model.abstract_text:
                 return {**report, "status": "UNKNOWN", "reason": "candidate uses abstract functions"}
             candidate = verify.decode_model_inputs(problem, query.values)
             values = {k: verify.term_value(v, query.values) for k, v in symbols.items()}

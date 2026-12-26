@@ -11,6 +11,7 @@ from rbo_verifier import cli, construction, decimal, ir, operations, reference, 
 from rbo_verifier.list_parameters import LIST_TYPES
 from rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from rbo_verifier.problem import ResultStatus
+from rbo_verifier.witness_policy import WitnessCheck
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -50,6 +51,14 @@ class ReferenceTest(unittest.TestCase):
             self.assertIn(node.__name__, nodes)
         for tag in ir.JOIN_KINDS | ir.AGGREGATE_FUNCTIONS | ir.STAGE_CONNECTION_KINDS:
             self.assertIn(tag, nodes)
+
+    def test_every_witness_requirement_and_replay_method_is_visible(self):
+        text = reference.describe("witnesses")
+        for check in WitnessCheck:
+            self.assertIn(check.name, text)
+            self.assertIn(check.value, reference.describe(check.name))
+        for method in WitnessMethod:
+            self.assertIn(method.code, text)
 
     def test_operator_help_covers_the_admitted_grammar_and_points_to_source(self):
         nodes = {*get_args(ir.PlanNode), *get_args(ir.Subplan)}

@@ -281,7 +281,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
             if query.status != "sat":
                 unknown = query.reason or "inconclusive scalar timing check"
                 continue
-            if problem.abstract_udf or problem.abstract_text:
+            if problem.model.abstract_udf or problem.model.abstract_text:
                 return {**report, "status": "UNKNOWN", "reason": "candidate uses abstract functions"}
             values = {k: verify.term_value(v, query.values) for k, v in flags.items()}
             if any(type(value) is not bool for value in values.values()):

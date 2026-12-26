@@ -231,7 +231,7 @@ def prepare_formulas(before_source: bytes, after_source: bytes, row_bound: int) 
         "format": FORMULAS_FORMAT, "version": FORMULAS_VERSION, "status": "FORMULAS_GENERATED",
         "row_bound": row_bound, "task_bound": TASKS,
         "semantic_mode": problem.semantic_mode,
-        "abstract_integral_average": problem.abstract_integral_average,
+        "abstract_integral_average": problem.model.abstract_integral_average,
         "inputs": {
             "before_sha256": hashlib.sha256(before_source).hexdigest(),
             "after_sha256": hashlib.sha256(after_source).hexdigest(),

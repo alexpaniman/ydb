@@ -31,7 +31,7 @@ class GuardProbe:
 def _scalar_sites_only(problem):
     # Text conversions can participate in a read decision. Recheck all
     # reported failures on the same input without fixing any call result.
-    replayable = problem.abstract_text and problem.can_confirm_scalar_input
+    replayable = problem.model.abstract_text and problem.can_confirm_scalar_input
     return ((not problem.requires_replay or replayable)
             and problem.soundness_exclusion is not None
             and any(b.predicate != smt.FALSE for b in problem.soundness_exclusions)
@@ -173,7 +173,7 @@ def check(probe, solver, bound, timeout_ms):
 
     answers = verify.query_diagnostic_obligations(
         problem, branches, solver, timeout_ms, include_inputs=True, extra_values=flags,
-        confirm_input=confirm if problem.abstract_text else None)
+        confirm_input=confirm if problem.model.abstract_text else None)
     answer = next((q for q in answers if q.status == "sat"), None)
     if answer is None:
         return None

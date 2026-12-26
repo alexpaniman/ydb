@@ -16,6 +16,7 @@ The lookups need only Python.
 v=ydb/core/kqp/opt/rbo/verification
 PYTHONPATH="$v" python3 -m rbo_verifier --explain
 PYTHONPATH="$v" python3 -m rbo_verifier --explain logical_keyed_scalar_congruence
+PYTHONPATH="$v" python3 -m rbo_verifier --explain witnesses
 PYTHONPATH="$v" python3 -m rbo_verifier --explain types
 PYTHONPATH="$v" python3 -m rbo_verifier --explain full
 PYTHONPATH="$v" python3 -m rbo_verifier --explain limits

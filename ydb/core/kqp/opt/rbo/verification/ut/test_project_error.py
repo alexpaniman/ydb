@@ -867,7 +867,7 @@ class RequiredTotalityTest(unittest.TestCase):
                 }
                 problem = verify.build_problem(parse_snapshot(raw), parse_snapshot(staged), 1)
                 self.assertEqual(len(problem.soundness_exclusions), 3)  # Logical + both physical tasks.
-                self.assertFalse(problem.abstract_integral_average)
+                self.assertFalse(problem.model.abstract_integral_average)
                 predicate = problem.soundness_exclusion.predicate
                 symbols = set()
                 pending = [predicate]

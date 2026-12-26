@@ -20,6 +20,7 @@ from .outcomes import MismatchBranch
 from .problem import Problem, Result
 from .smt_process import QueryPhase, RequestedValues, SolverBudget, SolverQuery
 from .witness import bind_input, decode_model_inputs, text_witness_error
+from .witness_policy import WitnessCheck
 
 
 def _schedule_residual(
@@ -44,34 +45,6 @@ def _schedule_residual(
                 return ()
             return proof.residual
     return None
-
-
-def _abstract_mismatch_reason(problem: Problem) -> str:
-    """A SAT model does not identify which abstraction is responsible."""
-    if problem.disjointness_blocker is not None and not problem.can_check_disjointness:
-        return "outcome replay requires an explicit binary64 model"
-    if problem.omitted_text_error:
-        return "a common text-size error in an omitted buffered result could mask this mismatch"
-    sources = []
-    if problem.abstract_udf:
-        sources.append("uninterpreted function or opaque input")
-    if problem.abstract_text:
-        sources.append("byte-string function")
-    if problem.semantic_mode is not None:
-        sources.append("binary64 primitive or visitation/flush order")
-    if problem.abstract_integral_average:
-        sources.append("integral AVG rounding")
-    if len(sources) > 1:
-        return f"possible mismatch under multiple abstractions ({', '.join(sources)}). Exact replay is required"
-    if problem.abstract_udf:
-        return "uninterpreted function or opaque input admits a mismatch requiring exact replay"
-    if problem.abstract_text:
-        return "byte-string function abstraction admits a mismatch; exact replay is required"
-    if problem.semantic_mode is not None:
-        return ("binary64 primitive abstraction or visitation/flush order admits a mismatch; "
-                "the all-schedules sufficient proof is inconclusive")
-    assert problem.abstract_integral_average
-    return "the abstract integral AVG carrier admits a possible mismatch; exact binary64 replay is required"
 
 
 class _ComparisonSolver:
@@ -116,7 +89,10 @@ class _ComparisonSolver:
         problem = self.problem
         if problem.requires_replay:
             witness = replay.confirm_witness(problem, self.solver, self.requested, self.budget)
-            return witness or SolverQuery("unknown", {}, _abstract_mismatch_reason(problem), QueryPhase.UNCONFIRMED)
+            if witness is not None:
+                return witness
+            reason = problem.model.unconfirmed_reason(overlap_test=problem.disjointness_blocker is not None)
+            return SolverQuery("unknown", {}, reason, QueryPhase.UNCONFIRMED)
         if problem.script.bounded_text_inputs and (reason := text_witness_error(problem, answer.values)):
             return SolverQuery("unknown", {}, reason, QueryPhase.UNCONFIRMED)
         return answer
@@ -168,7 +144,8 @@ class _ComparisonSolver:
         if not self.requested:
             return None
         problem = self.problem
-        if problem.can_check_disjointness and {"div", "from_Uint64"} <= dict(problem.binary64_primitives).keys():
+        if (problem.witness_check is WitnessCheck.DISJOINT
+                and {"div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys()):
             # One contributing row can expose a changed AVG argument.
             hint = replay.single_double_candidate(problem)
             if hint is not None and (budget := self.budget.share(3, 2000)):
@@ -343,7 +320,7 @@ def _solve(problem: Problem, solver: str | Path, timeout_ms: int | None, *,
     # Even a constant query with no input columns may have status flags
     # to read on SAT. Abstract function replay needs the input terms alone.
     defer_witness = (problem.list_parameters or problem.semantic_proof
-                     or (problem.witness_errors is not None and not (problem.abstract_udf or problem.abstract_text)))
+                     or (problem.witness_errors is not None and not problem.requires_replay))
     requested = problem.witness_values if defer_witness else problem.witness_values()
     query = query_solver(problem, solver, requested, timeout_ms)
     return _verdict(problem, query, fixed_input=fixed_input)
@@ -351,6 +328,7 @@ def _solve(problem: Problem, solver: str | Path, timeout_ms: int | None, *,
 
 def _verdict(problem: Problem, query: SolverQuery, *, fixed_input: bool) -> Result:
     """The sole conversion from solver evidence to a comparison verdict."""
+    problem.require_comparison()
     row_bound = problem.row_bound
     if query.status == "unsat":
         if fixed_input:
@@ -360,7 +338,7 @@ def _verdict(problem: Problem, query: SolverQuery, *, fixed_input: bool) -> Resu
             return Result("VERIFIED_BOUNDED", row_bound, input_semantic_mode=problem.semantic_mode)
         return Result("VERIFIED_BOUNDED", row_bound, semantic_mode=problem.semantic_mode)
     if query.status == "unknown":
-        if (query.evidence is QueryPhase.SAT_WITHOUT_MODEL and not problem.requires_replay
+        if (query.evidence is QueryPhase.SAT_WITHOUT_MODEL and not problem.requires_replay and not problem.semantic_proof
                 and not problem.list_parameters and not problem.script.bounded_text_inputs):
             return Result("COUNTEREXAMPLE", row_bound, reason=query.reason)
         return Result("UNKNOWN", row_bound, reason=query.reason, semantic_mode=problem.semantic_mode,
@@ -368,14 +346,14 @@ def _verdict(problem: Problem, query: SolverQuery, *, fixed_input: bool) -> Resu
     if query.status != "sat":
         raise SolverError(f"unexpected solver status {query.status!r}")
 
-    replayed = isinstance(query.evidence, WitnessMethod)
-    disjoint = query.evidence in (WitnessMethod.DISJOINT_OUTCOMES, WitnessMethod.BINARY64_GROUND)
-    if problem.requires_replay != replayed or problem.can_check_disjointness != disjoint:
+    replay = query.evidence if isinstance(query.evidence, WitnessMethod) else None
+    if problem.semantic_proof or not problem.witness_check.accepts(replay):
         raise SolverError("solver evidence does not establish a witness under this comparison's semantics")
+    disjoint = problem.witness_check is WitnessCheck.DISJOINT
     try:
         inputs = decode_model_inputs(problem, query.values, binary64_bits=disjoint)
     except ListWitnessError as error:
         return Result("UNKNOWN", row_bound, reason=str(error), semantic_mode=problem.semantic_mode)
     return Result("COUNTEREXAMPLE", row_bound, witness_error_side=query.witness_error_side,
-                  witness_method=query.evidence.code if replayed else None,
+                  witness_method=replay.code if replay is not None else None,
                   input_semantic_mode=problem.semantic_mode if disjoint else None, **inputs)

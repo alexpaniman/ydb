@@ -15,13 +15,15 @@ from . import construction, decimal, ir, join, operations, types
 from .list_parameters import LIST_TYPES
 from .methods import Method, ReportMethod, WitnessMethod
 from .stages import TASKS
+from .witness_policy import WitnessCheck
 
 
-TOPICS = ("verdicts", "methods", "types", "expressions", "nodes", "limits")
+TOPICS = ("verdicts", "methods", "witnesses", "types", "expressions", "nodes", "limits")
 OVERVIEW = """Offline verifier reference
 
   --explain verdicts       What each result says about the two plans
   --explain methods        Proof rules, solver checks, diagnostics and witness replay
+  --explain witnesses      What a satisfying solver model can establish
   --explain types          Scalar representations and permitted uses
   --explain expressions    Expression kinds, arities and named text operations
   --explain nodes          Plan nodes, subplans, joins, aggregates and stage connections
@@ -305,6 +307,22 @@ def _limits():
     )
 
 
+def _witnesses():
+    def evidence(check):
+        if check.accepts(None):
+            return "Direct SAT"
+        return " or ".join(method.code for method in WitnessMethod if check.accepts(method)) or "None"
+
+    yield Table(
+        "When a model establishes a counterexample",
+        "A model suggesting a difference must satisfy the input domain. "
+        "Missing replay evidence leaves the comparison inconclusive.",
+        ("Code", "Accepted evidence", "Required check"),
+        tuple((check.name, evidence(check), check.value) for check in WitnessCheck),
+        sources=("witness_policy", "replay"),
+    )
+
+
 def _tables(topic: str):
     if topic == "verdicts":
         yield Table(
@@ -313,7 +331,7 @@ def _tables(topic: str):
             ("Status", "Interpretation"), tuple(VERDICTS.items()),
         )
     else:
-        tables = {"methods": _methods, "types": _types, "expressions": _expressions,
+        tables = {"methods": _methods, "witnesses": _witnesses, "types": _types, "expressions": _expressions,
                   "nodes": _nodes, "limits": _limits}
         yield from tables[topic]()
 
@@ -365,6 +383,8 @@ def describe(topic: str | None) -> str:
         return "\n\n".join(table.render(False) for table in _tables(topic))
     if topic in VERDICTS:
         return f"{topic}\n{VERDICTS[topic]}"
+    if topic in WitnessCheck.__members__:
+        return f"{topic}\n{WitnessCheck[topic].value}\n\nSource  rbo_verifier/witness_policy.py"
     for table in _methods():
         for code, source, claim in table.rows:
             if topic == code:

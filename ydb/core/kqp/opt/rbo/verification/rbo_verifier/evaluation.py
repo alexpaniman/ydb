@@ -23,6 +23,7 @@ from .relation import Evaluator
 from .rows import NodeObserver, Relation, RelationFamily
 from .scalar import Encoder as ScalarEncoder, IntegralAverageCertificate
 from .stages import EdgeObserver, Evaluator as StageEvaluator, Router
+from .witness_policy import ModelSemantics
 
 BoundaryObserver: TypeAlias = Callable[[str, RelationFamily], None]
 
@@ -224,14 +225,14 @@ class Evaluation:
         if self.database.row_bound != expected:
             raise VerificationError("encoded database does not match the comparison domain")
         scalar = self.scalar
+        if scalar.text_functions:
+            from .text_facts import constrain_literals
+            constrain_literals(scalar.script, scalar.text_functions)
         return assemble_problem(
-            scalar.script, self.database.witness, mismatch, self.domain_exclusions(), scalar.semantic_mode,
+            scalar.script, self.database.witness, mismatch, self.domain_exclusions(),
             row_bound=row_bound, method=method, solver_row_bound=solver_row_bound,
             compared_terminal_inputs=compared_terminal_inputs,
-            binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
-            abstract_integral_average=scalar.uses_abstract_integral_average,
-            abstract_udf=scalar.uses_abstract_udf or self.database.has_abstract_inputs,
-            text_functions=scalar.text_functions, omitted_text_error=omitted_text_error,
+            model=ModelSemantics.encoded(self.database, scalar, omitted_text_error=omitted_text_error),
             parameters=scalar.parameters, list_parameters=scalar.list_parameters,
         )
 

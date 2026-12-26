@@ -1356,14 +1356,14 @@ class CheckedConcatProofTest(unittest.TestCase):
             result = solve(problem, SOLVER, bound, 4000)
             self.assertEqual(result.status, status)
             if bound:
-                self.assertTrue(problem.omitted_text_error)
+                self.assertTrue(problem.model.omitted_text_error)
                 self.assertIn("mask", result.reason)
                 self.assertIsNone(result.witness)
                 # Even a successful independent replay of the sibling would
                 # not establish that the dropped slot succeeds.
                 with patch.object(Encoder, "uses_abstract_udf", True):
                     abstract = build_bundle_problem(pairs, bound, 4000, use_physical_congruence=True)
-                self.assertTrue(abstract.abstract_udf)
+                self.assertTrue(abstract.model.abstract_udf)
                 self.assertEqual(solve(abstract, SOLVER, bound, 4000).status, "UNKNOWN")
 
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation

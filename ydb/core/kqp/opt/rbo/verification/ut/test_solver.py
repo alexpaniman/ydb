@@ -9,13 +9,14 @@ from unittest import mock
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
     comparison_proofs, floating, relation as relation_model, replay as replay_checks, smt, smt_process, solver,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import SolverError
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import SolverError, VerificationError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder as ScalarEncoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.solver import solve
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness import decode_string_atom
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness_policy import ModelSemantics, WitnessCheck
 from .test_join import SOLVER
 from .test_proof_contract import fewer_strategies, one_query
 
@@ -88,13 +89,53 @@ class ModelProtocolTest(unittest.TestCase):
 
     def test_verdict_boundary_rejects_unreplayed_or_misclassified_abstract_models(self):
         exact = one_query(smt.Script())
-        abstract = one_query(smt.Script(), abstract_udf=True)
+        abstract = one_query(smt.Script(), model=ModelSemantics(abstract_udf=True))
         raw = smt_process.SolverQuery("sat", {})
         replayed = replace(raw, evidence=WitnessMethod.FUNCTION_INDEPENDENT)
         disjoint = replace(raw, evidence=WitnessMethod.DISJOINT_OUTCOMES)
         for problem, answer in ((abstract, raw), (exact, replayed), (abstract, disjoint)):
             with self.subTest(answer=answer), self.assertRaisesRegex(SolverError, "does not establish"):
                 solver._verdict(problem, answer, fixed_input=False)
+
+    def test_only_the_required_witness_method_can_certify_a_candidate(self):
+        # Independently enumerate which checks can complete a SAT result.
+        # In particular a missing binary64 mode or overlap test must not
+        # fall back to a check for ordinary uninterpreted functions.
+        for udf, text, avg, omitted, binary, overlap, lists in product((False, True), repeat=7):
+            model = ModelSemantics(
+                semantic_mode=floating.SEMANTIC_MODE if binary else None,
+                abstract_udf=udf, abstract_text=text, abstract_integral_average=avg, omitted_text_error=omitted,
+            )
+            direct = not any((udf, text, avg, omitted, binary, overlap))
+            functions = (udf or text) and not any((avg, omitted, binary, overlap, lists))
+            disjoint = binary and overlap and not any((avg, omitted, lists))
+            check = model.witness_check(overlap_test=overlap, lists=lists)
+            with self.subTest(model=model, overlap=overlap, lists=lists):
+                self.assertEqual(check.accepts(None), direct)
+                self.assertEqual(check.accepts(WitnessMethod.FUNCTION_INDEPENDENT), functions)
+                self.assertEqual(check.accepts(WitnessMethod.DISJOINT_OUTCOMES), disjoint)
+                self.assertEqual(check.accepts(WitnessMethod.BINARY64_GROUND), disjoint)
+                self.assertEqual(check is WitnessCheck.UNAVAILABLE, not (direct or functions or disjoint))
+
+    def test_a_replay_label_cannot_discharge_an_unsupported_obligation(self):
+        for model in (ModelSemantics(abstract_integral_average=True), ModelSemantics(omitted_text_error=True),
+                      ModelSemantics(semantic_mode=floating.SEMANTIC_MODE)):
+            problem = one_query(smt.Script(), model=model)
+            self.assertIs(problem.witness_check, WitnessCheck.UNAVAILABLE)
+            problem.formula()
+            for evidence in (smt_process.QueryPhase.CHECK, *WitnessMethod):
+                query = smt_process.SolverQuery("sat", {}, evidence=evidence)
+                with self.subTest(model=model, evidence=evidence), self.assertRaisesRegex(SolverError, "does not establish"):
+                    solver._verdict(problem, query, fixed_input=False)
+            diagnostic = problem.probe(problem.semantic_mismatch)
+            self.assertIs(diagnostic.model, model)
+            with self.assertRaisesRegex(VerificationError, "diagnostic"):
+                solver._verdict(diagnostic, query, fixed_input=True)
+
+    def test_model_choices_require_exact_flags_and_known_semantics(self):
+        for options in (dict(abstract_text=1), dict(semantic_mode="missing"), dict(binary64_primitives=(("f", None),))):
+            with self.subTest(options=options), self.assertRaises(VerificationError):
+                ModelSemantics(**options)
 
     def test_child_budget_never_extends_a_deadline(self):
         with mock.patch.object(smt_process.time, "monotonic", return_value=0) as clock:
@@ -193,7 +234,7 @@ class SolverProtocolTest(unittest.TestCase):
 
     def test_binary64_candidate_is_unknown_without_requesting_a_model(self):
         script = smt.Script()
-        problem = one_query(script, semantic_mode=floating.SEMANTIC_MODE)
+        problem = one_query(script, model=ModelSemantics(semantic_mode=floating.SEMANTIC_MODE))
         for status, expected in (("sat", "UNKNOWN"), ("unsat", "VERIFIED_BOUNDED")):
             with mock.patch.object(smt_process, "run_solver", return_value=subprocess.CompletedProcess(
                 ["solver"], 0, status + "\n", "",
@@ -229,7 +270,8 @@ class SolverProtocolTest(unittest.TestCase):
         branches = (relation_model.MismatchBranch("exact_component", exact),)
         mismatch = relation_model.FamilyMismatch(branches, preferred_branches=branches if preferred else None)
         guard = relation_model.MismatchBranch("integral_avg_count_gt_2", inexact)
-        problem = assemble_problem(script, {}, mismatch, [guard], row_bound=2, abstract_integral_average=True)
+        problem = assemble_problem(script, {}, mismatch, [guard], row_bound=2,
+                                   model=ModelSemantics(abstract_integral_average=True))
         return problem, exact, inexact
 
     def test_reachable_integral_average_inexact_region_is_inconclusive(self):
@@ -618,7 +660,7 @@ class SolverProtocolTest(unittest.TestCase):
                 predicate = smt.and_(present, smt.eq(mask, smt.ONE), smt.eq(key, smt.int_value(42)),
                                      smt.eq(x, smt.int_value(required)))
                 return one_query(script, predicate, name="original", rows=1, witness={"T": (row,)},
-                                 abstract_udf=abstract)
+                                 model=ModelSemantics(abstract_udf=abstract))
 
             problem = build()
             original = problem.formula()
@@ -645,7 +687,7 @@ class SolverProtocolTest(unittest.TestCase):
             smt.not_(smt.eq(smt.div(x, 2), smt.div(y, 2))),
         )
         return one_query(script, predicate, rows=count, witness={"T": slots}, name="quotients",
-                         abstract_udf=abstract, exclusions=exclusions)
+                         model=ModelSemantics(abstract_udf=abstract), exclusions=exclusions)
 
     @unittest.skipUnless(SOLVER, "requires Z3 for one-row search and full fallback")
     def test_single_row_search_cannot_prove_the_larger_bound(self):

@@ -11,6 +11,7 @@ from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness_policy import ModelSemantics
 from .test_join import SOLVER
 
 
@@ -107,7 +108,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
             method = Method.BAG if pair == "ab" else None
             return SimpleNamespace(pair=pair, observation_kind="bag", method=method, semantic_mode=None,
                                    proof_method=method.code if method else None,
-                                   abstract_udf=False, solver_row_bound=None, can_check_disjointness=False)
+                                   model=ModelSemantics(), solver_row_bound=None, can_check_disjointness=False)
 
         for last_link, endpoint in (("VERIFIED_BOUNDED", None), ("COUNTEREXAMPLE", "VERIFIED_BOUNDED"),
                                     ("COUNTEREXAMPLE", "UNKNOWN"), ("UNKNOWN", "COUNTEREXAMPLE")):

@@ -119,4 +119,5 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/window_evaluation.py
     rbo_verifier/window_proof.py
     rbo_verifier/witness.py
+    rbo_verifier/witness_policy.py
 )

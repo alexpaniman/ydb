@@ -1087,7 +1087,7 @@ def _check(options, native_loader, native_capture_loader, bundled, comparison_sc
             )
             return 0, verdict
         result = solve(problem, options.solver, bound, solver_ms)
-        if (result.status == "UNKNOWN" and problem.abstract_udf and not problem.soundness_exclusions
+        if (result.status == "UNKNOWN" and problem.model.abstract_udf and not problem.soundness_exclusions
                 and (problem.method is Method.SINGLE_ROW_BAG
                      or (options.rows == 1 and pair_diagnostics and problem.method is None))):
             from .row_lifting import function_condition

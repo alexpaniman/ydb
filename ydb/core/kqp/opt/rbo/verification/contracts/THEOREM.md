@@ -151,6 +151,14 @@ over every allowed interpretation. An unconfirmed abstract mismatch
 stays `UNKNOWN`. Omitting the mode preserves the default comparison and
 its existing admission rules.
 
+The [witness policy](../rbo_verifier/witness_policy.py) chooses the evidence
+required by this model. Missing an overlap test or the binary64 semantics
+prevents disjointness replay. The ordinary function check would be too weak.
+An unresolved integral average or an omitted result with a possible common
+text error can also prevent confirmation. List inputs support direct
+decoding. Replay of a mismatch under arbitrary functions does not yet
+bind a complete list.
+
 The separate logical command [verify-reduction-schedules](../native_adapter/README.md#comparing-possible-rounded-results)
 checks a conditional statement for integral moments and logical DISTINCT
 expansions in binary64 mode and for Decimal SUM and AVG in the default

@@ -14,16 +14,18 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
-from .test_proof_contract import one_query
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, diagnostics, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, StageOutput
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
     BoundedChoice, MismatchBranch, Outcome, Relation, RelationFamily, Row,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness_policy import ModelSemantics
 
 try:
+    from .test_proof_contract import one_query
     from .test_verify import aggregate_stage_snapshot, passthrough_stage_snapshot
 except ImportError:
+    from test_proof_contract import one_query
     from test_verify import aggregate_stage_snapshot, passthrough_stage_snapshot
 
 
@@ -84,7 +86,8 @@ class NonemptyDiagnosticTests(unittest.TestCase):
             self.assertEqual(result["after"]["status"], "UNSAT" if domain_status == "unsat" else "UNKNOWN")
 
     def test_raw_queries_replace_mismatch_and_do_not_apply_abstract_sat_classification(self):
-        problem = _problem(semantic_mode="binary64_uf_universal_v1", abstract_integral_average=True)
+        model = ModelSemantics(semantic_mode="binary64_uf_universal_v1", abstract_integral_average=True)
+        problem = _problem(model=model)
         observer = diagnostics.NonemptyOutputObserver()
         for side in ("before", "after"):
             observer(side, _family())

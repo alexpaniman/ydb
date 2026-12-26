@@ -19,7 +19,6 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
-from .test_proof_contract import one_query
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import ScalarGuard
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -81,7 +80,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_transformation_prefix_problem,
     solve,
 )
-from .test_proof_contract import assert_abstract_candidate
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness_policy import ModelSemantics
+from .test_proof_contract import assert_abstract_candidate, one_query
 
 
 SOLVER = (
@@ -3749,7 +3749,7 @@ class BundleContractTest(unittest.TestCase):
                           for side, predicate in zip(("before", "after"), conditions, strict=True)]
                 mismatch = relation_model.FamilyMismatch((relation_model.MismatchBranch("same", smt.FALSE),))
                 problem = assemble_problem(script, {}, mismatch, guards, row_bound=2, method=methods.Method.GUARDED,
-                                           abstract_text=True, omitted_text_error=omitted,
+                                           model=ModelSemantics(abstract_text=True, omitted_text_error=omitted),
                                            parameters={"key": Value("Bool", smt.FALSE, key)})
                 return replace(problem, observation_kind="bag")
 
@@ -3779,7 +3779,8 @@ class BundleContractTest(unittest.TestCase):
                 if side == "after":
                     left, right = right, left
                 mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-                problem = assemble_problem(script, {}, mismatch, [], row_bound=2, abstract_udf=True,
+                problem = assemble_problem(script, {}, mismatch, [], row_bound=2,
+                                           model=ModelSemantics(abstract_udf=True),
                                            parameters={"key": Value("Bool", smt.FALSE, key)})
                 result = solve(problem, SOLVER, 2, 5000)
                 self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
@@ -3794,7 +3795,7 @@ class BundleContractTest(unittest.TestCase):
         left, right = (relation_model.RelationFamily((replace(base.outcomes[0], error=flag),))
                        for flag in (answer, smt.not_(answer)))
         mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-        problem = assemble_problem(script, {}, mismatch, [], row_bound=2, abstract_udf=True)
+        problem = assemble_problem(script, {}, mismatch, [], row_bound=2, model=ModelSemantics(abstract_udf=True))
         result = solve(problem, SOLVER, 2, 5000)
         self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", None))
         self.assertEqual(result.to_json()["witness_method"], "function_independent")
@@ -3823,7 +3824,8 @@ class BundleContractTest(unittest.TestCase):
 
                 left, right = plan("a", True, mode == "sometimes"), plan("b", mode == "same")
                 mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-                problem = assemble_problem(script, {}, mismatch, [], row_bound=2, abstract_udf=True)
+                problem = assemble_problem(script, {}, mismatch, [], row_bound=2,
+                                           model=ModelSemantics(abstract_udf=True))
                 result = solve(problem, SOLVER, 2, 5000)
                 self.assertEqual(result.status, expected, (bound, mode, result))
                 if mode == "always":
@@ -3837,7 +3839,8 @@ class BundleContractTest(unittest.TestCase):
         guard = relation_model.MismatchBranch("guard", excluded)
         branch = relation_model.MismatchBranch("different", smt.TRUE)
         mismatch = relation_model.FamilyMismatch((branch,))
-        problem = assemble_problem(script, {}, mismatch, [guard], row_bound=2, abstract_udf=True)
+        problem = assemble_problem(script, {}, mismatch, [guard], row_bound=2,
+                                   model=ModelSemantics(abstract_udf=True))
         # A candidate can choose f(0) = false. Confirmation has to allow
         # f(0) = true even though the mismatch itself is unconditional.
         result = solve(problem, SOLVER, 2, 5000)
@@ -3865,7 +3868,7 @@ class BundleContractTest(unittest.TestCase):
             )
             candidate = smt.and_(chosen, answer) if dependent else chosen
             return one_query(script, candidate, rows=1, witness=witness, parameters=parameters,
-                             abstract_text=True, semantic_mode=mode)
+                             model=ModelSemantics(abstract_text=True, semantic_mode=mode))
 
         problem = build()
         result = solve(problem, SOLVER, 1, 5000)
@@ -3901,7 +3904,8 @@ class BundleContractTest(unittest.TestCase):
 
             test = smt.ite(at_literal, branch(2), branch(0))
             mismatch = relation_model.FamilyMismatch((relation_model.MismatchBranch("case", test),))
-            problem = assemble_problem(script, {}, mismatch, [], row_bound=1, abstract_udf=True,
+            problem = assemble_problem(script, {}, mismatch, [], row_bound=1,
+                                       model=ModelSemantics(abstract_udf=True),
                                        parameters={"$x": Value("String", smt.FALSE, x)})
             result = solve(problem, SOLVER, 1, 5000)
             decisive = {is_literal for is_literal in (False, True)

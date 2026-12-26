@@ -92,6 +92,17 @@ Replay fixes the decoded inputs and leaves the remaining admissible choices free
 | `disjoint_outcomes` | [rbo_verifier/replay.py](../rbo_verifier/replay.py) | Rule out any common outcome and domain exclusions on this input with binary64 operations left abstract. |
 | `binary64_ground_replay` | [rbo_verifier/replay.py](../rbo_verifier/replay.py) | Rule out agreement and exclusions using independently evaluated binary64 operations on concrete arguments. |
 
+## When a model establishes a counterexample
+
+A model suggesting a difference must satisfy the input domain. Missing replay evidence leaves the comparison inconclusive. See [rbo_verifier/witness_policy.py](../rbo_verifier/witness_policy.py) and [rbo_verifier/replay.py](../rbo_verifier/replay.py).
+
+| Code | Accepted evidence | Required check |
+| --- | --- | --- |
+| `DIRECT` | Direct SAT | Decode the exact input and check any remaining text limits. |
+| `FUNCTIONS` | function_independent | Fix the input and rule out agreement under every allowed function interpretation. |
+| `DISJOINT` | disjoint_outcomes or binary64_ground_replay | Fix the input and rule out empty languages or any shared outcome across schedules. |
+| `UNAVAILABLE` | None | The model can suggest a difference. A witness needs evidence outside this comparison. |
+
 ## Scalar types
 
 NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Double storage requires explicit binary64 semantics and Double ordering needs a checked comparison tag. Opaque values support transport only.

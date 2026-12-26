@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 
-from . import floating, smt
+from . import smt
 from .bounds import RowBound, bound_json, default_rows
 from .errors import RelationError, VerificationError
 from .ir import BINARY64_SEMANTIC_MODE
@@ -21,6 +21,7 @@ from .outcomes import FamilyMismatch, MismatchBranch, ScheduleProof
 from .database import Database, InputCatalog, WitnessRow
 from .scalar import Encoder, Value
 from .stages import TASKS
+from .witness_policy import ModelSemantics, WitnessCheck
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,14 +76,8 @@ class _ProofScope:
     soundness_exclusions: tuple[MismatchBranch, ...] = ()
     parameters: Mapping[str, Value] = field(default_factory=dict)
     list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
-    semantic_mode: str | None = None
-    abstract_integral_average: bool = False
-    abstract_udf: bool = False
-    abstract_text: bool = False
-    # A certified buffered result can still fail on both sides. Leaving it
-    # out preserves UNSAT, but a witness must account for its shared error.
-    omitted_text_error: bool = False
-    binary64_primitives: floating.Primitives = ()
+    model: ModelSemantics = ModelSemantics()
+    witness_check: WitnessCheck = field(init=False)
     semantic_mismatch: MismatchBranch = field(init=False)
     soundness_exclusion: MismatchBranch | None = field(init=False, default=None)
 
@@ -108,9 +103,11 @@ class _ProofScope:
         if not isinstance(self.witness, (_LazyInputs, MappingProxyType)):
             rows = {name: tuple(slots) for name, slots in self.witness.items()}
             object.__setattr__(self, "witness", MappingProxyType(rows))
-        object.__setattr__(self, "binary64_primitives", tuple(self.binary64_primitives))
         object.__setattr__(self, "parameters", MappingProxyType(dict(self.parameters)))
         object.__setattr__(self, "list_parameters", MappingProxyType(dict(self.list_parameters)))
+        overlap_test = isinstance(self.target, FamilyMismatch) and self.target.disjointness_blocker is not None
+        check = self.model.witness_check(overlap_test=overlap_test, lists=bool(self.list_parameters))
+        object.__setattr__(self, "witness_check", check)
 
     def _check_reduction(self) -> None:
         maximum = default_rows(self.row_bound)
@@ -174,28 +171,16 @@ class Problem:
         return self._scope.method
 
     @property
+    def model(self) -> ModelSemantics:
+        return self._scope.model
+
+    @property
     def semantic_mode(self) -> str | None:
-        return self._scope.semantic_mode
+        return self.model.semantic_mode
 
     @property
-    def abstract_integral_average(self) -> bool:
-        return self._scope.abstract_integral_average
-
-    @property
-    def abstract_udf(self) -> bool:
-        return self._scope.abstract_udf
-
-    @property
-    def abstract_text(self) -> bool:
-        return self._scope.abstract_text
-
-    @property
-    def omitted_text_error(self) -> bool:
-        return self._scope.omitted_text_error
-
-    @property
-    def binary64_primitives(self) -> floating.Primitives:
-        return self._scope.binary64_primitives
+    def witness_check(self) -> WitnessCheck:
+        return self._scope.witness_check
 
     @property
     def soundness_exclusions(self) -> tuple[MismatchBranch, ...]:
@@ -274,10 +259,8 @@ class Problem:
         if not isinstance(branch, MismatchBranch):
             raise VerificationError("a diagnostic needs one predicate")
         return Problem(_scope=_ProofScope(
-            self.script, self.witness, self.row_bound, branch, semantic_mode=self.semantic_mode,
+            self.script, self.witness, self.row_bound, branch, model=self.model,
             parameters=self.parameters, list_parameters=self.list_parameters,
-            abstract_text=self.abstract_text, abstract_udf=self.abstract_udf,
-            abstract_integral_average=self.abstract_integral_average, omitted_text_error=self.omitted_text_error,
         ))
 
     def check_bound(self, requested: RowBound | None) -> None:
@@ -288,20 +271,15 @@ class Problem:
                 raise VerificationError("solver row bound or input restrictions differ from the constructed problem")
 
     @property
-    def _requires_nontext_replay(self) -> bool:
-        return (self.omitted_text_error or self.abstract_udf
-                or self.abstract_integral_average or self.semantic_mode is not None
-                or self.disjointness_blocker is not None)
-
-    @property
     def requires_replay(self) -> bool:
         """A satisfying mismatch alone cannot establish a counterexample."""
-        return self.abstract_text or self._requires_nontext_replay
+        return self.witness_check is not WitnessCheck.DIRECT
 
     @property
     def can_confirm_scalar_input(self) -> bool:
         """A diagnostic can recheck one scalar input with arbitrary text functions."""
-        return not self.list_parameters and not self._requires_nontext_replay
+        return (not self.list_parameters and not self.model.abstract_udf
+                and self.witness_check in (WitnessCheck.DIRECT, WitnessCheck.FUNCTIONS))
 
     @property
     def can_check_disjointness(self) -> bool:
@@ -469,10 +447,8 @@ def diagnostic_problem(database: Database, scalar: Encoder, branch: MismatchBran
         raise VerificationError("a diagnostic needs one predicate")
     scalar.script.assert_obligation(branch.predicate)
     return Problem(_scope=_ProofScope(
-        scalar.script, database.witness, database.row_bound, branch, semantic_mode=scalar.semantic_mode,
+        scalar.script, database.witness, database.row_bound, branch, model=ModelSemantics.encoded(database, scalar),
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
-        abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
-        abstract_text=bool(scalar.text_functions), abstract_integral_average=scalar.uses_abstract_integral_average,
     ))
 
 
@@ -491,8 +467,9 @@ def discharged_mismatch(method: Method) -> FamilyMismatch:
 def discharged_problem(script, witness, method: Method, semantic_mode, row_bound, *,
                        parameters=None, list_parameters=None) -> Problem:
     """Only call after a checked structural proof has ruled out every mismatch."""
-    return assemble_problem(script, witness, discharged_mismatch(method), [], semantic_mode,
-                            row_bound=row_bound, method=method, parameters=parameters, list_parameters=list_parameters)
+    return assemble_problem(script, witness, discharged_mismatch(method), [], row_bound=row_bound, method=method,
+                            parameters=parameters, list_parameters=list_parameters,
+                            model=ModelSemantics(semantic_mode=semantic_mode))
 
 
 def assemble_problem(
@@ -500,37 +477,22 @@ def assemble_problem(
     witness: Mapping[str, tuple[WitnessRow, ...]],
     mismatch: FamilyMismatch,
     soundness_exclusions: Iterable[MismatchBranch],
-    semantic_mode: str | None = None,
     *,
     row_bound: RowBound,
     method: Method | None = None,
     solver_row_bound: int | None = None,
     compared_terminal_inputs: bool = False,
-    binary64_primitives: floating.Primitives = (),
-    abstract_integral_average: bool = False,
-    abstract_udf: bool = False,
-    abstract_text: bool = False,
-    text_functions: Mapping[str, smt.Function] | None = None,
-    omitted_text_error: bool = False,
+    model: ModelSemantics = ModelSemantics(),
     parameters: Mapping[str, Value] | None = None,
     list_parameters: Mapping[str, ListParameter] | None = None,
 ) -> Problem:
     if not isinstance(mismatch, FamilyMismatch):
         raise VerificationError("a comparison needs the complete mismatch")
-    if text_functions:
-        from .text_facts import constrain_literals
-        constrain_literals(script, text_functions)
-        abstract_text = True
     problem = Problem(_scope=_ProofScope(
         script, witness, row_bound, mismatch, method=method, solver_row_bound=solver_row_bound,
         compared_terminal_inputs=compared_terminal_inputs,
         soundness_exclusions=tuple(soundness_exclusions),
-        binary64_primitives=binary64_primitives,
-        semantic_mode=semantic_mode,
-        abstract_integral_average=abstract_integral_average,
-        abstract_udf=abstract_udf,
-        abstract_text=abstract_text,
-        omitted_text_error=omitted_text_error,
+        model=model,
         parameters={} if parameters is None else parameters,
         list_parameters={} if list_parameters is None else list_parameters,
     ))

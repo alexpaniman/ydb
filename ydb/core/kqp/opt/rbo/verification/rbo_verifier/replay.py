@@ -19,6 +19,7 @@ from .rows import BoundedChoice
 from .smt_process import SolverBudget
 from .types import DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, integer_bounds, supports_parameter
 from .witness import term_value, text_witness_error
+from .witness_policy import WitnessCheck
 
 
 def input_constraints(problem: Problem, values: Mapping[str, bool | int | str]) -> smt.Term:
@@ -60,7 +61,7 @@ def _literal_text_candidate(problem: Problem) -> smt.Term | None:
     string-bearing rows present so speculative size checks see concrete
     strings too. This is a search hint, never a premise for a verdict.
     """
-    if not problem.abstract_text:
+    if not problem.model.abstract_text:
         return None
     literals = nsmallest(16, problem.script.literal_atoms(), key=lambda pair: len(pair[0]))
     if not literals:
@@ -88,7 +89,7 @@ def _small_numeric_candidate(problem: Problem, *, include_zero: bool) -> smt.Ter
     numbers = tuple(map(smt.int_value, sample))
     bits = tuple(map(floating.exact_bits, sample))
     # Floor, ceil and truncation agree on every integral sample.
-    if any(name == "round" or name in floating.ROUNDING_RESULTS for name, _ in problem.binary64_primitives):
+    if any(name == "round" or name in floating.ROUNDING_RESULTS for name, _ in problem.model.binary64_primitives):
         bits += tuple(map(floating.exact_bits, floating.REPLAY_FRACTIONS))
 
     def small(cell):
@@ -226,14 +227,11 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
     function graph possible on the second check. Preserve comparisons
     without pinning nonliteral input ranks relative to function results.
     """
-    binary64 = problem.can_check_disjointness
-    if not (problem.abstract_udf or problem.abstract_text or binary64):
+    if problem.witness_check not in (WitnessCheck.FUNCTIONS, WitnessCheck.DISJOINT):
         return None
-    if (problem.omitted_text_error or problem.abstract_integral_average or problem.list_parameters
-            or problem.semantic_proof or callable(requested)):
+    if problem.semantic_proof or callable(requested):
         return None
-    if not binary64 and (problem.semantic_mode is not None or problem.disjointness_blocker is not None):
-        return None
+    binary64 = problem.witness_check is WitnessCheck.DISJOINT
 
     def concrete(cell):
         return supports_parameter(cell.type) or (binary64 and cell.type == DOUBLE)
@@ -268,7 +266,7 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
 
     def candidates():
         if ground_hint is not None:
-            facts = floating.replay_facts(problem.binary64_primitives)
+            facts = floating.replay_facts(problem.model.binary64_primitives)
             probe = MismatchBranch("single_double_input", smt.and_(search.predicate, facts, ground_hint))
             candidate = find_input(probe)
             if candidate.status == "sat":
@@ -280,7 +278,7 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
             if candidate.status == "sat":
                 yield candidate, smt.TRUE
         if binary64 and (pair := _double_pair_candidate(problem)) is not None:
-            facts = floating.replay_facts(problem.binary64_primitives)
+            facts = floating.replay_facts(problem.model.binary64_primitives)
             # Try one simple schedule for discovery only. Zero selects
             # the unswapped visit, a single flush epoch and left folds.
             # All guards still apply and replay frees every choice.
@@ -296,7 +294,7 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
         # MIN and MAX can disagree on signed-zero or NaN payloads while
         # sharing a possible outcome. Prefer small finite inputs for pure
         # bit comparisons before looking for an arbitrary mismatch.
-        if binary64 and not problem.binary64_primitives and any(
+        if binary64 and not problem.model.binary64_primitives and any(
                 c.type == "Double" for rows in problem.witness.values() for row in rows for c in row.cells.values()):
             small = _small_numeric_candidate(problem, include_zero=False)
             candidate = find_input(MismatchBranch("finite_input", smt.and_(search.predicate, small)))
@@ -317,13 +315,13 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
             candidate = find_input(MismatchBranch("alternate_input", smt.and_(search.predicate, change)))
             if candidate.status == "sat":
                 yield candidate, smt.TRUE
-        if binary64 and problem.binary64_primitives:
-            facts = floating.replay_facts(problem.binary64_primitives)
+        if binary64 and problem.model.binary64_primitives:
+            facts = floating.replay_facts(problem.model.binary64_primitives)
             probe = smt.and_(search.predicate, facts)
             # Welford reduces two copies to zero but one copy to NaN.
             # Independent orders of different values can give a spurious
             # first candidate. Try duplicates without constraining replay.
-            if {"div", "sqrt"} <= dict(problem.binary64_primitives).keys():
+            if {"div", "sqrt"} <= dict(problem.model.binary64_primitives).keys():
                 repeated = _repeated_numeric_candidate(problem)
                 if repeated is not None:
                     small = _small_numeric_candidate(problem, include_zero=False)
