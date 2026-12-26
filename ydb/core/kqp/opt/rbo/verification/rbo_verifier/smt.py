@@ -12,7 +12,7 @@ import sys
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Iterable, Iterator, Mapping, Sequence, TypeAlias
+from typing import Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence, TypeAlias
 
 from .string_order import MAX_REPRESENTATIVES, StringOrderUniverse
 
@@ -1202,6 +1202,15 @@ def model_flags(predicates: Sequence[Term]) -> tuple[ModelFlag, ...]:
 ModelValue: TypeAlias = Term | ModelFlag
 
 
+class TextInputLimit(NamedTuple):
+    """The live non-NULL input must fit in this many bytes."""
+
+    present: Term
+    is_null: Term
+    value: Term
+    width: int
+
+
 class Script:
     """Ordered declarations and assertions with deterministic symbol allocation."""
 
@@ -1222,7 +1231,7 @@ class Script:
         self._string_literals: dict[str, Term] = {}
         self._string_atom_values: dict[int, str] = {}
         self._string_terms: dict[int, Term] = {}
-        self.bounded_text_inputs: list[tuple[Term, Term, Term, int]] = []
+        self._bounded_text_inputs: list[TextInputLimit] = []
         self.bit_operands: set[Term] = set()
         self._string_universe: StringOrderUniverse | None = None
         self._quantified_choices: dict[SymbolKey, tuple[Term, int]] = {}
@@ -1496,6 +1505,7 @@ class Script:
             return existing
         if self._string_universe is not None:
             raise SmtError("cannot register a new string literal after the order universe is sealed")
+        self._record_assumption()
         result = self.fresh_constant(
             f"string_literal:{len(self._string_literals)}",
             INT,
@@ -1523,9 +1533,21 @@ class Script:
             return None
         return TRUE if left_value == right_value else FALSE
 
+    @property
+    def bounded_text_inputs(self) -> tuple[TextInputLimit, ...]:
+        """Only restrict_input_text can change the pending input domain."""
+        return tuple(self._bounded_text_inputs)
+
     def restrict_input_text(self, present: Term, is_null: Term, value: Term, width: int) -> None:
+        _require(present, BOOL)
+        _require(is_null, BOOL)
+        _require(value, INT)
+        if type(width) is not int or width < 0:
+            raise SmtError("input text width must be a nonnegative integer")
+        if self._string_universe is not None:
+            raise SmtError("cannot add an input text limit after the order universe is sealed")
         self._record_assumption()
-        self.bounded_text_inputs.append((present, is_null, value, width))
+        self._bounded_text_inputs.append(TextInputLimit(present, is_null, value, width))
         if width == 0:
             self.assert_global(or_(not_(present), is_null, eq(value, self.string_atom(""))))
 
@@ -1536,9 +1558,9 @@ class Script:
         identity = id(term)
         if identity in self._string_terms:
             return
-        self._record_assumption()
         if self._string_universe is not None:
             raise SmtError("cannot register a new string term after the order universe is sealed")
+        self._record_assumption()
         # Retaining the value makes the identity key stable until exact
         # structural compaction at sealing.
         self._string_terms[identity] = term
@@ -1596,6 +1618,9 @@ class Script:
                 "global invariant depends on a quantified plan choice; "
                 "that plan shape is not modeled"
             )
+        # A late registration can change how a deferred string invariant
+        # quantifies an input. An existing registration is a no-op above.
+        self._record_assumption()
         self._quantified_choices.update(pending)
 
     def quantified_choice_bound(self, term: Term) -> int:
@@ -1650,9 +1675,9 @@ class Script:
         # Literals keep their actual bytes. Other ranks stand for an open
         # interval, whose concrete strings can be shorter than its chosen
         # representatives. Removing such ranks could manufacture a proof.
-        if self.bounded_text_inputs:
+        if self._bounded_text_inputs:
             literals = [(term, len(value.encode("utf-8"))) for value, term in self._string_literals.items()]
-            for present, is_null, value, width in self.bounded_text_inputs:
+            for present, is_null, value, width in self._bounded_text_inputs:
                 too_long = or_(*(eq(value, term) for term, size in literals if size > width))
                 self.assert_global(or_(not_(present), is_null, not_(too_long)))
         if self._string_terms:

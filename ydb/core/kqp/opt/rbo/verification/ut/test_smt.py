@@ -757,6 +757,43 @@ class SmtTest(unittest.TestCase):
             {0: "\0", 1: "a", 2: "a\0", 3: "c", 4: "c\0"},
         )
 
+    def test_deferred_string_inputs_check_sorts_and_width_and_close_at_sealing(self):
+        script = smt.Script()
+        value = script.fresh_constant("text", smt.INT)
+        script.register_string_term(value)
+        for args in (
+            (smt.ONE, smt.FALSE, value, 2), (smt.TRUE, smt.ZERO, value, 2), (smt.TRUE, smt.FALSE, smt.TRUE, 2),
+            *((smt.TRUE, smt.FALSE, value, width) for width in (-1, 0.5, True)),
+        ):
+            with self.subTest(args=args), self.assertRaises(smt.SmtError):
+                script.restrict_input_text(*args)
+        self.assertEqual(script.bounded_text_inputs, ())
+        script.restrict_input_text(smt.TRUE, smt.FALSE, value, 3)
+        limit, = script.bounded_text_inputs
+        self.assertEqual((limit.value, limit.width), (value, 3))
+        script.seal_string_order()
+        with self.assertRaisesRegex(smt.SmtError, "after.*sealed"):
+            script.restrict_input_text(smt.TRUE, smt.FALSE, value, 1)
+        self.assertEqual(script.bounded_text_inputs, (limit,))
+
+    def test_changes_to_deferred_string_domains_are_assumptions(self):
+        for change in ("literal", "choice"):
+            script = smt.Script()
+            atom = script.string_atom("known")
+            first = script.fresh_constant("choice", smt.INT)
+            script.register_quantified_choice(first, 2)
+            second = script.fresh_constant("other", smt.INT)
+            script.register_string_term(second)
+            script.assert_obligation(smt.FALSE)
+            self.assertIs(script.string_atom("known"), atom)
+            script.register_quantified_choice(first, 2)
+            self.assertFalse(script.restricted)
+            if change == "literal":
+                script.string_atom("late")
+            else:
+                script.register_quantified_choice(second, 2)
+            self.assertTrue(script.restricted)
+
     def test_string_registration_fails_closed_after_sealing(self):
         script = smt.Script()
         existing = script.string_atom("a")

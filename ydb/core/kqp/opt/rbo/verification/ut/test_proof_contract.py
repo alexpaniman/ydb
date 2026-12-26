@@ -226,6 +226,37 @@ class ProofDomainTest(unittest.TestCase):
                 verify.solve(problem, "unused")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_deferred_text_caps_cannot_silently_hide_the_only_difference(self):
+        source, staged = _snapshot(), _snapshot(staged=True)
+        table, = source.tables
+        key, = table.columns
+        tables = (replace(table, columns=(replace(key, type="String"),)),)
+        scan, keep = staged.plan.nodes
+        literal = Expr("literal", value="abc", result_type="String", nullable=False)
+        test = Expr("eq", (Expr("column", column="a.k"), literal))
+        after = replace(staged.plan, nodes=(scan, replace(keep, predicate=Expr("not", (test,)))))
+
+        def build():
+            return verify.build_problem(replace(source, tables=tables), replace(staged, tables=tables, plan=after), 1)
+
+        problem = build()
+        row, = problem.witness["A"]
+        cell = row.cells["k"]
+        with self.assertRaises(AttributeError):
+            problem.script.bounded_text_inputs.append((row.present, cell.is_null, cell.value, 1))
+        result = verify.solve(problem, SOLVER, timeout_ms=5000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(result.witness, {"A": [{"k": "abc"}]})
+
+        restricted = build()
+        row, = restricted.witness["A"]
+        cell = row.cells["k"]
+        restricted.script.restrict_input_text(row.present, cell.is_null, cell.value, 1)
+        self.assertEqual(verify.query_solver(restricted, SOLVER, timeout_ms=5000).status, "unsat")
+        with self.assertRaisesRegex(verify.VerificationError, "extra assumptions"):
+            verify.solve(restricted, SOLVER)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_observing_the_same_script_twice_keeps_the_original_domain(self):
         problem = verify.build_problem(_snapshot(), _snapshot(staged=True), 2)
         problem.script.model_alias("present", problem.witness["A"][0].present)
