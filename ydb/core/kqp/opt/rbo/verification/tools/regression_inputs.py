@@ -9,6 +9,7 @@ import re
 
 
 RBO = Path(__file__).resolve().parents[4] / "ut/rbo"
+FIXTURES = Path(__file__).with_name("fixtures")
 
 
 def section(source, begin, end):
@@ -19,50 +20,25 @@ def literals(source):
     return [s.strip() for s in re.findall(r'R"\((.*?)\)"', source, re.S)]
 
 
-def _literal_concat(expression, definitions):
-    """Resolve C++ strings and named literals joined by +. Reject other code."""
-    term = r'"[^"\\]*"|\w+'
-    if not re.fullmatch(rf'(?:{term})(?:\s*\+\s*(?:{term}))*', expression):
-        raise ValueError(f"unsupported query construction: {expression}")
-    parts = []
-    for token in re.findall(term, expression):
-        if token.startswith('"'):
-            parts.append(token[1:-1])
-        elif token in definitions:
-            parts.append(definitions[token])
-        else:
-            raise ValueError(f"unknown SQL fragment: {token}")
-    return "".join(parts)
+def saved_inputs(path):
+    """Split the DDL and tagged queries without parsing SQL or splitting on semicolons."""
+    schema, *parts = re.split(r"^-- ([A-Za-z]+-[0-9]{2,})\n", path.read_text(), flags=re.MULTILINE)
+    queries = {}
+    for name, sql in zip(parts[::2], parts[1::2]):
+        if not sql.strip() or name + ".sql" in queries:
+            raise ValueError(f"{path}: empty or repeated input {name}")
+        queries[name + ".sql"] = sql.strip()
+    if not queries:
+        raise ValueError(f"{path}: no tagged queries")
+    return schema.strip(), queries
 
 
-def set_operation_examples(source):
-    """Expand only the literal concatenations in the successful check() calls."""
-    body = section(source, "Y_UNIT_TEST(ByNameAlignmentAndNullEqualSets)", "Y_UNIT_TEST(ReplaceAliasKeeps")
-    table = literals(body)[0]
-    if not table.startswith("CREATE TABLE `/Root/SetValues`") or not table.endswith(");"):
-        raise ValueError("unexpected set operation fixture DDL")
-    definitions = dict(re.findall(r'const TString (\w+) = "([^"\\]*)";', body))
-    queries = []
-    for arg in re.findall(r'check\((.*?),\s*"\[', body, re.S):
-        if arg.startswith('R"(') and arg.endswith(')"'):
-            sql, = literals(arg)
-        else:
-            sql = _literal_concat(arg, definitions)
-        if not sql.startswith("SELECT ") or not sql.endswith(";"):
-            raise ValueError("unexpected set operation query")
-        queries.append("PRAGMA YqlSelect = 'force';\n" + sql)
-    if not queries or len(queries) != body.count("check("):
-        raise ValueError("not all successful set operation checks were extracted")
-    return table[:-1] + " WITH (Store = Column);", queries
-
-
-def decimal_range_examples(source, *, column_store):
-    """Expand literal comparisons and one symbolic comparison per operator."""
-    table, = [ddl for ddl in literals(source) if ddl.startswith("CREATE TABLE ")]
-    tests = re.findall(r'fixture\.Check\("([!=<>]+)", "([^"]+)",', source)
-    if (not table.startswith("CREATE TABLE `/Root/DecimalRanges`") or not table.endswith(");")
-            or not tests or len(tests) != source.count("fixture.Check(")):
-        raise ValueError("unexpected Decimal range fixture")
+def decimal_range_examples(*, column_store):
+    """Exercise exceptional Decimal keys with literal and parameter probes."""
+    table = ("CREATE TABLE `/Root/DecimalRanges` (\n"
+             "                K Decimal(10,0) NOT NULL, Id Int32 NOT NULL, PRIMARY KEY (K));")
+    tests = [("=", value) for value in ("0", "inf", "-inf", "nan")]
+    tests.extend((op, value) for value in ("0", "nan") for op in (">", ">=", "<", "<=", "!="))
     prefix = "PRAGMA YqlSelect = 'force';\n"
     select = "SELECT Id FROM `/Root/DecimalRanges` WHERE K "
     queries = [prefix + select + f'{op} Decimal("{value}", 10, 0);' for op, value in tests]
@@ -98,12 +74,8 @@ def exclusive_range_examples():
             yield name, ddl, queries
 
 
-def decimal_join_examples(source):
+def decimal_join_examples():
     """Generate the two hash-join pragma variants of the Decimal regression SQL."""
-    tables = [block for block in literals(source) if block.startswith("CREATE TABLE ")]
-    if len(tables) != 3 or sum(t.count("CREATE TABLE ") for t in tables) != 7:
-        raise ValueError("unexpected Decimal join fixture DDL")
-    schema = [re.sub(r'\)\s*;', ') WITH (Store = Column);', t) for t in tables]
     queries = []
     ordinary = "l.K = r.K"
     required = "l.KR = r.KR"
@@ -142,7 +114,7 @@ def decimal_join_examples(source):
         queries.append(prefix + "SELECT l.Id AS id, l.KR AS original_key, r.Marker AS value "
                        "FROM `/Root/DecimalIdentityLeft` AS l LEFT JOIN `/Root/DecimalIdentityRight` AS r "
                        "ON l.Id=r.N AND l.Marker<r.Marker AND l.Id!=4;")
-    return schema, queries
+    return queries
 
 
 def decimal_sum_examples():
@@ -1214,17 +1186,22 @@ def prepare(directory, suite="subqueries"):
     queries.mkdir(parents=True, exist_ok=False)
     manifest = {}
 
+    def write(name, path, sql):
+        if name in manifest:
+            raise ValueError(f"duplicate regression case {name}")
+        data = (sql + "\n").encode()
+        (queries / name).write_bytes(data)
+        path = path or Path(__file__)
+        source = path.relative_to(RBO if path.is_relative_to(RBO) else Path(__file__).parents[1])
+        manifest[name] = {"source": str(source), "sha256": hashlib.sha256(data).hexdigest(),
+                          "generated_control": name.startswith("Generated")}
+
     def add(family, path, texts, *, keep_repeats=False):
         for i, sql in enumerate(texts if keep_repeats else dict.fromkeys(texts), 1):
-            name = f"{family}-{i:02}.sql"
-            data = (sql + "\n").encode()
-            (queries / name).write_bytes(data)
-            manifest[name] = {"source": str(path.relative_to(RBO)) if path else "tools/regression_inputs.py",
-                              "sha256": hashlib.sha256(data).hexdigest(),
-                              "generated_control": family.startswith("Generated")}
+            write(f"{family}-{i:02}.sql", path, sql)
 
     def finish(schema):
-        if not manifest or not schema:
+        if not manifest or not schema or not all(schema):
             raise ValueError(f"no SQL fixtures for {suite}")
         (directory / "schema.sql").write_text("\n".join(schema) + "\n")
         (directory / "inputs.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -1398,13 +1375,12 @@ def prepare(directory, suite="subqueries"):
         schema = []
         for name, ddl, examples in exclusive_range_examples():
             schema.append(ddl)
-            add(name, RBO / "kqp_rbo_exclusive_range_ut.cpp", examples)
+            add(name, None, examples)
         return finish(schema)
 
     if suite in ("decimal-ranges-row", "decimal-ranges-column"):
-        path = RBO / "kqp_rbo_decimal_ranges_ut.cpp"
-        table, examples = decimal_range_examples(path.read_text(), column_store=suite == "decimal-ranges-column")
-        add("DecimalRange", path, examples)
+        table, examples = decimal_range_examples(column_store=suite == "decimal-ranges-column")
+        add("DecimalRange", None, examples)
         return finish([table])
 
     if suite in ("mixed-moments", "joined-moments", "repeated-triples"):
@@ -1533,44 +1509,17 @@ def prepare(directory, suite="subqueries"):
         return finish(schema)
 
     if suite == "decimal-joins":
-        path = RBO / "kqp_rbo_decimal_join_ut.cpp"
-        schema, examples = decimal_join_examples(path.read_text())
-        add("DecimalJoin", path, examples)
-        return finish(schema)
+        add("DecimalJoin", None, decimal_join_examples())
+        return finish([(FIXTURES / "decimal-joins.sql").read_text().strip()])
 
-    if suite == "sets":
-        path = RBO / "kqp_rbo_set_operations_ut.cpp"
-        table, examples = set_operation_examples(path.read_text())
-        add("SetOperations", path, examples)
-        return finish([table])
-
-    if suite == "grouped-distinct":
-        path = RBO / "kqp_rbo_grouped_distinct_ut.cpp"
-        source = path.read_text()
-        table, *examples = literals(source)
-        if not table.startswith("CREATE TABLE `/Root/GroupedDistinct`") or not table.endswith(");"):
-            raise ValueError("unexpected grouped DISTINCT fixture DDL")
-        # Two tests prepend SELECT with and without DISTINCT to a raw
-        # expression. A third assembles three ORDER BY variants.
-        queries_sql = []
-        for example in examples:
-            if example.startswith("CAST("):
-                queries_sql.extend("SELECT " + modifier + example for modifier in ("", "DISTINCT "))
-            elif example.startswith(("SELECT ", "PRAGMA ")):
-                queries_sql.append(example)
-            else:
-                raise ValueError("unexpected grouped DISTINCT query")
-        ordered = section(source, "Y_UNIT_TEST(GroupedDistinctSortBindsSelectedAliasesAndExpressions)",
-                          "fixture.CheckInt64Sequence(sql,")
-        choices = re.findall(r'"([^"]+)"', section(ordered, "order : {", "}"))
-        prefix = "".join(re.findall(r'"([^"]+)"', section(ordered, "TStringBuilder()", "<< order")))
-        if not choices or not prefix.startswith("SELECT DISTINCT ") or '<< order << " DESC;"' not in ordered:
-            raise ValueError("unexpected grouped DISTINCT sort fixture")
-        queries_sql.extend(prefix + item + " DESC;" for item in choices)
-        # Empty and populated executions share a single symbolic input.
-        add("GroupedDistinct", path, ("PRAGMA YqlSelect = 'force';\n" + re.sub(r"\n +", "\n", sql)
-                                      for sql in queries_sql))
-        return finish([table[:-1] + " WITH (Store = Column);"])
+    if suite in {"sets", "grouped-distinct", "grouping"}:
+        path = FIXTURES / f"{suite}.sql"
+        schema, saved = saved_inputs(path)
+        for name, sql in saved.items():
+            write(name, path, sql)
+        if suite == "grouping":
+            add("GeneratedGroups", None, grouping_examples())
+        return finish([schema])
 
     if suite in {"filtered-aggregates", "filtered-windows"}:
         if suite == "filtered-windows":
@@ -1598,23 +1547,21 @@ def prepare(directory, suite="subqueries"):
         if suite == "window-ranges":
             add("GeneratedWindowRange", None, window_range_examples())
         else:
-            add("Window", path, examples)
+            # Keep stable case names for the rank regressions that only
+            # exist in the verifier. Do not duplicate them if upstream
+            # adds the same SQL back to the optimizer tests.
+            overlay = FIXTURES / "window-ranks.sql"
+            _, saved = saved_inputs(overlay)
+            live = [sql for sql in dict.fromkeys(examples) if sql not in saved.values()]
+            for name, sql in saved.items():
+                write(name, overlay, sql)
+            i = 1
+            for sql in live:
+                while f"Window-{i:02}.sql" in saved:
+                    i += 1
+                write(f"Window-{i:02}.sql", path, sql)
+                i += 1
         return finish([table + " WITH (Store = Column);"])
-
-    if suite == "grouping":
-        grouping = RBO / "kqp_rbo_grouping_ut.cpp"
-        source = grouping.read_text()
-        schema, prefix, *_ = literals(source)
-        suffixes = re.findall(r'check\("(GROUP BY [^"]+)"', source)
-        scope = RBO / "kqp_rbo_aggregate_scope_ut.cpp"
-        tables, outer, end, nested, correlated, shared, sibling = literals(scope.read_text())
-        if (len(suffixes) != 3 or not schema.startswith("CREATE TABLE") or not tables.startswith("CREATE TABLE")
-                or not all(sql.startswith("PRAGMA") for sql in (prefix, outer, shared, sibling))):
-            raise ValueError("unexpected grouping or aggregate scope fixtures")
-        add("Grouping", grouping, (prefix + " " + suffix for suffix in suffixes))
-        add("Scope", scope, [f"{outer} {inner} {end}" for inner in (nested, correlated)] + [shared, sibling])
-        add("GeneratedGroups", None, grouping_examples())
-        return finish([schema, tables])
 
     if suite == "aggregation":
         path = RBO / "aggregation/kqp_rbo_yql_aggregation_ut.cpp"

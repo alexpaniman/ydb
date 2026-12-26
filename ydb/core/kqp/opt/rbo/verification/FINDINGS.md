@@ -23,7 +23,7 @@ replay](#native-main-replay-on-december-14-2026) reproduced nine of the
 | [Ordinary Decimal joins](#historical-main-rebase-and-compilation-corpus-2026-10-22) (R5) | 1 | A direct LEFT JOIN matched NaN to NaN and returned `(40,400)` instead of `(40,NULL)`. |
 | [Empty correlated aggregates](#production-findings) (R7) | 1 | Even with the historical COUNT repair, `COALESCE(SUM(...), 0)` returned NULL for an empty group. |
 | [Full join distribution](#production-findings) (R10) | 1 | Removing a required shuffle produced 20 separate NULL groups instead of one group of 32 rows. |
-| [Grouped SELECT projection](../../../ut/rbo/kqp_rbo_grouped_distinct_ut.cpp) (R11) | 1 | Expressions lost operands and hidden group keys prevented DISTINCT from removing duplicates. Commit `426247eb033` records four wrong-result failures, counted together here. |
+| [Grouped SELECT projection](tools/fixtures/grouped-distinct.sql) (R11) | 1 | Expressions lost operands and hidden group keys prevented DISTINCT from removing duplicates. Commit `426247eb033` records four wrong-result failures, counted together here. |
 | [Grouping sets](#count-distinct-can-overcount-a-grand-total) | 1 | COUNT DISTINCT returned 2 instead of 1 in the grand total. |
 | [Outer join nullability](#outer-join-output-nullability) | 1 | Clients received a required column where the original query returned an optional column. |
 

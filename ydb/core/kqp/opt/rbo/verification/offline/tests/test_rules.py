@@ -57,27 +57,40 @@ class DecimalSumInputTest(unittest.TestCase):
             self.assertEqual(query("Shared", 3).count("SUM(v)"), 2)
 
 
-class SetOperationInputTest(unittest.TestCase):
-    def test_literal_and_concatenated_queries_keep_sql_operators(self):
-        from tools.regression_inputs import set_operation_examples
+class RegressionInputTest(unittest.TestCase):
+    def test_verifier_cases_are_independent_of_optimizer_test_files(self):
+        from tools import regression_inputs as inputs
 
-        source = '''
-            Y_UNIT_TEST(ByNameAlignmentAndNullEqualSets) {
-                ExecuteSchemeQuery(R"(CREATE TABLE `/Root/SetValues` (v Int32);)");
-                const TString left = "SELECT 1 AS x";
-                check(left + " INTERSECT SELECT 0 + 1 AS x;", "[1]", {});
-                check(R"(SELECT 1 EXCEPT SELECT 2;)", "[1]", {});
-            }
-            Y_UNIT_TEST(ReplaceAliasKeepsOutput) {}
-        '''
-        table, queries = set_operation_examples(source)
-        self.assertTrue(table.endswith("WITH (Store = Column);"))
-        prefix = "PRAGMA YqlSelect = 'force';\n"
-        self.assertEqual(queries, [prefix + "SELECT 1 AS x INTERSECT SELECT 0 + 1 AS x;",
-                                   prefix + "SELECT 1 EXCEPT SELECT 2;"])
-        for expression in ("missing", "transform(left)"):
-            with self.subTest(expression=expression), self.assertRaises(ValueError):
-                set_operation_examples(source.replace("check(left", "check(" + expression))
+        for suite, count in (("sets", 19), ("grouped-distinct", 23), ("grouping", 25), ("decimal-joins", 41),
+                             ("decimal-ranges-row", 20), ("decimal-ranges-column", 20), ("exclusive-ranges", 32)):
+            with self.subTest(suite=suite), tempfile.TemporaryDirectory() as work:
+                path = Path(work)
+                with patch.object(inputs, "RBO", path / "absent"):
+                    inputs.prepare(path, suite)
+                cases = read_json(path / "inputs.json")
+                self.assertEqual(len(cases), count)
+                self.assertIn("CREATE TABLE", (path / "schema.sql").read_text())
+                for name, meta in cases.items():
+                    source = Path(inputs.__file__).parents[1] / meta["source"]
+                    self.assertTrue(source.is_file(), meta["source"])
+                    sql = path / "queries" / name
+                    self.assertEqual(digest(sql), meta["sha256"])
+                    self.assertIn("SELECT ", sql.read_text().upper())
+
+    def test_tagged_inputs_keep_sql_statements_and_reject_duplicate_cases(self):
+        from tools.regression_inputs import saved_inputs
+
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "sample.sql"
+            schema = "CREATE TABLE t (k Int32);"
+            query = "PRAGMA YqlSelect = 'force';\nSELECT k FROM t INTERSECT SELECT 0 + 1;"
+            case = f"\n-- Example-01\n{query}\n"
+            path.write_text(schema + case)
+            self.assertEqual(saved_inputs(path), (schema, {"Example-01.sql": query}))
+            for bad in (schema, schema + case + case, schema + "\n-- Empty-01\n"):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    saved_inputs(path)
 
 
 class RuleTest(unittest.TestCase):

@@ -118,6 +118,13 @@ This step needs a native build and starts the local YDB preparation harness.
 Replay uses only the saved files. Use the actual revision of the exporter.
 Each capture and import needs a new directory.
 
+The [input generator](../tools/regression_inputs.py) reads live optimizer
+tests and the [regression SQL](../tools/fixtures) kept with the verifier.
+In a fixture, the initial statements create the tables. Each line such
+as `-- Grouping-01` starts a query and gives it a stable file name.
+This keeps multi-statement queries intact. The generated `inputs.json`
+records the source and SHA-256 for each query.
+
 ```bash
 v=ydb/core/kqp/opt/rbo/verification
 balance ./ya make --build relwithdebinfo -DRBO_LOW_MEMORY_LINK=yes "$v/prefix_capture/bin"
@@ -168,12 +175,9 @@ Use the unfiltered command to check all adjacent events.
 
 Use `for suite in decimal-ranges-row decimal-ranges-column exclusive-ranges`
 in the [preparation loop](#prepare-a-rule-corpus-once). The two Decimal
-suites each cover 14 literal predicates from
-[`kqp_rbo_decimal_ranges_ut.cpp`](../../../../ut/rbo/kqp_rbo_decimal_ranges_ut.cpp)
-and six comparisons with a symbolic parameter. The integer suite covers
-32 distinct queries from
-[`kqp_rbo_exclusive_range_ut.cpp`](../../../../ut/rbo/kqp_rbo_exclusive_range_ut.cpp)
-using separate tables for each key width and layout. Its parameters
+suites each cover [14 literal predicates and six symbolic comparisons](../tools/regression_inputs.py).
+The integer suite covers 32 distinct queries using separate tables
+for each key width and layout. Its parameters
 range over the declared type, including equal and reversed endpoints.
 
 ```bash
@@ -236,7 +240,7 @@ on the saved plans with structural shortcuts disabled.
 
 Use `decimal-joins` as the suite in the [preparation loop](#prepare-a-rule-corpus-once).
 The generator takes seven table definitions from
-[`kqp_rbo_decimal_join_ut.cpp`](../../../../ut/rbo/kqp_rbo_decimal_join_ut.cpp)
+[the Decimal join schema](../tools/fixtures/decimal-joins.sql)
 and constructs 41 queries with the grace and map pragmas. Each table uses
 column storage. The rows are symbolic, including those of `DecimalEmptyRight`.
 
@@ -262,9 +266,8 @@ corresponding broadcast plan, which should verify at both caps.
 
 ### Check set operations
 
-Use `sets` as the suite in the preparation loop. It extracts the 19
-successful checks in
-[`ByNameAlignmentAndNullEqualSets`](../../../../ut/rbo/kqp_rbo_set_operations_ut.cpp).
+Use `sets` as the suite in the preparation loop to run the 19
+[by-name alignment and NULL equality cases](../tools/fixtures/sets.sql).
 The queries keep the fixture's `YqlSelect` pragma. The table uses column
 storage and its rows are symbolic. The comparisons exercise aliases,
 missing columns, numeric casts, NULLs and packed Decimal NaNs.
@@ -285,8 +288,8 @@ pair="$corpora/sets/cases/sets.SetOperations-08.sql.r0.e011"
 
 ### Check grouped DISTINCT
 
-Use `grouped-distinct` as the suite in the preparation loop. It extracts
-the [grouped DISTINCT fixtures](../../../../ut/rbo/kqp_rbo_grouped_distinct_ut.cpp),
+Use `grouped-distinct` in the preparation loop to check
+[the grouped DISTINCT fixtures](../tools/fixtures/grouped-distinct.sql),
 including computed expressions, repeated aliases, hidden keys, scalar
 subqueries and the three ORDER BY variants. The input table uses column
 storage. Empty and populated executions share a symbolic database.
