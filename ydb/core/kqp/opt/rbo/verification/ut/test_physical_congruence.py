@@ -967,6 +967,28 @@ class EndpointCongruenceTest(unittest.TestCase):
         with self.assertRaisesRegex(verify.VerificationError, "row construction audit bound"):
             verify.build_problem(before, after, 1_000_000)
 
+    def test_checked_returned_column_drains_the_scan_even_without_grouping(self):
+        def plans(**changes):
+            original, _ = distinct_unwrap_pair(**changes)
+            scan, checked, _ = original.plan.nodes
+            project = Project("result", checked.id, tuple(
+                Projection(c, Expr("column", column=c)) for c in ("k", "v")), True)
+            plan = Plan((scan, checked, project), project.id, ("k", "v"), ())
+            before = replace(original, plan=plan)
+            stages = (stage("read", [scan.id, checked.id], storage="column"), stage("root", [project.id], [checked.id]))
+            edge = StageEdge("gather", "read", "root", 0, 0, 0, "union_all", parallel=False)
+            return before, replace(before, stage_graph=StageGraph("root", stages, (edge,)))
+
+        before, after = plans()
+        self.assertTrue(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18))
+        self.compare((before, after), "VERIFIED_BOUNDED", proved=True)
+        self.compare((before, plans(second=True)[1]), "COUNTEREXAMPLE", proved=False)
+        self.compare((before, plans(fallback=1)[1]), "COUNTEREXAMPLE", proved=False)
+        # A dropped checked field can have different demand.
+        hidden = replace(before, plan=replace(before.plan, output=("v",)))
+        raw = verify.build_logical_kernel_problem_for_tests(hidden, hidden, 1, 4000)
+        self.assertEqual(verify.solve(raw, SOLVER, 1, 4000).status, "UNKNOWN")
+
     def test_returned_distinct_keys_compare_both_unwrap_failure_and_success(self):
         before, after = distinct_unwrap_pair()
         self.compare((before, after), "VERIFIED_BOUNDED", proved=True)

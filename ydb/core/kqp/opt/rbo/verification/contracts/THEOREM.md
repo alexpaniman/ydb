@@ -332,7 +332,7 @@ retains its existing physical-storage and result-root/private-keyed-LeftSemi
 error-demand contract. Neither form is admitted inside a relational subplan.
 
 If a complete scan must evaluate every checked column as a returned
-[DISTINCT key](../TRUSTED_CORE.md#checked-distinct-keys), the NULL failure
+[value or DISTINCT key](../TRUSTED_CORE.md#checked-distinct-keys), the NULL failure
 is observable directly. The row evaluator compares those errors. A
 structural proof must establish equal failure sets as well as equality
 of all successful results. No input is assumed to be free of NULLs.

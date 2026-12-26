@@ -1,4 +1,4 @@
-"""Identify full-scan Unwrap failures that are observable through DISTINCT."""
+"""Identify full-scan Unwrap failures observable in returned fields or DISTINCT keys."""
 
 from dataclasses import dataclass, replace
 
@@ -35,9 +35,10 @@ class CheckedKeys:
 
 
 def demanded_keys(snapshot: Snapshot, nodes) -> CheckedKeys | None:
-    """Trace returned DISTINCT keys to checked columns of a complete scan.
+    """Trace returned fields and DISTINCT keys to checked columns of a complete scan.
 
-    Every group needs the value on every occurrence, even a duplicate.
+    Each returned occurrence needs the value. So does every occurrence
+    forming a DISTINCT key, including a duplicate.
     Copies, unlimited sorts and the admitted routes drain their inputs.
     A filter, slice, hidden key or unrelated reduction ends the argument.
     """
@@ -49,7 +50,6 @@ def demanded_keys(snapshot: Snapshot, nodes) -> CheckedKeys | None:
         return None
     live = set(snapshot.plan.output)
     node = nodes[snapshot.plan.root]
-    grouped = False
     while True:
         if isinstance(node, Sort) and node.limit is None:
             pass
@@ -58,7 +58,6 @@ def demanded_keys(snapshot: Snapshot, nodes) -> CheckedKeys | None:
                    for t in node.aggregates):
                 return None
             live = {t.input for t in node.aggregates if t.output in live}
-            grouped = True
         elif isinstance(node, Project) and not node.logical_window:
             if any(c.require_at_most_one is not None or not _total_probe_expression(c.expression)
                    for c in node.columns):
@@ -66,7 +65,7 @@ def demanded_keys(snapshot: Snapshot, nodes) -> CheckedKeys | None:
             checked = [c for c in node.columns if c.error_on_null]
             if checked:
                 scan = nodes[node.input]
-                if (not grouped or not isinstance(scan, Scan) or scan.predicate is not None
+                if (not isinstance(scan, Scan) or scan.predicate is not None
                         or scan.pushed_limit is not None or any(
                             not c.require_total or c.output not in live or c.expression.kind != "column" for c in checked)):
                     return None

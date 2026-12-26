@@ -5083,10 +5083,11 @@ or a nonempty-output diagnostic. [Offline join checks](native_adapter/cbo.py)
 
 A direct Unwrap can fail on a present NULL. The
 [demand check](rbo_verifier/distinct_unwrap.py) follows each checked
-output from a full scan through DISTINCT keys to a returned column.
-It allows copies, complete sorts and routes that consume all occurrences.
-Every occurrence needs a key, including rows that will be duplicates.
-A hidden checked key, filter, limit, other aggregate or non-total sibling
+output from a full scan to a returned column, either directly or through
+DISTINCT keys. It allows copies, complete sorts and routes that consume
+all occurrences. A direct result evaluates every returned value. DISTINCT
+also needs the key for every occurrence, including duplicates.
+A hidden checked column, filter, limit, other aggregate or non-total sibling
 expression blocks this inference. The [row evaluator](rbo_verifier/relation.py)
 includes the NULL error in the result of each task that sees it.
 
