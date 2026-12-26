@@ -213,7 +213,7 @@ class Evaluation:
 
     def finish(self, mismatch: FamilyMismatch, row_bound: RowBound, *, method: Method | None = None,
                solver_row_bound: int | None = None, returned_scalar_tables: frozenset[str] = frozenset(),
-               omitted_text_error: bool = False) -> Problem:
+               omitted_text_error: bool = False, compared_terminal_inputs: bool = False) -> Problem:
         """Attach every collected exclusion and abstraction to the residual formula."""
         # A lifted pair uses uniform small support. A buffered query may
         # instead skip inputs where a certified slot always fails on both sides.
@@ -227,6 +227,7 @@ class Evaluation:
         return assemble_problem(
             scalar.script, self.database.witness, mismatch, self.domain_exclusions(), scalar.semantic_mode,
             row_bound=row_bound, method=method, solver_row_bound=solver_row_bound,
+            compared_terminal_inputs=compared_terminal_inputs,
             binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
             abstract_integral_average=scalar.uses_abstract_integral_average,
             abstract_udf=scalar.uses_abstract_udf or self.database.has_abstract_inputs,

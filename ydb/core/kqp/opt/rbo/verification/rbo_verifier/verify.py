@@ -441,11 +441,11 @@ def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) -> P
         return None
     mismatch, method = compared
     problem = state.finish(mismatch, request.bound, method=method,
+                           compared_terminal_inputs=inputs.terminals is not None,
                            solver_row_bound=reduction.rows if reduction is not None else None)
     if request.transformation:
         sequence = ordered or (inputs.terminals is not None and request.ordered is not False)
-        return replace(problem, observation_kind="sequence" if sequence else "bag",
-                       compared_terminal_inputs=inputs.terminals is not None)
+        return replace(problem, observation_kind="sequence" if sequence else "bag")
     if isinstance(reduction, _Singleton) and reduction.folded is not None:
         from .row_lifting import function_condition
         return replace(problem, equivalence_condition=function_condition(request.originals[0], reduction.folded))

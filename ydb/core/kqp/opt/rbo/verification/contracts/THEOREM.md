@@ -18,9 +18,10 @@ preserves observable order, correlates choices created by shared DAG nodes, and
 allows independent choices where executions are independent. Root names,
 column order, types, and nullability are checked before the formula is built.
 
-The Python plan builders bind the input domain, any lifting argument and
-the proof method to one SMT script. An ordinary copy retains this scope.
-Build a new problem to change the domain or its reduction. Use
+The Python plan builders bind the input domain, proof method, lifting
+argument, exact mismatch, model exclusions and witness inputs to one SMT
+script. Every comparison has a bound. Copying a `Problem` can add report
+metadata. To change the proof, build a new comparison. Use
 `solve(problem, solver, timeout_ms=...)` to inherit it. Passing an explicit
 bound checks that it matches, including table and key caps, value ranges,
 byte and absolute sum limits, and functional dependencies. A witness found

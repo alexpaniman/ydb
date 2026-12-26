@@ -19,6 +19,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
+from .test_proof_contract import one_query
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import ScalarGuard
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -3690,7 +3691,7 @@ class BundleContractTest(unittest.TestCase):
             failed = replace(passed.outcomes[0], choices=(choice,), enabled=enabled, error=chosen)
             right = relation_model.RelationFamily((failed, replace(passed.outcomes[0], enabled=smt.FALSE)))
             mismatch = relation_model.bundle_mismatch(((passed, right),), ScalarEncoder(script))
-            problem = assemble_problem(script, {}, mismatch, [])
+            problem = assemble_problem(script, {}, mismatch, [], row_bound=2)
             result = solve(problem, SOLVER, 2, 5000)
             self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", expected), condition)
 
@@ -3708,7 +3709,7 @@ class BundleContractTest(unittest.TestCase):
             right = (failing(smt.not_(x)), empty)
             pairs = tuple(zip(left, right))
             mismatch = relation_model.bundle_mismatch(pairs[::-1] if reverse else pairs, ScalarEncoder(script))
-            problem = assemble_problem(script, {}, mismatch, [], parameters={"x": Value("Bool", smt.FALSE, x)})
+            problem = assemble_problem(script, {}, mismatch, [], row_bound=2, parameters={"x": Value("Bool", smt.FALSE, x)})
             with mock.patch.object(smt_process, "run_solver", wraps=smt_process.run_solver) as run:
                 result = solve(problem, SOLVER, 2, 5000)
             self.assertEqual(run.call_count, 2)
@@ -3727,7 +3728,7 @@ class BundleContractTest(unittest.TestCase):
             mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
             self.assertTrue(mismatch.preferred_branches[0].name.startswith("outcome_group_"))
             exclusions = [relation_model.MismatchBranch("excluded", smt.not_(x))] if restricted else []
-            problem = assemble_problem(script, {}, mismatch, exclusions,
+            problem = assemble_problem(script, {}, mismatch, exclusions, row_bound=2,
                                        parameters={"x": Value("Bool", smt.FALSE, x)})
             query = verifier.query_solver(problem, SOLVER, (x,), 5000)
             self.assertEqual((query.status, query.witness_error_side, query.values), ("sat", "after", {x.atom: True}))
@@ -3737,20 +3738,23 @@ class BundleContractTest(unittest.TestCase):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier import guard_probe, methods
 
         for fixed in (True, False):
-            script = smt.Script()
-            key = script.fresh_constant("key", smt.BOOL)
-            answer = script.fresh_function("parse", (smt.INT,), smt.BOOL)(smt.ZERO)
-            # One guard must fail for every interpretation of parse, but
-            # which one fails can vary on exactly the same decoded input.
-            conditions = (key, key) if fixed else (answer, smt.not_(answer))
-            guards = [relation_model.MismatchBranch("count", predicate, scalar_guard=ScalarGuard(side, "lookup"))
-                      for side, predicate in zip(("before", "after"), conditions, strict=True)]
-            mismatch = relation_model.FamilyMismatch((relation_model.MismatchBranch("same", smt.FALSE),))
-            problem = assemble_problem(script, {}, mismatch, guards, row_bound=2, method=methods.Method.GUARDED,
-                                       abstract_text=True,
-                                       parameters={"key": Value("Bool", smt.FALSE, key)})
-            problem = replace(problem, observation_kind="bag")
-            self.assertIsNone(guard_probe.at_bound(replace(problem, omitted_text_error=True), 2))
+            def build(*, omitted=False):
+                script = smt.Script()
+                key = script.fresh_constant("key", smt.BOOL)
+                answer = script.fresh_function("parse", (smt.INT,), smt.BOOL)(smt.ZERO)
+                # One guard must fail for every interpretation of parse, but
+                # which one fails can vary on exactly the same decoded input.
+                conditions = (key, key) if fixed else (answer, smt.not_(answer))
+                guards = [relation_model.MismatchBranch("count", predicate, scalar_guard=ScalarGuard(side, "lookup"))
+                          for side, predicate in zip(("before", "after"), conditions, strict=True)]
+                mismatch = relation_model.FamilyMismatch((relation_model.MismatchBranch("same", smt.FALSE),))
+                problem = assemble_problem(script, {}, mismatch, guards, row_bound=2, method=methods.Method.GUARDED,
+                                           abstract_text=True, omitted_text_error=omitted,
+                                           parameters={"key": Value("Bool", smt.FALSE, key)})
+                return replace(problem, observation_kind="bag")
+
+            problem = build()
+            self.assertIsNone(guard_probe.at_bound(build(omitted=True), 2))
             report = guard_probe.check(guard_probe.at_bound(problem, 2), SOLVER, 2, 5000)
             if fixed:
                 self.assertEqual(report["status"], "UNKNOWN")
@@ -3775,7 +3779,7 @@ class BundleContractTest(unittest.TestCase):
                 if side == "after":
                     left, right = right, left
                 mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-                problem = assemble_problem(script, {}, mismatch, [], abstract_udf=True,
+                problem = assemble_problem(script, {}, mismatch, [], row_bound=2, abstract_udf=True,
                                            parameters={"key": Value("Bool", smt.FALSE, key)})
                 result = solve(problem, SOLVER, 2, 5000)
                 self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
@@ -3790,7 +3794,7 @@ class BundleContractTest(unittest.TestCase):
         left, right = (relation_model.RelationFamily((replace(base.outcomes[0], error=flag),))
                        for flag in (answer, smt.not_(answer)))
         mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-        problem = assemble_problem(script, {}, mismatch, [], abstract_udf=True)
+        problem = assemble_problem(script, {}, mismatch, [], row_bound=2, abstract_udf=True)
         result = solve(problem, SOLVER, 2, 5000)
         self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", None))
         self.assertEqual(result.to_json()["witness_method"], "function_independent")
@@ -3819,7 +3823,7 @@ class BundleContractTest(unittest.TestCase):
 
                 left, right = plan("a", True, mode == "sometimes"), plan("b", mode == "same")
                 mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-                problem = assemble_problem(script, {}, mismatch, [], abstract_udf=True)
+                problem = assemble_problem(script, {}, mismatch, [], row_bound=2, abstract_udf=True)
                 result = solve(problem, SOLVER, 2, 5000)
                 self.assertEqual(result.status, expected, (bound, mode, result))
                 if mode == "always":
@@ -3833,7 +3837,7 @@ class BundleContractTest(unittest.TestCase):
         guard = relation_model.MismatchBranch("guard", excluded)
         branch = relation_model.MismatchBranch("different", smt.TRUE)
         mismatch = relation_model.FamilyMismatch((branch,))
-        problem = assemble_problem(script, {}, mismatch, [guard], abstract_udf=True)
+        problem = assemble_problem(script, {}, mismatch, [guard], row_bound=2, abstract_udf=True)
         # A candidate can choose f(0) = false. Confirmation has to allow
         # f(0) = true even though the mismatch itself is unconditional.
         result = solve(problem, SOLVER, 2, 5000)
@@ -3843,33 +3847,36 @@ class BundleContractTest(unittest.TestCase):
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_text_replay_covers_scalar_parameters_and_decimal_inputs(self):
-        script = smt.Script()
-        present = script.fresh_constant("present", smt.BOOL)
-        missing = script.fresh_constant("missing", smt.BOOL)
-        price = script.fresh_constant("price", smt.INT)
-        script.assert_global(decimal.domain(price, "Decimal(7,2)"))
-        cell = relation_model.WitnessCell("Decimal(7,2)", missing, price)
-        witness = {"T": (relation_model.WitnessRow(present, {"price": cell}),)}
-        text = script.fresh_constant("text", smt.INT)
-        script.register_string_term(text)
-        parameters = {"$text": Value("Utf8", smt.FALSE, text)}
-        chosen = smt.and_(present, smt.not_(missing), smt.eq(price, smt.int_value(-101)),
-                          smt.eq(text, script.string_atom("東京")))
-        answer = script.fresh_function("byte_text:EndsWith", (smt.INT, smt.INT), smt.BOOL)(
-            text, script.string_atom("京"),
-        )
-        mismatch = relation_model.FamilyMismatch((relation_model.MismatchBranch("candidate", chosen),))
-        problem = assemble_problem(script, witness, mismatch, [], parameters=parameters, abstract_text=True)
+        def build(*, dependent=False, mode=None):
+            script = smt.Script()
+            present = script.fresh_constant("present", smt.BOOL)
+            missing = script.fresh_constant("missing", smt.BOOL)
+            price = script.fresh_constant("price", smt.INT)
+            script.assert_global(decimal.domain(price, "Decimal(7,2)"))
+            cell = relation_model.WitnessCell("Decimal(7,2)", missing, price)
+            witness = {"T": (relation_model.WitnessRow(present, {"price": cell}),)}
+            text = script.fresh_constant("text", smt.INT)
+            script.register_string_term(text)
+            parameters = {"$text": Value("Utf8", smt.FALSE, text)}
+            chosen = smt.and_(present, smt.not_(missing), smt.eq(price, smt.int_value(-101)),
+                              smt.eq(text, script.string_atom("東京")))
+            answer = script.fresh_function("byte_text:EndsWith", (smt.INT, smt.INT), smt.BOOL)(
+                text, script.string_atom("京"),
+            )
+            candidate = smt.and_(chosen, answer) if dependent else chosen
+            return one_query(script, candidate, rows=1, witness=witness, parameters=parameters,
+                             abstract_text=True, semantic_mode=mode)
+
+        problem = build()
         result = solve(problem, SOLVER, 1, 5000)
         self.assertEqual(result.to_json()["witness_method"], "function_independent")
         self.assertEqual(result.witness, {"T": [{"price": -101}]})
         self.assertEqual(result.parameters, {"$text": "東京"})
         # An alternative interpretation of the text function can make
         # these same plans agree on exactly the decoded input.
-        dependent = relation_model.MismatchBranch("dependent", smt.and_(chosen, answer))
-        changed = replace(problem, semantic_mismatch=dependent, mismatch_branches=(dependent,))
+        changed = build(dependent=True)
         self.assertEqual(solve(changed, SOLVER, 1, 5000).status, "UNKNOWN")
-        mixed = replace(problem, semantic_mode=ir.BINARY64_SEMANTIC_MODE)
+        mixed = build(mode=ir.BINARY64_SEMANTIC_MODE)
         result = solve(mixed, SOLVER, 1, 5000)
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIn("byte-string", result.reason)
@@ -3894,7 +3901,7 @@ class BundleContractTest(unittest.TestCase):
 
             test = smt.ite(at_literal, branch(2), branch(0))
             mismatch = relation_model.FamilyMismatch((relation_model.MismatchBranch("case", test),))
-            problem = assemble_problem(script, {}, mismatch, [], abstract_udf=True,
+            problem = assemble_problem(script, {}, mismatch, [], row_bound=1, abstract_udf=True,
                                        parameters={"$x": Value("String", smt.FALSE, x)})
             result = solve(problem, SOLVER, 1, 5000)
             decisive = {is_literal for is_literal in (False, True)
@@ -4110,7 +4117,7 @@ class BoundaryContractTest(unittest.TestCase):
     def test_cli_labels_the_explicit_transformation_prefix_scope(self):
         logical = passthrough_stage_snapshot()
         output = io.StringIO()
-        problem = Problem(smt.Script(), {})
+        problem = one_query(smt.Script())
         with (
             mock.patch.object(cli, "load_snapshot", side_effect=[logical, logical]),
             mock.patch.object(
@@ -4141,7 +4148,8 @@ class BoundaryContractTest(unittest.TestCase):
         with (mock.patch.object(cli, "load_snapshot", return_value=staged),
               mock.patch.object(cli.Path, "read_bytes", return_value=source),
               mock.patch.object(cli, "parse_snapshot", return_value=logical) as parse,
-              mock.patch.object(cli, "build_transformation_pair_problem", return_value=Problem(smt.Script(), {}, observation_kind="bag")) as builder,
+              mock.patch.object(cli, "build_transformation_pair_problem",
+                                return_value=replace(one_query(smt.Script()), observation_kind="bag")) as builder,
               mock.patch.object(cli.Path, "write_text"), redirect_stdout(output)):
             self.assertEqual(cli.main(["a.json", "b.json", "--diagnostic-transformation-pair", "--diagnostic-observation-snapshot", "initial.json", "--emit-smt", "unused.smt2"]), 0)
         builder.assert_called_once_with(staged, staged, 2, 10_000, observation_snapshot=logical)
@@ -9978,7 +9986,7 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual(result.witness, {})
 
     def test_zero_bound_catalog_retains_its_empty_table_witness(self):
-        problem = Problem(smt.Script(10_000), {"A": ()})
+        problem = one_query(smt.Script(10_000), rows=0, witness={"A": ()})
         result = solve(problem, SOLVER, 0, 10_000)
         self.assertEqual(result.status, "COUNTEREXAMPLE")
         self.assertEqual(result.witness, {"A": []})

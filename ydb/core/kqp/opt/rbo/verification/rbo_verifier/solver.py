@@ -146,7 +146,7 @@ class _ComparisonSolver:
             witness = replay.confirm_witness(problem, self.solver, self.requested, self.budget)
             if witness is not None:
                 return witness
-        elif problem.semantic_mismatch is not None:
+        else:
             in_domain = smt.and_(problem.semantic_mismatch.predicate, smt.not_(excluded))
             if in_domain != smt.FALSE:
                 branch = MismatchBranch("in_domain_mismatch", in_domain)
@@ -196,13 +196,7 @@ class _ComparisonSolver:
                 return SolverQuery("unsat", {}, evidence=QueryPhase.ALL_SCHEDULES)
             return self._exact_branches(residual)
         if problem.preferred_branches is not None:
-            if not problem.preferred_branches:
-                raise SolverError("preferred exact mismatch portfolio has no branches")
             return self._exact_branches(problem.preferred_branches)
-        if problem.mismatch_branches is None:
-            return self._classify(self._check(None))
-        if not problem.mismatch_branches:
-            raise SolverError("exact mismatch decomposition has no branches")
 
         # Reserve one quarter of a finite budget for the exact decomposition.
         limit = None if self.timeout_ms is None else max(1, self.timeout_ms * 3 // 4)
@@ -299,7 +293,8 @@ def solve(
 ) -> Result:
     """Classify the full comparison. Only its original domain supports a proof."""
     problem.require_original_domain()
-    return _solve(problem, solver, problem.checked_bound(row_bound), timeout_ms, fixed_input=False)
+    problem.check_bound(row_bound)
+    return _solve(problem, solver, timeout_ms, fixed_input=False)
 
 
 def replay_input(
@@ -316,9 +311,8 @@ def replay_input(
     Either way an UNSAT answer here says nothing about other databases.
     """
     problem.require_original_domain()
-    bound = problem.checked_bound(None)
     bind_input(problem, tables, parameters)
-    return _solve(problem, solver, bound, timeout_ms, fixed_input=True)
+    return _solve(problem, solver, timeout_ms, fixed_input=True)
 
 
 def solve_observed(
@@ -337,15 +331,14 @@ def solve_observed(
     """
     if not fixed_input:
         problem.require_original_domain()
-    bound = problem.checked_bound(None)
     if problem.list_parameters:
         raise VerificationError("model inspection does not support list parameters")
     requested = tuple(dict.fromkeys((*problem.witness_values(), *observations)))
     query = query_solver(problem, solver, requested, timeout_ms)
-    return _verdict(problem, query, bound, fixed_input=fixed_input), query.values
+    return _verdict(problem, query, fixed_input=fixed_input), query.values
 
 
-def _solve(problem: Problem, solver: str | Path, row_bound: RowBound, timeout_ms: int | None, *,
+def _solve(problem: Problem, solver: str | Path, timeout_ms: int | None, *,
            fixed_input: bool) -> Result:
     # Even a constant query with no input columns may have status flags
     # to read on SAT. Abstract function replay needs the input terms alone.
@@ -353,11 +346,12 @@ def _solve(problem: Problem, solver: str | Path, row_bound: RowBound, timeout_ms
                      or (problem.witness_errors is not None and not (problem.abstract_udf or problem.abstract_text)))
     requested = problem.witness_values if defer_witness else problem.witness_values()
     query = query_solver(problem, solver, requested, timeout_ms)
-    return _verdict(problem, query, row_bound, fixed_input=fixed_input)
+    return _verdict(problem, query, fixed_input=fixed_input)
 
 
-def _verdict(problem: Problem, query: SolverQuery, row_bound: RowBound, *, fixed_input: bool) -> Result:
+def _verdict(problem: Problem, query: SolverQuery, *, fixed_input: bool) -> Result:
     """The sole conversion from solver evidence to a comparison verdict."""
+    row_bound = problem.row_bound
     if query.status == "unsat":
         if fixed_input:
             return Result("WITNESS_NOT_REPRODUCED", row_bound, semantic_mode=problem.semantic_mode)

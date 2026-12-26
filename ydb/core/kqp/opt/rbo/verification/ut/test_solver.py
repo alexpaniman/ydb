@@ -12,11 +12,12 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import SolverError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method, ReportMethod, WitnessMethod
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import Problem, assemble_problem
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder as ScalarEncoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.solver import solve
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness import decode_string_atom
 from .test_join import SOLVER
+from .test_proof_contract import fewer_strategies, one_query
 
 
 class ModelProtocolTest(unittest.TestCase):
@@ -24,7 +25,7 @@ class ModelProtocolTest(unittest.TestCase):
         script = smt.Script()
         present = script.fresh_constant("present", smt.BOOL)
         amount = script.fresh_constant("amount", smt.INT)
-        problem = Problem(script, {})
+        problem = one_query(script)
 
         def check(bindings):
             responses = [subprocess.CompletedProcess([], 0, text, "") for text in
@@ -51,7 +52,7 @@ class ModelProtocolTest(unittest.TestCase):
         response = subprocess.CompletedProcess([], 0, "(unsat)", "")
         with mock.patch.object(smt_process, "run_solver", return_value=response):
             with self.assertRaisesRegex(SolverError, "exactly one solver status"):
-                solve(Problem(smt.Script(), {}), "unused", 2)
+                solve(one_query(smt.Script()), "unused", 2)
 
     def test_late_sat_cannot_confirm_a_counterexample(self):
         with mock.patch.object(smt_process.time, "monotonic", return_value=0) as clock:
@@ -60,7 +61,7 @@ class ModelProtocolTest(unittest.TestCase):
                 return subprocess.CompletedProcess([], 0, "sat", "")
 
             with mock.patch.object(smt_process, "run_solver", side_effect=late):
-                result = solve(Problem(smt.Script(), {}), "unused", 2, timeout_ms=1000)
+                result = solve(one_query(smt.Script()), "unused", 2, timeout_ms=1000)
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIn("deadline", result.reason)
 
@@ -86,14 +87,14 @@ class ModelProtocolTest(unittest.TestCase):
                 answer("unknown", {}, evidence=evidence, in_domain=method)
 
     def test_verdict_boundary_rejects_unreplayed_or_misclassified_abstract_models(self):
-        exact = Problem(smt.Script(), {})
-        abstract = replace(exact, abstract_udf=True)
+        exact = one_query(smt.Script())
+        abstract = one_query(smt.Script(), abstract_udf=True)
         raw = smt_process.SolverQuery("sat", {})
         replayed = replace(raw, evidence=WitnessMethod.FUNCTION_INDEPENDENT)
         disjoint = replace(raw, evidence=WitnessMethod.DISJOINT_OUTCOMES)
         for problem, answer in ((abstract, raw), (exact, replayed), (abstract, disjoint)):
             with self.subTest(answer=answer), self.assertRaisesRegex(SolverError, "does not establish"):
-                solver._verdict(problem, answer, 2, fixed_input=False)
+                solver._verdict(problem, answer, fixed_input=False)
 
     def test_child_budget_never_extends_a_deadline(self):
         with mock.patch.object(smt_process.time, "monotonic", return_value=0) as clock:
@@ -130,8 +131,8 @@ class SolverProtocolTest(unittest.TestCase):
             mismatch = relation_model.family_mismatch(*pair, ScalarEncoder(script))
             self.assertTrue(mismatch.preferred_branches)
             self.assertFalse(mismatch.sufficient_proofs)
-            item = assemble_problem(script, {}, mismatch, [])
-            for candidate in (item, replace(item, preferred_branches=None)):
+            item = assemble_problem(script, {}, mismatch, [], row_bound=2)
+            for candidate in (item, fewer_strategies(item, canonical=True)):
                 verdict = solver.query_solver(candidate, SOLVER, timeout_ms=5000)
                 self.assertEqual(verdict.status, "unsat" if enabled and expected == 0 else "sat")
 
@@ -153,7 +154,7 @@ class SolverProtocolTest(unittest.TestCase):
                 family("left", left), family("right", right), ScalarEncoder(script))
             self.assertTrue(mismatch.sufficient_proofs)
             guards = [relation_model.MismatchBranch("excluded", smt.TRUE)] if excluded else []
-            return assemble_problem(script, {}, mismatch, guards)
+            return assemble_problem(script, {}, mismatch, guards, row_bound=2)
 
         for left, right, expected in (
             ((1,), (1,), "unsat"),
@@ -165,7 +166,7 @@ class SolverProtocolTest(unittest.TestCase):
         ):
             with self.subTest(left=left, right=right):
                 item = problem(left, right)
-                exact = replace(item, sufficient_proofs=())
+                exact = fewer_strategies(item, proofs=0)
                 self.assertEqual(item.formula(), exact.formula())
                 self.assertEqual(solver.query_solver(exact, SOLVER, timeout_ms=5000).status, expected)
                 result = solver.query_solver(item, SOLVER, timeout_ms=5000)
@@ -192,8 +193,7 @@ class SolverProtocolTest(unittest.TestCase):
 
     def test_binary64_candidate_is_unknown_without_requesting_a_model(self):
         script = smt.Script()
-        script.assert_obligation(smt.TRUE)
-        problem = Problem(script, {}, semantic_mode=floating.SEMANTIC_MODE)
+        problem = one_query(script, semantic_mode=floating.SEMANTIC_MODE)
         for status, expected in (("sat", "UNKNOWN"), ("unsat", "VERIFIED_BOUNDED")):
             with mock.patch.object(smt_process, "run_solver", return_value=subprocess.CompletedProcess(
                 ["solver"], 0, status + "\n", "",
@@ -205,59 +205,31 @@ class SolverProtocolTest(unittest.TestCase):
             self.assertNotIn("get-value", run.call_args.args[1])
 
     @staticmethod
-    def _branch_problem(count=2):
+    def _branch_problem(count=2, *, reverse=False):
         script = smt.Script()
         requested = script.fresh_constant("requested", smt.BOOL)
-        obligation = script.fresh_constant("whole_mismatch", smt.BOOL)
-        predicates = tuple(
-            script.fresh_constant(f"branch_{index}", smt.BOOL)
-            for index in range(count)
-        )
-        script.assert_obligation(obligation)
-        branches = tuple(
-            relation_model.MismatchBranch(f"branch_{index}", predicate)
-            for index, predicate in enumerate(predicates)
-        )
-        return Problem(script, {}, branches), requested, predicates
+        predicates = tuple(script.fresh_constant(f"branch_{i}", smt.BOOL) for i in range(count))
+        branches = tuple(relation_model.MismatchBranch(f"branch_{i}", p) for i, p in enumerate(predicates))
+        preferred = None
+        if reverse:
+            predicates = tuple(reversed(predicates))
+            preferred = tuple(relation_model.MismatchBranch(f"preferred_{i}", p) for i, p in enumerate(predicates))
+        mismatch = relation_model.FamilyMismatch(branches, preferred_branches=preferred)
+        return assemble_problem(script, {}, mismatch, [], row_bound=2), requested, predicates
 
     @staticmethod
     def _preferred_branch_problem(count=2):
-        problem, requested, predicates = SolverProtocolTest._branch_problem(count)
-        ordered_predicates = tuple(reversed(predicates))
-        preferred = tuple(
-            relation_model.MismatchBranch(f"preferred_{index}", predicate)
-            for index, predicate in enumerate(ordered_predicates)
-        )
-        return (
-            replace(problem, preferred_branches=preferred),
-            requested,
-            ordered_predicates,
-        )
+        return SolverProtocolTest._branch_problem(count, reverse=True)
 
     @staticmethod
-    def _integral_average_problem():
+    def _integral_average_problem(*, excluded=True, preferred=False):
         script = smt.Script()
         exact = script.fresh_constant("semantic_mismatch", smt.BOOL)
-        inexact = script.fresh_constant("integral_average_count_gt_2", smt.BOOL)
-        script.assert_obligation(smt.or_(exact, inexact))
-        exact_branch = relation_model.MismatchBranch(
-            "semantic_mismatch",
-            exact,
-        )
-        inexact_branch = relation_model.MismatchBranch(
-            "integral_avg_count_gt_2",
-            inexact,
-        )
-        problem = Problem(
-            script=script,
-            witness={},
-            mismatch_branches=(
-                relation_model.MismatchBranch("exact_component", exact),
-            ),
-            semantic_mismatch=exact_branch,
-            soundness_exclusions=(inexact_branch,),
-            abstract_integral_average=True,
-        )
+        inexact = script.fresh_constant("integral_average_count_gt_2", smt.BOOL) if excluded else smt.FALSE
+        branches = (relation_model.MismatchBranch("exact_component", exact),)
+        mismatch = relation_model.FamilyMismatch(branches, preferred_branches=branches if preferred else None)
+        guard = relation_model.MismatchBranch("integral_avg_count_gt_2", inexact)
+        problem = assemble_problem(script, {}, mismatch, [guard], row_bound=2, abstract_integral_average=True)
         return problem, exact, inexact
 
     def test_reachable_integral_average_inexact_region_is_inconclusive(self):
@@ -273,9 +245,7 @@ class SolverProtocolTest(unittest.TestCase):
         run.assert_called_once()
 
     def test_constant_false_domain_check_skips_only_its_solver_call(self):
-        problem, _, _ = self._integral_average_problem()
-        domain = replace(problem.soundness_exclusion, predicate=smt.FALSE)
-        problem = replace(problem, soundness_exclusions=(domain,))
+        problem, _, _ = self._integral_average_problem(excluded=False)
         unsat = subprocess.CompletedProcess(["z3"], 0, "unsat\n", "")
         with mock.patch.object(smt_process, "run_solver", return_value=unsat) as run:
             result = solver.query_solver(problem, "z3")
@@ -363,11 +333,7 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertEqual(run.call_count, 3)
 
     def test_preferred_portfolio_keeps_integral_average_soundness_first(self):
-        problem, exact, inexact = self._integral_average_problem()
-        problem = replace(
-            problem,
-            preferred_branches=problem.mismatch_branches,
-        )
+        problem, exact, inexact = self._integral_average_problem(preferred=True)
         responses = (
             subprocess.CompletedProcess(["z3"], 0, "unsat\n", ""),
             subprocess.CompletedProcess(["z3"], 0, "sat\n", ""),
@@ -403,7 +369,7 @@ class SolverProtocolTest(unittest.TestCase):
             relation_model.MismatchBranch("left", left),
             relation_model.MismatchBranch("right", right),
         ))
-        problem = assemble_problem(script, mock.Mock(witness={}), mismatch, [])
+        problem = assemble_problem(script, {}, mismatch, [], row_bound=2)
         emitted = problem.formula()
         # A syntactically redundant OR must not lose the canonical identity.
         self.assertIs(script.assertions[-1], mismatch.counterexample)
@@ -445,9 +411,9 @@ class SolverProtocolTest(unittest.TestCase):
                             ))
                         else:
                             assemble_problem(
-                                script, mock.Mock(witness={}),
+                                script, {},
                                 relation_model.FamilyMismatch((relation_model.MismatchBranch("test", predicate),)),
-                                exclusions,
+                                exclusions, row_bound=2,
                             )
                         return (script.render(), script.render_branch(predicate, values[:2], timeout_ms=7))
                     self.assertEqual(render(False), render(True))
@@ -462,7 +428,7 @@ class SolverProtocolTest(unittest.TestCase):
             relation_model.MismatchBranch("right", right),
         ))
         exclusion = relation_model.MismatchBranch("excluded", excluded)
-        problem = assemble_problem(script, mock.Mock(witness={}), mismatch, [exclusion])
+        problem = assemble_problem(script, {}, mismatch, [exclusion], row_bound=2)
         emitted = problem.formula()
         self.assertIn("(assert (or v_0 v_1 v_2))", emitted)
         unsat = subprocess.CompletedProcess(["z3"], 0, "unsat\n", "")
@@ -488,7 +454,6 @@ class SolverProtocolTest(unittest.TestCase):
 
     def test_preferred_portfolio_skips_canonical_probe(self):
         problem, _, predicates = self._preferred_branch_problem()
-        problem = replace(problem, mismatch_branches=None)
         sat = subprocess.CompletedProcess(["z3"], 0, "sat\n", "")
 
         with mock.patch.object(smt_process, "run_solver", return_value=sat) as run:
@@ -502,7 +467,7 @@ class SolverProtocolTest(unittest.TestCase):
 
     def test_preferred_metadata_does_not_change_canonical_formula(self):
         problem, _, _ = self._preferred_branch_problem()
-        without_preferred = replace(problem, preferred_branches=None)
+        without_preferred = fewer_strategies(problem, canonical=True)
 
         self.assertEqual(problem.formula(), without_preferred.formula())
 
@@ -546,7 +511,7 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertIn("(get-value (v_0))", formulas[2])
 
     @staticmethod
-    def _singleton_problem(*, changed=False, enabled=smt.TRUE, errors=(smt.FALSE, smt.FALSE)):
+    def _singleton_problem(*, changed=False, enabled=smt.TRUE, errors=(smt.FALSE, smt.FALSE), guard=None):
         script = smt.Script()
         value = script.fresh_constant("singleton_value", smt.INT)
         columns = (Column("x", "Int64", False),)
@@ -564,12 +529,8 @@ class SolverProtocolTest(unittest.TestCase):
             family(value, errors[0]), family(smt.add(value, smt.ONE) if changed else value, errors[1]),
             ScalarEncoder(script),
         )
-        script.assert_obligation(mismatch.counterexample)
-        return Problem(
-            script, {}, mismatch_branches=mismatch.branches,
-            semantic_mismatch=relation_model.MismatchBranch("semantic_mismatch", mismatch.counterexample),
-            preferred_branches=mismatch.preferred_branches,
-        ), value
+        guards = [] if guard is None else [relation_model.MismatchBranch("model_domain", guard(script))]
+        return assemble_problem(script, {}, mismatch, guards, row_bound=2), value
 
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_singleton_errors_are_directional_and_payloads_remain_observable(self):
@@ -601,14 +562,13 @@ class SolverProtocolTest(unittest.TestCase):
                                                ScalarEncoder(script))
             self.assertEqual([b.witness_error_side for b in m.preferred_branches], ["before", "after", None])
             parts = smt.or_(*(b.predicate for b in m.preferred_branches))
-            script.assert_obligation(smt.not_(smt.eq(m.counterexample, parts)))
-            self.assertEqual(solver.query_solver(Problem(script, {}), SOLVER, timeout_ms=5000).status, "unsat")
+            check = one_query(script, smt.not_(smt.eq(m.counterexample, parts)))
+            self.assertEqual(solver.query_solver(check, SOLVER, timeout_ms=5000).status, "unsat")
             # With neither error possible the third branch alone decides.
             script = smt.Script()
             self.assertEqual(script.fresh_constant("x", smt.INT), x)
             script.assert_term(smt.eq(x, smt.int_value(2)))
-            script.assert_obligation(m.counterexample)
-            problem = Problem(script, {}, mismatch_branches=m.branches, preferred_branches=m.preferred_branches)
+            problem = assemble_problem(script, {}, m, [], row_bound=2)
             result = solve(problem, SOLVER, 2, 5000)
             self.assertEqual(result.status, "COUNTEREXAMPLE" if changed else "VERIFIED_BOUNDED")
             self.assertNotIn("witness_error_side", result.to_json())
@@ -645,23 +605,24 @@ class SolverProtocolTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3 for bitwise witness search")
     def test_bit_samples_only_establish_witnesses_and_leave_other_fields_free(self):
         for required in (1, 3):
-            script = smt.Script()
-            x = script.fresh_constant("x", smt.INT)
-            key = script.fresh_constant("key", smt.INT)
-            present = script.fresh_constant("present", smt.BOOL)
-            row = relation_model.WitnessRow(present, {
-                "x": Value("Uint8", smt.FALSE, x), "key": Value("Uint8", smt.FALSE, key),
-            })
-            script.bit_operands.add(x)
-            mask = smt.unsigned_bits("bit_and", 8, x, smt.ONE)
-            predicate = smt.and_(present, smt.eq(mask, smt.ONE), smt.eq(key, smt.int_value(42)),
-                                 smt.eq(x, smt.int_value(required)))
-            mismatch = relation_model.MismatchBranch("original", predicate)
-            script.assert_obligation(predicate)
-            problem = Problem(script, {"T": (row,)}, mismatch_branches=(mismatch,), semantic_mismatch=mismatch,
-                              preferred_branches=(mismatch,))
+            def build(*, abstract=False):
+                script = smt.Script()
+                x = script.fresh_constant("x", smt.INT)
+                key = script.fresh_constant("key", smt.INT)
+                present = script.fresh_constant("present", smt.BOOL)
+                row = relation_model.WitnessRow(present, {
+                    "x": Value("Uint8", smt.FALSE, x), "key": Value("Uint8", smt.FALSE, key),
+                })
+                script.bit_operands.add(x)
+                mask = smt.unsigned_bits("bit_and", 8, x, smt.ONE)
+                predicate = smt.and_(present, smt.eq(mask, smt.ONE), smt.eq(key, smt.int_value(42)),
+                                     smt.eq(x, smt.int_value(required)))
+                return one_query(script, predicate, name="original", rows=1, witness={"T": (row,)},
+                                 abstract_udf=abstract)
+
+            problem = build()
             original = problem.formula()
-            self.assertFalse(list(replay_checks.bit_candidates(replace(problem, abstract_udf=True))))
+            self.assertFalse(list(replay_checks.bit_candidates(build(abstract=True))))
             with mock.patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as ask:
                 result = solve(problem, SOLVER, 1, 5000)
             self.assertEqual(problem.formula(), original)
@@ -671,22 +632,20 @@ class SolverProtocolTest(unittest.TestCase):
             self.assertEqual(probes, ["bit_input"] if required == 1 else ["bit_input"] * 3 + ["original"])
 
     @staticmethod
-    def _division_problem(needs_two):
+    def _division_problem(needs_two, *, count=4, abstract=False, exclusions=()):
         script = smt.Script()
         slots = tuple(relation_model.WitnessRow(
             script.fresh_constant("present", smt.BOOL),
             {"x": Value("Int64", smt.FALSE, script.fresh_constant("x", smt.INT))},
-        ) for _ in range(4))
+        ) for _ in range(count))
         x = slots[0].cells["x"].value
         y = slots[1].cells["x"].value if needs_two else smt.add(x, smt.int_value(2))
         predicate = smt.and_(
             slots[0].present, slots[1].present if needs_two else smt.TRUE,
             smt.not_(smt.eq(smt.div(x, 2), smt.div(y, 2))),
         )
-        mismatch = relation_model.MismatchBranch("quotients", predicate)
-        script.assert_obligation(predicate)
-        return Problem(script, {"T": slots}, mismatch_branches=(mismatch,), semantic_mismatch=mismatch,
-                       preferred_branches=(mismatch,))
+        return one_query(script, predicate, rows=count, witness={"T": slots}, name="quotients",
+                         abstract_udf=abstract, exclusions=exclusions)
 
     @unittest.skipUnless(SOLVER, "requires Z3 for one-row search and full fallback")
     def test_single_row_search_cannot_prove_the_larger_bound(self):
@@ -701,7 +660,7 @@ class SolverProtocolTest(unittest.TestCase):
             rows = verdict.witness["T"]
             if needs_two:
                 self.assertEqual(ask.call_count, 2)
-                self.assertIs(ask.call_args.args[4], problem.semantic_mismatch)
+                self.assertIs(ask.call_args.args[4], problem.preferred_branches[0])
                 self.assertNotEqual(rows[0]["x"] // 2, rows[1]["x"] // 2)
             else:
                 self.assertEqual(len(rows), 1)
@@ -709,8 +668,8 @@ class SolverProtocolTest(unittest.TestCase):
 
     def test_single_row_search_shares_deadline_and_respects_exclusions(self):
         problem = self._division_problem(True)
-        self.assertIsNone(replay_checks.single_row_candidate(replace(problem, abstract_udf=True)))
-        self.assertIsNone(replay_checks.single_row_candidate(replace(problem, witness={"T": problem.witness["T"] * 65})))
+        self.assertIsNone(replay_checks.single_row_candidate(self._division_problem(True, abstract=True)))
+        self.assertIsNone(replay_checks.single_row_candidate(self._division_problem(True, count=260)))
         unknown = subprocess.CompletedProcess(["solver"], 0, "unknown\n", "")
         unsat = subprocess.CompletedProcess(["solver"], 0, "unsat\n", "")
         # A status-only call should not materialize inputs or change the
@@ -726,9 +685,9 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertAlmostEqual(run.call_args_list[0].args[2], 0.32)
         self.assertAlmostEqual(run.call_args_list[1].args[2], 1.6)
         exclusion = relation_model.MismatchBranch("model_domain", smt.TRUE)
-        guarded = replace(problem, soundness_exclusions=(exclusion,))
+        guarded = self._division_problem(True, exclusions=(exclusion,))
         with mock.patch.object(smt_process, "run_solver", return_value=unknown) as run:
-            result = solver.query_solver(guarded, "solver", problem.witness_values(), timeout_ms=1600)
+            result = solver.query_solver(guarded, "solver", guarded.witness_values(), timeout_ms=1600)
         self.assertEqual(result.phase, "soundness")
         run.assert_called_once()
 
@@ -736,7 +695,7 @@ class SolverProtocolTest(unittest.TestCase):
         problem, _ = self._singleton_problem(changed=True)
         self.assertEqual(len(problem.preferred_branches), 1)
         self.assertEqual(problem.mismatch_branches[2].predicate, problem.mismatch_branches[3].predicate)
-        self.assertEqual(problem.formula(), replace(problem, preferred_branches=None).formula())
+        self.assertEqual(problem.formula(), fewer_strategies(problem, canonical=True).formula())
         with (mock.patch.object(smt_process.time, "monotonic", return_value=100.0),
               mock.patch.object(smt_process, "run_solver", return_value=subprocess.CompletedProcess(
                   ["solver"], 0, "unsat\n", "",
@@ -749,8 +708,7 @@ class SolverProtocolTest(unittest.TestCase):
 
     def test_singleton_portfolio_preserves_model_domain_and_unknown(self):
         problem, _ = self._singleton_problem(changed=True)
-        exclusion = relation_model.MismatchBranch("model_domain", smt.TRUE)
-        guarded = replace(problem, soundness_exclusions=(exclusion,))
+        guarded, _ = self._singleton_problem(changed=True, guard=lambda script: smt.TRUE)
         for status in ("sat", "unknown"):
             with self.subTest(status=status):
                 with mock.patch.object(smt_process, "run_solver", return_value=subprocess.CompletedProcess(
@@ -769,10 +727,7 @@ class SolverProtocolTest(unittest.TestCase):
         run.assert_called_once()
 
     def test_partial_proof_requires_an_unsat_in_domain_query(self):
-        problem, _ = self._singleton_problem(changed=True)
-        predicate = problem.script.fresh_constant("guard_fails", smt.BOOL)
-        exclusion = relation_model.MismatchBranch("model_domain", predicate)
-        problem = replace(problem, soundness_exclusions=(exclusion,))
+        problem, _ = self._singleton_problem(changed=True, guard=lambda s: s.fresh_constant("guard_fails", smt.BOOL))
         for status in ("unknown", "unsat"):
             responses = [subprocess.CompletedProcess(["solver"], 0, v + "\n", "") for v in ("sat", status)]
             with mock.patch.object(smt_process, "run_solver", side_effect=responses) as run:
@@ -812,7 +767,7 @@ class SolverProtocolTest(unittest.TestCase):
 
     @staticmethod
     def _many_outcome_problem(count=17, *, left_count=1, changed_last=False,
-                              last_enabled=True, left_enabled=True):
+                              last_enabled=True, left_enabled=True, exclusions=()):
         script = smt.Script()
         requested = script.fresh_constant('requested', smt.BOOL)
         script.assert_term(requested)
@@ -833,10 +788,7 @@ class SolverProtocolTest(unittest.TestCase):
             for index in range(count)
         ))
         mismatch = relation_model.family_mismatch(left, right, ScalarEncoder(script))
-        script.assert_obligation(mismatch.counterexample)
-        return Problem(script, {}, mismatch_branches=mismatch.branches,
-                       semantic_mismatch=relation_model.MismatchBranch('semantic_mismatch', mismatch.counterexample),
-                       preferred_branches=mismatch.preferred_branches), requested
+        return assemble_problem(script, {}, mismatch, exclusions, row_bound=2), requested
 
     @unittest.skipUnless(SOLVER, 'requires the pinned solver')
     def test_grouped_outcomes_preserve_equivalence_and_the_last_counterexample(self):
@@ -867,9 +819,8 @@ class SolverProtocolTest(unittest.TestCase):
         run.assert_called_once()
 
     def test_grouped_outcomes_cannot_skip_the_model_domain(self):
-        problem, _ = self._many_outcome_problem()
         exclusion = relation_model.MismatchBranch('out_of_model', smt.TRUE)
-        problem = replace(problem, soundness_exclusions=(exclusion,))
+        problem, _ = self._many_outcome_problem(exclusions=(exclusion,))
         with mock.patch.object(smt_process, 'run_solver', return_value=subprocess.CompletedProcess(
             ['solver'], 0, 'sat\n', '',
         )) as run:
@@ -1085,11 +1036,10 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertIn("branch 2/3 (branch_1)", query.reason)
         self.assertEqual(run.call_count, 4)
 
-    def test_problem_without_exact_branches_keeps_the_legacy_single_query(self):
+    def test_one_predicate_needs_a_single_query(self):
         script = smt.Script()
         obligation = script.fresh_constant("obligation", smt.BOOL)
-        script.assert_term(obligation)
-        problem = Problem(script, {})
+        problem = one_query(script, obligation)
         unsat = subprocess.CompletedProcess(["z3"], 0, "unsat\n", "")
 
         with mock.patch.object(smt_process, "run_solver", return_value=unsat) as run:
@@ -1100,16 +1050,13 @@ class SolverProtocolTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[1], script.render())
 
     def test_empty_exact_branch_set_cannot_verify(self):
-        with self.assertRaisesRegex(SolverError, "has no branches"):
-            solver.query_solver(Problem(smt.Script(), {}, ()), "z3")
+        with self.assertRaisesRegex(ValueError, "at least one alternative"):
+            self._branch_problem(0)
 
     def test_empty_preferred_portfolio_cannot_verify(self):
         problem, _, _ = self._branch_problem()
-        with self.assertRaisesRegex(SolverError, "preferred.*has no branches"):
-            solver.query_solver(
-                replace(problem, preferred_branches=()),
-                "z3",
-            )
+        with self.assertRaisesRegex(ValueError, "preferred.*at least one branch"):
+            replace(problem.comparison, preferred_branches=())
 
     def test_portfolio_shares_one_decreasing_solver_deadline(self):
         problem, _, _ = self._branch_problem()
@@ -1181,7 +1128,7 @@ class SolverProtocolTest(unittest.TestCase):
             "run_solver",
             side_effect=smt_process.ProcessDeadlineExceeded,
         ):
-            result = solve(Problem(smt.Script(), {}), "z3", 0)
+            result = solve(one_query(smt.Script(), rows=0), "z3", 0)
 
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIn("process exceeded", result.reason)
@@ -1189,10 +1136,7 @@ class SolverProtocolTest(unittest.TestCase):
     def test_model_process_timeout_preserves_the_confirmed_counterexample(self):
         script = smt.Script()
         present = script.fresh_constant("present", smt.BOOL)
-        problem = Problem(
-            script,
-            {"A": (relation_model.WitnessRow(present, {}),)},
-        )
+        problem = one_query(script, rows=1, witness={"A": (relation_model.WitnessRow(present, {}),)})
         sat = subprocess.CompletedProcess(["z3"], 0, "sat\n", "")
 
         with mock.patch.object(
@@ -1215,7 +1159,7 @@ class SolverProtocolTest(unittest.TestCase):
         )
         with mock.patch.object(smt_process, "run_solver", return_value=process):
             with self.assertRaisesRegex(SolverError, "parser error"):
-                solve(Problem(smt.Script(), {}), "z3", 0)
+                solve(one_query(smt.Script(), rows=0), "z3", 0)
 
     def test_extra_solver_responses_cannot_be_reported_as_verified(self):
         for output in (
@@ -1232,7 +1176,7 @@ class SolverProtocolTest(unittest.TestCase):
             with self.subTest(output=output):
                 with mock.patch.object(smt_process, "run_solver", return_value=process):
                     with self.assertRaisesRegex(SolverError, "exactly one solver status"):
-                        solve(Problem(smt.Script(), {}), "z3", 0)
+                        solve(one_query(smt.Script(), rows=0), "z3", 0)
 
     def test_extra_witness_response_is_rejected(self):
         with self.assertRaisesRegex(SolverError, "SAT and one get-value response"):
@@ -1246,16 +1190,17 @@ class SolverProtocolTest(unittest.TestCase):
             subprocess.CompletedProcess(["z3"], 1, "unknown\n", "fatal\n"),
             subprocess.CompletedProcess(["z3"], 0, "unknown\nsat\n", ""),
         )
+        problem = one_query(script)
         for second in malformed:
             with self.subTest(second=second):
                 with mock.patch.object(smt_process, "run_solver", side_effect=[first, second]):
                     with self.assertRaises(SolverError):
-                        solver.query_solver(Problem(script, {}), "z3", (requested,))
+                        solver.query_solver(problem, "z3", (requested,))
 
     def test_model_unknown_preserves_the_confirmed_counterexample(self):
         script = smt.Script()
         present = script.fresh_constant("present", smt.BOOL)
-        problem = Problem(script, {"A": (relation_model.WitnessRow(present, {}),)})
+        problem = one_query(script, rows=1, witness={"A": (relation_model.WitnessRow(present, {}),)})
         responses = [
             subprocess.CompletedProcess(["z3"], 0, "sat\n", ""),
             subprocess.CompletedProcess(

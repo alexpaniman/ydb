@@ -26,10 +26,26 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import (
     assemble_problem, diagnostic_problem, discharged_mismatch, discharged_problem,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database, WitnessRow
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.ut.test_analysis import _snapshot
 from .test_join import SOLVER
+
+
+def one_query(script, predicate=smt.TRUE, *, rows=2, witness=None, name="predicate", exclusions=(), **options):
+    """Model a single SMT check in protocol tests through the regular comparison builder."""
+    branch = MismatchBranch(name, predicate)
+    mismatch = FamilyMismatch((branch,), preferred_branches=(branch,))
+    return assemble_problem(script, witness or {}, mismatch, exclusions, row_bound=rows, **options)
+
+
+def fewer_strategies(problem, *, canonical=False, proofs=None):
+    """Test the exact fallback by omitting optional proof attempts on a fixed formula."""
+    family = problem.comparison
+    reduced = replace(family,
+                      preferred_branches=None if canonical else family.preferred_branches,
+                      sufficient_proofs=family.sufficient_proofs[:proofs])
+    return replace(problem, _scope=replace(problem._scope, target=reduced))
 
 
 def assert_abstract_candidate(test, problem):
@@ -276,7 +292,7 @@ class ProofDomainTest(unittest.TestCase):
                 self.assertEqual(annotated.row_bound, bound)
                 with self.assertRaisesRegex(TypeError, "row_bound"):
                     replace(problem, row_bound=2)
-                with self.assertRaisesRegex(verify.VerificationError, "different SMT script"):
+                with self.assertRaisesRegex(TypeError, "script"):
                     replace(problem, script=smt.Script())
                 with patch.object(solver, "query_solver", side_effect=AssertionError("solver reached")):
                     with self.assertRaisesRegex(verify.VerificationError, "differ from the constructed problem"):
@@ -286,6 +302,36 @@ class ProofDomainTest(unittest.TestCase):
                                   (2, "COUNTEREXAMPLE")):
                 result = verify.solve(verify.build_problem(before, after, bound), SOLVER, timeout_ms=5000)
                 self.assertEqual((result.row_bound, result.status), (bound, status))
+
+    def test_no_copy_can_substitute_an_easier_solver_query_or_drop_witness_inputs(self):
+        before, after = _snapshot(), _snapshot(staged=True)
+        scan, keep = after.plan.nodes
+        discard = replace(keep, predicate=replace(keep.predicate, value=False))
+        after = replace(after, plan=replace(after.plan, nodes=(scan, discard)))
+        never = MismatchBranch("false", smt.FALSE)
+        for problem in (verify.build_problem(before, after, 2),
+                        bundle.build_bundle_problem(((before, after),), 2)):
+            if SOLVER:
+                result = verify.solve(problem, SOLVER, timeout_ms=5000)
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                self.assertTrue(result.witness["A"])
+            for name, value in (
+                ("preferred_branches", (never,)),
+                ("semantic_mismatch", never),
+                ("mismatch_branches", (never,)),
+                ("sufficient_proofs", (ScheduleProof((never,)),)),
+                ("witness", {}),
+                ("parameters", {}),
+                ("abstract_udf", False),
+                ("semantic_mode", None),
+                ("compared_terminal_inputs", True),
+            ):
+                with self.subTest(field=name), self.assertRaisesRegex(TypeError, name):
+                    replace(problem, **{name: value})
+            # Adding report fields leaves exactly the same obligations.
+            copy = replace(problem, observation_kind="bag")
+            self.assertIs(copy.comparison, problem.comparison)
+            self.assertEqual(list(copy.obligations()), list(problem.obligations()))
 
     def test_a_structural_proof_keeps_the_full_input_contract(self):
         initial = _snapshot()
@@ -307,6 +353,22 @@ class ProofDomainTest(unittest.TestCase):
         for mapping in (problem.parameters, problem.list_parameters):
             with self.assertRaises(TypeError):
                 mapping["$extra"] = flag
+
+    def test_decoded_row_projection_survives_caller_mutation(self):
+        script = smt.Script()
+        flag = Value("Bool", smt.FALSE, script.fresh_constant("flag", smt.BOOL))
+        cells = {"flag": flag}
+        row = WitnessRow(script.fresh_constant("live", smt.BOOL), cells)
+        rows = [row]
+        witness = {"T": rows}
+        problem = one_query(script, witness=witness)
+        cells.clear()
+        rows.clear()
+        witness.clear()
+        self.assertEqual(problem.witness["T"][0].cells, {"flag": flag})
+        self.assertEqual(problem.witness_values(), (row.present, flag.value))
+        with self.assertRaisesRegex(ValueError, "Boolean"):
+            WitnessRow(smt.ZERO, {})
 
     def test_reducing_a_witness_search_preserves_all_other_restrictions(self):
         names = ["k"]
@@ -503,11 +565,11 @@ class ProofEvidenceTest(unittest.TestCase):
         ))
         expected = smt.or_(missing, smt.and_(enabled, smt.or_(left, right)))
         expanded = smt.or_(*(b.predicate for b in match.branches))
-        script.assert_obligation(smt.or_(
+        changed = smt.or_(
             smt.not_(smt.eq(expected, match.counterexample)),
             smt.not_(smt.eq(expected, expanded)),
-        ))
-        self.assertEqual(verify.query_solver(verify.Problem(script, {}), SOLVER, timeout_ms=3000).status, "unsat")
+        )
+        self.assertEqual(verify.query_solver(one_query(script, changed), SOLVER, timeout_ms=3000).status, "unsat")
 
     def test_verdict_cannot_hide_or_mislabel_evidence(self):
         for status, fields in (
@@ -542,8 +604,10 @@ class ProofEvidenceTest(unittest.TestCase):
                     assemble_problem(smt.Script(), {}, discharged_mismatch(method), [], row_bound=2, method=method.code)
                 with self.assertRaisesRegex(TypeError, "method"):
                     replace(problem, method=Method.BAG)
-                with self.assertRaisesRegex(verify.VerificationError, "semantic mismatch"):
+                with self.assertRaisesRegex(TypeError, "semantic_mismatch"):
                     replace(problem, semantic_mismatch=MismatchBranch("reachable", smt.TRUE))
+                with self.assertRaisesRegex(verify.VerificationError, "semantic mismatch"):
+                    one_query(smt.Script(), smt.TRUE, method=method)
 
     def test_singleton_check_needs_a_lifting_argument_and_an_smt_result(self):
         branch = MismatchBranch("different", smt.TRUE)
@@ -573,6 +637,8 @@ class ProofEvidenceTest(unittest.TestCase):
                                        row_bound=10, method=Method.GUARDED, solver_row_bound=2)
             self.assertTrue(problem.semantic_proof)
             self.assertFalse(problem.unconditional_certificate)
+            with self.assertRaisesRegex(TypeError, "soundness_exclusions"):
+                replace(problem, soundness_exclusions=())
             self.assertEqual(verify.solve(problem, SOLVER, timeout_ms=5000).status, expected)
 
     def test_diagnostic_exports_only_its_own_predicate(self):
@@ -588,8 +654,15 @@ class ProofEvidenceTest(unittest.TestCase):
         self.assertEqual(probe.formula(), probe.branch_formula(check))
         with self.assertRaisesRegex(verify.VerificationError, "does not belong"):
             probe.branch_formula(exclusion)
-        with self.assertRaisesRegex(verify.VerificationError, "exactly one predicate"):
+        with self.assertRaisesRegex(TypeError, "mismatch_branches"):
             replace(probe, mismatch_branches=full.mismatch_branches)
+        with self.assertRaisesRegex(verify.VerificationError, "one predicate"):
+            full.probe(full.comparison)
+        with self.assertRaisesRegex(verify.VerificationError, "complete mismatch"):
+            assemble_problem(smt.Script(), {}, check, [], row_bound=2)
+        with self.assertRaisesRegex(verify.VerificationError, "exclusion"):
+            invalid = MismatchBranch("before_failed", smt.TRUE, witness_error_side="before")
+            one_query(smt.Script(), exclusions=[invalid])
 
     def test_diagnostics_cannot_issue_verdicts_even_when_their_formula_is_false(self):
         check = MismatchBranch("impossible_example", smt.FALSE)

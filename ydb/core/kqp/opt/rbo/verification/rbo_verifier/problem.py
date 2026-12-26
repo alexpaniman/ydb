@@ -24,13 +24,13 @@ from .scalar import Encoder, Value
 from .stages import TASKS
 
 
+@dataclass(frozen=True)
 class _LazyInputs(Mapping[str, tuple[WitnessRow, ...]]):
     """Keep inputs accessible to diagnostics after a proof discharges the mismatch."""
 
-    def __init__(self, catalog: InputCatalog, row_bound: RowBound, script: smt.Script):
-        self.catalog = catalog
-        self.row_bound = row_bound
-        self.script = script
+    catalog: InputCatalog
+    row_bound: RowBound
+    script: smt.Script
 
     @cached_property
     def rows(self) -> Mapping[str, tuple[WitnessRow, ...]]:
@@ -59,20 +59,57 @@ def outcome_equality_metadata(input_mode: str) -> dict[str, str]:
 
 @dataclass(frozen=True, slots=True)
 class _ProofScope:
-    """One script, its declared input domain and any argument for using fewer slots.
-
-    An ordinary copy of a Problem can add reporting metadata. It cannot
-    change the size or kind of the comparison that was actually built.
-    """
+    """Everything the solver may use to justify a verdict, bound to one script."""
 
     script: smt.Script
-    row_bound: RowBound | None
+    witness: Mapping[str, tuple[WitnessRow, ...]]
+    row_bound: RowBound
+    target: FamilyMismatch | MismatchBranch
     method: Method | None = None
     solver_row_bound: int | None = None
-    diagnostic_only: bool = False
+    compared_terminal_inputs: bool = False
+    soundness_exclusions: tuple[MismatchBranch, ...] = ()
+    parameters: Mapping[str, Value] = field(default_factory=dict)
+    list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
+    semantic_mode: str | None = None
+    abstract_integral_average: bool = False
+    abstract_udf: bool = False
+    abstract_text: bool = False
+    # A certified buffered result can still fail on both sides. Leaving it
+    # out preserves UNSAT, but a witness must account for its shared error.
+    omitted_text_error: bool = False
+    binary64_primitives: floating.Primitives = ()
+    semantic_mismatch: MismatchBranch = field(init=False)
+    soundness_exclusion: MismatchBranch | None = field(init=False, default=None)
 
     def __post_init__(self):
-        maximum = default_rows(self.row_bound) if self.row_bound is not None else 0
+        exclusions = tuple(self.soundness_exclusions)
+        if isinstance(self.target, FamilyMismatch):
+            goal = MismatchBranch("semantic_mismatch", self.target.counterexample)
+        elif isinstance(self.target, MismatchBranch):
+            if exclusions or self.method is not None or self.compared_terminal_inputs:
+                raise VerificationError("a diagnostic problem must contain exactly one predicate")
+            goal = self.target
+        else:
+            raise VerificationError("a bounded check needs a comparison or a diagnostic predicate")
+        object.__setattr__(self, "semantic_mismatch", goal)
+        self._check_reduction()
+
+        object.__setattr__(self, "soundness_exclusions", exclusions)
+        if exclusions:
+            if any(not isinstance(b, MismatchBranch) or b.witness_error_side is not None for b in exclusions):
+                raise VerificationError("an exclusion cannot certify a witness")
+            predicate = smt.or_(*(branch.predicate for branch in exclusions))
+            object.__setattr__(self, "soundness_exclusion", MismatchBranch("bounded_model_domain", predicate))
+        if not isinstance(self.witness, (_LazyInputs, MappingProxyType)):
+            rows = {name: tuple(slots) for name, slots in self.witness.items()}
+            object.__setattr__(self, "witness", MappingProxyType(rows))
+        object.__setattr__(self, "binary64_primitives", tuple(self.binary64_primitives))
+        object.__setattr__(self, "parameters", MappingProxyType(dict(self.parameters)))
+        object.__setattr__(self, "list_parameters", MappingProxyType(dict(self.list_parameters)))
+
+    def _check_reduction(self) -> None:
+        maximum = default_rows(self.row_bound)
         if self.solver_row_bound is not None:
             if type(self.solver_row_bound) is not int or not 0 < self.solver_row_bound < maximum:
                 raise VerificationError("a reduced check needs a strictly smaller positive row bound")
@@ -80,81 +117,127 @@ class _ProofScope:
                 raise VerificationError("a smaller SMT problem requires a lifting argument")
         if self.method is None:
             return
-        if not isinstance(self.method, Method) or self.diagnostic_only:
+        if not isinstance(self.method, Method):
             raise VerificationError("only a comparison can carry a checked proof method")
-        if self.row_bound is None:
-            raise VerificationError("a proof method needs a bounded comparison")
         if self.method.needs_singleton_check and self.solver_row_bound != 1:
             raise VerificationError("a singleton reduction must check exactly one row slot")
+        if not self.method.needs_singleton_check and self.semantic_mismatch.predicate != smt.FALSE:
+            raise VerificationError("a structural certificate must discharge the semantic mismatch")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Problem:
-    script: smt.Script
-    witness: Mapping[str, tuple[WitnessRow, ...]]
-    # Semantic obligation: one canonical mismatch and its exact decomposition.
-    mismatch_branches: tuple[MismatchBranch, ...] | None = None
-    semantic_mismatch: MismatchBranch | None = None
-    # Model-domain obligation: rule out every exclusion before semantics.
-    soundness_exclusion: MismatchBranch | None = field(init=False, default=None)
-    soundness_exclusions: tuple[MismatchBranch, ...] = ()
-    # Optional exact stable portfolio that replaces the canonical-first probe.
-    preferred_branches: tuple[MismatchBranch, ...] | None = None
-    semantic_mode: str | None = None
-    abstract_integral_average: bool = False
-    abstract_udf: bool = False
-    abstract_text: bool = False
-    observation_kind: str | None = None
-    parameters: Mapping[str, Value] = field(default_factory=dict)
-    list_parameters: Mapping[str, ListParameter] = field(default_factory=dict)
-    sufficient_proofs: tuple[ScheduleProof, ...] = ()
-    compared_terminal_inputs: bool = False
-    equivalence_condition: Mapping[str, Any] | None = None
-    witness_errors: tuple[smt.Term, smt.Term] | None = None
-    # A certified buffered result can still fail on both sides. Leaving it
-    # out preserves UNSAT, but a witness must account for its shared error.
-    omitted_text_error: bool = False
-    # Separate replay obligation for a fixed concrete input in binary64 mode.
-    disjointness_blocker: smt.Term | None = None
-    binary64_primitives: floating.Primitives = ()
-    # Only low-level solver protocol tests construct an unscoped problem.
-    _scope: _ProofScope | None = field(default=None, repr=False)
+    """A fixed check with its reporting context.
 
-    def __post_init__(self):
-        # The solver sees the disjunction of exactly the exclusions we report.
-        # Derive it once, so callers cannot replace one without the other.
-        if self.soundness_exclusions:
-            predicate = smt.or_(*(branch.predicate for branch in self.soundness_exclusions))
-            object.__setattr__(self, "soundness_exclusion", MismatchBranch("bounded_model_domain", predicate))
-        if self._scope is not None and self._scope.script is not self.script:
-            raise VerificationError("the comparison scope belongs to a different SMT script")
-        if self.diagnostic_only and (self.semantic_mismatch is None or self.mismatch_branches is not None
-                                     or self.preferred_branches is not None or self.soundness_exclusions
-                                     or self.sufficient_proofs):
-            raise VerificationError("a diagnostic problem must contain exactly one predicate")
-        if self.method is not None:
-            if self.semantic_mismatch is None:
-                raise VerificationError("a proof method needs a bounded comparison")
-            if self.semantic_proof and self.semantic_mismatch.predicate != smt.FALSE:
-                raise VerificationError("a structural certificate must discharge the semantic mismatch")
-        object.__setattr__(self, "parameters", MappingProxyType(dict(self.parameters)))
-        object.__setattr__(self, "list_parameters", MappingProxyType(dict(self.list_parameters)))
+    Builders may add observation metadata. No copy can independently replace
+    the script, the alternatives, the exclusions or the evidence for replay.
+    """
+
+    _scope: _ProofScope = field(repr=False)
+    observation_kind: str | None = None
+    equivalence_condition: Mapping[str, Any] | None = None
 
     @property
-    def row_bound(self) -> RowBound | None:
-        return self._scope.row_bound if self._scope is not None else None
+    def compared_terminal_inputs(self) -> bool:
+        return self._scope.compared_terminal_inputs
+
+    @property
+    def script(self) -> smt.Script:
+        return self._scope.script
+
+    @property
+    def witness(self) -> Mapping[str, tuple[WitnessRow, ...]]:
+        return self._scope.witness
+
+    @property
+    def parameters(self) -> Mapping[str, Value]:
+        return self._scope.parameters
+
+    @property
+    def list_parameters(self) -> Mapping[str, ListParameter]:
+        return self._scope.list_parameters
+
+    @property
+    def row_bound(self) -> RowBound:
+        return self._scope.row_bound
 
     @property
     def solver_row_bound(self) -> int | None:
-        return self._scope.solver_row_bound if self._scope is not None else None
+        return self._scope.solver_row_bound
 
     @property
     def method(self) -> Method | None:
-        return self._scope.method if self._scope is not None else None
+        return self._scope.method
+
+    @property
+    def semantic_mode(self) -> str | None:
+        return self._scope.semantic_mode
+
+    @property
+    def abstract_integral_average(self) -> bool:
+        return self._scope.abstract_integral_average
+
+    @property
+    def abstract_udf(self) -> bool:
+        return self._scope.abstract_udf
+
+    @property
+    def abstract_text(self) -> bool:
+        return self._scope.abstract_text
+
+    @property
+    def omitted_text_error(self) -> bool:
+        return self._scope.omitted_text_error
+
+    @property
+    def binary64_primitives(self) -> floating.Primitives:
+        return self._scope.binary64_primitives
+
+    @property
+    def soundness_exclusions(self) -> tuple[MismatchBranch, ...]:
+        return self._scope.soundness_exclusions
+
+    @property
+    def soundness_exclusion(self) -> MismatchBranch | None:
+        return self._scope.soundness_exclusion
+
+    @property
+    def semantic_mismatch(self) -> MismatchBranch:
+        return self._scope.semantic_mismatch
 
     @property
     def diagnostic_only(self) -> bool:
-        return self._scope is not None and self._scope.diagnostic_only
+        return isinstance(self._scope.target, MismatchBranch)
+
+    @property
+    def comparison(self) -> FamilyMismatch | None:
+        target = self._scope.target
+        return target if isinstance(target, FamilyMismatch) else None
+
+    @property
+    def mismatch_branches(self) -> tuple[MismatchBranch, ...] | None:
+        family = self.comparison
+        return family.branches if family is not None else None
+
+    @property
+    def preferred_branches(self) -> tuple[MismatchBranch, ...] | None:
+        family = self.comparison
+        return family.preferred_branches if family is not None else None
+
+    @property
+    def sufficient_proofs(self) -> tuple[ScheduleProof, ...]:
+        family = self.comparison
+        return family.sufficient_proofs if family is not None else ()
+
+    @property
+    def witness_errors(self) -> tuple[smt.Term, smt.Term] | None:
+        family = self.comparison
+        return family.witness_errors if family is not None else None
+
+    @property
+    def disjointness_blocker(self) -> smt.Term | None:
+        family = self.comparison
+        return family.disjointness_blocker if family is not None else None
 
     @property
     def proof_method(self) -> str | None:
@@ -184,24 +267,21 @@ class Problem:
 
     def probe(self, branch: MismatchBranch) -> Problem:
         """A temporary predicate on this database cannot inherit its proof."""
-        return Problem(
-            self.script, self.witness, semantic_mismatch=branch, semantic_mode=self.semantic_mode,
-            _scope=_ProofScope(self.script, self.row_bound, diagnostic_only=True),
+        if not isinstance(branch, MismatchBranch):
+            raise VerificationError("a diagnostic needs one predicate")
+        return Problem(_scope=_ProofScope(
+            self.script, self.witness, self.row_bound, branch, semantic_mode=self.semantic_mode,
             parameters=self.parameters, list_parameters=self.list_parameters,
             abstract_text=self.abstract_text, abstract_udf=self.abstract_udf,
             abstract_integral_average=self.abstract_integral_average, omitted_text_error=self.omitted_text_error,
-        )
+        ))
 
-    def checked_bound(self, requested: RowBound | None) -> RowBound:
+    def check_bound(self, requested: RowBound | None) -> None:
         """A caller may repeat the domain, never relabel the result."""
         if requested is not None:
             default_rows(requested)
-            if self.row_bound is not None and requested != self.row_bound:
+            if requested != self.row_bound:
                 raise VerificationError("solver row bound or input restrictions differ from the constructed problem")
-            return requested
-        if self.row_bound is None:
-            raise VerificationError("a problem without a recorded input domain requires an explicit row bound")
-        return self.row_bound
 
     @property
     def _requires_nontext_replay(self) -> bool:
@@ -271,8 +351,7 @@ class Problem:
 
     def obligations(self) -> Iterator[MismatchBranch]:
         """All branches authorized for rendering on this script."""
-        if self.semantic_mismatch is not None:
-            yield self.semantic_mismatch
+        yield self.semantic_mismatch
         if self.soundness_exclusion is not None:
             yield self.soundness_exclusion
         yield from self.soundness_exclusions
@@ -380,14 +459,15 @@ def diagnostic_problem(database: Database, scalar: Encoder, branch: MismatchBran
     """Search for a predicate on the given inputs, without an equivalence claim."""
     if database.script is not scalar.script:
         raise VerificationError("database and scalar encoder must share one script")
+    if not isinstance(branch, MismatchBranch):
+        raise VerificationError("a diagnostic needs one predicate")
     scalar.script.assert_obligation(branch.predicate)
-    return Problem(
-        scalar.script, database.witness, semantic_mismatch=branch, semantic_mode=scalar.semantic_mode,
-        _scope=_ProofScope(scalar.script, database.row_bound, diagnostic_only=True),
+    return Problem(_scope=_ProofScope(
+        scalar.script, database.witness, database.row_bound, branch, semantic_mode=scalar.semantic_mode,
         parameters=scalar.parameters, list_parameters=scalar.list_parameters,
         abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
         abstract_text=bool(scalar.text_functions), abstract_integral_average=scalar.uses_abstract_integral_average,
-    )
+    ))
 
 
 def certified_problem(catalog: InputCatalog, row_bound: RowBound, scalar: Encoder, method: Method) -> Problem:
@@ -413,12 +493,13 @@ def assemble_problem(
     script: smt.Script,
     witness: Mapping[str, tuple[WitnessRow, ...]],
     mismatch: FamilyMismatch,
-    soundness_exclusions: list[MismatchBranch],
+    soundness_exclusions: Iterable[MismatchBranch],
     semantic_mode: str | None = None,
     *,
-    row_bound: RowBound | None = None,
+    row_bound: RowBound,
     method: Method | None = None,
     solver_row_bound: int | None = None,
+    compared_terminal_inputs: bool = False,
     binary64_primitives: floating.Primitives = (),
     abstract_integral_average: bool = False,
     abstract_udf: bool = False,
@@ -428,22 +509,16 @@ def assemble_problem(
     parameters: Mapping[str, Value] | None = None,
     list_parameters: Mapping[str, ListParameter] | None = None,
 ) -> Problem:
+    if not isinstance(mismatch, FamilyMismatch):
+        raise VerificationError("a comparison needs the complete mismatch")
     if text_functions:
         from .text_facts import constrain_literals
         constrain_literals(script, text_functions)
         abstract_text = True
-    goal = MismatchBranch("semantic_mismatch", mismatch.counterexample)
-    problem = Problem(
-        script=script,
-        witness=witness,
-        _scope=_ProofScope(script, row_bound, method, solver_row_bound),
-        mismatch_branches=mismatch.branches,
-        semantic_mismatch=goal,
+    problem = Problem(_scope=_ProofScope(
+        script, witness, row_bound, mismatch, method=method, solver_row_bound=solver_row_bound,
+        compared_terminal_inputs=compared_terminal_inputs,
         soundness_exclusions=tuple(soundness_exclusions),
-        preferred_branches=mismatch.preferred_branches,
-        sufficient_proofs=mismatch.sufficient_proofs,
-        witness_errors=mismatch.witness_errors,
-        disjointness_blocker=mismatch.disjointness_blocker,
         binary64_primitives=binary64_primitives,
         semantic_mode=semantic_mode,
         abstract_integral_average=abstract_integral_average,
@@ -452,8 +527,9 @@ def assemble_problem(
         omitted_text_error=omitted_text_error,
         parameters={} if parameters is None else parameters,
         list_parameters={} if list_parameters is None else list_parameters,
-    )
+    ))
     # Preserve the canonical term identity when no additional check is needed.
     domain = problem.soundness_exclusion
-    script.assert_obligation(goal.predicate if domain is None else smt.or_(goal.predicate, domain.predicate))
+    goal = problem.semantic_mismatch.predicate
+    script.assert_obligation(goal if domain is None else smt.or_(goal, domain.predicate))
     return problem

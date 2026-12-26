@@ -14,6 +14,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
+from .test_proof_contract import one_query
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, diagnostics, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, StageOutput
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
@@ -38,10 +39,8 @@ def _family(present=smt.TRUE, *, enabled=smt.TRUE, error=smt.FALSE, choices=(), 
     ),))
 
 
-def _problem():
-    script = smt.Script()
-    script.assert_obligation(smt.FALSE)
-    return verify.Problem(script, {})
+def _problem(**options):
+    return one_query(smt.Script(), smt.FALSE, **options)
 
 
 class NonemptyDiagnosticTests(unittest.TestCase):
@@ -69,9 +68,8 @@ class NonemptyDiagnosticTests(unittest.TestCase):
 
     def test_domain_exclusions_are_prerequisites_not_assumed_constraints(self):
         for domain_status in ("sat", "unknown", "unsat"):
-            problem = _problem()
             exclusion = MismatchBranch("domain", smt.TRUE)
-            problem = replace(problem, soundness_exclusions=(exclusion,))
+            problem = _problem(exclusions=(exclusion,))
             observer = diagnostics.NonemptyOutputObserver()
             observer("before", _family())
             observer("after", _family())
@@ -86,7 +84,7 @@ class NonemptyDiagnosticTests(unittest.TestCase):
             self.assertEqual(result["after"]["status"], "UNSAT" if domain_status == "unsat" else "UNKNOWN")
 
     def test_raw_queries_replace_mismatch_and_do_not_apply_abstract_sat_classification(self):
-        problem = replace(_problem(), semantic_mode="binary64_uf_universal_v1", abstract_integral_average=True)
+        problem = _problem(semantic_mode="binary64_uf_universal_v1", abstract_integral_average=True)
         observer = diagnostics.NonemptyOutputObserver()
         for side in ("before", "after"):
             observer(side, _family())

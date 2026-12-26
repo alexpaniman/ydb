@@ -1780,10 +1780,11 @@ class ScalarSubplanEvaluationTest(unittest.TestCase):
         left = Evaluator(original.snapshot, database, scalar, choice_scope="full").root()
         right = Evaluator(reduced.snapshot, database, scalar, choice_scope="bag").root()
         mismatch = relation.family_mismatch(left, right, scalar)
-        script.assert_obligation(mismatch.counterexample)
         if SOLVER:
-            from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import Problem, query_solver
-            self.assertEqual(query_solver(Problem(script, database.witness), SOLVER, timeout_ms=5000).status, "unsat")
+            from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
+            from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import query_solver
+            problem = Evaluation(database, scalar).finish(mismatch, 2)
+            self.assertEqual(query_solver(problem, SOLVER, timeout_ms=5000).status, "unsat")
 
     def test_present_scalar_value_is_injected_only_into_expression_scope(self):
         evaluator, relation = _evaluate(_base_snapshot())

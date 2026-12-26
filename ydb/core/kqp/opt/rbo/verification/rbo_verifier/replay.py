@@ -229,8 +229,7 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
     binary64 = problem.can_check_disjointness
     if not (problem.abstract_udf or problem.abstract_text or binary64):
         return None
-    if (problem.semantic_mismatch is None or problem.omitted_text_error or problem.abstract_integral_average
-            or problem.list_parameters
+    if (problem.omitted_text_error or problem.abstract_integral_average or problem.list_parameters
             or problem.semantic_proof or callable(requested)):
         return None
     if not binary64 and (problem.semantic_mode is not None or problem.disjointness_blocker is not None):
@@ -363,7 +362,7 @@ def confirm_witness(problem, solver, requested, budget, *, ground_hint=None):
 
 
 def _can_sample_rows(problem: Problem) -> bool:
-    return (problem.semantic_mismatch is not None and bool(problem.mismatch_branches)
+    return (not problem.diagnostic_only
             and not problem.requires_replay and not problem.list_parameters
             and not problem.uses_structural_reduction
             and sum(map(len, problem.witness.values())) <= 256)

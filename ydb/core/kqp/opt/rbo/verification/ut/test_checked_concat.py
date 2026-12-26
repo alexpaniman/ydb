@@ -1,6 +1,7 @@
 import os
 import unittest
 from itertools import product
+from unittest.mock import patch
 
 try:
     import yatest.common as yatest_common
@@ -1360,7 +1361,10 @@ class CheckedConcatProofTest(unittest.TestCase):
                 self.assertIsNone(result.witness)
                 # Even a successful independent replay of the sibling would
                 # not establish that the dropped slot succeeds.
-                self.assertEqual(solve(replace(problem, abstract_udf=True), SOLVER, bound, 4000).status, "UNKNOWN")
+                with patch.object(Encoder, "uses_abstract_udf", True):
+                    abstract = build_bundle_problem(pairs, bound, 4000, use_physical_congruence=True)
+                self.assertTrue(abstract.abstract_udf)
+                self.assertEqual(solve(abstract, SOLVER, bound, 4000).status, "UNKNOWN")
 
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
         for delimiter, storage, safe in (("", "column", True), (",", "column", True),

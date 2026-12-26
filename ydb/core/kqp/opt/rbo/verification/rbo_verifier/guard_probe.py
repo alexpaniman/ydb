@@ -48,7 +48,7 @@ def at_bound(problem, bound):
     """Reuse the already built small problem without changing its proof obligation."""
     if not _guard_only(problem):
         return None
-    problem.checked_bound(bound)
+    problem.check_bound(bound)
     return GuardProbe(problem, problem.observation_kind, bound, bound_json(bound))
 
 

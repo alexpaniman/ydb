@@ -12,11 +12,13 @@ from ydb.core.kqp.opt.rbo.verification.inspector.witness import (
     bind_witness,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import ValueType, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import FamilyMismatch, MismatchBranch
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import DATE_TIME_BOUNDS
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
-    Problem,
     decode_witness,
     query_solver,
 )
@@ -67,10 +69,13 @@ def _snapshot():
 
 @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3 for solver tests")
 class WitnessBindingTest(unittest.TestCase):
-    def problem(self, rows=2):
+    def problem(self, rows=2, source=None, parameters=None):
         script = smt.Script(10_000)
-        database = Database(_snapshot(), rows, script)
-        return Problem(script, database.witness)
+        database = Database(source or _snapshot(), rows, script)
+        encoder = Encoder(script)
+        encoder.register_parameters(parameters or {})
+        any_input = FamilyMismatch((MismatchBranch("any_input", smt.TRUE),))
+        return Evaluation(database, encoder).finish(any_input, rows)
 
     @staticmethod
     def witness():
@@ -87,14 +92,14 @@ class WitnessBindingTest(unittest.TestCase):
         }
 
     def test_table_only_witness_cannot_silently_leave_parameters_unbound(self):
-        problem = replace(self.problem(), parameters={"$p": object()})
+        problem = self.problem(parameters={"$p": ValueType("Int32", False)})
         initial = tuple(problem.script.assertions)
         with self.assertRaisesRegex(InvalidWitness, "UNSUPPORTED_PARAMETER_REPLAY"):
             bind_witness(problem, self.witness())
         self.assertEqual(tuple(problem.script.assertions), initial)
 
     def test_table_only_witness_cannot_leave_list_membership_unbound(self):
-        problem = replace(self.problem(), list_parameters={"$list": object()})
+        problem = self.problem(parameters={"$list": ValueType("List<String>", False)})
         initial = tuple(problem.script.assertions)
         with self.assertRaisesRegex(InvalidWitness, "UNSUPPORTED_PARAMETER_REPLAY"):
             bind_witness(problem, self.witness())
@@ -152,8 +157,7 @@ class WitnessBindingTest(unittest.TestCase):
             source = replace(snapshot, tables=(replace(table, columns=columns),))
             for value in (lower - 1, lower, upper - 1, upper):
                 with self.subTest(dtype=dtype, value=value):
-                    script = smt.Script()
-                    problem = Problem(script, Database(source, 1, script).witness)
+                    problem = self.problem(1, source)
                     rows = self.witness()
                     rows["A"][0]["d"] = value
                     if lower <= value < upper:

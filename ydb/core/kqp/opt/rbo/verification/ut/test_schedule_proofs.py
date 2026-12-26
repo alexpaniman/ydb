@@ -18,6 +18,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import replay as replay_chec
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, ordinal_proof, relation, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SortOrder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
+from .test_proof_contract import fewer_strategies, one_query
 
 
 SOLVER = (
@@ -45,7 +46,7 @@ def _choices(script, allowed, *, candidate=smt.ZERO, flip=False, error_on_one=Fa
 def _problem(script, left, right, *, mode=None, excluded=False):
     mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
     guards = (relation.MismatchBranch("excluded", smt.TRUE),) if excluded else ()
-    return assemble_problem(script, {}, mismatch, guards)
+    return assemble_problem(script, {}, mismatch, guards, row_bound=2)
 
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
@@ -56,7 +57,7 @@ class ScheduleProofTest(unittest.TestCase):
         mode = floating.SEMANTIC_MODE
         left, right = _choices(script, (0, 1)), _choices(script, (0,))
         mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
-        problem = assemble_problem(script, {}, mismatch, [], semantic_mode=mode)
+        problem = assemble_problem(script, {}, mismatch, [], row_bound=2, semantic_mode=mode)
         with patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as checks:
             result = verify.solve(problem, SOLVER, 2, 5000)
         self.assertEqual(result.status, "UNKNOWN")
@@ -72,7 +73,7 @@ class ScheduleProofTest(unittest.TestCase):
         mode = floating.SEMANTIC_MODE
         left, right = _choices(script, (0,)), _choices(script, (1,))
         mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
-        problem = assemble_problem(script, {}, mismatch, [], semantic_mode=mode)
+        problem = assemble_problem(script, {}, mismatch, [], row_bound=2, semantic_mode=mode)
         self.assertFalse(replay_checks._disjoint_replay_impossible(problem, SOLVER, smt_process.SolverBudget.start(5000)))
         self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
 
@@ -84,7 +85,7 @@ class ScheduleProofTest(unittest.TestCase):
         left = _family(smt.ite(present, smt.ONE, smt.ZERO))
         right = _choices(script, (0,))
         mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
-        problem = assemble_problem(script, {"t": rows}, mismatch, [], semantic_mode=mode)
+        problem = assemble_problem(script, {"t": rows}, mismatch, [], row_bound=1, semantic_mode=mode)
         check = smt_process.query_obligation
 
         def timeout(*args, **kwargs):
@@ -134,14 +135,14 @@ class ScheduleProofTest(unittest.TestCase):
         right = _choices(script, (0, 1), flip=True)
         mode = floating.SEMANTIC_MODE
         mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
-        problem = assemble_problem(script, {"t": tuple(rows)}, mismatch, [], semantic_mode=mode)
+        problem = assemble_problem(script, {"t": tuple(rows)}, mismatch, [], row_bound=2, semantic_mode=mode)
         self.assertIsNotNone(replay_checks._double_pair_candidate(problem))
         result = verify.solve(problem, SOLVER, 2, 5000)
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIsNone(result.witness)
 
     def compare_exact(self, problem, expected, *, proved):
-        canonical = replace(problem, sufficient_proofs=(), preferred_branches=None)
+        canonical = fewer_strategies(problem, canonical=True, proofs=0)
         self.assertEqual(problem.formula(), canonical.formula())
         self.assertEqual(verify.query_solver(canonical, SOLVER, timeout_ms=5000).status, expected)
         result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
@@ -218,11 +219,11 @@ class ScheduleProofTest(unittest.TestCase):
                 left = replace(left, outcomes=(replace(a, enabled=smt.FALSE), a))
                 mode = floating.SEMANTIC_MODE
                 mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
-                item = assemble_problem(script, {}, mismatch, [], semantic_mode=mode)
+                item = assemble_problem(script, {}, mismatch, [], row_bound=2, semantic_mode=mode)
                 pairs, *empty = item.preferred_branches
                 self.assertEqual(tuple(empty), item.mismatch_branches[:2])
                 self.assertEqual(pairs.predicate, smt.or_(*(b.predicate for b in item.mismatch_branches[2:])))
-                for problem in (item, replace(item, preferred_branches=None)):
+                for problem in (item, fewer_strategies(item, canonical=True)):
                     result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
                     self.assertEqual(result.status, expected)
 
@@ -233,7 +234,7 @@ class ScheduleProofTest(unittest.TestCase):
                 left, right = (_choices(script, allowed) for allowed in (lhs, rhs))
                 mode = floating.SEMANTIC_MODE
                 mismatch = relation.family_mismatch(left, right, Encoder(script, semantic_mode=mode))
-                item = assemble_problem(script, {}, mismatch, [], semantic_mode=mode)
+                item = assemble_problem(script, {}, mismatch, [], row_bound=2, semantic_mode=mode)
                 result = verify.solve(item, SOLVER, 2, 5000)
                 if lhs and rhs and set(lhs).isdisjoint(rhs):
                     self.assertEqual(result.status, "COUNTEREXAMPLE")
@@ -258,7 +259,7 @@ class ScheduleProofTest(unittest.TestCase):
                 right = _family(smt.ONE)
                 guards = [relation.MismatchBranch("excluded", flag)] if use == "guard" else []
                 mismatch = relation.family_mismatch(left, right, encoder)
-                item = assemble_problem(script, {}, mismatch, guards, semantic_mode=mode)
+                item = assemble_problem(script, {}, mismatch, guards, row_bound=2, semantic_mode=mode)
                 result = verify.solve(item, SOLVER, 2, 5000)
                 self.assertEqual(result.status, "COUNTEREXAMPLE" if use == "irrelevant" else "UNKNOWN")
 
@@ -322,7 +323,7 @@ class ScheduleProofTest(unittest.TestCase):
             left = _family(kernel.round_to_integer("floor", number).bits)
             right = _family(kernel.round_to_integer(operation, number).bits)
             mismatch = relation.family_mismatch(left, right, encoder)
-            problem = assemble_problem(script, {"t": (row,)}, mismatch, [],
+            problem = assemble_problem(script, {"t": (row,)}, mismatch, [], row_bound=1,
                                        semantic_mode=floating.SEMANTIC_MODE,
                                        binary64_primitives=kernel.primitives)
             result = verify.solve(problem, SOLVER, 1, 5000)
@@ -334,25 +335,27 @@ class ScheduleProofTest(unittest.TestCase):
         mode = floating.SEMANTIC_MODE
         for case in ("different", "same", "unsampled", "guard", "empty", "overlap", "nan"):
             with self.subTest(case=case):
-                script = smt.Script()
-                encoder = Encoder(script, semantic_mode=mode)
-                kernel = encoder.binary64
-                x = kernel.from_integer(smt.int_value(3 if case == "unsampled" else 2), "Int64")
-                y = floating.ZERO if case == "nan" else x
-                remainder = kernel.rem(x, y)
-                quotient = kernel.div(floating.ZERO if case == "nan" else x, y)
-                # The abstract model can choose to make these operations
-                # different. The small exact table must independently force it.
-                zero = smt.eq(remainder.bits, smt.ZERO)
-                left = _family(remainder.bits, enabled=smt.not_(zero) if case == "empty" else smt.TRUE)
-                right = _family(smt.ZERO if case == "same" else quotient.bits)
-                if case == "overlap":
-                    right = relation.RelationFamily(right.outcomes + _family(smt.ZERO).outcomes)
-                guards = [relation.MismatchBranch("excluded", zero)] if case == "guard" else []
-                mismatch = relation.family_mismatch(left, right, encoder)
-                item = assemble_problem(script, {}, mismatch, guards, semantic_mode=mode,
-                                        binary64_primitives=kernel.primitives)
-                old = replace(item, binary64_primitives=())
+                def build(ground):
+                    script = smt.Script()
+                    encoder = Encoder(script, semantic_mode=mode)
+                    kernel = encoder.binary64
+                    x = kernel.from_integer(smt.int_value(3 if case == "unsampled" else 2), "Int64")
+                    y = floating.ZERO if case == "nan" else x
+                    remainder = kernel.rem(x, y)
+                    quotient = kernel.div(floating.ZERO if case == "nan" else x, y)
+                    # The abstract model can choose to make these operations
+                    # different. The small exact table must independently force it.
+                    zero = smt.eq(remainder.bits, smt.ZERO)
+                    left = _family(remainder.bits, enabled=smt.not_(zero) if case == "empty" else smt.TRUE)
+                    right = _family(smt.ZERO if case == "same" else quotient.bits)
+                    if case == "overlap":
+                        right = relation.RelationFamily(right.outcomes + _family(smt.ZERO).outcomes)
+                    guards = [relation.MismatchBranch("excluded", zero)] if case == "guard" else []
+                    mismatch = relation.family_mismatch(left, right, encoder)
+                    return assemble_problem(script, {}, mismatch, guards, row_bound=1, semantic_mode=mode,
+                                            binary64_primitives=kernel.primitives if ground else ())
+
+                item, old = build(True), build(False)
                 self.assertEqual(item.formula(), old.formula())
                 self.assertEqual(verify.solve(old, SOLVER, 1, 5000).status, "UNKNOWN")
                 result = verify.solve(item, SOLVER, 1, 5000)
@@ -365,11 +368,13 @@ class ScheduleProofTest(unittest.TestCase):
                     self.assertIsNone(result.witness)
 
     def test_disjoint_replay_requires_both_obligation_and_mode(self):
-        script = smt.Script()
         mode = floating.SEMANTIC_MODE
-        mismatch = relation.family_mismatch(_family(smt.ZERO), _family(smt.ONE), Encoder(script, semantic_mode=mode))
-        item = assemble_problem(script, {}, mismatch, [], semantic_mode=mode)
-        for partial in (replace(item, semantic_mode=None), replace(item, disjointness_blocker=None)):
+        for use_mode in (True, False):
+            script = smt.Script()
+            mismatch = relation.family_mismatch(_family(smt.ZERO), _family(smt.ONE), Encoder(script, semantic_mode=mode))
+            if use_mode:
+                mismatch = replace(mismatch, disjointness_blocker=None)
+            partial = assemble_problem(script, {}, mismatch, [], row_bound=1, semantic_mode=mode if use_mode else None)
             self.assertEqual(verify.solve(partial, SOLVER, 1, 5000).status, "UNKNOWN")
 
     def test_binary64_bundle_replay_matches_explicit_product(self):
@@ -394,7 +399,7 @@ class ScheduleProofTest(unittest.TestCase):
         empty = [smt.not_(smt.or_(*(flag for _, flag in side))) for side in (left, right)]
         expected = smt.or_(*empty, overlap)
         mismatch = relation.bundle_mismatch(((a, c), (b, d)), Encoder(script, semantic_mode=mode))
-        problem = assemble_problem(script, {}, mismatch, [], semantic_mode=mode)
+        problem = assemble_problem(script, {}, mismatch, [], row_bound=2, semantic_mode=mode)
         differs = relation.MismatchBranch("differs", smt.not_(smt.eq(expected, problem.disjointness_blocker)))
         answer, = verify.query_diagnostic_obligations(problem, [differs], SOLVER, 5000)
         self.assertEqual(answer.status, "unsat")
@@ -413,7 +418,7 @@ class ScheduleProofTest(unittest.TestCase):
                 b = _family(smt.ZERO if change in ("overlap", "error_vs_success") else smt.ONE,
                             enabled=smt.bool_value(change != "disabled"))
                 mismatch = relation.bundle_mismatch(((a, b), (left, right)), encoder)
-                item = assemble_problem(script, {}, mismatch, [], semantic_mode=mode)
+                item = assemble_problem(script, {}, mismatch, [], row_bound=2, semantic_mode=mode)
                 self.assertEqual(verify.solve(item, SOLVER, 2, 5000).status, expected)
 
     def test_free_permutation_proves_only_existence_and_keeps_all_visits(self):
@@ -490,13 +495,13 @@ class ScheduleProofTest(unittest.TestCase):
                 mode = floating.SEMANTIC_MODE
                 mismatch = relation.family_mismatch(left, replace(right, outcomes=(outcome,)),
                                                     Encoder(script, semantic_mode=mode))
-                item = assemble_problem(script, {}, mismatch, [], semantic_mode=mode)
+                item = assemble_problem(script, {}, mismatch, [], row_bound=2, semantic_mode=mode)
                 proof, = item.sufficient_proofs
                 self.assertEqual(len(proof.checks), 2)
                 self.assertIs(proof.residual[0], item.mismatch_branches[2])
                 selected = verdicts._schedule_residual(item, SOLVER, smt_process.SolverBudget.start(5000))
                 self.assertEqual(selected, None if change in {"disabled", "bad_guess"} else proof.residual)
-                for problem in (item, replace(item, sufficient_proofs=())):
+                for problem in (item, fewer_strategies(item, proofs=0)):
                     result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
                     if change in {"tied", "disabled"}:
                         self.assertEqual((result.status, result.phase, result.values), ("unknown", "abstract", {}))
@@ -521,8 +526,8 @@ class ScheduleProofTest(unittest.TestCase):
         aligned = ordinal_proof.aligned_sequences(left, right, scalar)
         exact = relation.sequence_equal(left, right, scalar)
         # No input assumptions, including no ordinal range or uniqueness.
-        script.assert_obligation(smt.and_(aligned, smt.not_(exact)))
-        result = verify.query_solver(verify.Problem(script, {}), SOLVER, timeout_ms=5000)
+        query = one_query(script, smt.and_(aligned, smt.not_(exact)))
+        result = verify.query_solver(query, SOLVER, timeout_ms=5000)
         self.assertEqual(result.status, "unsat")
         self.assertIsNone(ordinal_proof.aligned_sequences(left, replace(right, ordinals=None), scalar))
 
@@ -539,7 +544,7 @@ class ScheduleProofTest(unittest.TestCase):
         item = _problem(script, *pair)
         self.assertEqual([p.checks[0].name for p in item.sufficient_proofs],
                          ["matched_schedules_differ", "some_schedule_pair_differs"])
-        self.compare_exact(replace(item, sufficient_proofs=item.sufficient_proofs[:1]), "unsat", proved=False)
+        self.compare_exact(fewer_strategies(item, proofs=1), "unsat", proved=False)
         self.compare_exact(item, "unsat", proved=True)
 
     def test_sort_candidate_handles_ties_nulls_and_absent_slots(self):
@@ -606,7 +611,7 @@ class SingleRowScheduleProofTest(unittest.TestCase):
         return relation.sort_family(family, (SortOrder("x", True, True),), script, "sort", encoding="ordinals")
 
     def _compare(self, item, expected, requested=()):
-        canonical = replace(item, sufficient_proofs=(), preferred_branches=None)
+        canonical = fewer_strategies(item, canonical=True, proofs=0)
         self.assertEqual(verify.query_solver(canonical, SOLVER, timeout_ms=5000).status, expected)
         result = verify.query_solver(item, SOLVER, requested, timeout_ms=5000)
         self.assertEqual(result.status, expected)
@@ -657,7 +662,7 @@ class SingleRowScheduleProofTest(unittest.TestCase):
                 item = _problem(script, left, right)
                 self.assertTrue(item.sufficient_proofs[0].residual)
                 # Isolate this proof so that fallback is observable.
-                item = replace(item, sufficient_proofs=item.sufficient_proofs[:1])
+                item = fewer_strategies(item, proofs=1)
                 self.assertIsNone(verdicts._schedule_residual(item, SOLVER, smt_process.SolverBudget.start(5000)))
                 self._compare(item, "sat" if change == "no_execution" else "unsat")
 
@@ -672,7 +677,7 @@ class SingleRowScheduleProofTest(unittest.TestCase):
             payloads = (Value(dtype, smt.FALSE, value),) * 16
             present = (flag, smt.not_(flag), *(smt.FALSE for _ in range(14)))
             left, right = (self._sorted(script, present, payloads, reverse=flip) for flip in (False, True))
-            item = assemble_problem(script, {}, relation.family_mismatch(left, right, scalar), [])
+            item = assemble_problem(script, {}, relation.family_mismatch(left, right, scalar), [], row_bound=2)
             self.assertEqual(any(p.residual for p in item.sufficient_proofs), divide)
             self._compare(item, "unsat")
 
@@ -719,8 +724,8 @@ class SingleRowScheduleProofTest(unittest.TestCase):
         exact = smt.instantiate_choices(outcome.enabled, {c.term: smt.ZERO for c in outcome.choices})
         reduced = ordinal_proof._zero_schedule(outcome)
         count = smt.add(*(smt.ite(p, smt.ONE, smt.ZERO) for p in present))
-        script.assert_obligation(smt.and_(smt.lt(count, smt.int_value(2)), smt.not_(smt.eq(exact, reduced))))
-        self.assertEqual(verify.query_solver(verify.Problem(script, {}), SOLVER, timeout_ms=5000).status, "unsat")
+        different = smt.and_(smt.lt(count, smt.int_value(2)), smt.not_(smt.eq(exact, reduced)))
+        self.assertEqual(verify.query_solver(one_query(script, different), SOLVER, timeout_ms=5000).status, "unsat")
 
     @patch.object(ordinal_proof, "_MAX_ORDINALS", 2)
     def test_stronger_arithmetic_can_only_prove_and_never_report_a_witness(self):
@@ -748,7 +753,7 @@ class SingleRowScheduleProofTest(unittest.TestCase):
                 left, right = (self._sorted(
                     script, (flag, smt.not_(flag), smt.FALSE), (Value("Int64", smt.FALSE, n),) * 3,
                 ) for n in (lhs, rhs))
-                item = assemble_problem(script, {}, relation.family_mismatch(left, right, scalar), [])
+                item = assemble_problem(script, {}, relation.family_mismatch(left, right, scalar), [], row_bound=2)
                 proof = item.sufficient_proofs[0]
                 self.assertIsNotNone(proof.abstract_residual)
                 probe = next(verify.query_diagnostic_obligations(item, [proof.abstract_residual], SOLVER, 5000))

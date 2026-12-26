@@ -30,6 +30,12 @@ class WitnessRow:
     present: smt.Term
     cells: Mapping[str, Value]
 
+    def __post_init__(self):
+        if self.present.sort != smt.BOOL:
+            raise ValueError("witness presence must be an SMT Boolean")
+        if not isinstance(self.cells, MappingProxyType):
+            object.__setattr__(self, "cells", MappingProxyType(dict(self.cells)))
+
 
 def _key_equal(left: Value, right: Value, nulls_distinct: bool) -> smt.Term:
     if nulls_distinct:
