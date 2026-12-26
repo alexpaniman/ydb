@@ -380,7 +380,7 @@ def window(node, source, *, staged=False, explicit_rows=False):
             else:
                 require(frame["type"] == "Rows" and (frame["end"] == "CurrentRow" or
                         frame["end"] == "Following" and not frame["end_value"]) and function in {"sum", "max"}
-                        and len(partition) == len(order) == 1 and order[0]["ascending"],
+                        and len(partition) == len(order) == 1,
                         "unsupported running window frame or order")
                 expression.update(kind=f"window_rows_{function}", window_name=node["id"], execution_order=index,
                                   partition_by=partition, order_by=order, frame="rows_unbounded_preceding_current_row")

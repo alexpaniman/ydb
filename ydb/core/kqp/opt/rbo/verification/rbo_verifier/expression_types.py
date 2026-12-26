@@ -25,8 +25,7 @@ from .ir import (
     BINARY64_ORDER_COMPARISON, Column, DOUBLE_TESTS, Expr, INTEGRAL_AVG_RANK_COMPARISON,
     OPAQUE_DOUBLE_FINGERPRINT_PREFIX, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, SortOrder, ValueType,
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS, WINDOW_PARTITION_KINDS,
-    WINDOW_ROWS_KINDS, WINDOW_ROWS_ORDER_TYPE,
-    WINDOW_ROWS_PARTITION_TYPE, _bool, _fail, _string, _validate_literal,
+    WINDOW_ROWS_KINDS, _bool, _fail, _string, _validate_literal,
 )
 
 
@@ -542,14 +541,13 @@ class _Scope(NamedTuple):
             partition = self.columns.get(partition_name)
             if partition is None:
                 _fail(path, f"window partition column {partition_name!r} is not available")
-            if partition.type != WINDOW_ROWS_PARTITION_TYPE:
-                _fail(path, f"{expr.kind} partition key must be Int64 or Optional<Int64>")
+            if not is_scalar_type(partition.type) or partition.type == DOUBLE or partition.type in OPAQUE_INPUT_TYPES:
+                _fail(path, f"{expr.kind} partition key type {partition.type!r} is unsupported")
             order = expr.order_by[0]
             key = self.columns.get(order.column)
             if key is None:
                 _fail(path, f"window order column {order.column!r} is not available")
-            if key.value_type not in {ValueType(t, True) for t in (WINDOW_ROWS_ORDER_TYPE, "String", "Utf8")}:
-                _fail(path, f"{expr.kind} order key must be Optional<Date>, Optional<String> or Optional<Utf8>")
+            validate_order_column(key, order, path)
             return ValueType(WHOLE_PARTITION_DECIMAL_SUM_TYPE, True)
 
         if expr.kind in WINDOW_ORDERED_KINDS:

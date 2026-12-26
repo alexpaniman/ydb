@@ -12649,8 +12649,8 @@ private:
                         if (!inputNames.contains(name)) {
                             Unsupported("Native Rank partition key is absent from its input");
                         }
-                        if (TypeName(OutputType(input, name)) != "Int64" && running) {
-                            Unsupported("Native running Window requires one integral partition key");
+                        if (running && !IsModeledOrderingType(TypeName(OutputType(input, name)))) {
+                            Unsupported("Native running Window requires a modeled partition key");
                         }
                         partitions.AppendValue(name);
                     }
@@ -12660,15 +12660,6 @@ private:
                         const TString name = element.SortColumn.GetFullName();
                         if (!inputNames.contains(name) || !IsModeledOrderingType(TypeName(OutputType(input, name)))) {
                             Unsupported("Native Rank requires modeled direct order keys");
-                        }
-                        if (running) {
-                            bool nullable = false;
-                            const auto type = TypeName(OutputType(input, name), &nullable);
-                            if (!nullable || !element.Ascending || !element.NullsFirst ||
-                                (type != "Date" && type != "String" && type != "Utf8"))
-                            {
-                                Unsupported("Native running Window requires a nullable ascending date or text key");
-                            }
                         }
                         auto item = JsonMap();
                         item["column"] = name;

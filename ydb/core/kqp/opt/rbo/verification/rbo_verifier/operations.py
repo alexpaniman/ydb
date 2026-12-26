@@ -220,8 +220,8 @@ def _check_window(expr: Expr, path: str) -> None:
     if kind in WINDOW_ROWS_KINDS:
         if len(columns) != 1:
             _fail(f"{path}.partition_by", f"{kind} requires exactly one partition key")
-        if len(order) != 1 or not order[0].ascending or not order[0].nulls_first:
-            _fail(f"{path}.order_by", f"{kind} requires one ascending nulls-first direct order key")
+        if len(order) != 1:
+            _fail(f"{path}.order_by", f"{kind} requires one direct order key")
         if expr.result_type != WHOLE_PARTITION_DECIMAL_SUM_TYPE or expr.nullable is not True:
             _fail(path, f"{kind} result must be Optional<Decimal(35,2)>")
     elif kind in WINDOW_RANKING_KINDS:

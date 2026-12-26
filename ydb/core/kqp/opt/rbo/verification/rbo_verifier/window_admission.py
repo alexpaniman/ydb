@@ -16,7 +16,7 @@ from .ir import (
     MAX_WINDOW_ROWS_PER_PROJECT, MAX_WINDOW_ROWS_PER_SNAPSHOT,
     MAX_WINDOW_ROWS_PROJECTS_PER_SNAPSHOT, Q51_PRICE_TYPE, Q51_WINDOW_NAMES,
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
-    WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS,
+    WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS, WINDOW_ROWS_ORDER_TYPE, WINDOW_ROWS_PARTITION_TYPE,
     _expression_kind_count, _fail, _node_expressions, _plan_descendants,
     plan_node_inputs, snapshot_expressions,
 )
@@ -521,9 +521,22 @@ def _validate_window_rows_dataflow(
                         f"node {node.id!r}.columns[{index}].expression",
                         "q51 ROWS window must be one complete top-level Project expression",
                     )
-                windows_by_project.setdefault(node.id, []).append(
-                    projection.expression
-                )
+                # This older projection encoding transports only the
+                # audited Q51 corridor. A native logical_window above
+                # carries its own complete partition and order instead.
+                window = projection.expression
+                partition, = window.partition_by
+                order, = window.order_by
+                input_columns = schemas[node.input]
+                path = f"node {node.id!r}.columns[{index}].expression"
+                if input_columns[partition].type != WINDOW_ROWS_PARTITION_TYPE:
+                    _fail(path, f"{window.kind} partition key must be Int64 or Optional<Int64>")
+                if not order.ascending or not order.nulls_first:
+                    _fail(path, f"{window.kind} requires one ascending nulls-first direct order key")
+                if input_columns[order.column].value_type not in {
+                        ValueType(t, True) for t in (WINDOW_ROWS_ORDER_TYPE, "String", "Utf8")}:
+                    _fail(path, f"{window.kind} order key must be Optional<Date>, Optional<String> or Optional<Utf8>")
+                windows_by_project.setdefault(node.id, []).append(window)
             continue
         if any(
             sum(

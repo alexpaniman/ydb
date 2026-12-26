@@ -2858,7 +2858,7 @@ class SolverTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "zero-argument"):
             lower(untyped)
 
-    def test_running_max_functions_share_peer_order_in_one_native_window(self):
+    def running_max_pair(self):
         f = Fixture()
         f.raw = f.drop_filter()
         f.expressions = f.raw["expressions"]
@@ -2879,6 +2879,22 @@ class SolverTest(unittest.TestCase):
                          "order": [{"column": "2", "ascending": True, "nulls_first": True}], "functions": [
                              {"output": output, "kind": "Aggregate", "function": "max", "arguments": ["1"]}
                              for output in ("4", "5")]})
+        return f, win
+
+    def test_running_max_uses_text_partitions_and_integral_direction(self):
+        f, win = self.running_max_pair()
+        win["fields"]["partition"] = ["2"]
+        key = win["fields"]["order"][0]
+        key["column"] = "0"
+        f.raw["operators"][0]["fields"]["columns"] = [
+            {"id": "0", "label_hex": hx("k")}, {"id": "4", "label_hex": hx("running")}]
+        before = copy.deepcopy(f.raw)
+        self.assertEqual(self.verdict(before, f.raw), "VERIFIED_BOUNDED")
+        key.update(ascending=False, nulls_first=False)
+        self.assertEqual(self.verdict(before, f.raw), "COUNTEREXAMPLE")
+
+    def test_running_max_functions_share_peer_order_in_one_native_window(self):
+        f, win = self.running_max_pair()
         baseline = copy.deepcopy(f.raw)
         check = f.lambda_(lambda row: f.call("IsNotDistinctFrom", [f.member(row, "4"), f.member(row, "5")],
                                              data_type("Bool")), data_type("Bool"))
