@@ -9,7 +9,7 @@ from dataclasses import replace
 
 from .admission import union_catalog
 from .methods import Method
-from . import average_limits, bundle, decimal_probe
+from . import average_limits, bundle, conditional_proofs, decimal_probe
 from .aggregate_inputs import moment_requirements
 from .bounds import KeyRowBound, as_table_bounds, at_most_rows
 from .integral_average import AVG_INPUT_CONDITION
@@ -135,7 +135,7 @@ def explain(pairs, bound):
     report = _restrictions(pairs, bound)
     if report is not None:
         try:
-            if projection := bundle.endpoint_reduction_projection(pairs, bound):
+            if projection := conditional_proofs.endpoint_reduction_projection(pairs, bound):
                 report["schedule_independent_projection"] = projection
         except ValueError:
             pass  # An inapplicable fold must not discard a checked restriction.
@@ -240,7 +240,7 @@ def _restrictions(pairs, bound):
             slots, "initial_concat_inputs", "verify-concat-inputs", input_condition="concat_row_bytes_v1")
         if report:
             terms = (term for slot in slots for term in slot["initial_concat_inputs"])
-            if proof := prove(bundle.concat_limits(terms, limits)):
+            if proof := prove(conditional_proofs.concat_limits(terms, limits)):
                 report["restricted_proofs"] = {"max_text_bytes": proof}
             return report
 

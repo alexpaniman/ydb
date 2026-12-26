@@ -124,8 +124,10 @@ then compares the complete signatures under that renaming.
 For example, equal input bags alone cannot justify reordering a floating
 average. A proof can establish independence from the visitation order, or
 it can match the permitted schedules on both sides when the observation
-allows this. A separate conditional check can report an assumption about
-the inputs. [The proof contract tests](ut/test_proof_contract.py) exercise
+allows this. A separate [conditional check](rbo_verifier/conditional_proofs.py)
+can report a premise about inputs or schedules. A proof about a projection
+covers only the reported columns together, in the requested observation.
+[The proof contract tests](ut/test_proof_contract.py) exercise
 these boundaries.
 
 ## What symbolic rows mean

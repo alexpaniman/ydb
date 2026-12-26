@@ -8,7 +8,7 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_aggregate_inputs
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_aggregate_inputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.integral_variance import (
     _rounded_sqrt, deviation_profile, sequential_sample_deviation, stable_variance_domain,
 )

@@ -3866,7 +3866,7 @@ as a nested `conditional_proof` to an `UNKNOWN` result. It checks the
 original pair at the requested bound, separately from any tighter input
 limits. The projection is checked first without the premise. Neither
 argument changes the overall verdict. For a terminal ordered page, the
-[matcher](rbo_verifier/bundle.py) compares the visible order and both
+[matcher](rbo_verifier/conditional_proofs.py) compares the visible order and both
 endpoints of the slice after composing literal limits and offsets. Matching
 sequences then yield matching slices even when a boundary cuts a tie.
 
@@ -3921,7 +3921,7 @@ Q77. Copying an order-sensitive subtotal would introduce independent
 choices and fails the check.
 
 For a fully visible final group
-with AVG on grouping keys, [the input projection](rbo_verifier/bundle.py)
+with AVG on grouping keys, [the input projection](rbo_verifier/conditional_proofs.py)
 can instead align the complete tuple by output positions and handle
 EXISTS predicates. The surrounding logical proof compares consumers,
 errors, ordering and limits with the same observation anchor. Any final
@@ -4044,7 +4044,7 @@ a full proof. The [tests](native_adapter/tests/test_group_csv.py) cover
 one-sided pruning, scalar errors, changed counts, aliases, HAVING,
 ordering, union port alignment and the Uint64 boundary.
 
-For a single physical result, [endpoint_reduction_projection](rbo_verifier/bundle.py)
+For a single physical result, [endpoint_reduction_projection](rbo_verifier/conditional_proofs.py)
 starts again from the original Initial and Final plans and the requested
 bounds. The [stage check](rbo_verifier/physical_congruence.py) must account
 for every partial state, prove that groups meet at one task, and match
@@ -5385,7 +5385,7 @@ query, a limit inferred from one slot is just a candidate for the entire
 query. The verifier checks the original endpoints of every slot under
 one common domain. A failure in any slot rules out that candidate.
 
-For concatenation, [the proposal](rbo_verifier/bundle.py) splits the
+For concatenation, [the proposal](rbo_verifier/conditional_proofs.py) splits the
 remaining bytes after literals across argument occurrences, counting a
 repeated field each time. It keeps existing tighter bounds. This estimate
 does not establish that each intermediate string fits. The fresh logical

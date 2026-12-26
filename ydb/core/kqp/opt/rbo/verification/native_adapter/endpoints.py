@@ -125,7 +125,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
         report = {"scope": scope + "moment_inputs", "input_conditions": {
             "avg": AVG_INPUT_CONDITION, "stddev_samp": DEVIATION_INPUT_CONDITION}}
     elif schedules:
-        from rbo_verifier.bundle import reduction_schedule_condition
+        from rbo_verifier.conditional_proofs import reduction_schedule_condition
         report = reduction_schedule_condition()
     elif concat:
         report = {"scope": scope + "concat_inputs", "input_condition": "concat_row_bytes_v1"}
@@ -170,7 +170,7 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                 bound = replace(bound, caps=caps)
             report.update(bound_json(bound))
             if schedules:
-                from rbo_verifier.bundle import verify_logical_reduction_schedules
+                from rbo_verifier.conditional_proofs import verify_logical_reduction_schedules
                 sites, kind, mode, projection = verify_logical_reduction_schedules(before, after, observation, bound)
                 if projection is not None:
                     report["schedule_independent_projection"] = projection
@@ -185,11 +185,11 @@ def check_input_condition(arguments, load_endpoint, command, load_logical):
                 premise = None
             elif logical:
                 if concat:
-                    from rbo_verifier.bundle import verify_logical_concat_inputs
+                    from rbo_verifier.conditional_proofs import verify_logical_concat_inputs
                     proved, inputs, kind, mode = verify_logical_concat_inputs(before, after, observation, bound)
                     key = "concat_inputs"
                 else:
-                    from rbo_verifier.bundle import verify_logical_aggregate_inputs
+                    from rbo_verifier.conditional_proofs import verify_logical_aggregate_inputs
                     deviation = command == "verify-moment-inputs"
                     proved, inputs, kind, mode = verify_logical_aggregate_inputs(
                         before, after, observation, bound, group_limit=options.max_group_rows if group_rows else None,

@@ -73,9 +73,9 @@ Read the enclosing status, conditions and output positions. A diagnostic can est
 | --- | --- | --- |
 | `smt` | [rbo_verifier/solver.py](../rbo_verifier/solver.py) | Exclude a mismatch by SMT. An in-domain result still leaves the reported exclusions open. |
 | `native_pair_chain` | [rbo_verifier/cli.py](../rbo_verifier/cli.py) | Compose verified adjacent pairs with the same observation, bounds and assumptions. |
-| `joint_reduction_congruence` | [rbo_verifier/bundle.py](../rbo_verifier/bundle.py) | Match aggregate inputs assuming the same joint choices of reduction schedules on both sides. |
+| `joint_reduction_congruence` | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) | Match aggregate inputs assuming the same joint choices of reduction schedules on both sides. |
 | `logical_shared_input_replay` | [rbo_verifier/shared_subtrees.py](../rbo_verifier/shared_subtrees.py) | Replay a shared input at every copy. This proves inclusion only in the reported direction. |
-| `physical_reduction_projection` | [rbo_verifier/bundle.py](../rbo_verifier/bundle.py) | Prove the reported output positions after checking the physical fold. Other positions remain open. |
+| `physical_reduction_projection` | [rbo_verifier/conditional_proofs.py](../rbo_verifier/conditional_proofs.py) | Prove the reported output positions after checking the physical fold. Other positions remain open. |
 | `keyed_scalar_demand_congruence` | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) | Match per-key scalar demand under the reported error timing assumption. |
 | `scalar_demand_congruence` | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) | Match scalar demand under the reported error timing assumption. |
 | `scalar_timing_smt` | [native_adapter/scalar_timing.py](../native_adapter/scalar_timing.py) | Use SMT to rule out mismatches under the reported error timing assumption. |

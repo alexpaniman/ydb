@@ -290,10 +290,10 @@ def first_proof(snapshots, limits, prove):
 
 def double_group_proof(before, after, observation, bound, timeout_ms, solver):
     """Suggest a group cap for a matched Double expansion and prove the original pair again."""
-    from .bundle import _logical_aggregate_pair
+    from .conditional_proofs import logical_aggregate_pair
     from .double_reductions import match_double_groups
 
-    _, left, right, _, _ = _logical_aggregate_pair(before, after, observation, bound, stable_avg_union=False)
+    _, left, right, _, _ = logical_aggregate_pair(before, after, observation, bound, stable_avg_union=False)
     groups = match_double_groups(left, right, bound)
     if groups is None or not any(g.unstable for g in groups):
         return None

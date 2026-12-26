@@ -17,6 +17,12 @@ from .scan_filters import filtered_domain, stored_filter
 from .types import DOUBLE, INTEGER_TYPES, integer_bounds, is_exact_group_type
 
 
+def aggregate_groups(snapshot: Snapshot) -> list[dict]:
+    """Identify the grouping inputs in the original plan before any proof reductions."""
+    return [{"node": n.id, "input": n.input, "keys": list(n.keys)}
+            for n in snapshot.plan.nodes if isinstance(n, Aggregate)]
+
+
 def _contains_scan_key(source, columns, nodes, catalog):
     """Follow only direct aliases through operators that cannot add copies."""
     while isinstance(source, (Filter, Project)):

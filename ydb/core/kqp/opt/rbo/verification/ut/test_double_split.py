@@ -9,7 +9,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, floating, 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.average_limits import double_group_proof
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_reduction_schedules
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_reduction_schedules
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import RelationError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr, Filter, Project, Projection, SnapshotError, UniqueKey, parse_snapshot,

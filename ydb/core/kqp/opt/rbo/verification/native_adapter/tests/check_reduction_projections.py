@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 from native_adapter.cli import load_for_verification
-from rbo_verifier.bundle import logical_reduction_projection
+from rbo_verifier.conditional_proofs import logical_reduction_projection
 from rbo_verifier.ir import Aggregate, Expr, Filter
 from rbo_verifier.verify import build_transformation_pair_problem
 

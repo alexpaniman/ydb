@@ -1203,7 +1203,7 @@ class CheckedConcatProofTest(unittest.TestCase):
         assert_abstract_candidate(self, problem)
 
     def test_same_selector_sees_the_same_visits_even_when_a_name_can_be_discarded(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_concat_inputs
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_concat_inputs
 
         for top in (False, True):
             before, after = (_name_product(inner, top=top) for inner in (False, True))
@@ -1257,7 +1257,7 @@ class CheckedConcatProofTest(unittest.TestCase):
                             self.assertIsNone(problem)
 
     def test_logical_concat_through_filter_reordering_and_top_requires_each_input_tuple(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_concat_inputs
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_concat_inputs
 
         before = _native_concat(_six_scan_snapshot(), prefix="t0").snapshot
         raw = _six_scan_snapshot()
@@ -1291,7 +1291,7 @@ class CheckedConcatProofTest(unittest.TestCase):
                         self.assertEqual(condition["literal_bytes"], 2)
 
     def test_logical_concat_condition_rejects_changed_eligibility_sort_limit_and_payload(self):
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_concat_inputs
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_concat_inputs
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import logical_concat_observation
 
         before = _native_concat(_six_scan_snapshot(), prefix="t0")

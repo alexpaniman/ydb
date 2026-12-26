@@ -7,7 +7,9 @@ import json
 import math
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, cli, endpoint_probe, moment_examples, restricted_proof, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
+    bundle, cli, conditional_proofs, endpoint_probe, moment_examples, restricted_proof, verify,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_inputs import moment_requirements
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds, resolve_table_bounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -66,7 +68,7 @@ class EndpointProbeTest(unittest.TestCase):
         local = replace(edge, kind="map", keys=(), hash_function=None, use_spilling=None)
         misrouted = replace(right, stage_graph=replace(right.stage_graph, edges=(local,)))
         for changed in (misrouted, counted_mean(True, count="a.k")):
-            self.assertIsNone(bundle.endpoint_reduction_projection(((left, changed),), BOUND))
+            self.assertIsNone(conditional_proofs.endpoint_reduction_projection(((left, changed),), BOUND))
 
     @unittest.skipUnless(SOLVER, "needs Z3")
     def test_projected_counts_against_explicit_task_rows(self):

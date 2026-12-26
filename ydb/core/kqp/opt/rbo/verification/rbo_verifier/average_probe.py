@@ -14,7 +14,7 @@ from .bounds import (
     KeyRowBound, RowBound, TableRowBounds, as_table_bounds, at_most_rows, bound_json, column_integer_range,
     default_rows, table_rows,
 )
-from .bundle import verify_logical_aggregate_inputs
+from .conditional_proofs import verify_logical_aggregate_inputs
 from .group_cardinality import scan_source
 from .methods import Method
 from .problem import diagnostic_problem

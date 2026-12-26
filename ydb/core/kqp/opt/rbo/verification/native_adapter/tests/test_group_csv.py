@@ -264,7 +264,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         from rbo_verifier.deadline import ConstructionTimeout
 
         report = {"status": "UNKNOWN", "reason": "unresolved"}
-        with patch("rbo_verifier.bundle._matched_reductions", side_effect=ConstructionTimeout) as check:
+        with patch("rbo_verifier.conditional_proofs._matched_reductions", side_effect=ConstructionTimeout) as check:
             explain_reductions(report, (self.before, self.after), self.before, 2)
         check.assert_called_once()
         self.assertEqual(report.pop("schedule_independent_projection")["columns"], ["k"])
@@ -961,7 +961,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         self.assertEqual(report["conditional_proof"]["matched_reductions"], standalone["matched_reductions"])
 
     def test_rounding_in_a_tie_breaker_preserves_only_the_leading_keys(self):
-        from rbo_verifier.bundle import logical_reduction_projection
+        from rbo_verifier.conditional_proofs import logical_reduction_projection
         from rbo_verifier.ir import BINARY64_ORDER_COMPARISON
         from rbo_verifier.verify import build_transformation_pair_problem
 
@@ -994,7 +994,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                 self.assertIsNone(logical_reduction_projection(left, other, left, 7))
 
     def test_leading_keys_preserve_the_slice_and_cannot_skip_a_hidden_key(self):
-        from rbo_verifier.bundle import logical_reduction_projection
+        from rbo_verifier.conditional_proofs import logical_reduction_projection
         from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, Limit
 
         key = SortOrder("k", True, True)

@@ -10,7 +10,7 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_evaluation import FloatingSchedule
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import verify_logical_reduction_schedules
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_reduction_schedules
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.double_reductions import match_double_groups
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, SnapshotError, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation

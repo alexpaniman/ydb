@@ -56,7 +56,7 @@ def optional_output_comparison(options, pair, observation, bound, started):
 
 def explain_reductions(report, inputs, observation, bound):
     """Keep projections, one-way proofs and schedule assumptions separate from the verdict."""
-    from .bundle import explain_logical_reductions
+    from .conditional_proofs import explain_logical_reductions
 
     if report.get("status") != "UNKNOWN":
         return
@@ -69,7 +69,7 @@ def explain_reductions(report, inputs, observation, bound):
 def pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver, boundaries):
     """Use the same fallback whether or not a small example was attempted."""
     from . import average_limits, decimal_probe
-    from .bundle import concat_limit_diagnostic, concat_limits
+    from .conditional_proofs import concat_limit_diagnostic, concat_limits
     from .ir import BINARY64_SEMANTIC_MODE
     from .restricted_proof import prove_restricted_pair, restricted_report
 

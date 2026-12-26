@@ -8,7 +8,7 @@ from itertools import product
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bundle import (
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import (
     logical_reduction_projection, verify_logical_aggregate_inputs,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows

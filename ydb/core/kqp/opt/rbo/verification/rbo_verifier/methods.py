@@ -182,7 +182,7 @@ class ReportMethod(_Entry):
         "Compose verified adjacent pairs with the same observation, bounds and assumptions.",
     )
     REDUCTION_SCHEDULES = (
-        "joint_reduction_congruence", "bundle",
+        "joint_reduction_congruence", "conditional_proofs",
         "Match aggregate inputs assuming the same joint choices of reduction schedules on both sides.",
     )
     SHARED_REPLAY = (
@@ -190,7 +190,7 @@ class ReportMethod(_Entry):
         "Replay a shared input at every copy. This proves inclusion only in the reported direction.",
     )
     PHYSICAL_PROJECTION = (
-        "physical_reduction_projection", "bundle",
+        "physical_reduction_projection", "conditional_proofs",
         "Prove the reported output positions after checking the physical fold. Other positions remain open.",
     )
     KEYED_DEMAND = (
