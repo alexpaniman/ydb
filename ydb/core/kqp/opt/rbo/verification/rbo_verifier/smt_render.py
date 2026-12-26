@@ -129,274 +129,128 @@ class RenderContext:
                 return name
 
 
-def _bounded_identity_discovery(root: Term) -> list[Term] | None:
-    """Collect one quantifier scope while structural CSE stays bounded."""
+def _structural_ids(root: Term, progress: Progress | None) -> dict[int, int] | None:
+    """Intern equal structures in a bounded scope, falling back to object identity.
 
-    discovery: list[Term] = []
-    seen: set[int] = set()
-    pending = [root]
+    Visit children first so the key is shallow even for a very deep expression.
+    Count on entry so a deep path cannot bypass the cap until its first leaf.
+    Quantifiers are opaque here. Their bodies are separate scopes.
+    """
+    identities: dict[int, int] = {}
+    structures: dict[tuple[object, ...], int] = {}
+    pending = [(root, False)]
+    count = 0
     while pending:
-        term = pending.pop()
+        term, expanded = pending.pop()
         identity = id(term)
-        if identity in seen:
+        if identity in identities:
             continue
-        seen.add(identity)
-        discovery.append(term)
-        if len(discovery) > _MAX_STRUCTURAL_CSE_SCOPE_NODES:
-            return None
+        if not expanded:
+            count += 1
+            if count > _MAX_STRUCTURAL_CSE_SCOPE_NODES:
+                return None
+            if term.operation in {"forall", "exists"}:
+                identities[identity] = identity
+                continue
+            if term.arguments:
+                pending.append((term, True))
+                pending.extend((child, False) for child in reversed(term.arguments) if id(child) not in identities)
+                continue
+        key = (term.__class__, term.sort, term.operation, term.atom,
+               tuple(identities[id(child)] for child in term.arguments))
+        identities[identity] = structures.setdefault(key, identity)
+    if progress:
+        progress.advance(count)
+    return identities
+
+
+def _binding_groups(root: Term, identify: Callable[[Term], int],
+                    progress: Progress | None) -> list[list[Term]]:
+    """Collect let bindings in dependency levels, breaking ties by first discovery."""
+    # Visit a distinct parent only once. If it occurs again, its alias
+    # already shares all of its children. Quantifier bodies get a new scope.
+    seen: dict[int, Term | None] = {}
+    postorder: list[Term] = []
+    pending = [(root, False)]
+    while pending:
+        term, expanded = pending.pop()
+        if expanded:
+            postorder.append(term)
+            continue
+        key = identify(term)
+        if key in seen:
+            seen[key] = term
+            continue
+        seen[key] = None
+        if progress and len(seen) % _CHECK_INTERVAL == 0:
+            progress.check()
         if term.operation in {"forall", "exists"}:
+            postorder.append(term)
             continue
-        pending.extend(reversed(term.arguments))
-    return discovery
+        pending.append((term, True))
+        for child in reversed(term.arguments):
+            if child.arguments:
+                pending.append((child, False))
+
+    shared = {key: term for key, term in seen.items() if term is not None}
+    if not shared:
+        return []
+    del seen
+    # A binding must be outside every binding which uses it. Its level
+    # is one more than the highest binding it depends on.
+    levels: dict[int, int] = {}
+    for term in postorder:
+        key = identify(term)
+        depth = 0
+        if term.operation not in {"forall", "exists"}:
+            for child in term.arguments:
+                if child.arguments:
+                    depth = max(depth, levels[identify(child)])
+        levels[key] = depth + (key in shared)
+        if progress and len(levels) % _CHECK_INTERVAL == 0:
+            progress.check()
+
+    by_level: dict[int, list[Term]] = {}
+    for key, term in shared.items():
+        by_level.setdefault(levels[key], []).append(term)
+    return [by_level[level] for level in sorted(by_level)]
+
+
+def _identifier(identities: dict[int, int] | None) -> Callable[[Term], int]:
+    if identities is None:
+        return id
+    return lambda term: identities[id(term)]
 
 
 def render_scope(root: Term, context: RenderContext) -> str:
-    """Linearize shared terms without lifting bound expressions.
+    """Render one scope with the same binding rules for both sharing strategies."""
+    identify = _identifier(_structural_ids(root, context.progress))
+    groups = _binding_groups(root, identify, context.progress)
+    aliases = {identify(term): context.fresh_alias() for group in groups for term in group}
+    body = _render_term(root, context, aliases, identify)
+    if not groups:
+        return body
 
-    Quantifier bodies start fresh scopes because their symbol names deliberately
-    shadow global witness constants.  Within one bounded scope, structurally
-    equal compound terms become let aliases; oversized scopes use the original
-    identity-only sharing.  Dependency levels use nested, parallel-binding
-    lets, so every alias is defined outside the aliases that refer to it.
-    """
-
-    identity_discovery = _bounded_identity_discovery(root)
-    if identity_discovery is None:
-        return _render_identity_scope(root, context)
-    if context.progress:
-        context.progress.advance(len(identity_discovery))
-
-    # Give every exact structure a small scope-local identity.  Keys contain
-    # only scalar metadata and already-computed child identities, so even deep
-    # Terms with colliding cached hashes never trigger recursive equality here.
-    # Quantifiers are opaque in their containing scope; their bodies are
-    # independently interned by the nested render_scope call below.
-    structural_ids: dict[int, int] = {}
-    structures: dict[tuple[object, ...], int] = {}
-    next_structural_id = 0
-    pending_structure = [(root, False)]
-    while pending_structure:
-        term, expanded = pending_structure.pop()
-        identity = id(term)
-        if identity in structural_ids:
-            continue
-        if term.operation in {"forall", "exists"}:
-            structural_ids[identity] = next_structural_id
-            next_structural_id += 1
-            continue
-        if not expanded:
-            pending_structure.append((term, True))
-            pending_structure.extend(
-                (argument, False)
-                for argument in reversed(term.arguments)
-                if id(argument) not in structural_ids
-            )
-            continue
-        structure = (
-            term.__class__,
-            term.sort,
-            term.operation,
-            term.atom,
-            tuple(structural_ids[id(argument)] for argument in term.arguments),
-        )
-        structural_id = structures.get(structure)
-        if structural_id is None:
-            structural_id = next_structural_id
-            next_structural_id += 1
-            structures[structure] = structural_id
-        structural_ids[identity] = structural_id
-
-    terms: dict[int, Term] = {}
-    discovery: list[int] = []
-    children: dict[int, tuple[int, ...]] = {}
-    for term in identity_discovery:
-        structural_id = structural_ids[id(term)]
-        if structural_id in terms:
-            continue
-        terms[structural_id] = term
-        discovery.append(structural_id)
-        children[structural_id] = (
-            ()
-            if term.operation in {"forall", "exists"}
-            else tuple(
-                structural_ids[id(argument)]
-                for argument in term.arguments
-            )
-        )
-
-    references = {structural_id: 0 for structural_id in discovery}
-    references[structural_ids[id(root)]] = 1
-    for structural_id in discovery:
-        for child in children[structural_id]:
-            references[child] += 1
-    candidates = {
-        structural_id
-        for structural_id in discovery
-        if (
-            references[structural_id] > 1
-            and terms[structural_id].arguments
-        )
-    }
-    if not candidates:
-        return _render_unshared(root, context)
-
-    levels: dict[int, int] = {}
-    maximum_below: dict[int, int] = {}
-    pending_levels = [(structural_ids[id(root)], False)]
-    while pending_levels:
-        structural_id, expanded = pending_levels.pop()
-        if structural_id in maximum_below:
-            continue
-        if not expanded:
-            pending_levels.append((structural_id, True))
-            pending_levels.extend(
-                (child, False)
-                for child in reversed(children[structural_id])
-                if child not in maximum_below
-            )
-            continue
-        child_level = max(
-            (maximum_below[child] for child in children[structural_id]),
-            default=0,
-        )
-        if structural_id in candidates:
-            levels[structural_id] = child_level + 1
-            child_level += 1
-        maximum_below[structural_id] = child_level
-
-    by_level: dict[int, list[int]] = {}
-    for structural_id in discovery:
-        if structural_id in candidates:
-            by_level.setdefault(levels[structural_id], []).append(
-                structural_id
-            )
-    aliases = {
-        structural_id: context.fresh_alias()
-        for level in sorted(by_level)
-        for structural_id in by_level[level]
-    }
-    body = _render_term(root, context, aliases, structural_ids)
-    # Build wrappers separately instead of repeatedly copying the growing body.
+    # Render from the body outward so nested quantifier names stay stable.
+    # Join the wrappers once to avoid copying a growing expression per level.
     prefixes = []
-    for level in sorted(by_level, reverse=True):
-        rendered_bindings = []
-        for structural_id in by_level[level]:
-            definition = _render_term(
-                terms[structural_id],
-                context,
-                aliases,
-                structural_ids,
-                structural_id,
-            )
-            rendered_bindings.append(
-                f"({aliases[structural_id]} {definition})"
-            )
-        bindings = " ".join(rendered_bindings)
-        prefixes.append(f"(let ({bindings}) ")
-    return "".join([*reversed(prefixes), body, ")" * len(prefixes)])
-
-
-def _render_identity_scope(root: Term, context: RenderContext) -> str:
-    """Render one oversized scope with the original identity-only sharing."""
-
-    # Only repeated compound terms need aliases. Keep first-visit order for
-    # deterministic names, marking repeats in place without counting edges.
-    seen: dict[int, Term | None] = {}
-    pending = [root]
-    while pending:
-        term = pending.pop()
-        if not term.arguments:
-            continue
-        identity = id(term)
-        if identity in seen:
-            seen[identity] = term
-            continue
-        seen[identity] = None
-        if context.progress and len(seen) % _CHECK_INTERVAL == 0:
-            context.progress.check()
-        if term.operation in {"forall", "exists"}:
-            continue
-        pending.extend(reversed(term.arguments))
-    shared = {identity: term for identity, term in seen.items() if term is not None}
-    del seen
-    if not shared:
-        return _render_unshared(root, context)
-
-    maximum_below: dict[int, int] = {}
-    pending_levels = [(root, False)]
-    while pending_levels:
-        term, expanded = pending_levels.pop()
-        identity = id(term)
-        if identity in maximum_below:
-            continue
-        if not expanded:
-            pending_levels.append((term, True))
-            if term.operation not in {"forall", "exists"}:
-                pending_levels.extend(
-                    (argument, False)
-                    for argument in reversed(term.arguments)
-                    if argument.arguments and id(argument) not in maximum_below
-                )
-            continue
-        child_level = 0
-        if term.operation not in {"forall", "exists"}:
-            child_level = max(
-                (
-                    maximum_below[id(argument)]
-                    for argument in term.arguments
-                    if argument.arguments
-                ),
-                default=0,
-            )
-        if identity in shared:
-            child_level += 1
-        maximum_below[identity] = child_level
-        if context.progress and len(maximum_below) % _CHECK_INTERVAL == 0:
-            context.progress.check()
-
-    by_level: dict[int, list[Term]] = {}
-    for identity, term in shared.items():
-        by_level.setdefault(maximum_below[identity], []).append(term)
-    del maximum_below, shared
-    aliases = {
-        id(term): context.fresh_alias()
-        for level in sorted(by_level)
-        for term in by_level[level]
-    }
-    body = _render_term(root, context, aliases)
-    prefixes = []
-    for level in sorted(by_level, reverse=True):
-        rendered_bindings = []
-        for term in by_level[level]:
-            identity = id(term)
-            definition = _render_term(
-                term,
-                context,
-                aliases,
-                defining=identity,
-            )
-            rendered_bindings.append(
-                f"({aliases[identity]} {definition})"
-            )
-        bindings = " ".join(rendered_bindings)
-        prefixes.append(f"(let ({bindings}) ")
-    return "".join([*reversed(prefixes), body, ")" * len(prefixes)])
-
-
-def _render_unshared(term: Term, context: RenderContext) -> str:
-    """Render without aliases while giving nested quantifiers their own DAG scope."""
-
-    return _render_term(term, context, {})
+    for group in reversed(groups):
+        rendered = []
+        for term in group:
+            alias = aliases[identify(term)]
+            definition = _render_term(term, context, aliases, identify)
+            rendered.append(f"({alias} {definition})")
+        prefixes.append(f"(let ({' '.join(rendered)}) ")
+    return "".join([*reversed(prefixes), body, ")" * len(groups)])
 
 
 def _render_term(
     root: Term,
     context: RenderContext,
     aliases: dict[int, str],
-    structural_ids: dict[int, int] | None = None,
-    defining: int | None = None,
+    identify: Callable[[Term], int],
 ) -> str:
-    """Render one scope with an explicit stack and optional let aliases."""
+    """Render the root itself. Only its children can use aliases."""
 
     pieces: list[str] = []
     pending: list[Term | str] = [root]
@@ -412,20 +266,12 @@ def _render_term(
             continue
 
         if first:
-            bypass = defining
             first = False
         else:
             pieces.append(" ")
-            bypass = None
-        render_id = (
-            id(item)
-            if structural_ids is None
-            else structural_ids[id(item)]
-        )
-        alias = aliases.get(render_id)
-        if alias is not None and render_id != bypass:
-            pieces.append(alias)
-            continue
+            if aliases and (alias := aliases.get(identify(item))) is not None:
+                pieces.append(alias)
+                continue
         if item.operation == "symbol":
             assert isinstance(item.atom, str)
             pieces.append(item.atom)

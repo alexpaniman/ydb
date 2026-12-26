@@ -1179,17 +1179,26 @@ unchanged; the proof still must rule them out. Counterexample output includes a
 | [value_transport.py](rbo_verifier/value_transport.py), [stages.py](rbo_verifier/stages.py) | Explicit scalar/physical-state/proof-hint transport, task execution, routing, locality, and occurrence/certificate propagation. |
 | [sort_strategy.py](rbo_verifier/sort_strategy.py) | Pure cost/certificate-based encoding selection; choosing an encoding still affects the trusted proof path. |
 | [ordinal_proof.py](rbo_verifier/ordinal_proof.py), [outcomes.py](rbo_verifier/outcomes.py) | Candidate execution checks, slot alignment, choice correspondence and comparison of outcome languages. |
-| [sort_network.py](rbo_verifier/sort_network.py), [smt.py](rbo_verifier/smt.py) | Exact network topology, typed owned terms, binder hygiene, structural sharing, and SMT serialization. |
+| [Sort network](rbo_verifier/sort_network.py), [typed terms](rbo_verifier/smt.py), [SMT renderer](rbo_verifier/smt_render.py) | Exact network topology, term ownership, local bindings, structural sharing and SMT serialization. |
 | [Admission](rbo_verifier/admission.py), [bounds](rbo_verifier/bounds.py), [methods](rbo_verifier/methods.py) | Check the observation and the input domain. Distinguish reductions, diagnostics and replay. |
 | [Pair construction](rbo_verifier/verify.py), [bundles](rbo_verifier/bundle.py), [evaluation](rbo_verifier/evaluation.py) | Select reductions or explicit evaluation. Share inputs and collect mandatory exclusions for every result slot. |
 | [Problem](rbo_verifier/problem.py), [solver](rbo_verifier/solver.py), [protocol](rbo_verifier/smt_process.py) | Associate evidence with a bounded claim. Interpret each answer under the original deadline and require full coverage before proving equality. |
 | [Replay](rbo_verifier/replay.py), [witness](rbo_verifier/witness.py) | Decode concrete inputs, check realizability and replay abstract candidates without fixing the solver's choice of functions. |
 
+The [renderer](rbo_verifier/smt_render.py) writes a shared subexpression
+once and refers to it by a local `let` name. For example, two references
+to `x + 1` may share a name inside one scope. If a quantifier binds `x`,
+the same expression inside the quantifier must use its local `x`.
+Each binder therefore starts a new scope. Small scopes can share terms
+with identical structure. Above 16,384 nodes only references to the same
+term object share a binding. Both strategies group the bindings by
+dependency so no binding needs a sibling defined in parallel.
+
 Large-script quantifier rendering may reuse an immutable body's independently
 hygienic text and complete source-name set. Enclosing lets still reserve those
 names, and cached roots stay alive to prevent object-identity reuse. The cache
 is per Script, capped at 128 MiB including name storage and 4,096 entries, and
-activates at 65,536 source DAG nodes. Small scripts retain the original renderer.
+activates at 65,536 source DAG nodes. Small scripts skip the scope cache.
 Declaration/assertion changes still invalidate the complete-body cache.
 
 Private exporter helpers include [read ranges](read_range_predicate_impl.h),
@@ -5208,9 +5217,12 @@ uses that same predicate for model extraction, and an unresolved group keeps
 the result UNKNOWN. Multiple logical outcomes and the binary64 universal
 comparison retain their previous strategies.
 
-One global solver deadline covers rendering, all solver checks and model
-extraction. Subprocess waits cannot extend beyond it. Late UNSAT and late
-models remain inconclusive; no timeout is treated as proof.
+One [solver deadline](rbo_verifier/smt_process.py) covers rendering,
+solver processes and model extraction. Large graph walks check it in
+chunks. The verifier sends only a complete formula and rejects late
+answers. A timely SAT answer for the exact mismatch can still establish
+a difference if model extraction times out. If the witness needs replay
+or a domain check, missing model values leave it unconfirmed.
 
 
 ### Synchronous indexes and complete-key LookupRows

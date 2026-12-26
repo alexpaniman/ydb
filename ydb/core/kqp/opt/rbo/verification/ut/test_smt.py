@@ -260,7 +260,31 @@ class SmtTest(unittest.TestCase):
         self.assertEqual(solved.returncode, 0, solved.stderr)
         self.assertEqual(solved.stdout.strip(), "unsat", solved.stdout)
 
-    def test_small_scripts_retain_the_original_quantifier_renderer(self):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_binding_policies_agree_with_inline_terms_across_a_scope_boundary(self):
+        x = smt.symbol("rbo_let_0", smt.INT)
+        y = smt.symbol("y", smt.INT)
+        first, second = smt.add(x, y), smt.add(x, y)
+        self.assertIsNot(first, second)
+        # A duplicated parent and its separately reused child need two
+        # binding levels. One occurrence also binds y locally.
+        pair = smt.add(first, second)
+        expression = smt.lt(smt.add(pair, pair, first), smt.int_value(10))
+        predicate = smt.and_(expression, smt.exists((y,), smt.and_(expression, smt.eq(y, smt.ONE))))
+        inline = predicate.render()
+        variants = []
+        for cap in (0, 8, 16384):
+            with mock.patch.object(smt_render, "_MAX_STRUCTURAL_CSE_SCOPE_NODES", cap):
+                variants.append(predicate.render_shared())
+        self.assertNotEqual(variants[0], variants[-1])
+        differences = " ".join(f"(not (= {inline} {variant}))" for variant in variants)
+        formula = (f"(set-logic ALL)\n(declare-const {x.render()} Int)\n(declare-const y Int)\n"
+                   f"(assert (or {differences}))\n(check-sat)\n")
+        solved = subprocess.run((SOLVER, "-in"), input=formula, text=True, capture_output=True, timeout=15)
+        self.assertEqual(solved.returncode, 0, solved.stderr)
+        self.assertEqual(solved.stdout.strip(), "unsat")
+
+    def test_small_scripts_skip_the_quantifier_scope_cache(self):
         script = smt.Script()
         bound = smt.symbol("bound", smt.INT)
         body = _structurally_repeated_successor_comparison("bound")
