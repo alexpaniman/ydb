@@ -48,7 +48,7 @@ from ydb.core.kqp.opt.rbo.verification.replay.observation import (
     optimizer_mode,
     parse_result,
 )
-from ydb.core.kqp.opt.rbo.verification.replay.runner import Target, run_replay
+from ydb.core.kqp.opt.rbo.verification.replay.runner import Target, YdbCli, run_replay
 
 
 SOLVER = (
@@ -610,11 +610,23 @@ class ResultTest(unittest.TestCase):
     def test_result_parser_rejects_floats_and_wrong_columns(self):
         with self.assertRaisesRegex(ReplayError, "floating"):
             parse_result('[{"x":1.5}]', ("x",))
+        with self.assertRaisesRegex(ReplayError, "duplicate JSON key"):
+            parse_result('[{"x":0,"x":1}]', ("x",))
         with self.assertRaisesRegex(ReplayError, "columns"):
             parse_result('[{"y":1}]', ("x",))
 
 
 class OptimizerModeTest(unittest.TestCase):
+    def test_ambiguous_explain_cannot_select_the_optimizer(self):
+        target = Target("candidate", "grpc://candidate", "/Root/new")
+        client = YdbCli("unused", 1)
+        ambiguous = '{"SimplifiedPlan": {"OptimizerStats": {}, "OptimizerStats": null}}'
+        with mock.patch.object(client, "command", return_value=ambiguous):
+            with self.assertRaisesRegex(ReplayError, "duplicate JSON key 'OptimizerStats'"):
+                client.explain(target, "SELECT 1")
+        with mock.patch.object(client, "command", return_value='{"SimplifiedPlan": {"cost": 1.5}}'):
+            self.assertEqual(client.explain(target, "SELECT 1")["SimplifiedPlan"]["cost"], 1.5)
+
     def test_distinguishes_current_legacy_and_new_stats_shapes(self):
         legacy = {"SimplifiedPlan": {"OptimizerStats": {
             "JoinsCount": 1,

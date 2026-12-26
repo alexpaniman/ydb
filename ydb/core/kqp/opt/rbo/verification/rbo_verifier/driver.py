@@ -8,7 +8,6 @@ comparison can establish equivalence over the requested domain.
 from __future__ import annotations
 
 import hashlib
-import json
 import time
 from argparse import Namespace
 from dataclasses import dataclass
@@ -28,7 +27,7 @@ from .explanations import (
 from .input_options import requested_fields, resolve_input_bounds, unresolved_restrictions
 from .ir import (
     NativeContextBoundary, NativeWindowProgram, ResultObservation, Snapshot, SnapshotError,
-    load_snapshot, parse_snapshot,
+    load_snapshot, parse_snapshot_bytes,
 )
 from .methods import Method, ReportMethod
 from .native_pair import (
@@ -181,14 +180,14 @@ def _load(options, metadata, native_loader, capture_loader, observation_loader, 
         after = after.snapshot if isinstance(after, NativeContextBoundary) else after
         pairs = ((before, after),)
     else:
-        if options.diagnostic_observation_snapshot is not None:
-            try:
+        try:
+            if options.diagnostic_observation_snapshot is not None:
                 source = options.diagnostic_observation_snapshot.read_bytes()
                 metadata["observation_snapshot_sha256"] = hashlib.sha256(source).hexdigest()
-                observation = parse_snapshot(json.loads(source.decode("utf-8")))
-            except (OSError, UnicodeError, ValueError, RecursionError) as error:
-                raise SnapshotError(f"cannot load observation snapshot: {error}") from error
-        pairs = ((load_snapshot(options.before), load_snapshot(options.after)),)
+                observation = parse_snapshot_bytes(source, options.diagnostic_observation_snapshot)
+            pairs = ((load_snapshot(options.before), load_snapshot(options.after)),)
+        except OSError as error:
+            raise _InvalidRequest(f"cannot read snapshot: {error}") from error
 
     if native_loader is not None or options.capture is not None:
         if warnings := list(runtime_warnings(pairs)):

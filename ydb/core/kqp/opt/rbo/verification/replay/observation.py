@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from typing import Any, Mapping, Sequence
 
+from ..rbo_verifier.json_input import JsonInputError, decode_json
 from .model import ReplayError, canonical_json, require_mapping
 
 
@@ -34,28 +34,9 @@ def optimizer_mode(plan: Any) -> tuple[str, Mapping[str, Any] | None]:
 
 
 def parse_result(text: str, expected_columns: tuple[str, ...]) -> list[Mapping[str, Any]]:
-    def duplicate_keys(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ReplayError(f"query result contains duplicate key {key!r}")
-            result[key] = value
-        return result
-
-    def reject_float(value: str) -> None:
-        raise ReplayError(f"query result contains unsupported floating value {value!r}")
-
-    def reject_constant(value: str) -> None:
-        raise ReplayError(f"query result contains non-standard value {value!r}")
-
     try:
-        result = json.loads(
-            text,
-            object_pairs_hook=duplicate_keys,
-            parse_float=reject_float,
-            parse_constant=reject_constant,
-        )
-    except json.JSONDecodeError as error:
+        result = decode_json(text, integers_only=True)
+    except JsonInputError as error:
         raise ReplayError(f"query did not return one JSON array: {error}") from error
     if not isinstance(result, list):
         raise ReplayError("query result is not one JSON array")

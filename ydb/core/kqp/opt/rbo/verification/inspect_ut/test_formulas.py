@@ -128,7 +128,7 @@ class FormulaExportTest(unittest.TestCase):
         with self.assertRaisesRegex(InspectionError, "unknown SMT operation"):
             formulas.TermDag(()).ref(smt.Term("Bool", "future"))
         before, after = _sources()
-        with self.assertRaisesRegex(InspectionError, "duplicate snapshot JSON key"):
+        with self.assertRaisesRegex(InspectionError, "duplicate JSON key"):
             formulas.prepare_formulas(b'{"format": 1, "format": 2}', after, 2)
         with tempfile.TemporaryDirectory() as directory:
             paths = [Path(directory) / name for name in ("before.json", "after.json")]

@@ -7,13 +7,13 @@ before any proof can consume them.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Iterator, Mapping, Sequence, TypeAlias
 
 from . import decimal, join
+from .json_input import JsonInputError, decode_json
 from .list_parameters import LIST_TYPES
 from .types import (
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TEXT_CONVERSIONS,
@@ -727,6 +727,13 @@ def _fail(path: str, message: str) -> None:
 def _string(value: Any, path: str) -> str:
     if not isinstance(value, str) or not value:
         _fail(path, "expected a non-empty string")
+    if not value.isascii():
+        # A JSON escape can represent an unpaired surrogate even in a
+        # well-formed UTF-8 file. Names must round-trip through the exporter.
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            _fail(path, "expected valid Unicode")
     return value
 
 
@@ -822,15 +829,18 @@ def parse_snapshot_with_schemas(value: Any) -> tuple[Snapshot, dict[str, dict[st
     return snapshot, validate_snapshot(snapshot)
 
 
-def load_snapshot(path: str | Path) -> Snapshot:
+def parse_snapshot_bytes(source: bytes, origin: str | Path = "snapshot") -> Snapshot:
+    """Validate the exact bytes used for hashing, inspection or verification."""
     try:
-        with Path(path).open("r", encoding="utf-8") as stream:
-            value = json.load(stream)
-    except json.JSONDecodeError as error:
-        raise SnapshotError(f"{path}: invalid JSON: {error}") from error
+        return parse_snapshot(decode_json(source))
+    except JsonInputError as error:
+        raise SnapshotError(f"{origin}: invalid JSON: {error}") from error
     except RecursionError as error:
-        raise SnapshotError(f"{path}: JSON nesting exceeds the decoder limit") from error
-    return parse_snapshot(value)
+        raise SnapshotError(f"{origin}: snapshot nesting exceeds the validation limit") from error
+
+
+def load_snapshot(path: str | Path) -> Snapshot:
+    return parse_snapshot_bytes(Path(path).read_bytes(), path)
 
 
 def plan_node_inputs(node: PlanNode) -> tuple[str, ...]:

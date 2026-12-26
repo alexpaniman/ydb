@@ -37,6 +37,51 @@ to the same command proves the same observation by `smt`. This checks the
 shortcut against the row evaluator. Both checks still rely on the same
 adapter, type rules and scalar semantics.
 
+## Use the verifier from Python
+
+The [Observatory examples](../verification_explorer/demo/README.md) include
+semantic JSON snapshots. Try the TPC-H Q12 example in this directory with
+`RBO_Z3` set. For native archives use the adapter command above.
+
+```python
+import os
+from pathlib import Path
+from rbo_verifier import load_snapshot, verify
+
+demo = Path("../verification_explorer/demo")
+before = load_snapshot(demo / "tpch12.before.json")
+after = load_snapshot(demo / "tpch12.after.json")
+problem = verify.build_problem(before, after, row_bound=2, use_physical_congruence=True)
+result = verify.solve(problem, os.environ["RBO_Z3"], timeout_ms=10000)
+print(result.to_json())
+print(problem.proof_method)
+```
+
+This example reports `VERIFIED_BOUNDED` and `physical_plan_congruence`.
+The method identifies the reduction. Only the result establishes that the
+remaining checks passed.
+
+| What to check | Entry point |
+| --- | --- |
+| Initial and routed Final | [verify.build_problem](rbo_verifier/verify.py) |
+| Two logical plans under the original query's ordering | [verify.build_transformation_pair_problem](rbo_verifier/verify.py) with `observation_snapshot=initial` |
+| All buffered results together | [bundle.build_bundle_problem](rbo_verifier/bundle.py) on a tuple of Initial and Final pairs |
+| One saved counterexample | [verify.replay_input](rbo_verifier/solver.py) with a fresh problem, solver, tables and any parameters |
+| Extra assumptions on input rows | [conditional_proofs.verify_logical_inputs](rbo_verifier/conditional_proofs.py) or [bundle.verify_inputs](rbo_verifier/bundle.py) with a [Condition](rbo_verifier/conditions.py). Keep all reported premises and check every result slot. |
+
+Build a new problem whenever the plans, bounds or restrictions change.
+The builders own the proof fields of `Problem`. A `structural_only=True`
+request can return `None` if no structural rule applies. That outcome makes
+no claim about equality.
+
+The verifier, inspector and replay tools read [strict JSON](rbo_verifier/json_input.py).
+For example, two conflicting `root` fields would let different readers
+compare different plans. The decoder rejects both identical and conflicting
+repetitions, including escaped spellings of the same key. If a saved trace
+predates a change to the [normalized plan](inspector/plan.py), regenerate
+the trace on the original witness before replaying it. Compare the source
+archives separately using their raw byte hashes.
+
 ## Follow one comparison
 
 ```text

@@ -9,7 +9,6 @@ Integer atoms and proof bounds are strings so browsers cannot round them.
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -278,18 +277,7 @@ def prepare_formulas(before_source: bytes, after_source: bytes, row_bound: int) 
 
 
 def _parse_source(source: bytes) -> ir.Snapshot:
-    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-        result = {}
-        for name, value in items:
-            if name in result:
-                raise InspectionError(f"duplicate snapshot JSON key {name!r}")
-            result[name] = value
-        return result
-
-    def invalid_constant(value: str) -> None:
-        raise InspectionError(f"non-standard snapshot JSON constant {value!r}")
-
     try:
-        return ir.parse_snapshot(json.loads(source.decode("utf-8"), object_pairs_hook=pairs, parse_constant=invalid_constant))
-    except (ValueError, UnicodeError, RecursionError) as error:
+        return ir.parse_snapshot_bytes(source)
+    except ir.SnapshotError as error:
         raise InspectionError(f"invalid formula snapshot: {error}") from error

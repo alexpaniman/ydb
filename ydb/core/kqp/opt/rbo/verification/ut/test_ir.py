@@ -1,10 +1,12 @@
 import copy
+import json
 import tempfile
 import unittest
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     BINARY64_ORDER_COMPARISON,
     BINARY64_SEMANTIC_MODE,
@@ -891,6 +893,13 @@ class SnapshotTest(unittest.TestCase):
             with self.subTest(trait=trait), self.assertRaisesRegex(SnapshotError, "state|descriptor"):
                 validate_snapshot(replace(source, plan=replace(source.plan, nodes=nodes)))
 
+    def test_aggregate_function_must_be_named_before_looking_up_state(self):
+        source = count_star_snapshot()
+        for invalid in ([], {}, 0, None):
+            source["plan"]["nodes"][-1]["aggregates"][0]["function"] = invalid
+            with self.subTest(value=invalid), self.assertRaisesRegex(SnapshotError, r"\.function: expected"):
+                parse_snapshot(source)
+
     def test_binary64_mode_is_explicit_and_scalar_types_remain_strict(self):
         value = minimal_snapshot()
         value["semantic_mode"] = BINARY64_SEMANTIC_MODE
@@ -1652,6 +1661,62 @@ class SnapshotTest(unittest.TestCase):
         value["plan"]["root"] = "limit"
         value["plan"]["output"] = ["first", "second"]
         parse_snapshot(value)
+
+    def test_duplicate_root_cannot_select_a_different_plan_or_observation(self):
+        source = json.dumps(minimal_snapshot())
+        # Both spellings denote "root". Keeping the last one would silently
+        # select the filtered plan and make this comparison an identity.
+        conflict = source.replace('"root":', r'"roo\u0074":"scan","root":')
+        self.assertEqual(json.loads(conflict), minimal_snapshot())
+        with tempfile.TemporaryDirectory() as directory:
+            normal = Path(directory) / "normal.json"
+            ambiguous = Path(directory) / "ambiguous.json"
+            target = Path(directory) / "check.smt2"
+            normal.write_text(source, encoding="utf-8")
+            ambiguous.write_text(conflict, encoding="utf-8")
+
+            def compare(before, after, observation):
+                return cli.run([str(before), str(after), "--diagnostic-transformation-pair",
+                                "--diagnostic-observation-snapshot", str(observation), "--emit-smt", str(target)])
+
+            for index in range(3):
+                with self.subTest(role=index):
+                    paths = [normal] * 3
+                    paths[index] = ambiguous
+                    code, verdict = compare(*paths)
+                    self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
+                    self.assertIn("duplicate JSON key 'root'", verdict["reason"])
+                    self.assertFalse(target.exists())
+            self.assertEqual(compare(normal, normal, normal)[1]["status"], "FORMULA_EMITTED")
+            self.assertTrue(target.is_file())
+
+    def test_invalid_snapshot_files_fail_before_the_solver(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plan.json"
+            args = [str(path), str(path), "--solver", "unused"]
+            code, verdict = cli.run(args)
+            self.assertEqual((code, verdict["status"]), (2, "INVALID_ARGUMENT"))
+            self.assertIn("cannot read snapshot", verdict["reason"])
+            for bad in (b"\xff", b"NaN", b"Infinity", b"-Infinity", b"1e5000", b"{"):
+                with self.subTest(source=bad[:12]):
+                    path.write_bytes(b'{"plan":' + bad + b"}")
+                    with self.assertRaisesRegex(SnapshotError, "invalid JSON"):
+                        load_snapshot(path)
+                    code, verdict = cli.run(args)
+                    self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
+                    self.assertIn("invalid JSON", verdict["reason"])
+
+    def test_escaped_names_must_round_trip_through_utf8(self):
+        doc = minimal_snapshot()
+        for name in ("таблица", "\U0001F34E", "\ud800", "\udc00"):
+            doc["schema"]["tables"][0]["name"] = doc["plan"]["nodes"][0]["table"] = name
+            decoded = json.loads(json.dumps(doc))
+            with self.subTest(name=name):
+                if name in ("\ud800", "\udc00"):
+                    with self.assertRaisesRegex(SnapshotError, "valid Unicode"):
+                        parse_snapshot(decoded)
+                else:
+                    self.assertEqual(parse_snapshot(decoded).tables[0].name, name)
 
     def test_deep_json_file_fails_with_snapshot_error(self):
         with tempfile.TemporaryDirectory() as temp_dir:

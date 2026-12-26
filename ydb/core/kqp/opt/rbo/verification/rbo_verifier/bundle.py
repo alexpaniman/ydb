@@ -8,7 +8,6 @@ An error in any result hides every result, including a possible mismatch.
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -26,6 +25,7 @@ from .ir import (
     Aggregate, EmptySource, Filter, Join, Limit, Project, Scan, Snapshot, Sort, UnionAll, load_snapshot,
     snapshot_expressions,
 )
+from .json_input import JsonInputError, decode_json
 from .methods import Method
 from .outcomes import MismatchBranch
 from .problem import Problem, certified_problem, diagnostic_problem
@@ -33,21 +33,11 @@ from .stages import StageError
 from .types import UNICODE_CASE
 
 
-def _unique_object(items: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in items:
-        if key in result:
-            raise VerificationError(f"bundle manifest repeats field {key!r}")
-        result[key] = value
-    return result
-
-
 def load_bundle(path: str | Path) -> tuple[SnapshotPair, ...]:
     """Load a strict v1 manifest; array position is the client result slot."""
     path = Path(path)
     try:
-        with path.open(encoding="utf-8") as stream:
-            value = json.load(stream, object_pairs_hook=_unique_object)
+        value = decode_json(path.read_bytes())
         if (
             type(value) is not dict
             or set(value) != {"format", "version", "observation", "results"}
@@ -76,7 +66,7 @@ def load_bundle(path: str | Path) -> tuple[SnapshotPair, ...]:
                 snapshots.append(load_snapshot(source))
             pairs.append((snapshots[0], snapshots[1]))
         return tuple(pairs)
-    except (OSError, json.JSONDecodeError, RecursionError) as error:
+    except (OSError, JsonInputError, RecursionError) as error:
         raise VerificationError(f"{path}: cannot load result bundle: {error}") from error
 
 

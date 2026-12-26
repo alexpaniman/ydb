@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Sequence
 
 from ..rbo_verifier.ir import SnapshotError, load_snapshot
+from ..rbo_verifier.json_input import JsonInputError, decode_json
 from ..rbo_verifier.stages import TASKS
 from ..rbo_verifier.verify import SchemaMismatch, SolverError, VerificationError
 from .plan import InspectionError, render_snapshot
@@ -131,25 +132,9 @@ def _error(status: str, reason: str, exit_code: int = 2) -> int:
 
 
 def _load_verifier_witness(path: Path, row_bound: int) -> object:
-    def object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        result: dict[str, object] = {}
-        for key, value in pairs:
-            if key in result:
-                raise InvalidWitness(f"{path}: duplicate JSON key {key!r}")
-            result[key] = value
-        return result
-
-    def invalid_constant(value: str) -> None:
-        raise InvalidWitness(f"{path}: non-standard JSON constant {value!r}")
-
     try:
-        with path.open("r", encoding="utf-8") as stream:
-            verdict = json.load(
-                stream,
-                object_pairs_hook=object_pairs,
-                parse_constant=invalid_constant,
-            )
-    except (OSError, UnicodeError, ValueError, RecursionError) as error:
+        verdict = decode_json(path.read_bytes())
+    except (OSError, JsonInputError) as error:
         raise InvalidWitness(f"{path}: invalid verifier verdict: {error}") from error
     if not isinstance(verdict, dict):
         raise InvalidWitness("verifier verdict must be a JSON object")

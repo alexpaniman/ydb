@@ -781,17 +781,13 @@ def _parse_node(value: Any, path: str) -> PlanNode:
         for index, raw_trait in enumerate(_array(obj["aggregates"], f"{path}.aggregates")):
             trait_path = f"{path}.aggregates[{index}]"
             trait = _object(raw_trait, trait_path)
+            function = _string(trait.get("function"), f"{trait_path}.function")
             fields = {
                 "input", "function", "output", "type", "nullable", "distinct", "unwrap"
             }
-            if trait.get("function") in AGGREGATE_STATES:
+            if function in AGGREGATE_STATES:
                 fields.add("state")
-            _keys(
-                trait,
-                fields,
-                trait_path,
-            )
-            function = _string(trait["function"], f"{trait_path}.function")
+            _keys(trait, fields, trait_path)
             state = None
             if function == "avg":
                 state = _parse_average_state(

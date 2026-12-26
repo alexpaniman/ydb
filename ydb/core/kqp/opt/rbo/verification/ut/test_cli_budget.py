@@ -122,7 +122,7 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
                         "--diagnostic-observation-snapshot", str(observation), "--rows", str(rows), *extra]
                 stream = io.StringIO()
                 with (mock.patch.object(driver, "load_snapshot", side_effect=[before, after]),
-                      mock.patch.object(driver, "parse_snapshot", return_value=before),
+                      mock.patch.object(driver, "parse_snapshot_bytes", return_value=before),
                       redirect_stdout(stream), redirect_stderr(stream)):
                     code = cli.main(args)
                 return code, json.loads(stream.getvalue())

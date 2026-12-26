@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 from ..inspector.plan import snapshot_digest
 from ..rbo_verifier import decimal
@@ -24,9 +23,9 @@ from ..rbo_verifier.ir import (
     Table,
     UnionAll,
     decode_table_identity,
-    parse_snapshot,
     query_parameters,
 )
+from ..rbo_verifier.json_input import JsonInputError, decode_json
 from ..rbo_verifier.string_order import MAX_STRING_BYTES
 from ..rbo_verifier.types import BOOL, MAX_DATE, STRING_TYPES, integer_bounds
 from .model import (
@@ -46,32 +45,10 @@ TRACE_VERSION = 1
 
 
 def load_json(path: str | Path) -> Any:
-    """Load strict JSON: duplicate keys, NaN, and infinities are errors."""
-
-    def object_pairs(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
-        result: dict[str, Any] = {}
-        for key, value in pairs:
-            if key in result:
-                raise ReplayError(f"{path}: duplicate JSON key {key!r}")
-            result[key] = value
-        return result
-
-    def invalid_constant(value: str) -> None:
-        raise ReplayError(f"{path}: non-standard JSON constant {value!r}")
-
     try:
-        with Path(path).open("r", encoding="utf-8") as stream:
-            return json.load(
-                stream,
-                object_pairs_hook=object_pairs,
-                parse_constant=invalid_constant,
-            )
-    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        return decode_json(Path(path).read_bytes())
+    except (OSError, JsonInputError) as error:
         raise ReplayError(f"{path}: invalid JSON: {error}") from error
-
-
-def load_snapshot(path: str | Path) -> Snapshot:
-    return parse_snapshot(load_json(path))
 
 
 def prepare_case(

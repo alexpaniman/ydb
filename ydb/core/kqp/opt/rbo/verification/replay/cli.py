@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from ..rbo_verifier.ir import SnapshotError
-from .case import load_json, load_snapshot, prepare_case
+from ..rbo_verifier.ir import SnapshotError, load_snapshot
+from .case import load_json, prepare_case
 from .model import InconclusiveReplay, ReplayError, UnsupportedParameterReplay
 from .runner import Target, run_replay
 

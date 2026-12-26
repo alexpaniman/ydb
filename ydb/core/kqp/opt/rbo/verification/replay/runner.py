@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from ..rbo_verifier.json_input import JsonInputError, decode_json
 from .materialize import (
     TargetBundle,
     target_bundle,
@@ -124,9 +124,9 @@ class YdbCli:
             query,
         )
         try:
-            return json.loads(output)
-        except json.JSONDecodeError as error:
-            raise ReplayError(f"{target.name} explain output is not one JSON document") from error
+            return decode_json(output)
+        except JsonInputError as error:
+            raise ReplayError(f"{target.name} explain output is not one JSON document: {error}") from error
 
     def execute(self, target: Target, bundle: TargetBundle, output: tuple[str, ...]):
         text = self.command(

@@ -3962,7 +3962,7 @@ class BundleContractTest(unittest.TestCase):
                 with mock.patch.object(bundle, "load_snapshot", side_effect=pair * 2), self.assertRaises(VerificationError):
                     bundle.load_bundle(manifest)
             manifest.write_text('{"version":1,"version":1}', encoding="utf-8")
-            with self.assertRaisesRegex(VerificationError, "repeats field"):
+            with self.assertRaisesRegex(VerificationError, "duplicate JSON key 'version'"):
                 bundle.load_bundle(manifest)
             output = io.StringIO()
             with mock.patch.object(driver, "load_bundle", return_value=(pair, pair)), redirect_stdout(output):
@@ -4151,13 +4151,13 @@ class BoundaryContractTest(unittest.TestCase):
         output = io.StringIO()
         with (mock.patch.object(driver, "load_snapshot", return_value=staged),
               mock.patch.object(Path, "read_bytes", return_value=source),
-              mock.patch.object(driver, "parse_snapshot", return_value=logical) as parse,
+              mock.patch.object(driver, "parse_snapshot_bytes", return_value=logical) as parse,
               mock.patch.object(driver, "build_transformation_pair_problem",
                                 return_value=replace(one_query(smt.Script()), observation_kind="bag")) as builder,
               mock.patch.object(Path, "write_text"), redirect_stdout(output)):
             self.assertEqual(cli.main(["a.json", "b.json", "--diagnostic-transformation-pair", "--diagnostic-observation-snapshot", "initial.json", "--emit-smt", "unused.smt2"]), 0)
         builder.assert_called_once_with(staged, staged, 2, 10_000, observation_snapshot=logical)
-        parse.assert_called_once_with({"original": "bytes"})
+        parse.assert_called_once_with(source, Path("initial.json"))
         verdict = json.loads(output.getvalue())
         self.assertEqual(verdict["comparison_scope"], "OPTIMIZER_TRANSFORMATION_PAIR")
         self.assertEqual(verdict["observation_kind"], "bag")
