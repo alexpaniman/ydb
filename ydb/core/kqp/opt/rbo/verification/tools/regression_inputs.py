@@ -1605,7 +1605,12 @@ def prepare(directory, suite="subqueries"):
     for family, end in (("Decorrelation", "const std::vector<std::string> nondeterministicPredicates"),
                         ("SubqueryInProjection", "Y_UNIT_TEST")):
         body = section(source, "void Test" + family + "(", end)
-        add(family, sub, (s for s in literals(body) if s.startswith("SELECT ") and s.endswith(";") and "<<" not in s))
+        cases = [s for s in literals(body) if s.startswith("SELECT ") and s.endswith(";") and "<<" not in s]
+        # Keep the existing case numbers when upstream inserts a UDF example.
+        if family == "Decorrelation":
+            add("DecorrelationDigest", sub, (s for s in cases if "Digest::IntHash64" in s))
+            cases = [s for s in cases if "Digest::IntHash64" not in s]
+        add(family, sub, cases)
     defs = section(source, 'for (const auto* table : {"t1", "t2", "t3"})', 'auto schemeResult')
     columns = section(defs, '<< table << R"(` (', '))"')
     schema = [f"CREATE TABLE `/Root/t{i}` ({columns}) WITH (STORE=COLUMN);" for i in range(1, 4)]
@@ -1616,7 +1621,14 @@ def prepare(directory, suite="subqueries"):
         raise ValueError("could not identify both constant-folding fixture tables")
     schema.extend(sql + " WITH (STORE=COLUMN);" for sql in ddl)
     folds = section(source, "Y_UNIT_TEST_TWIN(UdfConstantFold,", "Y_UNIT_TEST(OrderBy)")
-    add("UdfConstantFold", basic, (s for s in literals(folds) if s.startswith("SELECT")))
+    run_config = section(folds, "Y_UNIT_TEST(UdfConstantFoldRunConfig)", "Y_UNIT_TEST_TWIN(")
+    patterns, = re.findall(r'"(CREATE TABLE Patterns [^"]+;)"', run_config)
+    schema.append(patterns)
+    add("UdfRunConfig", basic, (s for s in literals(run_config) if s.startswith(("DECLARE", "SELECT"))))
+    zone = section(folds, "Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeWithZoneOffset,", "Y_UNIT_TEST_TWIN(")
+    add("UdfZoneOffset", basic, (s for s in literals(zone) if s.startswith("SELECT")))
+    unchanged = folds.replace(run_config, "").replace(zone, "")
+    add("UdfConstantFold", basic, (s for s in literals(unchanged) if s.startswith("SELECT")))
     olap = RBO / "olap/kqp_rbo_olap_distinct_ut.cpp"
     body = section(olap.read_text(), "Y_UNIT_TEST(JsonValueDistinctWithLimit_PushesProjectionsAndDistinct)", "Y_UNIT_TEST(")
     schema.append(next(s for s in literals(body) if s.startswith("CREATE TABLE")))
