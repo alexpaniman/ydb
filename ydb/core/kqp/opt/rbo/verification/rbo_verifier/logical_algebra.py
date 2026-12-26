@@ -1112,10 +1112,11 @@ class _Algebra:
                 prefix = self.nodes[prefix.input]
             if (isinstance(prefix, Limit) and prefix.offset is None and not prefix.ensure_at_most_one
                     and prefix.count.kind == "literal" and 0 < prefix.count.value < 2**64
-                    and _closed_probe_input(prefix.input, self.nodes, self.virtual_sites)):
-                # Every retained row contributes exactly one. A global
-                # COUNT returns one row even when the prefix is empty.
-                domain = replace(source, limit=None)
+                    and _closed_probe_input(prefix.input, self.nodes, self.virtual_sites, allow_full_sort=True)):
+                # Every retained row contributes exactly one. A complete
+                # sort changes which rows survive but never how many.
+                # A global COUNT returns one row even for an empty prefix.
+                domain = replace(source, limit=None, order=None)
                 size = self.intern(("capped row count", domain.bag(), prefix.count.value))
                 self.terms.count_presence[size] = self.terms.exists(domain, frozenset())
                 self.terms.integral_magnitudes[size] = prefix.count.value

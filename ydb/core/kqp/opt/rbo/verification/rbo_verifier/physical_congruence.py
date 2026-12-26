@@ -63,7 +63,7 @@ def _combined_group(partial, final):
     return replace(final, input=partial.input, aggregates=tuple(traits), phase="undefined")
 
 
-def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks):
+def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks, total_projection):
     """A serial COUNT of required values observes only the size of a prefix.
 
     With a global cap K, each shard can keep any K or more qualifying
@@ -74,7 +74,8 @@ def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks):
     if schemas is None:
         return admitted
     for group in nodes.values():
-        if (not isinstance(group, Aggregate) or group.phase != "final" or group.keys or group.distinct_all
+        if (not isinstance(group, Aggregate) or group.phase not in {"intermediate", "final"}
+                or group.keys or group.distinct_all
                 or not group.aggregates or any(t.function != "count" or t.distinct or t.unwrap or t.state
                                                or schemas[group.input][t.input].nullable for t in group.aggregates)):
             continue
@@ -87,20 +88,32 @@ def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks):
         if (not isinstance(limit, Limit) or limit.phase != "final" or limit.offset is not None
                 or limit.ensure_at_most_one or limit.count.kind != "literal" or limit.count.value <= 0):
             continue
-        scan = nodes[limit.input]
-        if not isinstance(scan, Scan) or any(uses[n.id] != 1 for n in (scan, limit, prefix)):
-            continue
-        local = scan.task_items_limit
-        if local is not None and local.value < limit.count.value:
-            continue
         # A local LIMIT or a per-task COUNT can multiply the cap. Require
         # one gather before LIMIT and one copy all the way to COUNT.
-        if any(tasks[locations[n.id]] != 1 for n in (limit, prefix, group)):
+        if (any(uses[n.id] != 1 for n in (limit, prefix))
+                or any(tasks[locations[n.id]] != 1 for n in (limit, prefix, group))):
             continue
-        edge = routes.get((limit.id, 0))
-        if edge is None or edge.kind != "union_all" or edge.parallel:
+        consumer = limit
+        source = nodes[limit.input]
+        while total_projection(source) and locations[source.id] == locations[limit.id] and uses[source.id] == 1:
+            consumer, source = source, nodes[source.input]
+        edge = routes.get((consumer.id, 0))
+        if edge is None or uses[source.id] != 1:
             continue
-        admitted.update((scan.id, limit.id, group.id))
+        if isinstance(source, Scan) and edge.kind == "union_all" and not edge.parallel:
+            local = source.task_items_limit
+        elif isinstance(source, Sort) and edge.kind == "merge":
+            # The edge pass already checked the complete order. A local
+            # top K also retains min(K, shard size) occurrences.
+            local = source.limit
+        else:
+            continue
+        if local is not None and local.value < limit.count.value:
+            continue
+        admitted.update((source.id, limit.id))
+        # Intermediate counts still need a matching final reduction.
+        if group.phase == "final":
+            admitted.add(group.id)
     return admitted
 
 
@@ -397,7 +410,7 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                     redundant.update(union_prefixes(top, union))
     result = []
     numbered = []
-    counted = _counted_prefixes(nodes, schemas, uses, routes, locations, tasks)
+    counted = _counted_prefixes(nodes, schemas, uses, routes, locations, tasks, total_projection)
     skipped = _plan_descendants(nodes, group_cut[0]) if group_cut else set()
     for node in snapshot.plan.nodes:
         if node.id in skipped:
@@ -406,7 +419,12 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
             continue
         count = tasks[locations[node.id]]
         if node.id in counted:
-            node = replace(node, pushed_limit=None) if isinstance(node, Scan) else replace(node, phase="undefined")
+            if isinstance(node, Scan):
+                node = replace(node, pushed_limit=None)
+            elif isinstance(node, Sort):
+                node = replace(node, phase="undefined", limit=None)
+            else:
+                node = replace(node, phase="undefined")
         elif node.id in redundant:
             node = identity_projection(node)
         elif isinstance(node, Aggregate):

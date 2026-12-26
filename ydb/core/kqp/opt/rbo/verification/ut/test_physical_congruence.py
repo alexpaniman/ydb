@@ -1368,6 +1368,34 @@ class EndpointCongruenceTest(unittest.TestCase):
             self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18), safe)
             self.compare((before, after), "VERIFIED_BOUNDED" if safe else "COUNTEREXAMPLE", proved=safe)
 
+    def test_count_after_merged_top_keeps_enough_occurrences_and_requires_nonnull_inputs(self):
+        base = _snapshot(unique=False)
+        scan = base.plan.nodes[0]
+        two = Expr("literal", result_type="Uint64", nullable=False, value=2)
+        order = (SortOrder("L.k", True, True),)
+        sort = Sort("sorted", scan.id, order, None, "undefined")
+        project = Project("pass", sort.id, (Projection("k", Expr("column", column="L.k")),), True)
+        take = Limit("take", project.id, two, None, "undefined")
+        unit = Expr("void", result_type="Void", nullable=False)
+        fields = Project("values", take.id, (Projection("k", Expr("column", column="k")), Projection("unit", unit)), True)
+        count = AggregateTrait("unit", "count", "n", "Uint64", False, False, False)
+        total = Aggregate("total", fields.id, (), (count,), "undefined", False)
+        before = replace(base, plan=Plan((scan, sort, project, take, fields, total), total.id, ("n",), ()))
+        final = replace(total, input="partial", aggregates=(replace(count, input="p", function="sum"),), phase="final")
+        stages = (stage("read", [scan.id, sort.id], storage="column"),
+                  stage("prefix", [project.id, take.id, fields.id, "partial"], [sort.id]),
+                  stage("root", [final.id], ["partial"]))
+        edges = (StageEdge("merge", "read", "prefix", 0, 0, 0, "merge", order=order),
+                 StageEdge("finish", "prefix", "root", 0, 0, 0, "union_all", parallel=False))
+        for cap, field, safe in ((2, "unit", True), (3, "unit", True), (1, "unit", False), (2, "k", False)):
+            with self.subTest(cap=cap, field=field):
+                local = replace(sort, phase="intermediate", limit=replace(two, value=cap))
+                partial = replace(total, id="partial", aggregates=(replace(count, input=field, output="p"),), phase="intermediate")
+                nodes = (scan, local, project, replace(take, phase="final"), fields, partial, final)
+                after = replace(base, plan=replace(before.plan, nodes=nodes), stage_graph=StageGraph("root", stages, edges))
+                self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18), safe)
+                self.compare((before, after), "VERIFIED_BOUNDED" if safe else "COUNTEREXAMPLE", proved=safe)
+
     def test_task_items_limit_uses_the_shard_reader_width(self):
         base = _snapshot(unique=False)
         scan = base.plan.nodes[0]

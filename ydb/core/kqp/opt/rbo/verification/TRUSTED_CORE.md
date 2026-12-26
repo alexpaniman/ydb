@@ -1966,6 +1966,18 @@ size argument applies to a pushed ColumnShard scan cap.
 A global count of zero observes an empty
 result for any local cap. The proof still checks the operators below the cap.
 
+When a serial COUNT is the only observer, a narrower argument suffices.
+[Counted prefixes](rbo_verifier/physical_congruence.py) require a positive
+global LIMIT with no offset. Each task contributes at least the smaller of
+the global cap and its input size. A scan gathered without ordering and a
+local TopSort followed by a checked merge both meet this condition if
+their effective caps are large enough. The global count then equals the
+smaller of the total size and that cap. Only total projections may
+intervene and each COUNT argument must be required. Counting a nullable
+value could distinguish which occurrences were chosen. For the same
+reason a complete logical sort can be ignored in this size calculation
+only after the consumer has been checked.
+
 The scan request carries a 64-bit ItemsLimit. ColumnShard converts it to a
 32-bit unsigned integer when it constructs the reader, and a stored zero
 disables the limit. The bounded stage evaluator applies that effective limit

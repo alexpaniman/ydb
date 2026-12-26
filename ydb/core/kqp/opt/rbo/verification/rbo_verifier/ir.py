@@ -1302,7 +1302,7 @@ def _disjuncts(expression: Expr) -> tuple[Expr, ...]:
     )
 
 
-def _closed_probe_input(root, nodes, virtual_columns):
+def _closed_probe_input(root, nodes, virtual_columns, *, allow_full_sort=False):
     """Every invocation of these operators produces the same bag for the same database."""
     pending, seen = [root], set()
     while pending:
@@ -1323,6 +1323,8 @@ def _closed_probe_input(root, nodes, virtual_columns):
             pending.append(source.input)
         elif isinstance(source, Filter) and _total_probe_expression(source.predicate):
             pending.append(source.input)
+        elif allow_full_sort and isinstance(source, Sort) and source.phase == "undefined" and source.limit is None:
+            pending.append(source.input)
         elif isinstance(source, Join) and source.kind in {"inner", "cross"} and _total_probe_expression(source.predicate):
             pending.extend((source.left, source.right))
         elif isinstance(source, UnionAll):
@@ -1336,7 +1338,7 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
     pending = [expression]
     while pending:
         term = pending.pop()
-        if term.kind not in {"column", "literal", "null", "parameter", "eq", "lt", "lte", "gt", "gte", "in",
+        if term.kind not in {"column", "literal", "null", "void", "parameter", "eq", "lt", "lte", "gt", "gte", "in",
                              "and", "or", "not", "exists", "if", "if_present", "bound"} and not (
             # A validated weak Decimal cast propagates NULL and saturates
             # overflow to signed infinity, including on an integral input.
