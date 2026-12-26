@@ -4,12 +4,36 @@ import unittest
 from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import operations as ops
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import infer_expression
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import TYPE_HANDLERS, infer_expression
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, SnapshotError, SortOrder, WindowFrame
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import VALUE_HANDLERS
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.snapshot_reader import parse_expression
 
 
 class OperationTest(unittest.TestCase):
+    def test_every_operation_has_one_type_and_value_rule(self):
+        self.assertEqual(set(TYPE_HANDLERS), set(ops.OPERATIONS))
+        self.assertEqual(set(VALUE_HANDLERS), set(ops.OPERATIONS))
+        covered = {}
+        for kind, signature in ops.OPERATIONS.items():
+            pair = TYPE_HANDLERS[kind], VALUE_HANDLERS[kind]
+            self.assertEqual(covered.setdefault(signature.rule, pair), pair)
+        self.assertEqual(set(covered), set(ops.Rule))
+        for handlers in (TYPE_HANDLERS, VALUE_HANDLERS):
+            with self.assertRaises(TypeError):
+                handlers["future"] = handlers["column"]
+
+    def test_registration_rejects_missing_or_noncallable_rules(self):
+        for handlers in ({}, dict.fromkeys(ops.Rule, None), {**dict.fromkeys(ops.Rule, int), "future": str}):
+            with self.assertRaisesRegex(ValueError, "one handler"):
+                ops.bind_handlers(handlers)
+
+    def test_invalid_children_fail_before_passive_double_checks_or_overload_resolution(self):
+        for mode in (False, True):
+            for bad in (None, Expr([])):
+                with self.subTest(mode=mode, child=bad), self.assertRaisesRegex(SnapshotError, "named operation"):
+                    infer_expression(Expr("not", (bad,)), {}, "root", binary64_mode=mode)
+
     def test_typed_wire_shapes_and_arity_are_in_sync(self):
         value = {"kind": "literal", "type": "Int64", "value": 7}
         for kind in sorted(ops.TYPED_UNARY | ops.TYPED_BINARY):

@@ -3,21 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Mapping, TypeAlias
+from types import MappingProxyType
+from typing import Callable, Mapping, NamedTuple, TypeAlias
 
 from . import decimal, floating, smt, stable_pickle, temporal, text_facts
 from .arithmetic_proof import ArithmeticProof
-from .ir import DOUBLE_UNARY, WINDOW_KINDS, Expr, ValueType
+from .ir import Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
-from .operations import ARITHMETIC, COMPARISONS, OPAQUE_CALLS
+from .operations import Rule, bind_handlers
 from .types import (
     ASCII_CASE,
     TOTAL_TEXT_PREDICATES,
-    BIT_OPERATIONS,
     EXTENDED_TIME,
     FROM_UNITS,
     TEMPORAL_LAYOUTS,
-    TEMPORAL_UNARY,
     UNICODE_CASE,
     UNIT_MICROS,
     UTC_FORMAT_BYTES,
@@ -26,7 +25,6 @@ from .types import (
     narrows_time,
     temporal_int_fits,
     MAX_FORMATTED_INTEGER_BYTES,
-    SCALAR_EXTREMA,
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, VOID,
     ScalarKind, integer_bounds, integer_width, is_scalar_type, scalar_kind, smt_sort, supports_parameter,
 )
@@ -206,6 +204,22 @@ class _OpaqueApplication:
     arguments: tuple[smt.Term, ...]
 
 
+RowValues: TypeAlias = Mapping[str, Value]
+
+
+class _Bindings(NamedTuple):
+    """Only IfPresent extends the binding stack. Window values stay in scope."""
+
+    windows: Mapping[Expr, Value]
+    stack: tuple[Value, ...] = ()
+
+    def bind(self, value: Value) -> _Bindings:
+        return _Bindings(self.windows, (value, *self.stack))
+
+
+_EMPTY_BINDINGS = _Bindings(MappingProxyType({}))
+
+
 class Encoder:
     def __init__(self, script: smt.Script, *, semantic_mode: str | None = None,
                  text_size_exclusions: dict[smt.Term, None] | None = None) -> None:
@@ -306,18 +320,22 @@ class Encoder:
     def evaluate(
         self,
         expression: Expr,
-        row: Mapping[str, Value],
+        row: RowValues,
         relational_values: Mapping[Expr, Value] | None = None,
     ) -> Value:
-        return self._evaluate(expression, row, (), relational_values or {})
+        bindings = _Bindings(relational_values) if relational_values else _EMPTY_BINDINGS
+        return self._evaluate(expression, row, bindings)
 
-    def _evaluate(
-        self,
-        expression: Expr,
-        row: Mapping[str, Value],
-        bindings: tuple[Value, ...],
-        relational_values: Mapping[Expr, Value],
-    ) -> Value:
+    def _evaluate(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        # The builder has checked shape, overloads and bindings already.
+        # Dispatch an admitted operation through the same grammar as inference.
+        try:
+            handler = VALUE_HANDLERS[expression.kind]
+        except KeyError as error:
+            raise smt.SmtError(f"unknown expression kind {expression.kind!r}") from error
+        return handler(self, expression, row, bindings)
+
+    def _encode_input(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
         if expression.kind == "column":
             assert expression.column is not None
             return row[expression.column]
@@ -330,22 +348,9 @@ class Encoder:
             })
             return self.parameters[expression.parameter]
 
-        if expression.kind == "in_parameter":
-            if (expression.parameter is None or expression.parameter_type not in LIST_TYPES
-                    or len(expression.args) != 1 or type(expression.ansi) is not bool):
-                raise smt.SmtError("malformed IN parameter expression")
-            self.register_parameters({expression.parameter: ValueType(expression.parameter_type, False)})
-            lookup = self._evaluate(expression.args[0], row, bindings, relational_values)
-            if lookup.type != "String":
-                raise smt.SmtError("IN parameter lookup must be String")
-            self.script.register_string_term(lookup.value)
-            parameter = self.list_parameters[expression.parameter]
-            is_null, truth = parameter.contains(lookup.is_null, lookup.value, expression.ansi)
-            return Value(BOOL, is_null, truth)
-
         if expression.kind == "bound":
-            assert expression.depth is not None and 0 <= expression.depth < len(bindings)
-            return bindings[expression.depth]
+            assert expression.depth is not None and 0 <= expression.depth < len(bindings.stack)
+            return bindings.stack[expression.depth]
 
         if expression.kind == "void":
             return Value(VOID, smt.FALSE, smt.FALSE)
@@ -372,333 +377,64 @@ class Encoder:
         if expression.kind == "null":
             assert expression.result_type is not None
             return self.null(expression.result_type)
+        raise smt.SmtError(f"unknown expression kind {expression.kind!r}")
 
-        if expression.kind in WINDOW_KINDS:
-            try:
-                return relational_values[expression]
-            except KeyError as error:
-                raise AssertionError(
-                    f"{expression.kind} requires its enclosing Project relation"
-                ) from error
-
+    def _encode_logic(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
         if expression.kind == "not":
-            argument = self._evaluate(
-                expression.args[0], row, bindings, relational_values
-            )
+            argument = self._evaluate(expression.args[0], row, bindings)
             return Value(BOOL, argument.is_null, smt.not_(argument.value))
 
         if expression.kind == "exists":
-            argument = self._evaluate(
-                expression.args[0], row, bindings, relational_values
-            )
+            argument = self._evaluate(expression.args[0], row, bindings)
             return Value(BOOL, smt.FALSE, smt.not_(argument.is_null))
 
         if expression.kind in {"and", "or"}:
             arguments = tuple(
-                self._evaluate(argument, row, bindings, relational_values)
+                self._evaluate(argument, row, bindings)
                 for argument in expression.args
             )
             return self._and(arguments) if expression.kind == "and" else self._or(arguments)
+        raise smt.SmtError(f"unknown expression kind {expression.kind!r}")
+
+    def _encode_comparison(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        left = self._evaluate(expression.args[0], row, bindings)
+        right = self._evaluate(expression.args[1], row, bindings)
+        return self._comparison(
+            expression.kind,
+            left,
+            right,
+            null_safe=expression.kind == "eq" and expression.null_safe,
+        )
+
+    def _encode_membership(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        if expression.kind == "in_parameter":
+            if (expression.parameter is None or expression.parameter_type not in LIST_TYPES
+                    or len(expression.args) != 1 or type(expression.ansi) is not bool):
+                raise smt.SmtError("malformed IN parameter expression")
+            self.register_parameters({expression.parameter: ValueType(expression.parameter_type, False)})
+            lookup = self._evaluate(expression.args[0], row, bindings)
+            if lookup.type != "String":
+                raise smt.SmtError("IN parameter lookup must be String")
+            self.script.register_string_term(lookup.value)
+            parameter = self.list_parameters[expression.parameter]
+            is_null, truth = parameter.contains(lookup.is_null, lookup.value, expression.ansi)
+            return Value(BOOL, is_null, truth)
 
         if expression.kind == "in":
-            lookup = self._evaluate(
-                expression.args[0], row, bindings, relational_values
-            )
+            lookup = self._evaluate(expression.args[0], row, bindings)
             items = tuple(
-                self._evaluate(item, row, bindings, relational_values)
+                self._evaluate(item, row, bindings)
                 for item in expression.args[1:]
             )
             return self._or(tuple(self.equal(lookup, item) for item in items))
+        raise smt.SmtError(f"unknown expression kind {expression.kind!r}")
 
-        if expression.kind in COMPARISONS:
-            left = self._evaluate(
-                expression.args[0], row, bindings, relational_values
-            )
-            right = self._evaluate(
-                expression.args[1], row, bindings, relational_values
-            )
-            return self._comparison(
-                expression.kind,
-                left,
-                right,
-                null_safe=expression.kind == "eq" and expression.null_safe,
-            )
-
-        if expression.kind in SCALAR_EXTREMA:
-            left, right = (self._evaluate(arg, row, bindings, relational_values) for arg in expression.args)
-            return self._extremum(left, right, maximum=expression.kind == "greatest")
-
-        if expression.kind in BIT_OPERATIONS:
-            width = integer_width(expression.result_type)
-            args = tuple(self._evaluate(arg, row, bindings, relational_values) for arg in expression.args)
-            operands = tuple(arg.value for arg in args)
-            self.script.bit_operands.update(operands)
-            payload = smt.unsigned_bits(expression.kind, width, *operands)
-            return Value(expression.result_type, smt.or_(*(arg.is_null for arg in args)), payload)
-
-        if expression.kind in ARITHMETIC:
-            assert expression.result_type is not None
-            left = self._evaluate(
-                expression.args[0], row, bindings, relational_values
-            )
-            right = self._evaluate(
-                expression.args[1], row, bindings, relational_values
-            )
-            operand_is_null = smt.or_(left.is_null, right.is_null)
-            if expression.result_type in MICROS_PER_UNIT:
-                # MiniKQL computes in microseconds, checks the scaled result,
-                # then truncates to the declared unit. A wrapped instant
-                # cannot reenter the domain even at the Interval64 limits.
-                output_type = expression.result_type
-                lhs = smt.mul(left.value, smt.int_value(MICROS_PER_UNIT[left.type]))
-                rhs = smt.mul(right.value, smt.int_value(MICROS_PER_UNIT[right.type]))
-                micros = smt.add(lhs, rhs) if expression.kind == "add" else smt.sub(lhs, rhs)
-                scaled_domain = microsecond_type(output_type)
-                is_null = smt.or_(operand_is_null, smt.not_(date_domain(micros, scaled_domain)))
-                divide = temporal.truncate if output_type in EXTENDED_TIME else smt.div
-                return Value(output_type, is_null, divide(micros, MICROS_PER_UNIT[output_type]))
-            if expression.result_type == DOUBLE:
-                if self.binary64 is None:
-                    raise smt.SmtError("floating arithmetic requires explicit binary64 semantic mode")
-                value = getattr(self.binary64, expression.kind)(self._binary64_value(left), self._binary64_value(right))
-                return Value(DOUBLE, operand_is_null, value.bits)
-            if decimal.is_type(expression.result_type):
-                if expression.kind == "rem":
-                    result = decimal.remainder(left.value, right.value, expression.result_type, right.type)
-                    literal = right.value.atom if right.type in INTEGER_TYPES and right.value.operation == "int" else None
-                    divisor_bound = right.decimal_finite_abs_bound if right.type == expression.result_type else None
-                    bound = decimal.remainder_bound(expression.result_type, left.decimal_finite_abs_bound,
-                                                    divisor_bound, literal)
-                    return Value(expression.result_type, operand_is_null, result, bound)
-                if expression.kind == "add":
-                    value = decimal.add(left.value, right.value, expression.result_type)
-                elif expression.kind == "sub":
-                    value = decimal.subtract(left.value, right.value, expression.result_type)
-                elif expression.kind == "mul":
-                    value = decimal.multiply(
-                        left.value,
-                        right.value,
-                        expression.result_type,
-                        right.type,
-                    )
-                else:
-                    assert expression.kind == "div"
-                    value = self.arithmetic_proof.divide(
-                        left.value,
-                        right.value,
-                        expression.result_type,
-                        right.type,
-                    )
-                if expression.kind in {"add", "sub"}:
-                    finite_abs_bound = decimal_additive_finite_abs_bound(
-                        left.decimal_finite_abs_bound,
-                        right.decimal_finite_abs_bound,
-                        expression.result_type,
-                    )
-                else:
-                    finite_abs_bound = decimal_integral_arithmetic_finite_abs_bound(
-                        expression.kind,
-                        left.decimal_finite_abs_bound,
-                        right.type,
-                        expression.result_type,
-                    )
-                return Value(
-                    expression.result_type,
-                    operand_is_null,
-                    value,
-                    finite_abs_bound,
-                )
-            if expression.kind in {"div", "rem"}:
-                value, arithmetic_is_null = _integer_division(
-                    expression.kind,
-                    smt.ite(left.is_null, smt.ZERO, left.value),
-                    smt.ite(right.is_null, smt.ZERO, right.value),
-                    expression.result_type,
-                )
-                is_null = smt.or_(operand_is_null, arithmetic_is_null)
-                return Value(
-                    expression.result_type,
-                    is_null,
-                    smt.ite(is_null, smt.ZERO, value),
-                )
-            if expression.kind == "add":
-                raw = smt.add(left.value, right.value)
-            elif expression.kind == "sub":
-                raw = smt.sub(left.value, right.value)
-            elif expression.kind == "mul":
-                raw = smt.mul(left.value, right.value)
-            else:
-                raise AssertionError(f"unknown integer arithmetic kind {expression.kind!r}")
-            return Value(
-                expression.result_type,
-                operand_is_null,
-                _wrap_integer(raw, expression.result_type),
-            )
-
-        if expression.kind == "double_to_int":
-            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
-            valid, whole = floating.to_integer(self._binary64_value(argument), expression.result_type)
-            return Value(expression.result_type, smt.or_(argument.is_null, smt.not_(valid)), whole)
-
-        if expression.kind == "round_double":
-            number, precision = [self._evaluate(a, row, bindings, relational_values) for a in expression.args]
-            value = self._binary64_value(number)
-            shift = smt.ite(precision.is_null, smt.ZERO, precision.value)
-            return Value(DOUBLE, number.is_null, self.binary64.round_decimal(value, shift).bits)
-
-        if expression.kind == "cast_double" or expression.kind in DOUBLE_UNARY:
-            if self.binary64 is None:
-                raise smt.SmtError("floating scalar requires explicit binary64 semantic mode")
-            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
-            if expression.kind == "cast_double":
-                value = self.binary64.from_integer(argument.value, argument.type)
-            else:
-                number = self._binary64_value(argument)
-                if expression.kind == "is_nan_double":
-                    return Value(BOOL, argument.is_null, floating.is_nan(number))
-                if expression.kind == "is_inf_double":
-                    return Value(BOOL, argument.is_null, floating.is_infinite(number))
-                if expression.kind == "is_finite_double":
-                    return Value(BOOL, argument.is_null, floating.is_finite(number))
-                if expression.kind == "negate_double":
-                    value = floating.negate(number)
-                elif expression.kind == "abs_double":
-                    value = floating.absolute(number)
-                elif expression.kind == "sqrt_double":
-                    value = self.binary64.sqrt(number)
-                else:
-                    value = self.binary64.round_to_integer(expression.kind.removesuffix("_double"), number)
-            return Value(DOUBLE, argument.is_null, value.bits)
-
-        if expression.kind == "integer_abs":
-            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
-            # SafeNeg preserves the minimum signed integer. Unsigned
-            # arguments never enter the negative branch.
-            minimum, _ = integer_bounds(argument.type)
-            value = argument.value
-            negate = smt.and_(smt.lt(smt.int_value(minimum), value), smt.lt(value, smt.ZERO))
-            return Value(argument.type, argument.is_null, smt.ite(negate, smt.sub(smt.ZERO, value), value))
-
-        if expression.kind == "decimal_abs":
-            assert expression.result_type is not None
-            argument = self._evaluate(
-                expression.args[0], row, bindings, relational_values
-            )
-            assert argument.type == expression.result_type
-            return Value(
-                expression.result_type,
-                argument.is_null,
-                decimal.absolute(argument.value),
-                argument.decimal_finite_abs_bound,
-            )
-
-        if expression.kind == "cast_decimal":
-            assert expression.result_type is not None
-            argument = self._evaluate(
-                expression.args[0], row, bindings, relational_values
-            )
-            if argument.type in INTEGER_TYPES:
-                value = decimal.cast_integral(
-                    argument.value,
-                    argument.type,
-                    expression.result_type,
-                )
-                finite_abs_bound = _integral_decimal_cast_finite_abs_bound(
-                    argument.type,
-                    expression.result_type,
-                )
-            else:
-                value = decimal.cast_decimal(
-                    argument.value,
-                    argument.type,
-                    expression.result_type,
-                )
-                finite_abs_bound = _decimal_cast_finite_abs_bound(
-                    argument,
-                    expression.result_type,
-                )
-            return Value(
-                expression.result_type,
-                argument.is_null,
-                value,
-                finite_abs_bound,
-            )
-
-        if expression.kind in TEMPORAL_UNARY:
-            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
-            if expression.kind in UTC_START:
-                value = temporal.period_start(expression.kind, argument.type, argument.value)
-                missing = smt.or_(argument.is_null, smt.lt(value, smt.ZERO))
-                return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, value))
-            if expression.kind == "int_to_utc":
-                # SafeCast tests the original integer in the destination
-                # units before any narrowing to the native storage width.
-                valid = date_domain(argument.value, expression.result_type)
-                missing = smt.or_(argument.is_null, smt.not_(valid))
-                return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, argument.value))
-            if expression.kind == "temporal_to_int":
-                if temporal_int_fits(argument.type, expression.result_type):
-                    return Value(expression.result_type, argument.is_null, argument.value)
-                missing = smt.or_(argument.is_null, smt.not_(integer_domain(argument.value, expression.result_type)))
-                return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, argument.value))
-            if expression.kind in FROM_UNITS:
-                # DateTime2 TFromConverter checks the 64-bit product's domain.
-                unit, _, result = FROM_UNITS[expression.kind]
-                product = smt.mul(argument.value, smt.int_value(UNIT_MICROS[unit]))
-                value = _wrap_integer(product, TEMPORAL_LAYOUTS[result])
-                missing = smt.or_(argument.is_null, smt.not_(date_domain(value, result)))
-                return Value(result, missing, smt.ite(missing, smt.ZERO, value))
-            value = temporal.convert(expression.kind, argument.type, argument.value)
-            if narrows_time(argument.type, expression.result_type):
-                # Check the input instant before truncation. For example
-                # Timestamp64(-1) cannot become the first ordinary Date.
-                scaled = smt.mul(argument.value, smt.int_value(MICROS_PER_UNIT[argument.type]))
-                valid = date_domain(scaled, microsecond_type(expression.result_type))
-                return Value(expression.result_type, smt.or_(argument.is_null, smt.not_(valid)), value)
-            return Value(expression.result_type, argument.is_null, value)
-
-        if expression.kind == "wrap_integral":
-            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
-            return Value(expression.result_type, argument.is_null, _wrap_integer(argument.value, expression.result_type))
-
-        if expression.kind in {"widen_integral", "utf8_bytes"}:
-            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
-            return Value(expression.result_type, argument.is_null, argument.value, max_text_bytes=argument.max_text_bytes)
-
-        if expression.kind == "decimal_to_int":
-            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
-            dtype = decimal.parse_type(argument.type)
-            # TProgramBuilder::ToIntegral first converts to zero scale, with
-            # MiniKQL's ties-to-even rounding, then checks the target range.
-            rounded = decimal.cast_decimal(argument.value, argument.type, f"Decimal({dtype.integral_digits},0)")
-            missing = smt.or_(argument.is_null, smt.not_(integer_domain(rounded, expression.result_type)))
-            return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, rounded))
-
-        if expression.kind == "cast_integral":
-            assert expression.result_type is not None and expression.nullable is True
-            argument = self._evaluate(
-                expression.args[0], row, bindings, relational_values
-            )
-            assert argument.type in INTEGER_TYPES
-            in_range = integer_domain(argument.value, expression.result_type)
-            is_null = smt.or_(argument.is_null, smt.not_(in_range))
-            return Value(
-                expression.result_type,
-                is_null,
-                smt.ite(is_null, default_payload(expression.result_type), argument.value),
-            )
-
+    def _encode_conditional(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
         if expression.kind == "if":
             assert expression.result_type is not None
-            condition = self._evaluate(
-                expression.args[0], row, bindings, relational_values
-            )
-            then = self._evaluate(
-                expression.args[1], row, bindings, relational_values
-            )
-            otherwise = self._evaluate(
-                expression.args[2], row, bindings, relational_values
-            )
+            condition = self._evaluate(expression.args[0], row, bindings)
+            then = self._evaluate(expression.args[1], row, bindings)
+            otherwise = self._evaluate(expression.args[2], row, bindings)
             assert condition.type == BOOL
             assert then.type == otherwise.type == expression.result_type
             if ((isinstance(then.average_metadata, (DecimalAverageState, IntegralAverageState))
@@ -728,9 +464,7 @@ class Encoder:
 
         if expression.kind == "if_present":
             assert expression.result_type is not None
-            optional = self._evaluate(
-                expression.args[0], row, bindings, relational_values
-            )
+            optional = self._evaluate(expression.args[0], row, bindings)
             if optional.binary64_state is not None:
                 raise smt.SmtError("scalar IfPresent cannot consume binary64 physical state")
             present_expression = expression.args[1]
@@ -763,15 +497,8 @@ class Encoder:
                 optional.decimal_finite_abs_bound,
                 max_text_bytes=optional.max_text_bytes,
             )
-            present = self._evaluate(
-                present_expression,
-                row,
-                (payload, *bindings),
-                relational_values,
-            )
-            missing = self._evaluate(
-                missing_expression, row, bindings, relational_values
-            )
+            present = self._evaluate(present_expression, row, bindings.bind(payload))
+            missing = self._evaluate(missing_expression, row, bindings)
             assert present.type == missing.type == expression.result_type
             if present.binary64_state is not None or missing.binary64_state is not None:
                 raise smt.SmtError("scalar IfPresent cannot return binary64 physical state")
@@ -790,126 +517,422 @@ class Encoder:
                 bound,
                 max_text_bytes=max_selected_text_bytes((present, missing)) if expression.result_type in {"String", "Utf8"} else None,
             )
+        raise smt.SmtError(f"unknown expression kind {expression.kind!r}")
 
-        if expression.kind == "stable_pickle":
-            argument = self._evaluate(expression.args[0], row, bindings, relational_values)
-            if argument.type != expression.source_type:
-                raise smt.SmtError("StablePickle source type disagrees with its argument")
-            return Value("String", smt.FALSE, self._stable_pickle.encode(
-                argument.type, argument.is_null, argument.value))
-
-        if expression.kind == "text_call":
-            # Byte content is outside the finite string-order quotient. Every
-            # concrete implementation induces a shared deterministic function on
-            # the observed ranks. Its unconstrained results suffice for UNSAT.
-            args = [self._evaluate(arg, row, bindings, relational_values) for arg in expression.args]
-            name = expression.fingerprint
-            terms = [arg.value for arg in args]
-            max_bytes = None
-            if name == "Size":
-                return Value("Uint32", args[0].is_null, self._byte_length(args[0]))
-            if name == "Unicode.GetLength":
-                arg, = args
-                count = text_facts.codepoints(self.script, self.text_functions, arg.value, arg.is_null)
-                return Value("Uint64", arg.is_null, count)
-            if name == "Unicode.Substring":
-                text, offset, length = args
-                start = smt.ite(offset.is_null, smt.ZERO, offset.value)
-                size = smt.ite(length.is_null, smt.int_value(2**64 - 1), length.value)
-                part = text_facts.unicode_slice(self.script, self.text_functions, text.value, start, size, text.is_null)
-                return Value("Utf8", text.is_null, part, max_text_bytes=text.max_text_bytes)
-            if name == "FormatInteger":
-                text = text_facts.format_integer(self.script, self.text_functions, args[0].value, args[0].is_null)
-                return Value(expression.result_type, args[0].is_null, text, max_text_bytes=MAX_FORMATTED_INTEGER_BYTES)
-            if name in UTC_FORMAT_BYTES:
-                arg, = args
-                text = text_facts.format_utc(self.script, self.text_functions, arg.type, arg.value, arg.is_null)
-                return Value(expression.result_type, arg.is_null, text, max_text_bytes=UTC_FORMAT_BYTES[name])
-            if name == "ParseInteger":
-                value, valid, minus = text_facts.integer_parts(self.script, self.text_functions, args[0].value)
-                missing = smt.or_(args[0].is_null, smt.not_(valid), smt.not_(integer_domain(value, expression.result_type)))
-                if expression.result_type.startswith("Uint"):
-                    missing = smt.or_(missing, minus)
-                return Value(expression.result_type, missing, value)
-            if name == "ValidateUtf8":
-                if name not in self.text_functions:
-                    self.text_functions[name] = self.script.fresh_function(name, [smt.INT], smt.BOOL)
-                missing = smt.or_(args[0].is_null, smt.not_(self.text_functions[name](*terms)))
-                return Value("Utf8", missing, args[0].value, max_text_bytes=args[0].max_text_bytes)
-            if name in ASCII_CASE or name in {"Unicode.Strip", "Unicode.ReplaceAll"}:
-                max_bytes = args[0].max_text_bytes
-                missing = args[0].is_null
-            elif name in UNICODE_CASE:
-                if args[0].is_null == smt.TRUE:
-                    return self.null(expression.result_type)
-                # util/charset/wide.cpp maps one code point to one code point.
-                # ASCII stays ASCII. Every other input uses >=2 bytes and its
-                # output uses <=4 bytes. MiniKQL uses ui32 for string length.
-                if args[0].max_text_bytes is None or 2 * args[0].max_text_bytes >= 2**32:
-                    raise smt.SmtError(f"{name} result size cannot be bounded by ui32")
-                max_bytes = 2 * args[0].max_text_bytes
-                missing = args[0].is_null
-            elif name == "Concat":
-                result, failure = self._concat(expression.result_type, *args)
-                # This expression might be skipped or evaluated speculatively.
-                # Only a mandatory result projection can observe its failure.
-                if failure != smt.FALSE:
-                    if self.text_size_exclusions is None:
-                        raise smt.SmtError("Concat may exceed the MiniKQL ui32 result length")
-                    self.text_size_exclusions[failure] = None
-                return result
-            elif name == "Substring":
-                max_bytes = args[0].max_text_bytes
-                length = expression.args[2]
-                if length.kind == "literal":
-                    max_bytes = length.value if max_bytes is None else min(length.value, max_bytes)
-                terms[1] = smt.ite(args[1].is_null, smt.ZERO, terms[1])
-                terms[2] = smt.ite(args[2].is_null, smt.int_value(2**32-1), terms[2])
-                missing = args[0].is_null
-            elif name in {"ParseDate", "ParseTimestamp"}:
-                valid = name + ":valid"
-                if valid not in self.text_functions:
-                    self.text_functions[valid] = self.script.fresh_function(valid, [smt.INT], smt.BOOL)
-                missing = smt.or_(args[0].is_null, smt.not_(self.text_functions[valid](*terms)))
+    def _encode_arithmetic(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        assert expression.result_type is not None
+        left = self._evaluate(expression.args[0], row, bindings)
+        right = self._evaluate(expression.args[1], row, bindings)
+        operand_is_null = smt.or_(left.is_null, right.is_null)
+        if expression.result_type in MICROS_PER_UNIT:
+            # MiniKQL computes in microseconds, checks the scaled result,
+            # then truncates to the declared unit. A wrapped instant
+            # cannot reenter the domain even at the Interval64 limits.
+            output_type = expression.result_type
+            lhs = smt.mul(left.value, smt.int_value(MICROS_PER_UNIT[left.type]))
+            rhs = smt.mul(right.value, smt.int_value(MICROS_PER_UNIT[right.type]))
+            micros = smt.add(lhs, rhs) if expression.kind == "add" else smt.sub(lhs, rhs)
+            scaled_domain = microsecond_type(output_type)
+            is_null = smt.or_(operand_is_null, smt.not_(date_domain(micros, scaled_domain)))
+            divide = temporal.truncate if output_type in EXTENDED_TIME else smt.div
+            return Value(output_type, is_null, divide(micros, MICROS_PER_UNIT[output_type]))
+        if expression.result_type == DOUBLE:
+            if self.binary64 is None:
+                raise smt.SmtError("floating arithmetic requires explicit binary64 semantic mode")
+            value = getattr(self.binary64, expression.kind)(self._binary64_value(left), self._binary64_value(right))
+            return Value(DOUBLE, operand_is_null, value.bits)
+        if decimal.is_type(expression.result_type):
+            if expression.kind == "rem":
+                result = decimal.remainder(left.value, right.value, expression.result_type, right.type)
+                literal = right.value.atom if right.type in INTEGER_TYPES and right.value.operation == "int" else None
+                divisor_bound = right.decimal_finite_abs_bound if right.type == expression.result_type else None
+                bound = decimal.remainder_bound(expression.result_type, left.decimal_finite_abs_bound,
+                                                divisor_bound, literal)
+                return Value(expression.result_type, operand_is_null, result, bound)
+            if expression.kind == "add":
+                value = decimal.add(left.value, right.value, expression.result_type)
+            elif expression.kind == "sub":
+                value = decimal.subtract(left.value, right.value, expression.result_type)
+            elif expression.kind == "mul":
+                value = decimal.multiply(
+                    left.value,
+                    right.value,
+                    expression.result_type,
+                    right.type,
+                )
             else:
-                missing = smt.or_(*(a.is_null for a in args))
-            if name not in self.text_functions:
-                self.text_functions[name] = self.script.fresh_function(f"byte_text:{name}", [smt.INT] * len(terms),
-                                                                       smt_sort(expression.result_type))
-            result = self.text_functions[name](*terms)
-            if name in TOTAL_TEXT_PREDICATES:
-                # RE2 predicates and the simple ILIKE kernels return false on NULL.
-                return Value(BOOL, smt.FALSE, smt.and_(smt.not_(missing), result))
-            if expression.result_type in {"String", "Utf8"}:
-                self.script.register_string_term(result)
-                if name in ASCII_CASE:
-                    length = text_facts.length_function(self.script, self.text_functions)
-                    self.script.assert_choice_invariant(smt.or_(missing, smt.eq(length(result), length(terms[0]))))
-                elif name in {"Unicode.Strip", "Unicode.ReplaceAll"}:
-                    length = text_facts.length_function(self.script, self.text_functions)
-                    grows = smt.lt(length(terms[0]), length(result))
-                    self.script.assert_choice_invariant(smt.or_(missing, smt.not_(grows)))
-                    if name == "Unicode.ReplaceAll":
-                        # SubstGlobal skips an empty pattern. Substituting
-                        # identical bytes is also an identity on every input.
-                        text, pattern, replacement = terms
-                        same = smt.or_(smt.eq(pattern, self.script.string_atom("")), smt.eq(pattern, replacement))
-                        self.script.assert_choice_invariant(smt.or_(missing, smt.not_(same), smt.eq(result, text)))
-            elif expression.result_type in DATE_TIME_BOUNDS:
-                self.script.assert_choice_invariant(smt.or_(missing, date_domain(result, expression.result_type)))
-            return Value(expression.result_type, missing, result, max_text_bytes=max_bytes)
+                assert expression.kind == "div"
+                value = self.arithmetic_proof.divide(
+                    left.value,
+                    right.value,
+                    expression.result_type,
+                    right.type,
+                )
+            if expression.kind in {"add", "sub"}:
+                finite_abs_bound = decimal_additive_finite_abs_bound(
+                    left.decimal_finite_abs_bound,
+                    right.decimal_finite_abs_bound,
+                    expression.result_type,
+                )
+            else:
+                finite_abs_bound = decimal_integral_arithmetic_finite_abs_bound(
+                    expression.kind,
+                    left.decimal_finite_abs_bound,
+                    right.type,
+                    expression.result_type,
+                )
+            return Value(
+                expression.result_type,
+                operand_is_null,
+                value,
+                finite_abs_bound,
+            )
+        if expression.kind in {"div", "rem"}:
+            value, arithmetic_is_null = _integer_division(
+                expression.kind,
+                smt.ite(left.is_null, smt.ZERO, left.value),
+                smt.ite(right.is_null, smt.ZERO, right.value),
+                expression.result_type,
+            )
+            is_null = smt.or_(operand_is_null, arithmetic_is_null)
+            return Value(
+                expression.result_type,
+                is_null,
+                smt.ite(is_null, smt.ZERO, value),
+            )
+        if expression.kind == "add":
+            raw = smt.add(left.value, right.value)
+        elif expression.kind == "sub":
+            raw = smt.sub(left.value, right.value)
+        elif expression.kind == "mul":
+            raw = smt.mul(left.value, right.value)
+        else:
+            raise AssertionError(f"unknown integer arithmetic kind {expression.kind!r}")
+        return Value(
+            expression.result_type,
+            operand_is_null,
+            _wrap_integer(raw, expression.result_type),
+        )
 
-        if expression.kind in OPAQUE_CALLS:
-            return self._evaluate_opaque(
-                expression,
-                row,
-                bindings,
-                relational_values,
+    def _encode_absolute(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        argument = self._evaluate(expression.args[0], row, bindings)
+        if expression.kind == "integer_abs":
+            # SafeNeg preserves the minimum signed integer. Unsigned
+            # arguments never enter the negative branch.
+            minimum, _ = integer_bounds(argument.type)
+            value = argument.value
+            negate = smt.and_(smt.lt(smt.int_value(minimum), value), smt.lt(value, smt.ZERO))
+            return Value(argument.type, argument.is_null, smt.ite(negate, smt.sub(smt.ZERO, value), value))
+
+        if expression.kind == "decimal_abs":
+            assert expression.result_type is not None
+            assert argument.type == expression.result_type
+            return Value(
+                expression.result_type,
+                argument.is_null,
+                decimal.absolute(argument.value),
+                argument.decimal_finite_abs_bound,
+            )
+        raise smt.SmtError(f"unknown expression kind {expression.kind!r}")
+
+    def _encode_extremum(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        left, right = (self._evaluate(arg, row, bindings) for arg in expression.args)
+        return self._extremum(left, right, maximum=expression.kind == "greatest")
+
+    def _encode_bitwise(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        width = integer_width(expression.result_type)
+        args = tuple(self._evaluate(arg, row, bindings) for arg in expression.args)
+        operands = tuple(arg.value for arg in args)
+        self.script.bit_operands.update(operands)
+        payload = smt.unsigned_bits(expression.kind, width, *operands)
+        return Value(expression.result_type, smt.or_(*(arg.is_null for arg in args)), payload)
+
+    def _encode_conversion(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        argument = self._evaluate(expression.args[0], row, bindings)
+        if expression.kind == "cast_decimal":
+            assert expression.result_type is not None
+            if argument.type in INTEGER_TYPES:
+                value = decimal.cast_integral(
+                    argument.value,
+                    argument.type,
+                    expression.result_type,
+                )
+                finite_abs_bound = _integral_decimal_cast_finite_abs_bound(
+                    argument.type,
+                    expression.result_type,
+                )
+            else:
+                value = decimal.cast_decimal(
+                    argument.value,
+                    argument.type,
+                    expression.result_type,
+                )
+                finite_abs_bound = _decimal_cast_finite_abs_bound(
+                    argument,
+                    expression.result_type,
+                )
+            return Value(
+                expression.result_type,
+                argument.is_null,
+                value,
+                finite_abs_bound,
             )
 
-        raise AssertionError(f"unknown expression kind {expression.kind!r}")
+        if expression.kind == "wrap_integral":
+            return Value(expression.result_type, argument.is_null, _wrap_integer(argument.value, expression.result_type))
 
-    def result_concat(self, expression: Expr, row: Mapping[str, Value]) -> tuple[Value, smt.Term]:
+        if expression.kind in {"widen_integral", "utf8_bytes"}:
+            return Value(expression.result_type, argument.is_null, argument.value, max_text_bytes=argument.max_text_bytes)
+
+        if expression.kind == "decimal_to_int":
+            dtype = decimal.parse_type(argument.type)
+            # TProgramBuilder::ToIntegral first converts to zero scale, with
+            # MiniKQL's ties-to-even rounding, then checks the target range.
+            rounded = decimal.cast_decimal(argument.value, argument.type, f"Decimal({dtype.integral_digits},0)")
+            missing = smt.or_(argument.is_null, smt.not_(integer_domain(rounded, expression.result_type)))
+            return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, rounded))
+
+        if expression.kind == "cast_integral":
+            assert expression.result_type is not None and expression.nullable is True
+            assert argument.type in INTEGER_TYPES
+            in_range = integer_domain(argument.value, expression.result_type)
+            is_null = smt.or_(argument.is_null, smt.not_(in_range))
+            return Value(
+                expression.result_type,
+                is_null,
+                smt.ite(is_null, default_payload(expression.result_type), argument.value),
+            )
+        raise smt.SmtError(f"unknown expression kind {expression.kind!r}")
+
+    def _encode_pickle(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        argument = self._evaluate(expression.args[0], row, bindings)
+        if argument.type != expression.source_type:
+            raise smt.SmtError("StablePickle source type disagrees with its argument")
+        return Value("String", smt.FALSE, self._stable_pickle.encode(
+            argument.type, argument.is_null, argument.value))
+
+    def _encode_binary64(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        if expression.kind == "double_to_int":
+            argument = self._evaluate(expression.args[0], row, bindings)
+            valid, whole = floating.to_integer(self._binary64_value(argument), expression.result_type)
+            return Value(expression.result_type, smt.or_(argument.is_null, smt.not_(valid)), whole)
+
+        if expression.kind == "round_double":
+            number, precision = [self._evaluate(a, row, bindings) for a in expression.args]
+            value = self._binary64_value(number)
+            shift = smt.ite(precision.is_null, smt.ZERO, precision.value)
+            return Value(DOUBLE, number.is_null, self.binary64.round_decimal(value, shift).bits)
+
+        if self.binary64 is None:
+            raise smt.SmtError("floating scalar requires explicit binary64 semantic mode")
+        argument = self._evaluate(expression.args[0], row, bindings)
+        if expression.kind == "cast_double":
+            value = self.binary64.from_integer(argument.value, argument.type)
+        else:
+            number = self._binary64_value(argument)
+            if expression.kind == "is_nan_double":
+                return Value(BOOL, argument.is_null, floating.is_nan(number))
+            if expression.kind == "is_inf_double":
+                return Value(BOOL, argument.is_null, floating.is_infinite(number))
+            if expression.kind == "is_finite_double":
+                return Value(BOOL, argument.is_null, floating.is_finite(number))
+            if expression.kind == "negate_double":
+                value = floating.negate(number)
+            elif expression.kind == "abs_double":
+                value = floating.absolute(number)
+            elif expression.kind == "sqrt_double":
+                value = self.binary64.sqrt(number)
+            else:
+                value = self.binary64.round_to_integer(expression.kind.removesuffix("_double"), number)
+        return Value(DOUBLE, argument.is_null, value.bits)
+
+    def _encode_temporal(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        argument = self._evaluate(expression.args[0], row, bindings)
+        if expression.kind in UTC_START:
+            value = temporal.period_start(expression.kind, argument.type, argument.value)
+            missing = smt.or_(argument.is_null, smt.lt(value, smt.ZERO))
+            return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, value))
+        if expression.kind == "int_to_utc":
+            # SafeCast tests the original integer in the destination
+            # units before any narrowing to the native storage width.
+            valid = date_domain(argument.value, expression.result_type)
+            missing = smt.or_(argument.is_null, smt.not_(valid))
+            return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, argument.value))
+        if expression.kind == "temporal_to_int":
+            if temporal_int_fits(argument.type, expression.result_type):
+                return Value(expression.result_type, argument.is_null, argument.value)
+            missing = smt.or_(argument.is_null, smt.not_(integer_domain(argument.value, expression.result_type)))
+            return Value(expression.result_type, missing, smt.ite(missing, smt.ZERO, argument.value))
+        if expression.kind in FROM_UNITS:
+            # DateTime2 TFromConverter checks the 64-bit product's domain.
+            unit, _, result = FROM_UNITS[expression.kind]
+            product = smt.mul(argument.value, smt.int_value(UNIT_MICROS[unit]))
+            value = _wrap_integer(product, TEMPORAL_LAYOUTS[result])
+            missing = smt.or_(argument.is_null, smt.not_(date_domain(value, result)))
+            return Value(result, missing, smt.ite(missing, smt.ZERO, value))
+        value = temporal.convert(expression.kind, argument.type, argument.value)
+        if narrows_time(argument.type, expression.result_type):
+            # Check the input instant before truncation. For example
+            # Timestamp64(-1) cannot become the first ordinary Date.
+            scaled = smt.mul(argument.value, smt.int_value(MICROS_PER_UNIT[argument.type]))
+            valid = date_domain(scaled, microsecond_type(expression.result_type))
+            return Value(expression.result_type, smt.or_(argument.is_null, smt.not_(valid)), value)
+        return Value(expression.result_type, argument.is_null, value)
+
+    def _encode_text(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        # Byte content is outside the finite string-order quotient. Every
+        # concrete implementation induces a shared deterministic function on
+        # the observed ranks. Its unconstrained results suffice for UNSAT.
+        args = [self._evaluate(arg, row, bindings) for arg in expression.args]
+        name = expression.fingerprint
+        terms = [arg.value for arg in args]
+        max_bytes = None
+        if name == "Size":
+            return Value("Uint32", args[0].is_null, self._byte_length(args[0]))
+        if name == "Unicode.GetLength":
+            arg, = args
+            count = text_facts.codepoints(self.script, self.text_functions, arg.value, arg.is_null)
+            return Value("Uint64", arg.is_null, count)
+        if name == "Unicode.Substring":
+            text, offset, length = args
+            start = smt.ite(offset.is_null, smt.ZERO, offset.value)
+            size = smt.ite(length.is_null, smt.int_value(2**64 - 1), length.value)
+            part = text_facts.unicode_slice(self.script, self.text_functions, text.value, start, size, text.is_null)
+            return Value("Utf8", text.is_null, part, max_text_bytes=text.max_text_bytes)
+        if name == "FormatInteger":
+            text = text_facts.format_integer(self.script, self.text_functions, args[0].value, args[0].is_null)
+            return Value(expression.result_type, args[0].is_null, text, max_text_bytes=MAX_FORMATTED_INTEGER_BYTES)
+        if name in UTC_FORMAT_BYTES:
+            arg, = args
+            text = text_facts.format_utc(self.script, self.text_functions, arg.type, arg.value, arg.is_null)
+            return Value(expression.result_type, arg.is_null, text, max_text_bytes=UTC_FORMAT_BYTES[name])
+        if name == "ParseInteger":
+            value, valid, minus = text_facts.integer_parts(self.script, self.text_functions, args[0].value)
+            missing = smt.or_(args[0].is_null, smt.not_(valid), smt.not_(integer_domain(value, expression.result_type)))
+            if expression.result_type.startswith("Uint"):
+                missing = smt.or_(missing, minus)
+            return Value(expression.result_type, missing, value)
+        if name == "ValidateUtf8":
+            if name not in self.text_functions:
+                self.text_functions[name] = self.script.fresh_function(name, [smt.INT], smt.BOOL)
+            missing = smt.or_(args[0].is_null, smt.not_(self.text_functions[name](*terms)))
+            return Value("Utf8", missing, args[0].value, max_text_bytes=args[0].max_text_bytes)
+        if name in ASCII_CASE or name in {"Unicode.Strip", "Unicode.ReplaceAll"}:
+            max_bytes = args[0].max_text_bytes
+            missing = args[0].is_null
+        elif name in UNICODE_CASE:
+            if args[0].is_null == smt.TRUE:
+                return self.null(expression.result_type)
+            # util/charset/wide.cpp maps one code point to one code point.
+            # ASCII stays ASCII. Every other input uses >=2 bytes and its
+            # output uses <=4 bytes. MiniKQL uses ui32 for string length.
+            if args[0].max_text_bytes is None or 2 * args[0].max_text_bytes >= 2**32:
+                raise smt.SmtError(f"{name} result size cannot be bounded by ui32")
+            max_bytes = 2 * args[0].max_text_bytes
+            missing = args[0].is_null
+        elif name == "Concat":
+            result, failure = self._concat(expression.result_type, *args)
+            # This expression might be skipped or evaluated speculatively.
+            # Only a mandatory result projection can observe its failure.
+            if failure != smt.FALSE:
+                if self.text_size_exclusions is None:
+                    raise smt.SmtError("Concat may exceed the MiniKQL ui32 result length")
+                self.text_size_exclusions[failure] = None
+            return result
+        elif name == "Substring":
+            max_bytes = args[0].max_text_bytes
+            length = expression.args[2]
+            if length.kind == "literal":
+                max_bytes = length.value if max_bytes is None else min(length.value, max_bytes)
+            terms[1] = smt.ite(args[1].is_null, smt.ZERO, terms[1])
+            terms[2] = smt.ite(args[2].is_null, smt.int_value(2**32-1), terms[2])
+            missing = args[0].is_null
+        elif name in {"ParseDate", "ParseTimestamp"}:
+            valid = name + ":valid"
+            if valid not in self.text_functions:
+                self.text_functions[valid] = self.script.fresh_function(valid, [smt.INT], smt.BOOL)
+            missing = smt.or_(args[0].is_null, smt.not_(self.text_functions[valid](*terms)))
+        else:
+            missing = smt.or_(*(a.is_null for a in args))
+        if name not in self.text_functions:
+            self.text_functions[name] = self.script.fresh_function(f"byte_text:{name}", [smt.INT] * len(terms),
+                                                                   smt_sort(expression.result_type))
+        result = self.text_functions[name](*terms)
+        if name in TOTAL_TEXT_PREDICATES:
+            # RE2 predicates and the simple ILIKE kernels return false on NULL.
+            return Value(BOOL, smt.FALSE, smt.and_(smt.not_(missing), result))
+        if expression.result_type in {"String", "Utf8"}:
+            self.script.register_string_term(result)
+            if name in ASCII_CASE:
+                length = text_facts.length_function(self.script, self.text_functions)
+                self.script.assert_choice_invariant(smt.or_(missing, smt.eq(length(result), length(terms[0]))))
+            elif name in {"Unicode.Strip", "Unicode.ReplaceAll"}:
+                length = text_facts.length_function(self.script, self.text_functions)
+                grows = smt.lt(length(terms[0]), length(result))
+                self.script.assert_choice_invariant(smt.or_(missing, smt.not_(grows)))
+                if name == "Unicode.ReplaceAll":
+                    # SubstGlobal skips an empty pattern. Substituting
+                    # identical bytes is also an identity on every input.
+                    text, pattern, replacement = terms
+                    same = smt.or_(smt.eq(pattern, self.script.string_atom("")), smt.eq(pattern, replacement))
+                    self.script.assert_choice_invariant(smt.or_(missing, smt.not_(same), smt.eq(result, text)))
+        elif expression.result_type in DATE_TIME_BOUNDS:
+            self.script.assert_choice_invariant(smt.or_(missing, date_domain(result, expression.result_type)))
+        return Value(expression.result_type, missing, result, max_text_bytes=max_bytes)
+
+    def _encode_window(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        try:
+            return bindings.windows[expression]
+        except KeyError as error:
+            raise AssertionError(
+                f"{expression.kind} requires its enclosing Project relation"
+            ) from error
+
+    def _encode_opaque(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        application = self._opaque_application(expression, row, bindings)
+        assert expression.fingerprint is not None
+        assert expression.result_type is not None
+        assert expression.nullable is not None
+        functions = self._opaque.get(application.key)
+        if functions is None:
+            functions = _OpaqueFunctions(
+                is_null=(
+                    self.script.fresh_function(
+                        f"opaque_null:{expression.fingerprint}",
+                        application.sorts,
+                        smt.BOOL,
+                    )
+                    if expression.nullable
+                    else None
+                ),
+                value=self.script.fresh_function(
+                    f"opaque_value:{expression.fingerprint}",
+                    application.sorts,
+                    smt_sort(expression.result_type),
+                ),
+            )
+            self._opaque[application.key] = functions
+        result = Value(
+            expression.result_type,
+            (
+                functions.is_null(*application.arguments)
+                if functions.is_null is not None
+                else smt.FALSE
+            ),
+            functions.value(*application.arguments),
+        )
+        kind = scalar_kind(result.type)
+        if kind is ScalarKind.TEXT:
+            self.script.register_string_term(result.value)
+        elif (domain := _numeric_domain(result.value, result.type, kind)) is not None:
+            self.script.assert_choice_invariant(smt.or_(result.is_null, domain))
+        elif kind is ScalarKind.DOUBLE and self.binary64 is not None:
+            # Passive Double functions are identity tokens. Only explicit
+            # binary64 mode constrains their results to IEEE payloads.
+            self.binary64.from_bits(result.value)
+        return result
+
+    def result_concat(self, expression: Expr, row: RowValues) -> tuple[Value, smt.Term]:
         """Evaluate one directly observed Concat and return its query error."""
         assert expression.kind == "text_call" and expression.fingerprint == "Concat"
         # Demand does not propagate through argument evaluation.
@@ -983,65 +1006,10 @@ class Encoder:
             smt.and_(smt.not_(left.is_null), smt.not_(right.is_null), smt.eq(left.value, right.value)),
         )
 
-    def _evaluate_opaque(
-        self,
-        expression: Expr,
-        row: Mapping[str, Value],
-        bindings: tuple[Value, ...],
-        relational_values: Mapping[Expr, Value],
-    ) -> Value:
-        application = self._opaque_application(
-            expression,
-            row,
-            bindings,
-            relational_values,
-        )
-        assert expression.fingerprint is not None
-        assert expression.result_type is not None
-        assert expression.nullable is not None
-        functions = self._opaque.get(application.key)
-        if functions is None:
-            functions = _OpaqueFunctions(
-                is_null=(
-                    self.script.fresh_function(
-                        f"opaque_null:{expression.fingerprint}",
-                        application.sorts,
-                        smt.BOOL,
-                    )
-                    if expression.nullable
-                    else None
-                ),
-                value=self.script.fresh_function(
-                    f"opaque_value:{expression.fingerprint}",
-                    application.sorts,
-                    smt_sort(expression.result_type),
-                ),
-            )
-            self._opaque[application.key] = functions
-        result = Value(
-            expression.result_type,
-            (
-                functions.is_null(*application.arguments)
-                if functions.is_null is not None
-                else smt.FALSE
-            ),
-            functions.value(*application.arguments),
-        )
-        kind = scalar_kind(result.type)
-        if kind is ScalarKind.TEXT:
-            self.script.register_string_term(result.value)
-        elif (domain := _numeric_domain(result.value, result.type, kind)) is not None:
-            self.script.assert_choice_invariant(smt.or_(result.is_null, domain))
-        elif kind is ScalarKind.DOUBLE and self.binary64 is not None:
-            # Passive Double functions are identity tokens. Only explicit
-            # binary64 mode constrains their results to IEEE payloads.
-            self.binary64.from_bits(result.value)
-        return result
-
     def checked_concat_failure(
         self,
         expression: Expr,
-        row: Mapping[str, Value],
+        row: RowValues,
     ) -> smt.Term:
         """Return the shared arbitrary failure predicate for one audited Concat."""
 
@@ -1049,7 +1017,7 @@ class Encoder:
         assert expression.fingerprint is not None
         assert expression.result_type in {"String", "Utf8"}
         assert expression.nullable is False
-        application = self._opaque_application(expression, row, (), {})
+        application = self._opaque_application(expression, row, _EMPTY_BINDINGS)
         function = self._checked_concat_failure.get(application.key)
         if function is None:
             function = self.script.fresh_function(
@@ -1060,20 +1028,14 @@ class Encoder:
             self._checked_concat_failure[application.key] = function
         return function(*application.arguments)
 
-    def _opaque_application(
-        self,
-        expression: Expr,
-        row: Mapping[str, Value],
-        bindings: tuple[Value, ...],
-        relational_values: Mapping[Expr, Value],
-    ) -> _OpaqueApplication:
+    def _opaque_application(self, expression: Expr, row: RowValues, bindings: _Bindings) -> _OpaqueApplication:
         """Canonical shared identity and arguments for every opaque UF."""
 
         assert expression.fingerprint is not None
         assert expression.result_type is not None
         assert expression.nullable is not None
         arguments = tuple(
-            self._evaluate(argument, row, bindings, relational_values)
+            self._evaluate(argument, row, bindings)
             for argument in expression.args
         )
         return _OpaqueApplication(
@@ -1245,6 +1207,26 @@ class Encoder:
             *(smt.and_(smt.not_(argument.is_null), smt.not_(argument.value)) for argument in arguments)
         )
         return Value(BOOL, smt.not_(smt.or_(true, false)), true)
+
+
+VALUE_HANDLERS: Mapping[str, Callable[[Encoder, Expr, RowValues, _Bindings], Value]] = bind_handlers({
+    Rule.INPUT: Encoder._encode_input,
+    Rule.LOGIC: Encoder._encode_logic,
+    Rule.COMPARISON: Encoder._encode_comparison,
+    Rule.MEMBERSHIP: Encoder._encode_membership,
+    Rule.CONDITIONAL: Encoder._encode_conditional,
+    Rule.ARITHMETIC: Encoder._encode_arithmetic,
+    Rule.ABSOLUTE: Encoder._encode_absolute,
+    Rule.EXTREMUM: Encoder._encode_extremum,
+    Rule.BITWISE: Encoder._encode_bitwise,
+    Rule.CONVERSION: Encoder._encode_conversion,
+    Rule.PICKLE: Encoder._encode_pickle,
+    Rule.BINARY64: Encoder._encode_binary64,
+    Rule.TEMPORAL: Encoder._encode_temporal,
+    Rule.TEXT: Encoder._encode_text,
+    Rule.WINDOW: Encoder._encode_window,
+    Rule.OPAQUE: Encoder._encode_opaque,
+})
 
 
 def _literal(scalar_type: str, value: bool | int | str | None) -> smt.Term:

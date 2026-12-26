@@ -6,7 +6,9 @@ take their inputs from named columns, so their expression arity is zero.
 """
 
 from dataclasses import dataclass
+from enum import Enum, auto
 from types import MappingProxyType
+from typing import Mapping, TypeVar
 
 from .ir import (
     BINARY64_ORDER_COMPARISON, DOUBLE_UNARY, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS,
@@ -22,9 +24,10 @@ from .types import (
 
 COMPARISONS = frozenset({"eq", "lt", "lte", "gt", "gte"})
 ARITHMETIC = frozenset({"add", "sub", "mul", "div", "rem"})
-CONVERSIONS = frozenset({
-    "cast_integral", "widen_integral", "wrap_integral", "cast_decimal", "cast_double",
-    "decimal_to_int", "double_to_int", "utf8_bytes",
+DOUBLE_CONVERSIONS = frozenset({"cast_double", "double_to_int"})
+CONVERSIONS = DOUBLE_CONVERSIONS | frozenset({
+    "cast_integral", "widen_integral", "wrap_integral", "cast_decimal",
+    "decimal_to_int", "utf8_bytes",
 })
 SOURCE_TYPED = frozenset({"cast_decimal", "cast_double", "stable_pickle"})
 ABSOLUTE = frozenset({"integer_abs", "decimal_abs"})
@@ -43,8 +46,30 @@ TEXT_ARITIES = MappingProxyType({
 })
 
 
+class Rule(Enum):
+    """The type checker and encoder must implement every semantic rule."""
+
+    INPUT = auto()
+    LOGIC = auto()
+    COMPARISON = auto()
+    MEMBERSHIP = auto()
+    CONDITIONAL = auto()
+    ARITHMETIC = auto()
+    ABSOLUTE = auto()
+    EXTREMUM = auto()
+    BITWISE = auto()
+    CONVERSION = auto()
+    PICKLE = auto()
+    BINARY64 = auto()
+    TEMPORAL = auto()
+    TEXT = auto()
+    WINDOW = auto()
+    OPAQUE = auto()
+
+
 @dataclass(frozen=True, slots=True)
 class Signature:
+    rule: Rule
     group: str
     kinds: frozenset[str]
     minimum: int
@@ -57,32 +82,33 @@ class Signature:
 
 
 SIGNATURES = (
-    Signature("References", frozenset({"column", "bound"}), 0, 0, False),
-    Signature("Values", frozenset({"parameter", "literal", "null", "void"}), 0, 0),
-    Signature("Boolean folds", frozenset({"and", "or"}), 1, MAX_EXPR_NODES - 1, False),
-    Signature("Boolean tests", frozenset({"exists", "not"}), 1, 1, False),
-    Signature("Comparisons", COMPARISONS, 2, 2, False),
-    Signature("Static membership", frozenset({"in"}), 2, MAX_STATIC_IN_ITEMS + 1, False),
-    Signature("List membership", frozenset({"in_parameter"}), 1, 1),
-    Signature("Branches", frozenset({"if", "if_present"}), 3, 3),
-    Signature("Arithmetic", ARITHMETIC, 2, 2),
-    Signature("Absolute values", ABSOLUTE, 1, 1),
-    Signature("Extrema", SCALAR_EXTREMA, 2, 2),
-    Signature("Bit operations", BIT_BINARY, 2, 2),
-    Signature("Bit complement", frozenset({"bit_not"}), 1, 1),
-    Signature("Conversions", CONVERSIONS, 1, 1),
-    Signature("Stable serialization", frozenset({"stable_pickle"}), 1, 1),
-    Signature("Double operations", DOUBLE_UNARY, 1, 1),
-    Signature("Double rounding", frozenset({"round_double"}), 2, 2),
-    Signature("Time operations", TEMPORAL_UNARY, 1, 1),
-    Signature("Text calls", frozenset({"text_call"}), min(TEXT_ARITIES.values()), max(TEXT_ARITIES.values())),
-    Signature("Partition windows", WINDOW_PARTITION_KINDS, 0, 0),
-    Signature("Framed windows", WINDOW_FRAME_KINDS, 0, 0),
-    Signature("Running windows", WINDOW_ROWS_KINDS, 0, 0),
-    Signature("Ranking", WINDOW_RANKING_KINDS, 0, 0),
-    Signature("Opaque function", frozenset({"opaque"}), 0, MAX_EXPR_NODES - 1),
-    Signature("Passive Double", frozenset({"opaque_double"}), 3, 3),
-    Signature("Checked concatenation", frozenset({"checked_concat"}), 1, 2),
+    Signature(Rule.INPUT, "References", frozenset({"column", "bound"}), 0, 0, False),
+    Signature(Rule.INPUT, "Values", frozenset({"parameter", "literal", "null", "void"}), 0, 0),
+    Signature(Rule.LOGIC, "Boolean folds", frozenset({"and", "or"}), 1, MAX_EXPR_NODES - 1, False),
+    Signature(Rule.LOGIC, "Boolean tests", frozenset({"exists", "not"}), 1, 1, False),
+    Signature(Rule.COMPARISON, "Comparisons", COMPARISONS, 2, 2, False),
+    Signature(Rule.MEMBERSHIP, "Static membership", frozenset({"in"}), 2, MAX_STATIC_IN_ITEMS + 1, False),
+    Signature(Rule.MEMBERSHIP, "List membership", frozenset({"in_parameter"}), 1, 1),
+    Signature(Rule.CONDITIONAL, "Branches", frozenset({"if", "if_present"}), 3, 3),
+    Signature(Rule.ARITHMETIC, "Arithmetic", ARITHMETIC, 2, 2),
+    Signature(Rule.ABSOLUTE, "Absolute values", ABSOLUTE, 1, 1),
+    Signature(Rule.EXTREMUM, "Extrema", SCALAR_EXTREMA, 2, 2),
+    Signature(Rule.BITWISE, "Bit operations", BIT_BINARY, 2, 2),
+    Signature(Rule.BITWISE, "Bit complement", frozenset({"bit_not"}), 1, 1),
+    Signature(Rule.CONVERSION, "Conversions", CONVERSIONS - DOUBLE_CONVERSIONS, 1, 1),
+    Signature(Rule.PICKLE, "Stable serialization", frozenset({"stable_pickle"}), 1, 1),
+    Signature(Rule.BINARY64, "Double conversions", DOUBLE_CONVERSIONS, 1, 1),
+    Signature(Rule.BINARY64, "Double operations", DOUBLE_UNARY, 1, 1),
+    Signature(Rule.BINARY64, "Double rounding", frozenset({"round_double"}), 2, 2),
+    Signature(Rule.TEMPORAL, "Time operations", TEMPORAL_UNARY, 1, 1),
+    Signature(Rule.TEXT, "Text calls", frozenset({"text_call"}), min(TEXT_ARITIES.values()), max(TEXT_ARITIES.values())),
+    Signature(Rule.WINDOW, "Partition windows", WINDOW_PARTITION_KINDS, 0, 0),
+    Signature(Rule.WINDOW, "Framed windows", WINDOW_FRAME_KINDS, 0, 0),
+    Signature(Rule.WINDOW, "Running windows", WINDOW_ROWS_KINDS, 0, 0),
+    Signature(Rule.WINDOW, "Ranking", WINDOW_RANKING_KINDS, 0, 0),
+    Signature(Rule.OPAQUE, "Opaque function", frozenset({"opaque"}), 0, MAX_EXPR_NODES - 1),
+    Signature(Rule.OPAQUE, "Passive Double", frozenset({"opaque_double"}), 3, 3),
+    Signature(Rule.OPAQUE, "Checked concatenation", frozenset({"checked_concat"}), 1, 2),
 )
 
 
@@ -93,10 +119,22 @@ def _index_signatures():
             if kind in result:
                 raise ValueError(f"duplicate expression signature for {kind!r}")
             result[kind] = signature
+    if {s.rule for s in SIGNATURES} != set(Rule):
+        raise ValueError("each expression rule must cover a registered operation")
     return MappingProxyType(result)
 
 
 OPERATIONS = _index_signatures()
+
+
+_Handler = TypeVar("_Handler")
+
+
+def bind_handlers(handlers: Mapping[Rule, _Handler]) -> Mapping[str, _Handler]:
+    """Bind the complete grammar once. No fallback for an unimplemented rule."""
+    if set(handlers) != set(Rule) or not all(callable(fn) for fn in handlers.values()):
+        raise ValueError("expected one handler per expression rule")
+    return MappingProxyType({kind: handlers[sig.rule] for kind, sig in OPERATIONS.items()})
 
 
 def check_shape(expr: Expr, path: str) -> None:
@@ -112,6 +150,9 @@ def check_shape(expr: Expr, path: str) -> None:
         if expr.kind == "opaque_double":
             _fail(path, "opaque_double requires exactly three arguments")
         _fail(path, f"wrong number of arguments for {expr.kind}, expected {signature.arity}, got {len(expr.args)}")
+    for index, arg in enumerate(expr.args):
+        if not isinstance(arg, Expr) or not isinstance(arg.kind, str):
+            _fail(f"{path}.args[{index}]", "expected an expression with a named operation")
     if expr.kind == "void":
         if expr.result_type not in (None, VOID) or expr.nullable is not None and expr.nullable is not False:
             _fail(path, "void requires the non-null Void marker")
