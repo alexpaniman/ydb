@@ -11,7 +11,6 @@ import subprocess
 import time
 from dataclasses import dataclass
 from enum import Enum
-from functools import partial
 from pathlib import Path
 from typing import Callable, Iterable, Literal, Mapping, TypeAlias
 
@@ -136,7 +135,7 @@ def _execute(
     problem: Problem,
     solver: str | Path,
     budget: SolverBudget,
-    branch: MismatchBranch | None,
+    branch: MismatchBranch,
     *,
     check_limit_ms: int | None = None,
     projection: tuple[smt.ModelValue, ...] = (),
@@ -148,8 +147,7 @@ def _execute(
         raise ProcessDeadlineExceeded(f"global solver deadline expired before {stage}")
     if check_limit_ms is not None:
         timeout_ms = check_limit_ms if timeout_ms is None else min(timeout_ms, check_limit_ms)
-    render = problem.formula if branch is None else partial(problem.branch_formula, branch)
-    formula = render(projection, timeout_ms=timeout_ms) if projection else render(timeout_ms=timeout_ms)
+    formula = problem.branch_formula(branch, projection, timeout_ms)
     if budget.remaining_ms() == 0:
         stage = "its model query" if projection else "the satisfiability check"
         raise ProcessDeadlineExceeded(f"global solver deadline expired while rendering {stage}")
@@ -169,7 +167,7 @@ def query_obligation(
     solver: str | Path,
     requested: tuple[smt.Term, ...] | Callable[[int | None], Iterable[smt.Term]],
     budget: SolverBudget,
-    branch: MismatchBranch | None,
+    branch: MismatchBranch,
     check_limit_ms: int | None = None,
     *,
     witness_errors: tuple[smt.Term, smt.Term] | None = None,
@@ -202,7 +200,7 @@ def query_obligation(
     # Read the status of the same model as the witness rows. An exact
     # directional branch already supplies it without extra SMT terms.
     flags = ()
-    if witness_errors and (branch is None or branch.witness_error_side is None):
+    if witness_errors and branch.witness_error_side is None:
         flags = smt.model_flags(witness_errors)
     if not requested and not flags:
         return SolverQuery("sat", {})

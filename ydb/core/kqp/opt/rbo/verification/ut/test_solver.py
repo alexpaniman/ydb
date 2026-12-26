@@ -22,6 +22,16 @@ from .test_proof_contract import fewer_strategies, one_query
 
 
 class ModelProtocolTest(unittest.TestCase):
+    def test_only_the_problems_own_obligations_reach_the_solver(self):
+        problem = one_query(smt.Script())
+        other = one_query(smt.Script())
+        self.assertEqual(other.semantic_mismatch, problem.semantic_mismatch)
+        with mock.patch.object(smt_process, "run_solver") as run:
+            for branch in (None, other.semantic_mismatch):
+                with self.subTest(branch=branch), self.assertRaisesRegex(VerificationError, "does not belong"):
+                    smt_process.query_obligation(problem, "unused", (), smt_process.SolverBudget.start(1000), branch)
+            run.assert_not_called()
+
     def test_only_the_requested_symbols_at_their_declared_sorts_are_accepted(self):
         script = smt.Script()
         present = script.fresh_constant("present", smt.BOOL)
@@ -873,9 +883,11 @@ class SolverProtocolTest(unittest.TestCase):
 
     def test_render_time_reduces_the_solver_process_deadline(self):
         now = [100.0]
-        problem = mock.Mock()
+        problem = one_query(smt.Script())
 
-        def render(**kwargs):
+        def render(branch, projection, timeout_ms):
+            self.assertIs(branch, problem.semantic_mismatch)
+            self.assertFalse(projection)
             now[0] = 100.75
             return '(check-sat)'
 
@@ -884,20 +896,22 @@ class SolverProtocolTest(unittest.TestCase):
             self.assertLessEqual(timeout, 0.25)
             return subprocess.CompletedProcess([solver], 0, 'unsat\n', '')
 
-        problem.formula.side_effect = render
         with (mock.patch.object(smt_process.time, 'monotonic', side_effect=lambda: now[0]),
+              mock.patch.object(type(problem), 'branch_formula', side_effect=render),
               mock.patch.object(smt_process, 'run_solver', side_effect=run)):
             budget = smt_process.SolverBudget.start(1000)
-            result = smt_process.query_obligation(problem, 'z3', (), budget, None)
+            result = smt_process.query_obligation(problem, 'z3', (), budget, problem.semantic_mismatch)
         self.assertEqual(result.status, 'unsat')
 
     def test_model_render_time_reduces_the_solver_process_deadline(self):
         now = [100.0]
-        problem = mock.Mock()
-        requested = (smt.symbol('v_0', smt.BOOL),)
+        script = smt.Script()
+        requested = (script.fresh_constant("present", smt.BOOL),)
+        problem = one_query(script)
 
-        def render(*args, **kwargs):
-            now[0] = 100.8 if args else 100.1
+        def render(branch, projection, timeout_ms):
+            self.assertIs(branch, problem.semantic_mismatch)
+            now[0] = 100.8 if projection else 100.1
             return '(check-sat)'
 
         calls = []
@@ -911,19 +925,18 @@ class SolverProtocolTest(unittest.TestCase):
             self.assertLessEqual(timeout, 0.200001)
             return subprocess.CompletedProcess([solver], 0, 'sat\n((v_0 true))\n', '')
 
-        problem.formula.side_effect = render
         with (mock.patch.object(smt_process.time, 'monotonic', side_effect=lambda: now[0]),
+              mock.patch.object(type(problem), 'branch_formula', side_effect=render),
               mock.patch.object(smt_process, 'run_solver', side_effect=run)):
             budget = smt_process.SolverBudget.start(1000)
-            result = smt_process.query_obligation(problem, 'z3', requested, budget, None)
+            result = smt_process.query_obligation(problem, 'z3', requested, budget, problem.semantic_mismatch)
         self.assertEqual(result.status, 'sat')
         self.assertEqual(result.values, {'v_0': True})
         self.assertEqual(len(calls), 2)
 
     def test_late_unsat_cannot_escape_the_solver_deadline(self):
         now = [100.0]
-        problem = mock.Mock()
-        problem.formula.return_value = '(check-sat)'
+        problem = one_query(smt.Script())
 
         def run(solver, formula, timeout):
             now[0] = 101.01
@@ -932,7 +945,7 @@ class SolverProtocolTest(unittest.TestCase):
         with (mock.patch.object(smt_process.time, 'monotonic', side_effect=lambda: now[0]),
               mock.patch.object(smt_process, 'run_solver', side_effect=run)):
             budget = smt_process.SolverBudget.start(1000)
-            result = smt_process.query_obligation(problem, 'z3', (), budget, None)
+            result = smt_process.query_obligation(problem, 'z3', (), budget, problem.semantic_mismatch)
         self.assertEqual(result.status, 'unknown')
         self.assertIn('after the global solver deadline', result.reason)
 

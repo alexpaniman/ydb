@@ -63,10 +63,8 @@ class _ComparisonSolver:
                    for term in (present, missing, value) if term.operation == "symbol")
         return (*values, *bounded)
 
-    def _check(self, branch: MismatchBranch | None, *, limit_ms: int | None = None,
+    def _check(self, branch: MismatchBranch, *, limit_ms: int | None = None,
                budget: SolverBudget | None = None, probe: bool = False) -> SolverQuery:
-        if probe and branch is None:
-            raise VerificationError("a probe needs its own predicate")
         # A witness probe changes what is asserted. Its model still
         # describes this comparison, including the side that failed.
         problem = self.problem
