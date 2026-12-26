@@ -5,7 +5,7 @@ from itertools import chain, count
 
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
-    Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, OuterBind, Project, Projection,
+    Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, MarkJoin, OuterBind, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, expression_columns, query_parameters, snapshot_expressions,
 )
@@ -83,6 +83,8 @@ def correlated_bag_observation(before, after, row_bound):
     target = _distinct_lateral_probes(after, row_bound)
     if source is not None or target is not None:
         lhs, rhs = source or before, target or after
+        if projected_observation(lhs, rhs, require_layout_change=False) is not None:
+            return "bag"
         result = proven_observation(lhs.snapshot, rhs.snapshot, before_evaluation=True, row_bound=row_bound,
                                     schemas=(lhs.schemas, rhs.schemas), preserve_scan_order=False)
         if result is not None:
@@ -888,24 +890,31 @@ def _grouped_lateral_lookups(validated, row_bound):
 
 
 def _distinct_lateral_probe(join, nodes, schemas, fresh):
-    """Derive the hit set for a left join that probes its own DISTINCT domain."""
-    if join.kind != "left" or join.predicate != _TRUE or not join.keys or any(k.equal_nulls for k in join.keys):
+    """Derive the hit set for an EXISTS probe of its own DISTINCT domain."""
+    if not join.keys or any(k.equal_nulls for k in join.keys):
         return ()
     marked = nodes[join.right]
-    if not isinstance(marked, Project) or not bag_consumer(marked):
-        return ()
-    aliases = {c.output: c.expression.column for c in marked.columns if c.expression.kind == "column"}
-    if any(c.output not in aliases and c.expression != _TRUE for c in marked.columns):
-        return ()
-    hits = nodes[marked.input]
-    if not isinstance(hits, Aggregate) or not isinstance(apply := nodes[hits.input], LateralApply):
-        return ()
+    if isinstance(join, MarkJoin):
+        # EXISTS consumes just the presence of a match. There is no
+        # key-only GROUP BY, nor a synthetic TRUE payload to restore.
+        if join.mark_keys or not isinstance(marked, LateralApply):
+            return ()
+        apply = marked
+        params = tuple(k.right for k in join.keys)
+    else:
+        if join.kind != "left" or join.predicate != _TRUE or not isinstance(marked, Project) or not bag_consumer(marked):
+            return ()
+        aliases = {c.output: c.expression.column for c in marked.columns if c.expression.kind == "column"}
+        if any(c.output not in aliases and c.expression != _TRUE for c in marked.columns):
+            return ()
+        hits = nodes[marked.input]
+        if not is_key_only_group(hits) or not isinstance(apply := nodes[hits.input], LateralApply):
+            return ()
+        params = tuple(aliases.get(k.right) for k in join.keys)
+        if set(params) != set(hits.keys):
+            return ()
     domain = nodes[apply.left]
-    if any(not isinstance(g, Aggregate) or g.phase != "undefined" or g.aggregates or g.distinct_all
-           for g in (hits, domain)):
-        return ()
-    params = tuple(aliases.get(k.right) for k in join.keys)
-    if len(set(params)) != len(params) or set(params) != set(domain.keys) or set(params) != set(hits.keys):
+    if not is_key_only_group(domain) or len(set(params)) != len(params) or set(params) != set(domain.keys):
         return ()
     # The same producer must supply the entire tuple. Independent projections
     # of the same table can have different filters, limits or row choices.
@@ -934,6 +943,10 @@ def _distinct_lateral_probe(join, nodes, schemas, fresh):
     # Keep the entire predicate, including k = k to reject NULL. Keys not
     # requested by the domain cannot match the left side of this join.
     matches = Filter(fresh("matches"), inner.id, _bind_inner(where.predicate, keys))
+    if isinstance(join, MarkJoin):
+        lookup = {d: keys[k] for k, d in local.items()}
+        probes = tuple(replace(k, right=lookup[k.right]) for k in join.keys)
+        return matches, replace(join, right=matches.id, keys=probes)
     values = Project(fresh("keys"), matches.id, tuple(copy_column(d, keys[k]) for k, d in local.items()), False)
     distinct = replace(hits, id=fresh("hits"), input=values.id)
     flags = replace(marked, id=fresh("marked"), input=distinct.id)
@@ -941,7 +954,7 @@ def _distinct_lateral_probe(join, nodes, schemas, fresh):
 
 
 def distinct_lateral_form(validated):
-    """Return a candidate and the left joins whose consumers still need checking."""
+    """Return a candidate and the lookup joins whose consumers still need checking."""
     snapshot = validated.snapshot
     plan = snapshot.plan
     if snapshot.stage_graph or plan.subplans or not any(isinstance(n, LateralApply) for n in plan.nodes):
@@ -951,7 +964,7 @@ def distinct_lateral_form(validated):
     rewritten = dict(nodes)
     changed = set()
     for node in plan.nodes:
-        if isinstance(node, Join):
+        if isinstance(node, (Join, MarkJoin)):
             steps = _distinct_lateral_probe(node, nodes, validated.schemas, fresh)
             if steps:
                 rewritten.update((n.id, n) for n in steps)
@@ -980,7 +993,11 @@ def _distinct_lateral_probes(validated, row_bound):
         context = analyze_validated(form)
         stable = order_independent_groups(context, row_bound, 4 * len(form.schemas))
         safe = bag_observed_nodes(form, context.nodes, stable_group=stable, total=_total_at_site)
-        if all(safe.get(key) for key in changed):
+        # An EXISTS mark emits one row per left occurrence in its input
+        # order. Its right side is total and only contributes a Boolean,
+        # so the reduction cannot change the sequence fed to a LIMIT.
+        # A left join still needs a bag-only consumer on every path.
+        if all(isinstance(context.nodes[key], MarkJoin) or safe.get(key) for key in changed):
             return form
     except (AnalysisError, SnapshotError):
         pass

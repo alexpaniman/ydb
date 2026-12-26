@@ -2,7 +2,7 @@
 
 The reference join emits matches in left-major order, then unmatched left
 rows. Permuting the right input cannot change this stream for a semi/anti
-join or a left join with at most one match. This does not hold for a
+join, a mark join or a left join with at most one match. This does not hold for a
 general join or for physical routing.
 """
 
@@ -10,7 +10,7 @@ from dataclasses import replace
 
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
-    Aggregate, Expr, Filter, Join, Project, Scan, SnapshotError, _closed_probe_input, _plan_descendants, _total_probe_expression,
+    Aggregate, Expr, Filter, Join, MarkJoin, Project, Scan, SnapshotError, _closed_probe_input, _plan_descendants, _total_probe_expression,
 )
 from .keys import aggregate_unique_key, projected_key
 from .logical_congruence import proven_observation
@@ -37,7 +37,11 @@ def _reduction_input(snapshot):
     if (not isinstance(node, Aggregate) or node.phase != "undefined" or node.distinct_all
             or not any(scheduled_trait(t, snapshot.semantic_mode is None) for t in node.aggregates)):
         return None
-    return node.input if any(isinstance(n, Join) and n.kind in _LOOKUPS for n in plan.nodes) else None
+    return node.input if any(_is_lookup(n) for n in plan.nodes) else None
+
+
+def _is_lookup(node):
+    return isinstance(node, MarkJoin) or (isinstance(node, Join) and node.kind in _LOOKUPS)
 
 
 def _matchable_groups(plan, group, join):
@@ -55,13 +59,15 @@ def _matchable_groups(plan, group, join):
 def _lookup_bag(context, join):
     """Require a closed, total, private right input. Preserve every field."""
     nodes, schemas = context.nodes, context.schemas
-    if (join.predicate.kind != "literal" or join.predicate.value is not True or not join.keys
-            or any(schemas[join.left][k.left].type != schemas[join.right][k.right].type
-                   or schemas[join.right][k.right].type not in INTEGER_TYPES for k in join.keys)):
+    if isinstance(join, Join) and (join.predicate.kind != "literal" or join.predicate.value is not True):
+        return None
+    comparisons = join.keys + (join.mark_keys if isinstance(join, MarkJoin) else ())
+    if not comparisons or any(schemas[join.left][k.left].type != schemas[join.right][k.right].type
+                              or schemas[join.right][k.right].type not in INTEGER_TYPES for k in comparisons):
         return None
     rhs = nodes[join.right]
     group = None
-    if join.kind == "left":
+    if isinstance(join, Join) and join.kind == "left":
         # A key-only GROUP BY, optionally followed by aliases and markers.
         projection = rhs if isinstance(rhs, Project) else None
         if projection:
@@ -85,7 +91,7 @@ def _lookup_bag(context, join):
         return None
     # Align renamed lookup keys by their probe position. Every payload
     # stays in the bag comparison and in the enclosure's typed inputs.
-    keys = tuple(dict.fromkeys(k.right for k in join.keys))
+    keys = tuple(dict.fromkeys(k.right for k in comparisons))
     output = keys + tuple(sorted(schemas[join.right].keys() - set(keys)))
     plan = replace(context.snapshot.plan, root=join.right, output=output,
                    nodes=tuple(n for n in context.snapshot.plan.nodes if n.id in keep))
@@ -120,18 +126,17 @@ def _visit_tree(validated, root):
         elif isinstance(node, Filter) and _total_probe_expression(node.predicate):
             shape.append(Filter)
             pending.append(node.input)
-        elif isinstance(node, Join) and node.left != node.right and _total_probe_expression(node.predicate):
-            shape.append((Join, node.kind))
-            if node.kind in {"inner", "cross"}:
-                pending.append(node.right)
-            elif node.kind in _LOOKUPS:
-                bag = _lookup_bag(context, node)
-                if bag is None:
-                    return None
-                lookups[key] = bag
-            else:
+        elif _is_lookup(node) and node.left != node.right:
+            bag = _lookup_bag(context, node)
+            if bag is None:
                 return None
+            lookups[key] = bag
+            shape.append((Join, node.kind) if isinstance(node, Join) else MarkJoin)
             pending.append(node.left)
+        elif (isinstance(node, Join) and node.kind in {"inner", "cross"} and node.left != node.right
+              and _total_probe_expression(node.predicate)):
+            shape.append((Join, node.kind))
+            pending.extend((node.right, node.left))
         else:
             return None
     if not lookups or not changed <= lookups.keys():

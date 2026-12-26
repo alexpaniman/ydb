@@ -6,7 +6,7 @@ from dataclasses import replace
 from .aggregate_inputs import fold_double_deduplication
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
-    Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, OuterBind, Project,
+    Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, MarkJoin, OuterBind, Project,
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
     _total_probe_expression, expression_columns, plan_node_inputs, snapshot_expressions,
 )
@@ -56,12 +56,17 @@ def _live_fields(context, *, skip_predicates=()):
         elif isinstance(node, Aggregate):
             needed[node.input].update(node.keys)
             needed[node.input].update(t.input for t in node.aggregates)
-        elif isinstance(node, Join):
-            uses = live | expression_columns(node.predicate)
-            needed[node.left].update(uses.intersection(context.schemas[node.left]))
-            needed[node.right].update(uses.intersection(context.schemas[node.right]))
-            needed[node.left].update(k.left for k in node.keys)
-            needed[node.right].update(k.right for k in node.keys)
+        elif isinstance(node, (Join, MarkJoin)):
+            if isinstance(node, MarkJoin):
+                needed[node.left].update(live - {node.output})
+                keys = node.keys + node.mark_keys
+            else:
+                uses = live | expression_columns(node.predicate)
+                needed[node.left].update(uses.intersection(context.schemas[node.left]))
+                needed[node.right].update(uses.intersection(context.schemas[node.right]))
+                keys = node.keys
+            needed[node.left].update(k.left for k in keys)
+            needed[node.right].update(k.right for k in keys)
         elif isinstance(node, UnionAll):
             for arm in node.inputs:
                 needed[arm.node].update(src for name, src in zip(node.output, arm.columns) if name in live)
@@ -451,6 +456,15 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
                 seen[key] = site + 1, inputs
                 return seen[key]
             spec, columns = (node.phase, node.limit, keys), inputs
+        elif isinstance(node, MarkJoin):
+            left, right = (c for _, c in children)
+            # Group equality selects eligible rows. A NULL comparison in
+            # the mark tuple can make IN unknown, so keep the two lists
+            # separate, including each key's null mode and input port.
+            spec = tuple(tuple((left[k.left], right[k.right], k.equal_nulls) for k in keys)
+                         for keys in (node.keys, node.mark_keys))
+            checked = any(a in partial or b in partial for keys in spec for a, b, _ in keys)
+            columns = left | {node.output: field(("mark", site), checked)}
         elif isinstance(node, Join):
             join_sites[key] = site
             left, right = (c for _, c in children)

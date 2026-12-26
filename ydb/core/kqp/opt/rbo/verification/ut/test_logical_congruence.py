@@ -21,7 +21,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
     scalar_domain_lookups, singleton_scalar_lookups,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, OuterBind, Plan, Project, Projection,
+    Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit, MarkJoin, OuterBind, Plan, Project, Projection,
     ResultObservation, Scan, ScanColumn, Snapshot, SnapshotError, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
     binary64_average_state,
     BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, ExistsSubplan, InSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
@@ -69,7 +69,7 @@ def scalar_apply_pair(raw):
     return before, replace(before, plan=plan)
 
 
-def lateral_exists_pair():
+def lateral_exists_pair(*, mark=False):
     raw = _exists_snapshot()
     raw["schema"]["tables"][0]["columns"].append({"name": "z", "type": "Int64", "nullable": True})
     before = parse_snapshot(raw)
@@ -89,7 +89,9 @@ def lateral_exists_pair():
     lookup = Join("lookup", outer.id, marked.id, "left", (JoinKey("outer.x", "key"),), true)
     flag = Expr("if_present", (Expr("column", column="seen"), Expr("bound", depth=0), replace(true, value=False)),
                 result_type="Bool", nullable=False)
-    nodes = (outer, inner, names, domain, bind, where, apply, hits, marked, lookup,
+    if mark:
+        lookup = MarkJoin("lookup", outer.id, apply.id, (JoinKey("outer.x", "d"),), (), "seen")
+    nodes = (outer, inner, names, domain, bind, where, apply, *(() if mark else (hits, marked)), lookup,
              replace(selected, input=lookup.id, predicate=flag))
     return before, replace(before, plan=replace(before.plan, nodes=nodes, subplans=()))
 
@@ -2256,6 +2258,34 @@ class LogicalCongruenceTest(unittest.TestCase):
                 problem = build_transformation_pair_problem(before, other, 2, 5000, observation_snapshot=before)
                 self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_lateral_exists_mark_preserves_the_left_stream(self):
+        before, middle = lateral_exists_pair(mark=True)
+        self.assertEqual(correlated_bag_observation(ValidatedPlan(before), ValidatedPlan(middle), 10**18), "bag")
+        # A mark, unlike the legacy left join, cannot move misses past
+        # matches. Observe the actual position of a mark, including NULLs
+        # and duplicate keys, through a prefix of the unfiltered stream.
+        limit = Limit("first", "lookup", Expr("literal", result_type="Uint64", nullable=False, value=1),
+                      None, "undefined")
+        plan = Plan((*middle.plan.nodes[:-1], limit), limit.id, ("outer.z", "seen"), ())
+        capped = replace(middle, plan=plan, unordered_result=False)
+        normalized = _distinct_lateral_probes(ValidatedPlan(capped), 2)
+        self.assertIsNotNone(normalized)
+        direct = build_logical_kernel_problem_for_tests(capped, normalized.snapshot, 2, 10000)
+        self.assertIsNone(direct.proof_method)
+        self.assertEqual(solve(direct, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
+        lookup = plan.node_map()["lookup"]
+        for change in (
+            replace(lookup, keys=(JoinKey("outer.z", "d"),)),
+            replace(lookup, mark_keys=(JoinKey("outer.z", "inner.x"),)),
+        ):
+            with self.subTest(change=change):
+                other = replace(capped, plan=replace(plan, nodes=tuple(
+                    change if n.id == change.id else n for n in plan.nodes)))
+                self.assertIsNone(_distinct_lateral_probes(ValidatedPlan(other), 2))
+                direct = build_logical_kernel_problem_for_tests(other, normalized.snapshot, 2, 10000)
+                self.assertEqual(solve(direct, SOLVER, 2, 10000).status, "COUNTEREXAMPLE")
+
     def test_lateral_exists_marker_requires_ordinary_equality_and_bag_consumers(self):
         _, middle = lateral_exists_pair()
         nodes = middle.plan.node_map()
@@ -2284,8 +2314,8 @@ class LogicalCongruenceTest(unittest.TestCase):
         aliases = Project("aliases", inner.id, (Projection("k", key), Projection("copy", key)), False)
         group = Aggregate("groups", aliases.id, ("k", "copy"), (), "undefined", False)
         marked = Project("marked", group.id, (Projection("k", Expr("column", column="k")),
-                                               Projection("copy", Expr("column", column="copy")),
-                                               Projection("hit", true)), False)
+                                              Projection("copy", Expr("column", column="copy")),
+                                              Projection("hit", true)), False)
         probe = replace(selected, input="join", predicate=Expr("if_present", (
             Expr("column", column="hit"), Expr("bound", depth=0), replace(true, value=False)),
             result_type="Bool", nullable=False))
@@ -3865,7 +3895,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         guarded = replace(target, plan=replace(target.plan, nodes=tuple(nodes.values())))
         for lhs, rhs in ((raw_source, guarded), (guarded, raw_source)):
             problem = build_transformation_pair_problem(lhs, rhs, TableRowBounds(10**18, {"Inner": 1}),
-                                                         observation_snapshot=raw_source, structural_only=True)
+                                                        observation_snapshot=raw_source, structural_only=True)
             self.assertEqual(problem.proof_method, "logical_bag_congruence")
             self.assertIsNone(build_transformation_pair_problem(
                 lhs, rhs, TableRowBounds(10**18, {"Outer": 1}), observation_snapshot=raw_source, structural_only=True))
@@ -4242,10 +4272,11 @@ class LogicalCongruenceTest(unittest.TestCase):
                          [{"table": "fact", "column": "amount", "max_scaled": 10**17 - 1}])
         # A second SUM sees one Decimal(35,2) subtotal. Its precision
         # suggests two rows, but the original safe bound still works.
+
         def summarize(snapshot):
             final = Aggregate("final", total.id, (), (replace(trait, input="s", output="grand"),), "undefined", False)
             return replace(snapshot, plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes, final),
-                                                   root=final.id, output=("grand",)))
+                                                  root=final.id, output=("grand",)))
 
         left, right = summarize(before), summarize(after)
         nested = decimal_probe.explain(left, right, left, bound, 5000, "unused")

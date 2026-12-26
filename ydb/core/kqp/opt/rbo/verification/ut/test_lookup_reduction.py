@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import join, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
-    Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table,
+    Join, JoinKey, MarkJoin, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_reduction import matching_lookup_reductions
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -40,8 +40,13 @@ def lookup_plan(kind, *, rewrite, keys=("k",), marker=True, equal_nulls=False):
             nodes.append(Aggregate("unique", "rhs", keys, (), "undefined", False))
         nodes.append(Project("indicator", nodes[-1].id, (
             Projection("k", col("k")), Projection("present", boolean(marker))), False))
-    nodes.append(Join("probe", "t", nodes[-1].id, kind, (JoinKey("i", "k", equal_nulls),), boolean(True)))
-    if kind == "left":
+    group = (JoinKey("i", "k", equal_nulls),)
+    if kind in {"exists", "in"}:
+        comparisons = (JoinKey("v", "d"),) if kind == "in" else ()
+        nodes.append(MarkJoin("probe", "t", nodes[-1].id, group, comparisons, "present"))
+    else:
+        nodes.append(Join("probe", "t", nodes[-1].id, kind, group, boolean(True)))
+    if kind in {"left", "exists", "in"}:
         nodes.append(Filter("matched", "probe", col("present")))
     mean = AggregateTrait("v", "avg", "mean", "Double", True, False, False, INTEGRAL_DOUBLE_AVERAGE_STATE)
     nodes.append(Aggregate("result", nodes[-1].id, ("i",), (mean,), "undefined", False))
@@ -77,6 +82,19 @@ class LookupReductionTest(unittest.TestCase):
                     proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
                     self.assertIsNotNone(proof)
                     self.assertEqual(proof.proof_method, "logical_lookup_reduction")
+
+    def test_mark_comparisons_and_group_null_modes_stay_separate(self):
+        for kind in ("exists", "in"):
+            a, b = [lookup_plan(kind, rewrite=r) for r in (False, True)]
+            source = ValidatedPlan(a)
+            self.assertTrue(matching_lookup_reductions(source, ValidatedPlan(b), 10**18))
+            for altered in (
+                change(b, "probe", keys=(JoinKey("i", "k", True),)),
+                change(b, "probe", keys=(JoinKey("i", "d"),)),
+                change(b, "probe", keys=(JoinKey("v", "d"),), mark_keys=(JoinKey("i", "k"),)),
+                change(b, "probe", mark_keys=() if kind == "in" else (JoinKey("v", "d"),)),
+            ):
+                self.assertFalse(matching_lookup_reductions(source, ValidatedPlan(altered), 10**18))
 
     def test_grouping_must_prevent_two_live_matches(self):
         for keys in ((), ("k", "d")):
@@ -180,8 +198,8 @@ class LookupReductionTest(unittest.TestCase):
         left = (None, 1, 0, 1)
 
         def emissions(kind, right, nulls):
-            conditions = tuple(tuple(smt.TRUE if l == r and (l is not None or nulls) else smt.FALSE
-                                     for r, _ in right) for l in left)
+            conditions = tuple(tuple(smt.TRUE if a == b and (a is not None or nulls) else smt.FALSE
+                                     for b, _ in right) for a in left)
             rows = join.reference_rows(join.shape(kind), (smt.TRUE,) * len(left), (smt.TRUE,) * len(right), conditions)
             return tuple((e.left, "missing" if e.right is None else right[e.right]) for e in rows if e.present == smt.TRUE)
 

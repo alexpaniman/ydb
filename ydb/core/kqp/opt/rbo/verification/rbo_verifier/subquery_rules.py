@@ -10,7 +10,7 @@ from itertools import count
 
 from .analysis import project_effects
 from .ir import (
-    Aggregate, AggregateTrait, Expr, Filter, Join, LateralApply, Limit, Project, Projection, Sort, UnionAll,
+    Aggregate, AggregateTrait, Expr, Filter, Join, LateralApply, Limit, MarkJoin, Project, Projection, Sort, UnionAll,
     _total_probe_expression, plan_node_inputs,
 )
 from .join import Payload, shape
@@ -171,6 +171,10 @@ def bag_consumer(node, *, checked_counts=False, total=_total_probe_expression):
         )
     if isinstance(node, (Join, Filter)):
         return total(node.predicate)
+    if isinstance(node, MarkJoin):
+        # A mark is a disjunction over the matching group. Permuting
+        # either input preserves all left occurrences and their marks.
+        return True
     if isinstance(node, Sort):
         return node.phase == "undefined" and node.limit is None
     if isinstance(node, Aggregate):
