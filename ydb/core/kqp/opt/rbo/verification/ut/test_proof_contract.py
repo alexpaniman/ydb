@@ -10,10 +10,13 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    BINARY64_SEMANTIC_MODE, Expr, Limit, ResultObservation, SnapshotError, UniqueKey, ValueType,
+    BINARY64_SEMANTIC_MODE, Expr, Limit, ResultObservation, SnapshotError, UniqueKey, ValueType, parse_snapshot,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_premises import GroupPremises, InitialInputs, RecordedInputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_scalar import GuardReduction
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_terms import LogicalTerms, ResultSignature
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_terms import (
+    LogicalRows, LogicalTerms, OutsideAlgebra, ResultSignature,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import (
     FamilyMismatch, GuardKind, MismatchBranch, ScalarGuard,
@@ -326,6 +329,41 @@ class LogicalSignatureTest(unittest.TestCase):
         first.text.stored[identifier] = 3
         self.assertNotIn(identifier, second.counts.field_domain_sizes)
         self.assertNotIn(identifier, second.text.stored)
+
+    def test_candidate_cannot_create_or_extend_input_premises(self):
+        from .test_integral_average import snapshot
+
+        plan = parse_snapshot(snapshot("Int64", True, grouped=True, binary64=True))
+        nodes = plan.plan.node_map()
+        group = nodes[plan.plan.root]
+        source = LogicalRows(frozenset({1}), frozenset({2}), {"k": 3, "v": 4}, 100)
+        keys = frozenset({3})
+
+        initial = InitialInputs(group_limit=2, exact_averages=True, bounded_concats=True)
+        empty = initial.freeze()
+        args = plan, nodes, group, source, keys
+        expected = GroupPremises(2, frozenset({"avg"}))
+        self.assertEqual(initial.group(*args), expected)
+        self.assertTrue(initial.bounded_concat(17))
+        recorded = initial.freeze()
+        self.assertEqual(recorded.group(*args), expected)
+        self.assertTrue(recorded.bounded_concat(17))
+        self.assertEqual(empty.group(*args), GroupPremises())
+        with self.assertRaises(OutsideAlgebra):
+            empty.bounded_concat(17)
+        self.assertFalse(RecordedInputs().bounded_concat(17))
+
+        # A different argument can inherit the cardinality bound alone.
+        changed = replace(source, columns={"k": 3, "v": 5})
+        self.assertEqual(recorded.group(plan, nodes, group, changed, keys), GroupPremises(2))
+        trait, = group.aggregates
+        distinct = replace(group, aggregates=(replace(trait, distinct=True),))
+        self.assertEqual(recorded.group(plan, nodes, distinct, source, keys), GroupPremises(2))
+        for rows, by in ((replace(source, predicates=frozenset()), keys), (source, frozenset())):
+            self.assertEqual(recorded.group(plan, nodes, group, rows, by), GroupPremises())
+        for invalid in (-1, True, 0.5):
+            with self.assertRaisesRegex(verify.VerificationError, "nonnegative integer"):
+                InitialInputs(group_limit=invalid)
 
     def test_signature_includes_multiplicity_predicates_errors_order_and_slice(self):
         signature = ResultSignature(frozenset({1}), frozenset({2}), (3, 4), frozenset({5}), None, None)

@@ -49,6 +49,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/limit.py
     rbo_verifier/list_parameters.py
     rbo_verifier/logical_congruence.py
+    rbo_verifier/logical_premises.py
     rbo_verifier/logical_proofs.py
     rbo_verifier/logical_scalar.py
     rbo_verifier/logical_terms.py

@@ -86,6 +86,12 @@ class TableRowBounds:
 RowBound = int | TableRowBounds
 
 
+def validate_group_limit(maximum: int) -> None:
+    """A conditional per-group premise counts complete input rows."""
+    if type(maximum) is not int or maximum < 0:
+        raise VerificationError("a group row limit must be a nonnegative integer")
+
+
 def default_rows(bound: RowBound) -> int:
     """The uniform cap before table, key and value restrictions."""
     if isinstance(bound, TableRowBounds):

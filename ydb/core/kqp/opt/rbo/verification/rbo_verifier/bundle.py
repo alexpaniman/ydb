@@ -15,7 +15,7 @@ from pathlib import Path
 from . import smt
 from .aggregate_inputs import moment_requirements
 from .analysis import AnalysisError, ValidatedPlan, project_effects, analyze_validated
-from .bounds import RowBound, as_table_bounds, cap_scalar_tables, table_rows
+from .bounds import RowBound, as_table_bounds, cap_scalar_tables, table_rows, validate_group_limit
 from .ir import (
     Aggregate, EmptySource, ExistsSubplan, Expr, Filter, Join, Limit, Project, Projection, ResultObservation, Scan,
     Snapshot, SnapshotError, Sort, UnionAll, _plan_descendants, load_snapshot, snapshot_expressions,
@@ -454,8 +454,8 @@ def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, gr
     from .logical_congruence import proven_observation
     from .split_aggregate import split_aggregate_observation
 
-    if group_limit is not None and (type(group_limit) is not int or group_limit < 0):
-        raise VerificationError("a group row limit must be a nonnegative integer")
+    if group_limit is not None:
+        validate_group_limit(group_limit)
     before, left, right, ordered, order = _logical_aggregate_pair(
         before, after, observation, row_bound, stable_avg_union=group_limit is None)
 
@@ -495,8 +495,7 @@ def verify_logical_aggregate_inputs(before, after, observation, row_bound, *, gr
 def verify_group_bound(pairs, row_bound, group_limit):
     """Prove buffered endpoint equality conditional on the Initial group sizes."""
     from .physical_congruence import proves_endpoint
-    if type(group_limit) is not int or group_limit < 0:
-        raise VerificationError("a group row limit must be a nonnegative integer")
+    validate_group_limit(group_limit)
     validated = admit_bundle(pairs, row_bound).roots
     slots = []
     for index, (left, right) in enumerate(validated):

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from typing import Collection, Mapping
 
 from . import decimal
-from .aggregate_inputs import fold_argument_deduplication, moment_kind
+from .aggregate_inputs import fold_argument_deduplication
 from .aggregate_stability import (
     AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, decimal_reduction,
     power_of_two_divisor, stable_aggregate, stable_decimal_sum,
@@ -34,6 +34,7 @@ from .ir import (
     _conjuncts, _plan_descendants, _total_probe_expression, checked_concat_corridor, expression_columns,
     has_bound_body, plan_node_inputs, snapshot_expressions,
 )
+from .logical_premises import InitialInputs, RecordedInputs
 from .logical_terms import (
     LogicalRows, LogicalTerms, OutsideAlgebra, ResultSignature, TRANSITIVE_TYPES, TRUE, UNFILTERED_TEXT,
     VOID_LITERAL,
@@ -353,19 +354,6 @@ class _RewriteRules:
     fold_partition_joins: bool
     padding_filters: Collection[str]
     match_scalar_errors: bool
-
-
-@dataclass(frozen=True, slots=True)
-class _InputPremises:
-    """Conditional checks may transport only premises recorded on the original input."""
-
-    group_limits: dict[tuple, int] | None
-    initial_group_limit: int | None
-    moment_inputs: set[tuple] | None
-    record_moment_inputs: bool
-    include_deviation: bool
-    concat_inputs: set[int] | None
-    record_concat_inputs: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -735,14 +723,7 @@ class _Algebra:
                     raise OutsideAlgebra
                 args = tuple((schema[a.column].type, inputs[a.column]) for a in expr.args)
                 value = self.intern(("checked concat", source.bag(), replace(expr, args=()), args))
-                if self.premises.concat_inputs is not None:
-                    # The caller bounded this typed expression on every row
-                    # of its Initial producer. Transfer the premise only to
-                    # the same eligible bag and the same ordered arguments.
-                    if self.premises.record_concat_inputs:
-                        self.premises.concat_inputs.add(value)
-                    if value not in self.premises.concat_inputs:
-                        raise OutsideAlgebra
+                if self.premises.bounded_concat(value):
                     return value
                 maximum = self.counts.checked_demand(source, [a.column for a in expr.args])
                 for selector in corridor.selectors:
@@ -1139,7 +1120,6 @@ class _Algebra:
         return bool(ranges) and coefficient_filter_rejects(self.snapshot.plan, self.nodes, group, ranges, count, constants)
 
     def group_rows(self, node: Aggregate) -> LogicalRows | MomentSummary:
-        node_id = node.id
         if self.rules.fold_distinct and node.phase == "undefined":
             node = fold_argument_deduplication(node, self.nodes, catalog=self.catalog,
                                                recheck_deviation=self.before_evaluation and self.rules.fold_deviation)
@@ -1180,42 +1160,8 @@ class _Algebra:
         rejected = None
         scheduled = self.joint_reductions is not None and node.id in self.joint_reductions.sites
         if self.before_evaluation:
-            assumed_maximum = None
-            if self.premises.group_limits is not None or self.premises.moment_inputs is not None:
-                shape = source.bag(), keys
-                original = node is self.nodes[node_id]
-                # The exact (key, integer) deduplication also used by
-                # moment_requirements preserves the DISTINCT histogram.
-                # Its input cardinality can be larger than its output.
-                deduplicated = (not original and len(node.aggregates) == 1
-                                and node.aggregates[0].function == "stddev_samp" and node.aggregates[0].distinct)
-                if ((self.premises.initial_group_limit is not None and original)
-                        or self.premises.record_moment_inputs and (original or deduplicated)):
-                    # Anchor the premise on an actual Initial group over a
-                    # positive relational input. A folded deduplication
-                    # can consume more rows than the original aggregate.
-                    # IN and EXISTS supply predicates over their captured
-                    # input bags. Include those inputs in the admission
-                    # check. Scalar bindings can instead fail or add a
-                    # factor and need their own cardinality proof.
-                    inputs = set(_plan_descendants(self.nodes, node.input))
-                    for sub in self.snapshot.plan.subplans:
-                        inputs.update(_plan_descendants(self.nodes, sub.root))
-                    if (all(isinstance(sub, (InSubplan, ExistsSubplan)) for sub in self.snapshot.plan.subplans)
-                            and all(isinstance(n, Filter) or isinstance(n, Scan) and n.pushed_limit is None
-                                    or isinstance(n, Project) and not n.logical_window
-                                    or isinstance(n, Join) and n.kind in {"cross", "inner"}
-                                    for n in (self.nodes[k] for k in inputs))):
-                        if self.premises.initial_group_limit is not None and original:
-                            self.premises.group_limits[shape] = self.premises.initial_group_limit
-                        if self.premises.record_moment_inputs and self.snapshot.semantic_mode is not None:
-                            for trait in node.aggregates:
-                                kind = moment_kind(trait, self.premises.include_deviation)
-                                if kind is not None:
-                                    self.premises.moment_inputs.add((shape, source.columns[trait.input], kind))
-                # The other endpoint needs the identical bag *and* keys,
-                # including predicates, aliases and repeated occurrences.
-                assumed_maximum = self.premises.group_limits.get(shape) if self.premises.group_limits is not None else None
+            assumptions = self.premises.group(self.snapshot, self.nodes, node, source, keys)
+            assumed_maximum = assumptions.maximum
             intervals = {}
             divisors = {}
             if any(t.function in {"avg", "stddev_samp"} for t in node.aggregates):
@@ -1235,8 +1181,7 @@ class _Algebra:
                         if not keys or self.counts.joined_row_bound(source, keys) >= 1 << 64:
                             raise OutsideAlgebra
                     continue
-                if (self.premises.moment_inputs is not None
-                        and (shape, value, moment_kind(t, self.premises.include_deviation)) in self.premises.moment_inputs):
+                if t.output in assumptions.exact_outputs:
                     continue
                 magnitude = self.terms.integral_magnitudes.get(value)
                 divisor = max(self.terms.integral_divisors.get(value, 1), divisors.get(value, 1))
@@ -1510,13 +1455,11 @@ class _Algebra:
 
 def _signature(snapshot, intern, *, before_evaluation=False, fold_distinct=False, fold_deviation=False, row_bound=decimal.INF,
                schemas=None, scan_labels=None, bound_root=None, checked_columns=(), group_columns=(),
-               group_limits=None, initial_group_limit=None, moment_inputs=None, record_moment_inputs=False, include_deviation=False,
-               concat_inputs=None, record_concat_inputs=False, match_scalar_errors=False, fold_partition_joins=False,
-               formal_bindings=None, padding_filters=(), joint_reductions=None, summarize_moments=False):
+               premises: InitialInputs | RecordedInputs = RecordedInputs(), match_scalar_errors=False,
+               fold_partition_joins=False, formal_bindings=None, padding_filters=(), joint_reductions=None,
+               summarize_moments=False):
     rules = _RewriteRules(scan_labels, fold_distinct, fold_deviation, fold_partition_joins,
                           padding_filters, match_scalar_errors)
-    premises = _InputPremises(group_limits, initial_group_limit, moment_inputs, record_moment_inputs,
-                              include_deviation, concat_inputs, record_concat_inputs)
     question = _Question(bound_root, checked_columns, group_columns, summarize_moments, formal_bindings)
     return _Algebra(snapshot, intern, before_evaluation, row_bound, schemas, rules, premises,
                     question, joint_reductions).result()
@@ -1717,6 +1660,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
     def intern(key):
         return identifiers.setdefault(key, len(identifiers))
 
+    conditional = (initial_group_limit is not None or exact_avg_inputs or exact_moment_inputs or bounded_concat_inputs)
     labels = scan_labels_for_aliases(before, after)
     strategies = (labels, (None, None)) if labels[0] else ((None, None),)
     fold_deviation = before_evaluation and before.semantic_mode is not None and any(
@@ -1725,21 +1669,21 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
     try:
         for fold_distinct in _distinct_strategies(before, after, before_evaluation):
             for label_pair in strategies:
-                group_limits = {} if initial_group_limit is not None else None
-                moment_inputs = set() if exact_avg_inputs or exact_moment_inputs else None
-                concat_inputs = set() if bounded_concat_inputs else None
-                left, right = (
-                    _signature(snapshot, intern, before_evaluation=before_evaluation, fold_distinct=fold_distinct,
-                               fold_deviation=fold_deviation,
-                               row_bound=row_bound, schemas=schema,
-                               scan_labels=scan_labels, group_limits=group_limits,
-                               initial_group_limit=initial_group_limit if side == 0 else None,
-                               moment_inputs=moment_inputs, record_moment_inputs=moment_inputs is not None and side == 0,
-                               include_deviation=exact_moment_inputs,
-                               concat_inputs=concat_inputs, record_concat_inputs=bounded_concat_inputs and side == 0,
-                               match_scalar_errors=match_scalar_errors)
-                    for side, (snapshot, schema, scan_labels) in enumerate(zip((before, after), schemas, label_pair))
-                )
+                def signature(side, premises=RecordedInputs()):
+                    return _signature(
+                        (before, after)[side], intern, before_evaluation=before_evaluation,
+                        fold_distinct=fold_distinct, fold_deviation=fold_deviation, row_bound=row_bound,
+                        schemas=schemas[side], scan_labels=label_pair[side], premises=premises,
+                        match_scalar_errors=match_scalar_errors,
+                    )
+
+                if conditional:
+                    inputs = InitialInputs(group_limit=initial_group_limit, exact_averages=exact_avg_inputs,
+                                           include_deviation=exact_moment_inputs, bounded_concats=bounded_concat_inputs)
+                    left = signature(0, inputs)
+                    right = signature(1, inputs.freeze())
+                else:
+                    left, right = signature(0), signature(1)
                 if left == right:
                     return left.observation
         # A self-join may read a single shared scan through several ports.
