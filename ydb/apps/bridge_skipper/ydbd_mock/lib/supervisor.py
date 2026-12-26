@@ -13,6 +13,7 @@ Run directory (YDBD_MOCK_RUN_DIR, default ~/ydbd_mock_work/run):
 """
 import argparse
 import asyncio
+import copy
 import fcntl
 import functools
 import hashlib
@@ -114,6 +115,7 @@ class Cluster:
     def __init__(self, run_dir: typing.Optional[str] = None) -> None:
         self.run = os.path.abspath(run_dir or default_run_dir())
         self._topo: typing.Optional[Topology] = None
+        self._started_cluster_id: typing.Optional[str] = None
 
     # ----- paths -----
 
@@ -127,6 +129,12 @@ class Cluster:
                 raise SupervisorError("no cluster in %s: run `cluster up` first" % self.run)
             self._topo = Topology.load(self.path("topology.yaml"))
         return self._topo
+
+    def for_cleanup(self) -> "Cluster":
+        # Keep the process-only view separate from the topology used to start or address nodes.
+        cluster = copy.copy(self)
+        cluster._topo = Topology.load_for_cleanup(self.path("topology.yaml"))
+        return cluster
 
     def piles(self) -> typing.List[str]:
         return list(self.topology.pile_names)
@@ -399,14 +407,14 @@ def cmd_up(cluster: Cluster, args) -> int:
 def _check_stopped(cluster: Cluster, topology: Topology) -> None:
     cluster._topo = None
     if os.path.exists(cluster.path("topology.yaml")):
-        piles_to_check = cluster.piles()
+        existing = cluster.for_cleanup()
     else:
         cluster._topo = topology
-        piles_to_check = topology.pile_names
-    for name in sorted(piles_to_check):
-        if cluster.alive(name):
+        existing = cluster
+    for name in sorted(existing.piles()):
+        if existing.alive(name):
             raise SupervisorError("pile %s is already running (pid %s); run `cluster down` first" % (
-                name, cluster.pid(name)))
+                name, existing.pid(name)))
 
 
 @_serialize_macros
@@ -423,9 +431,10 @@ def _start_cluster(cluster: Cluster, args, topology: Topology) -> int:
     topology.save(cluster.path("topology.yaml"))
     with open(cluster.path("endpoint_map.json"), "w") as f:
         json.dump(topology.endpoint_map(), f, indent=2, sort_keys=True)
+    cluster_id = uuid.uuid4().hex
     with open(cluster.path("cluster.json"), "w") as f:
         json.dump({"argv_prefix": argv_prefix(), "log_level": args.log_level,
-                   "cluster_id": uuid.uuid4().hex}, f)
+                   "cluster_id": cluster_id}, f)
     cluster._save_macros([])
     cluster._topo = None
     with open(cluster.path("endpoint_manifest.json"), "w") as f:
@@ -453,6 +462,7 @@ def _start_cluster(cluster: Cluster, args, topology: Topology) -> int:
             proc.wait()
             _remove_pid_file(cluster, name)
         raise
+    cluster._started_cluster_id = cluster_id
     return 0
 
 
@@ -464,10 +474,24 @@ def _remove_pid_file(cluster: Cluster, pile: str) -> None:
 
 
 def cmd_down(cluster: Cluster, args) -> int:
-    try:
-        piles = cluster.piles()
-    except SupervisorError:
+    if not os.path.exists(cluster.path("topology.yaml")):
         return 0
+    # Serialize with _start_cluster through the last PID removal. Lab cleanup must
+    # wait for a running command, even when a nonblocking journal lock would fail.
+    fd = os.open(cluster.run, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return _stop_cluster(cluster)
+    finally:
+        os.close(fd)
+
+
+def _stop_cluster(cluster: Cluster) -> int:
+    # A standalone down targets the current session. A lab owns only the one it started.
+    if cluster._started_cluster_id is not None and cluster._config().get("cluster_id") != cluster._started_cluster_id:
+        return 0
+    cluster = cluster.for_cleanup()
+    piles = cluster.piles()
     ours = {p: cluster.pid(p) for p in piles if cluster.alive(p)}   # never a stranger behind a stale pid file
     for pid in ours.values():
         _signal(pid, signal.SIGCONT)
