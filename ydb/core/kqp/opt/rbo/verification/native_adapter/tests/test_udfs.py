@@ -341,6 +341,33 @@ class UdfTest(unittest.TestCase):
                 with self.assertRaisesRegex(AdapterError, message):
                     lower(f.raw)
 
+    def test_pushed_date_parser_checks_the_inferred_input_type(self):
+        from native_adapter.olap_predicates import _total
+        from native_adapter.scalars import Scalar
+
+        f = fixtures.Fixture()
+        u = Calls(f)
+        text = f.expr("Argument", "text")
+        expr = u.parsed_date(u.literal("String", "%Y%m%d"), text, if_present=True)
+        nodes = {e["id"]: e for e in f.expressions}
+        source = nodes[expr]["children"][0]
+        nodes[source]["type"] = nodes[expr]["type"] = None
+
+        def parse(name, nullable):
+            column = Scalar({"kind": "column", "column": "0"}, name, nullable)
+            return Lowerer(f.raw).scalar(expr, None, {}, column_arguments={text: column})
+
+        parsed = parse("String", False)
+        self.assertEqual(parsed.signature, ("Date", True))
+        self.assertTrue(_total(parsed.expression))
+        self.assertFalse(_total(dict(parsed.expression, fingerprint="unreviewed")))
+        for signature in (("String", True), ("Int64", False)):
+            with self.assertRaisesRegex(AdapterError, "calendar parser expects two Strings"):
+                parse(*signature)
+        nodes[source]["type"] = u.annotation("Int64?")
+        with self.assertRaises(AdapterError):
+            parse("String", False)
+
     def test_numeric_date_parser_rejects_unreviewed_formats(self):
         for fmt in ("%Y-%m-%d%Z", "%Y%m%d%", "%Y%Y%m%d"):
             with self.subTest(fmt=fmt):

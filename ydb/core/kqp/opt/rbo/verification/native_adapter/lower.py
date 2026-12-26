@@ -456,12 +456,11 @@ class Lowerer:
                     "ToString requires String, Utf8, an integer or a UTC instant")
             result = numeric_cast(name, value, annotated)
         elif (name in {"Map", "IfPresent"} and len(children) == (3 if name == "IfPresent" else 2)
-              and (source_type := self.archive.expressions[children[0]]["type"])
-              and source_type["kind"] == 8 and source_type["item"]["kind"] == 14):
+              and self.udfs.calendar_source(children[0], kernel=bool(column_arguments))):
             if name == "Map" and annotated == (TZ_TIMESTAMP, True):
                 result = self.udfs.period_start(*children, operand=operand)
             else:
-                result = self.udfs.calendar_date(*children, operand=operand)
+                result = self.udfs.calendar_date(*children, operand=operand, kernel=bool(column_arguments))
         elif name in {"IfPresent", "Map", "FlatMap"}:
             require(len(children) == (3 if name == "IfPresent" else 2), f"invalid optional {name} arity")
             optional = operand(children[0])

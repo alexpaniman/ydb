@@ -20,6 +20,7 @@ from .scalars import Scalar, DEFAULT_SCALAR_HANDLERS
 
 TM = "Resource<'DateTime2.TM'>"
 EPOCH = date(1970, 1, 1)
+PARSED_DATE = NATIVE_UDF_FINGERPRINT_PREFIX + "DateTime2.Parse.MakeDate"
 
 
 def _parsed_date(pattern, text, language_version):
@@ -60,7 +61,7 @@ def _parsed_date(pattern, text, language_version):
             return Scalar({"kind": "null", "type": "Date"}, "Date", True)
     # This validated UTC parser is total on String. Equal calls share both
     # the optional presence bit and the date. Keep the format as an argument.
-    return Scalar({"kind": "opaque", "fingerprint": NATIVE_UDF_FINGERPRINT_PREFIX + "DateTime2.Parse.MakeDate",
+    return Scalar({"kind": "opaque", "fingerprint": PARSED_DATE,
                    "args": [pattern.expression, text.expression], "type": "Date", "nullable": True}, "Date", True)
 
 
@@ -541,7 +542,18 @@ class UdfCalls:
         return Scalar({"kind": START_PERIOD[name], "arg": arg.expression, "type": TZ_TIMESTAMP,
                        "nullable": True}, TZ_TIMESTAMP, True)
 
-    def calendar_operands(self, source, handler, missing=None):
+    def calendar_source(self, source, *, kernel):
+        """Recognize optional TM inputs. The producer and consumer are checked together below."""
+        node = self.nodes[source]
+        ty = node["type"]
+        if ty is not None:
+            return ty["kind"] == 8 and ty["item"]["kind"] == 14
+        if kernel and unhex(node["content_hex"]) == "Apply" and node["children"]:
+            factory = self.nodes[node["children"][0]]
+            return factory["kind"] == "Callable" and unhex(factory["content_hex"]) == "Apply"
+        return False
+
+    def calendar_operands(self, source, handler, missing=None, *, kernel=False):
         lam, bound, body = self.lowerer.lambda_body(handler)
         _value_type(bound, TM)
         if lam["type"] is not None:
@@ -570,8 +582,13 @@ class UdfCalls:
             _annotation(self.nodes[config], 11, "Void")
             self.descriptor(ty, "Void")
             _annotation(self.nodes[factory], 12, signature)
-            _value_type(self.nodes[source], TM + "?")
-            _value_type(self.nodes[text], "String")
+            # ColumnShard can remove annotations from the application and
+            # its data argument. The factory still declares both types and
+            # calendar_date checks the inferred operand before translation.
+            if not kernel or self.nodes[source]["type"] is not None:
+                _value_type(self.nodes[source], TM + "?")
+            if not kernel or self.nodes[text]["type"] is not None:
+                _value_type(self.nodes[text], "String")
             _value_type(self.nodes[pattern], "String")
             return "DateTime2.Parse", pattern, text
         name = self.name(source)
@@ -580,10 +597,12 @@ class UdfCalls:
         day, = self.application(split, "DateTime2.Split", ("Date",), TM, user=("Date",), blocks=True)
         return name, day, amount
 
-    def calendar_date(self, source, handler, missing=None, *, operand):
-        name, first, second = self.calendar_operands(source, handler, missing)
+    def calendar_date(self, source, handler, missing=None, *, operand, kernel=False):
+        name, first, second = self.calendar_operands(source, handler, missing, kernel=kernel)
         if name == "DateTime2.Parse":
-            return _parsed_date(operand(first), operand(second), self.lowerer.raw.get("language_version", 0))
+            pattern, text = operand(first), operand(second)
+            require(pattern.signature == text.signature == ("String", False), "calendar parser expects two Strings")
+            return _parsed_date(pattern, text, self.lowerer.raw.get("language_version", 0))
         day, amount = operand(first).expression, operand(second).expression
         require(day["kind"] == amount["kind"] == "literal", "calendar shifts require literal dates and offsets")
         original = EPOCH + timedelta(days=day["value"])

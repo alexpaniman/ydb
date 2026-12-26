@@ -11,6 +11,7 @@ from rbo_verifier.types import (
 from .archive import require, unhex
 from .contracts import ASCII_STRING_PREDICATES
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, ascii_predicate
+from .udfs import PARSED_DATE
 
 
 _ASCII_KERNELS = {
@@ -61,6 +62,9 @@ def _total(expr):
     kind = expr["kind"]
     if kind == "literal":
         return expr["type"] in _TYPES
+    if kind == "opaque":
+        # The checked numeric date parser returns NULL for invalid input.
+        return expr["fingerprint"] == PARSED_DATE and all(_total(a) for a in expr["args"])
     if kind == "text_call":
         return expr["name"] in ("Size", "StartsWith", "EndsWith", "StringContains", *TOTAL_TEXT_PREDICATES) and all(
             _total(a) for a in expr["args"])
