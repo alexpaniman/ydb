@@ -1352,7 +1352,8 @@ def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs
             term.kind == "int_to_utc" and term.result_type in UTC_TYPES
         ) and not (
             term.kind == "text_call" and term.fingerprint in {
-                "ParseDate", "ParseTimestamp", *TOTAL_TEXT_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}
+                "StartsWith", "EndsWith", "StringContains", "ParseDate", "ParseTimestamp",
+                *TOTAL_TEXT_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}
         ) and not (
             decimal_arithmetic and term.kind in {"add", "sub", "mul", "div", "rem"} and decimal.is_type(term.result_type)
         ) and not (

@@ -11,7 +11,7 @@ except ImportError:
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import regexp, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, StageEdge,
-    SnapshotError, Table, parse_snapshot,
+    SnapshotError, Table, _total_probe_expression, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
@@ -422,6 +422,19 @@ class TextFunctionTest(unittest.TestCase):
         gate = Expr("eq", (x, _literal("abc")))
         self.assertEqual(self.compare(same, _literal(True, "Bool"), gate=gate).status, "VERIFIED_BOUNDED")
         self.assertEqual(self.compare(same, _literal(False, "Bool"), gate=gate).status, "COUNTEREXAMPLE")
+
+    def test_byte_predicates_are_total_only_for_total_arguments(self):
+        y = Expr("column", column="y")
+        empty = _literal("")
+        joined = _text_call("Concat", y, _literal("a"), nullable=True)
+        for name in ("StartsWith", "EndsWith", "StringContains"):
+            with self.subTest(name=name):
+                test = _text_call(name, y, empty, kind="Bool", nullable=True)
+                self.assertTrue(_total_probe_expression(test))
+                self.assertFalse(_total_probe_expression(replace(test, args=(joined, empty))))
+                # A total predicate may still produce NULL.
+                present = Expr("exists", (test,))
+                self.assertEqual(self.compare(present, Expr("exists", (y,))).status, "VERIFIED_BOUNDED")
 
     def test_unknown_byte_content_cannot_witness_a_difference(self):
         x = Expr("column", column="x")
