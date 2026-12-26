@@ -106,12 +106,14 @@ def _validate_logical_window(snapshot, node, input_columns):
             if current in merged or (current == snapshot.plan.root and not snapshot.unordered_result):
                 _fail(path, "staged Window needs a fresh result sort or bag observation")
             for parent in consumers.get(current, ()):
-                if isinstance(parent, Sort):
+                # A permutation-invariant reduction publishes a new bag.
+                # A later LIMIT observes that bag, never the input's peer order.
+                if isinstance(parent, Sort) or _permutation_invariant_group(parent):
                     continue
                 if (current == node.id and first.kind in WINDOW_ROWS_KINDS and isinstance(parent, Limit)
                         and len(consumers[current]) == 1 and _gathered_window_prefix(snapshot, node, parent)):
                     continue
-                if not isinstance(parent, (Project, Filter, Join)) and not _permutation_invariant_group(parent):
+                if not isinstance(parent, (Project, Filter, Join)):
                     _fail(path, "staged Window order can be observed before a fresh sort")
                 pending.append(parent.id)
     ranks = [f for f in functions if f.kind in WINDOW_RANKING_KINDS]

@@ -1342,6 +1342,28 @@ class EndpointCongruenceTest(unittest.TestCase):
         for change in ({"count": 0}, {"partition": ()}):
             self.compare(reduced_probe("left_semi", numbered=True, **change), "COUNTEREXAMPLE", proved=False)
 
+    def test_row_number_order_cannot_reach_a_limit_through_integer_grouping(self):
+        _, staged = reduced_probe("left_semi", numbered=True)
+        left, right, numbered, selected, join = staged.plan.nodes
+        group = Aggregate("counts", selected.id, ("R.k",), (
+            AggregateTrait("pos", "count", "n", "Uint64", False, False, False),
+        ), "undefined", False)
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        prefix = Limit("take", group.id, one, None, "final")
+
+        def plan(reduce):
+            middle = (group, prefix) if reduce else (replace(prefix, input=selected.id),)
+            nodes = (left, right, numbered, selected, *middle, replace(join, right=prefix.id))
+            a, b, _, _ = staged.stage_graph.stages
+            stages = (a, b, stage("reduce", [node.id for node in nodes[2:-1]], [right.id]),
+                      stage("root", [join.id], [left.id, prefix.id]))
+            return replace(staged, plan=replace(staged.plan, nodes=nodes),
+                           stage_graph=replace(staged.stage_graph, stages=stages))
+
+        ValidatedPlan(plan(True))
+        with self.assertRaisesRegex(SnapshotError, "Window order"):
+            ValidatedPlan(plan(False))
+
     def test_rank_requires_the_entire_partition_on_one_task(self):
         shuffle = {"kind": "hash_shuffle", "keys": ["id"], "hash_function": "HashV2", "use_spilling": False}
         for partition, route, expected in (([], {"kind": "union_all", "parallel": False}, "VERIFIED_BOUNDED"),
