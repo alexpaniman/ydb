@@ -225,6 +225,35 @@ def _validate_row_read_range_predicate(snapshot: Snapshot, scan: Scan, path: str
     check(terms[-1], last, {"lt", "lte"})
 
 
+def replicate_input(nodes, sinks, members, schemas):
+    """Return the common producer of complete, passive Replicate ports.
+
+    A filter or partial aggregate may consume a port in the same task.
+    Those operations remain in the plan and must be proved separately.
+    """
+    if not sinks or schemas is None:
+        return None
+    ports = []
+    for sink in sinks:
+        node = nodes[sink]
+        if (isinstance(node, Filter) or isinstance(node, Aggregate) and node.phase == "intermediate") and node.input in members:
+            node = nodes[node.input]
+        if not isinstance(node, Project) or not node.ordered or not node.columns:
+            return None
+        ports.append(node)
+    candidate = ports[0].input
+    if candidate not in members or len({p.id for p in ports}) != len(ports):
+        return None
+    source = set(schemas[candidate])
+    for port in ports:
+        if (port.input != candidate or len(port.columns) != len(source)
+                or any(c.expression.kind != "column" or c.error_on_null or c.require_total
+                       or c.require_at_most_one is not None for c in port.columns)
+                or {c.expression.column for c in port.columns} != source):
+            return None
+    return candidate
+
+
 def validate_stage_graph(
     snapshot: Snapshot,
     schemas: Mapping[str, Mapping[str, Column]],
@@ -279,28 +308,7 @@ def validate_stage_graph(
             owner[node_id] = stage.id
 
         sinks = [node_id for node_id, parents in same_stage_parents.items() if parents == 0]
-        # A native Replicate copies one shared producer through passive rename
-        # ports. A filter or partial aggregate can consume a port in the same task.
-        port_input = None
-        if sinks:
-            ports = [plan_nodes[node_id] for node_id in sinks]
-            ports = [plan_nodes[n.input] if (isinstance(n, Filter) or isinstance(n, Aggregate) and n.phase == "intermediate")
-                     and n.input in members else n for n in ports]
-            if (len({p.id for p in ports}) == len(ports)
-                    and all(isinstance(port, Project) and port.ordered and port.columns for port in ports)):
-                candidate = ports[0].input
-                source_columns = set(schemas[candidate])
-                if candidate in members and all(
-                    port.input == candidate
-                    and len(port.columns) == len(source_columns)
-                    and {column.expression.column for column in port.columns
-                         if column.expression.kind == "column"} == source_columns
-                    and all(column.expression.kind == "column"
-                            and not column.error_on_null and not column.require_total
-                            and column.require_at_most_one is None for column in port.columns)
-                    for port in ports
-                ):
-                    port_input = candidate
+        port_input = replicate_input(plan_nodes, sinks, members, schemas)
         if len(sinks) != 1 and port_input is None:
             _fail(stage_path, "must have exactly one local output sink or passive ports of one shared producer")
         if port_input is not None and len(sinks) > 1:

@@ -19,6 +19,7 @@ from .ir import (
 from .join import Payload, shape
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .output_contract import padded_column
+from .stage_validation import replicate_input
 from .types import INTEGER_TYPES, STRING_TYPES, is_decimal_type, is_exact_group_type, shuffle_key_type
 
 
@@ -114,18 +115,14 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
     uses = Counter(child for node in nodes.values() for child in plan_node_inputs(node))
     if set(uses) != nodes.keys() - {snapshot.plan.root}:
         return None
-    # A validated Replicate exports a complete rename per port. An intermediate
-    # aggregate can consume that rename in the same task before routing.
     hubs = {}
     for stage in graph.stages:
         if len(stage.outputs) == 1:
             continue
-        ports = [nodes[out.node] for out in stage.outputs]
-        ports = [nodes[p.input] if isinstance(p, Aggregate) and p.phase == "intermediate" else p for p in ports]
-        if (not all(isinstance(p, Project) for p in ports) or len({p.id for p in ports}) != len(ports)
-                or len({p.input for p in ports}) != 1):
+        producer = replicate_input(nodes, [out.node for out in stage.outputs], set(stage.nodes), schemas)
+        if producer is None:
             return None
-        hubs[ports[0].input] = len(ports)
+        hubs[producer] = len(stage.outputs)
     if any(count != hubs.get(child, 1) for child, count in uses.items()):
         return None
     # Independent visits of a shared bag must keep every correlated choice.

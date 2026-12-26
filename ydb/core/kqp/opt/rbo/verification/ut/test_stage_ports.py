@@ -155,6 +155,29 @@ class StagePortProofTest(unittest.TestCase):
             after = ValidatedPlan(parse_snapshot(_snapshot(staged=True, shared_limit=limited, wrong_hash=wrong)))
             self.assertEqual(proves_endpoint(before, after, 10**12), expected)
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_private_filter_on_a_replicate_port_stays_on_its_branch(self):
+        def snapshot(staged, *, operation="gt", wrong_hash=False):
+            raw = _snapshot(staged=staged, storage="column", wrong_hash=wrong_hash)
+            nodes = raw["plan"]["nodes"]
+            predicate = {"kind": operation, "left": _column("r.x"), "right": _column("r.k")}
+            nodes.insert(-1, {"id": "keep", "op": "filter", "input": "p1", "predicate": predicate})
+            nodes[-1]["right"] = "keep"
+            if staged:
+                source, root = raw["stage_graph"]["stages"]
+                source["nodes"].append("keep")
+                source["outputs"][1]["node"] = "keep"
+                root["inputs"][1] = "keep"
+            return parse_snapshot(raw)
+
+        before = snapshot(False)
+        for kwargs, expected in (({}, True), ({"operation": "gte"}, False), ({"wrong_hash": True}, False)):
+            with self.subTest(kwargs=kwargs):
+                after = snapshot(True, **kwargs)
+                self.assertEqual(proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18), expected)
+                problem = build_problem(before, after, 2)
+                self.assertEqual(query_solver(problem, SOLVER, timeout_ms=5000).status, "unsat" if expected else "sat")
+
     def test_self_join_permutation_through_one_shared_scan(self):
         raw = _snapshot()
         join = raw["plan"]["nodes"][-1]
