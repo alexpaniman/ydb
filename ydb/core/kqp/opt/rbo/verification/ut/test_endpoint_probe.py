@@ -8,7 +8,7 @@ import math
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
-    bundle, cli, conditional_proofs, endpoint_probe, moment_examples, restricted_proof, verify,
+    average_probe, bundle, cli, conditional_proofs, endpoint_probe, moment_examples, restricted_proof, verify,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_inputs import moment_requirements
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds, resolve_table_bounds
@@ -53,6 +53,16 @@ def counted_mean(staged, *, count="a.x"):
 
 
 class EndpointProbeTest(unittest.TestCase):
+    def test_avg_only_endpoint_keeps_its_public_premise_when_sampling(self):
+        left, right = counted_mean(False), counted_mean(True)
+        probe, report = average_probe.prepare_endpoint(left, right, BOUND, 5000)
+        self.assertEqual(report, endpoint_probe.explain(((left, right),), BOUND))
+        slot, = report["conditional_proof"]["results"]
+        premise, = slot["initial_average_inputs"]
+        self.assertNotIn("function", premise)
+        self.assertEqual(probe.group, dict(premise, function="avg"))
+        self.assertEqual(average_probe.prepare_endpoint(left, right, 2, 5000), (None, None))
+
     def test_projected_counts_use_the_original_bound_and_routing(self):
         left, right = counted_mean(False), counted_mean(True)
         pair = left, right

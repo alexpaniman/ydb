@@ -280,7 +280,11 @@ def prepare_endpoint(before, after, bound, timeout_ms):
     if not report or "conditional_proof" not in report:
         return None, None
     slot, = report["conditional_proof"]["results"]
-    inputs = slot.get(Condition.MOMENT.initial_field) or slot.get(Condition.AVERAGE.initial_field)
+    inputs = slot.get(Condition.MOMENT.initial_field)
+    if inputs is None:
+        # The AVG-only report names the function in the field itself.
+        # Keep that public format intact and normalize only the probe inputs.
+        inputs = [dict(group, function="avg") for group in slot.get(Condition.AVERAGE.initial_field, ())]
     if not inputs:
         return None, None
     # The complete endpoint observation is in report. The example
