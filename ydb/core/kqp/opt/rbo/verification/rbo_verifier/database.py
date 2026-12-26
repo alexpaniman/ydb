@@ -12,7 +12,7 @@ from typing import Mapping, Protocol, Sequence
 
 from . import construction, decimal, smt
 from .bounds import (
-    RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies,
+    RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, requires_value, table_dependencies,
     table_key_row_bounds, table_rows, validate_domain,
 )
 from .ir import Column, Table, UniqueKey
@@ -145,6 +145,8 @@ class Database:
     def _cell(self, table: Table, column: Column, prefix: str, present: smt.Term) -> Value:
         name = f"{prefix}_{column.name}"
         is_null = self.script.fresh_constant(f"{name}_null", smt.BOOL) if column.nullable else smt.FALSE
+        if column.nullable and requires_value(self.row_bound, table, column.name):
+            self.script.assert_global(smt.or_(smt.not_(present), smt.not_(is_null)))
         value = input_payload(self.script, f"{name}_value", column.type)
         width = None
         if column.type in STRING_TYPES:

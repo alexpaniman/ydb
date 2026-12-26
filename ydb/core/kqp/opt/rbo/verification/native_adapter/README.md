@@ -1658,6 +1658,7 @@ The `--explicit-rows` check reports the original limitation directly.
 | `uniform_rows` | Use the entry's `row_bound` with `--rows`. |
 | `table_rows` | Keep `--rows` and set `--table-rows` for the named table. |
 | `decimal_abs_sums` | Keep `--rows` and pass every listed `--max-decimal-abs-sum`. |
+| `not_null_columns` | Keep `--rows` and pass each listed `--not-null TABLE.COLUMN`. |
 | `key_rows` | Limit repetitions of a join key with `--max-key-rows`. |
 | `integer_ranges` | Limit the number of groups with the listed `--integer-range` options. |
 

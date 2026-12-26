@@ -526,14 +526,17 @@ def _finish(
 def _explain_unknown(request: _Comparison, problem: Problem, solver_ms: int, started: float, verdict: dict) -> None:
     lookup = (request.native and request.physical
               and any(g.side == "after" for b in problem.soundness_exclusions if (g := b.scalar_guard)))
-    if not lookup and not (request.pair_diagnostics and not request.boundaries):
+    physical_exclusion = request.native and request.physical and bool(problem.soundness_exclusions)
+    if not physical_exclusion and not (request.pair_diagnostics and not request.boundaries):
         return
     try:
         with construction_deadline(_remaining(started, request.options.construction_timeout_ms)):
-            if lookup:
+            if physical_exclusion:
                 from . import endpoint_probe
-                if proof := endpoint_probe.restricted_lookup_proof(request.pairs, request.bound):
+                if lookup and (proof := endpoint_probe.restricted_lookup_proof(request.pairs, request.bound)):
                     verdict["restricted_proofs"] = {"scalar_lookups": proof}
+                elif proof := endpoint_probe.restricted_unwrap_proof(request.pairs, request.bound):
+                    verdict["restricted_proofs"] = {"not_null_columns": proof}
             else:
                 explain_inconclusive(
                     verdict, problem, request.pair, request.observation,

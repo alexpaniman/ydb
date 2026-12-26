@@ -194,6 +194,12 @@ in place of **all** the original row and data limits. Keep the same plans,
 observation and solver. Check that the limits hold for the inputs you
 care about before relying on the proof.
 
+For example, a plan can evaluate `Unwrap(d)` before another plan's LIMIT
+has discarded a row. If `restricted_proofs.not_null_columns` appears,
+the comparison succeeds with the listed stored columns constrained to
+be non-NULL. Repeat it with the supplied `--not-null /Root/t1.d` or the
+corresponding names from the report. An outer join may still introduce NULLs.
+
 If an output changed from optional to required, inspect
 `after_optional_lift` when present. This second check wraps the required
 values in `Just` and compares rows, errors and ordering against the original

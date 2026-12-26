@@ -15,7 +15,7 @@ from . import decimal
 from .aggregate_inputs import fold_argument_deduplication
 from .aggregate_stability import common_rounded_integer, power_of_two_divisor, stable_decimal_sum
 from .bounds import (
-    RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, table_dependencies,
+    RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, requires_value, table_dependencies,
     table_key_row_bounds, table_rows,
 )
 from .group_cardinality import singleton_numbered_group
@@ -577,7 +577,9 @@ class _Algebra:
         dependencies = table_dependencies(self.row_bound, table)
         names.update(k for d in dependencies for k in (*d.columns, d.dependent))
         available = {name: self.intern(("field", factor, name)) for name in declared if name in names}
-        self.counts.required_values.update(value for name, value in available.items() if not declared[name].nullable)
+        self.counts.required_values.update(
+            value for name, value in available.items() if not declared[name].nullable or requires_value(self.row_bound, table, name)
+        )
         fields = {name: value for name, value in available.items() if declared[name].type in TRANSITIVE_TYPES}
         integer_fields = {name: field for name, field in fields.items() if declared[name].type in INTEGER_TYPES}
         for name, value in integer_fields.items():

@@ -989,6 +989,58 @@ class EndpointCongruenceTest(unittest.TestCase):
         raw = verify.build_logical_kernel_problem_for_tests(hidden, hidden, 1, 4000)
         self.assertEqual(verify.solve(raw, SOLVER, 1, 4000).status, "UNKNOWN")
 
+    def test_top_sort_requires_stored_presence_to_move_a_partial_payload(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import endpoint_probe
+
+        table = Table("T", (Column("sort", "Int64", False), Column("v", "String", True),
+                            Column("other", "String", True)), ())
+        scan = Scan("read", "T", (ScanColumn("sort", "k"), ScanColumn("v", "x"), ScanColumn("other", "y")), None, None)
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        key = Projection("k", Expr("column", column="k"))
+        checked = Projection("result", Expr("column", column="x"), error_on_null=True, require_total=True)
+        project = Project("p", scan.id, (key, checked), True)
+        order = (SortOrder("k", True, False),)
+        sort = Sort("sorted", project.id, order, None, "undefined")
+        take = Limit("take", sort.id, one, None, "undefined")
+        initial = Snapshot((table,), Plan((scan, project, sort, take), take.id, ("result",), ()))
+        stages = (stage("read", [scan.id, sort.id, project.id], storage="column"), stage("root", [take.id], [project.id]))
+        merged = StageEdge("merge", "read", "root", 0, 0, 0, "merge", order=order)
+
+        def physical(value):
+            local = replace(sort, input=scan.id, phase="intermediate", limit=one)
+            outputs = replace(project, input=local.id, columns=(key, value))
+            nodes = (scan, local, outputs, replace(take, input=project.id, phase="final"))
+            return replace(initial, plan=replace(initial.plan, nodes=nodes), stage_graph=StageGraph("root", stages, (merged,)))
+
+        end = physical(checked)
+        pair = initial, end
+        a, b = map(ValidatedPlan, pair)
+        self.assertFalse(physical_congruence.proves_endpoint(a, b, 10**18))
+        result = endpoint_probe.explain((pair,), 10**18)
+        self.assertEqual(result["status"], "UNKNOWN")
+        proof = result["restricted_proofs"]["not_null_columns"]
+        self.assertEqual(proof["replay_bounds"], [f"--rows={10**18}", "--not-null=T.v"])
+        wrong = physical(replace(checked, expression=Expr("column", column="y")))
+        self.assertIsNone(endpoint_probe.restricted_unwrap_proof((pair, (initial, wrong)), 10**18))
+        for column, safe in (("v", True), ("other", False)):
+            bound = TableRowBounds(2, {}, not_null_columns={("T", column)})
+            self.assertEqual(physical_congruence.proves_endpoint(a, b, bound), safe)
+            raw = verify.build_problem(initial, end, bound, 5000)
+            status = verify.solve(raw, SOLVER, bound, 5000).status
+            self.assertEqual(status, "VERIFIED_BOUNDED" if safe else "UNKNOWN")
+
+    def test_nonnull_stored_input_does_not_cover_join_padding(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.distinct_unwrap import stored_unwraps
+
+        base = _snapshot("right", unique=False)
+        checked = Projection("result", Expr("column", column="L.k"), error_on_null=True, require_total=True)
+        project = Project("unwrap", base.plan.root, (checked,), True)
+        snapshot = replace(base, plan=Plan((*base.plan.nodes, project), project.id, ("result",), ()))
+        self.assertFalse(stored_unwraps(snapshot))
+        bound = TableRowBounds(1, {}, not_null_columns={("L", "k")})
+        problem = verify.build_logical_kernel_problem_for_tests(snapshot, snapshot, bound, 5000)
+        self.assertEqual(verify.solve(problem, SOLVER, bound, 5000).status, "UNKNOWN")
+
     def test_returned_distinct_keys_compare_both_unwrap_failure_and_success(self):
         before, after = distinct_unwrap_pair()
         self.compare((before, after), "VERIFIED_BOUNDED", proved=True)

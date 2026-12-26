@@ -5079,6 +5079,23 @@ expression sites. A failed contextual check yields an unsupported result.
 Only an independently interpretable boundary can supply a row-level witness
 or a nonempty-output diagnostic. [Offline join checks](native_adapter/cbo.py)
 
+### Non-NULL input restrictions
+
+`--not-null TABLE.COLUMN` applies to a stored column in every present
+row of the named base table. [The bounds reader](rbo_verifier/bounds.py)
+checks the name against the catalog. A synchronous index reading that
+column inherits the premise from its base table. The constraint changes
+neither the declared SQL type nor any NULL introduced by a join.
+
+[Row construction](rbo_verifier/database.py) asserts the implication
+from presence to a non-NULL cell. The logical proof may use the fact at
+the scan. For an `Unwrap` diagnostic, [the lineage check](rbo_verifier/distinct_unwrap.py)
+traces copies to stored columns and stops at computed values and joins.
+[The endpoint check](rbo_verifier/endpoint_probe.py) must prove every
+result slot again under the proposed restrictions. It reports these
+premises and replay arguments separately. The original inconclusive
+verdict stands.
+
 ### Checked DISTINCT keys
 
 A direct Unwrap can fail on a present NULL. The

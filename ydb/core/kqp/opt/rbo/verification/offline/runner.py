@@ -289,7 +289,8 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
         raise OfflineError("invalid proof restricted to inputs outside model exclusions")
     if "table_row_bounds" in verdict:
         raise OfflineError("unexpected table_row_bounds in a uniform-bound run")
-    for field in ("integer_ranges", "key_row_bounds", "max_text_bytes", "max_decimal_abs_sum", "functional_dependencies"):
+    for field in ("integer_ranges", "key_row_bounds", "max_text_bytes", "max_decimal_abs_sum",
+                  "functional_dependencies", "not_null_columns"):
         if field in verdict:
             raise OfflineError(f"unexpected {field} in an unrestricted column domain")
     for name, expected in (("row_bound", limits.rows), ("task_bound", 2)):

@@ -80,6 +80,26 @@ class UniqueConstraintTest(unittest.TestCase):
                 _packed_unique_key(script, key, (), invalid)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_not_null_binds_only_present_rows_of_the_named_column(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import bound_json, resolve_table_bounds
+
+        snap = parse_snapshot(document())
+        bound = resolve_table_bounds(1, [], snap.tables, not_null_columns=["T.v"])
+        self.assertEqual(bound_json(bound), {"row_bound": 1, "not_null_columns": [{"table": "T", "column": "v"}]})
+        for invalid in (["T.v", "T.v"], ["T."], [".v"], ["T"], ["T.other"], ["Else.v"]):
+            with self.subTest(invalid=invalid), self.assertRaises((ValueError, VerificationError)):
+                resolve_table_bounds(1, [], snap.tables, not_null_columns=invalid)
+        for present, field, expected in ((True, "v", "unsat"), (True, "u", "sat"), (False, "v", "sat")):
+            script = smt.Script()
+            row, = Database(snap, bound, script).relations["T"].rows
+            script.assert_global(row.present if present else smt.not_(row.present))
+            script.assert_global(row.values[field].is_null)
+            result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
+                                    check=True, timeout=5)
+            with self.subTest(present=present, field=field):
+                self.assertEqual(result.stdout.strip(), expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_decimal_absolute_sum_counts_nonnull_present_rows_without_cancellation(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import bound_json, resolve_table_bounds
 

@@ -20,6 +20,8 @@ class Restriction:
 RESTRICTIONS = (
     Restriction("--table-rows", "table_row_bounds", "TABLE=N",
                 "Cap one base table by catalog identity or absolute path."),
+    Restriction("--not-null", "not_null_columns", "TABLE.COLUMN",
+                "Every stored row has a non-NULL value here. Outer joins may still introduce NULLs."),
     Restriction("--integer-range", "integer_ranges", "TABLE.COLUMN=MIN..MAX",
                 "Each present non-NULL integer in this column lies in the inclusive range."),
     Restriction("--max-key-rows", "key_row_bounds", "TABLE:COLUMN[,COLUMN...]=N",
@@ -60,6 +62,7 @@ def resolve_input_bounds(options, tables, *, rows=None) -> TableRowBounds:
     return resolve_table_bounds(
         options.rows if rows is None else rows, options.table_rows, tables,
         integer_ranges=options.integer_range,
+        not_null_columns=options.not_null,
         dependencies=options.determines,
         text_byte_limits=options.max_text_bytes,
         key_row_bounds=options.max_key_rows,

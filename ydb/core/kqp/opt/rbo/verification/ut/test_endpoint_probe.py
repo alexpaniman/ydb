@@ -99,14 +99,15 @@ class EndpointProbeTest(unittest.TestCase):
         table = Table(name, (Column("x", "Int64", False), Column("y", "Int64", False),
                              Column("t", "Utf8", True), Column("v", "Decimal(8,2)", True)), ())
         bound = resolve_table_bounds(10, [f"{path}=7"], (table,), [f"{path}.x=-1..2"], [f"{path}:x=y"],
-                                     [f"{path}.t=9"], [f"{path}:x,t=2"], [f"{path}.v=25"])
+                                     [f"{path}.t=9"], [f"{path}:x,t=2"], [f"{path}.v=25"], [f"{path}.t"])
         other = replace(table, name=name.replace("cluster:1:a", "cluster:1:b"))
         for catalog, expected in (((table,), path), ((table, other), name)):
             args = restricted_proof.with_replay_bounds({}, bound, catalog)["replay_bounds"]
             self.assertIn(f"--table-rows={expected}=7", args)
+            self.assertIn(f"--not-null={expected}.t", args)
             opts = cli.parser(native=True).parse_args(["before", "after", *args])
             actual = resolve_table_bounds(opts.rows, opts.table_rows, catalog, opts.integer_range, opts.determines,
-                                          opts.max_text_bytes, opts.max_key_rows, opts.max_decimal_abs_sum)
+                                          opts.max_text_bytes, opts.max_key_rows, opts.max_decimal_abs_sum, opts.not_null)
             self.assertEqual(actual, bound)
 
         # A quoted column named "x,y" must never turn into the two-column key (x, y).

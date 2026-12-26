@@ -53,11 +53,13 @@ class TableRowBounds:
     text_byte_limits: Mapping[tuple[str, str], int] = field(default_factory=dict)
     key_row_bounds: tuple[KeyRowBound, ...] = ()
     decimal_abs_sums: Mapping[tuple[str, str], int] = field(default_factory=dict)
+    not_null_columns: frozenset[tuple[str, str]] = frozenset()
 
     def __post_init__(self):
         if type(self.default) is not int or self.default < 0:
             raise ValueError("row bound must be a nonnegative integer")
-        for mapping in (self.integer_ranges, self.text_byte_limits, self.decimal_abs_sums):
+        object.__setattr__(self, "not_null_columns", frozenset(self.not_null_columns))
+        for mapping in (self.integer_ranges, self.text_byte_limits, self.decimal_abs_sums, self.not_null_columns):
             if any(type(k) is not tuple or len(k) != 2 or not all(type(v) is str and v for v in k) for k in mapping):
                 raise ValueError("column restrictions require (table, column) keys")
         if any(type(n) is not int or n < 0 for n in self.caps.values()):
@@ -221,8 +223,10 @@ def bound_json(bound: RowBound) -> dict:
     if isinstance(bound, TableRowBounds):
         result = {"row_bound": bound.default}
         if bound.caps or not (bound.integer_ranges or bound.dependencies or bound.text_byte_limits
-                              or bound.key_row_bounds or bound.decimal_abs_sums):
+                              or bound.key_row_bounds or bound.decimal_abs_sums or bound.not_null_columns):
             result["table_row_bounds"] = dict(bound.caps)
+        if bound.not_null_columns:
+            result["not_null_columns"] = [{"table": t, "column": c} for t, c in sorted(bound.not_null_columns)]
         if bound.integer_ranges:
             result["integer_ranges"] = [
                 {"table": table, "column": column, "min": low, "max": high}
@@ -244,6 +248,11 @@ def bound_json(bound: RowBound) -> dict:
             ]
         return result
     return {"row_bound": bound}
+
+
+def requires_value(bound: RowBound, table: Table, column: str) -> bool:
+    """A stored non-NULL input fact never constrains a padded join row."""
+    return isinstance(bound, TableRowBounds) and (table.derived_from or table.name, column) in bound.not_null_columns
 
 
 def column_integer_range(bound: RowBound, table: Table, column: str) -> tuple[int, int] | None:
@@ -308,6 +317,9 @@ def validate_domain(bound: RowBound, tables: tuple[Table, ...]) -> None:
 
     for name in bound.caps:
         schema(name, "--table-rows")
+    for name, column in sorted(bound.not_null_columns):
+        if column not in schema(name, "--not-null"):
+            raise VerificationError(f"--not-null requires a declared column, got {name}.{column}")
     for (name, column), (low, high) in bound.integer_ranges.items():
         field = schema(name, "--integer-range").get(column)
         limits = integer_bounds(field.type) if field is not None else None
@@ -364,7 +376,7 @@ def base_table_resolver(tables):
 
 
 def resolve_table_bounds(default: int, specifications: list[str], tables, integer_ranges=(), dependencies=(),
-                         text_byte_limits=(), key_row_bounds=(), decimal_abs_sums=()) -> TableRowBounds:
+                         text_byte_limits=(), key_row_bounds=(), decimal_abs_sums=(), not_null_columns=()) -> TableRowBounds:
     tables = tuple(tables)
     base_table = base_table_resolver(tables)
     caps = {}
@@ -376,6 +388,15 @@ def resolve_table_bounds(default: int, specifications: list[str], tables, intege
         if table_id in caps:
             raise ValueError(f"--table-rows repeats table {name!r}")
         caps[table_id] = int(count)
+    present = set()
+    for specification in not_null_columns:
+        name, _, column = specification.rpartition(".")
+        if not name or not column:
+            raise ValueError("--not-null requires TABLE.COLUMN")
+        key = base_table(name, "--not-null").name, column
+        if key in present:
+            raise ValueError(f"--not-null repeats column {specification!r}")
+        present.add(key)
     intervals = {}
     for specification in integer_ranges:
         qualified, _, interval = specification.rpartition("=")
@@ -437,7 +458,7 @@ def resolve_table_bounds(default: int, specifications: list[str], tables, intege
         resolved.add(dependency)
     bound = TableRowBounds(
         default, caps, intervals, tuple(sorted(resolved, key=lambda d: (d.table, d.columns, d.dependent))),
-        text_limits, tuple(sorted(key_limits.values())), sums,
+        text_limits, tuple(sorted(key_limits.values())), sums, frozenset(present),
     )
     validate_domain(bound, tables)
     return bound

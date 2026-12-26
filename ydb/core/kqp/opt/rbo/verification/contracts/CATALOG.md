@@ -321,6 +321,7 @@ Every restriction narrows the claim. Each option can be repeated. Check the reso
 | Option | Report field | Premise |
 | --- | --- | --- |
 | `--table-rows TABLE=N` | table_row_bounds | Cap one base table by catalog identity or absolute path. |
+| `--not-null TABLE.COLUMN` | not_null_columns | Every stored row has a non-NULL value here. Outer joins may still introduce NULLs. |
 | `--integer-range TABLE.COLUMN=MIN..MAX` | integer_ranges | Each present non-NULL integer in this column lies in the inclusive range. |
 | `--max-key-rows TABLE:COLUMN[,COLUMN...]=N` | key_row_bounds | At most N rows share a key tuple in a base table. NULLs group together. |
 | `--max-text-bytes TABLE.COLUMN=BYTES` | max_text_bytes | Each present non-NULL String or Utf8 value fits in this many bytes. |

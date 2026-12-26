@@ -142,8 +142,8 @@ class OfflineWorkflowTest(unittest.TestCase):
     def test_bundle_cannot_reference_an_unpinned_snapshot(self):
         manifest = self.root / "bundle.json"
         atomic_json(manifest, {"format": "ydb-rbo-result-bundle", "version": 1,
-                             "observation": "buffered_tuple_or_error",
-                             "results": [{"before": "before.json", "after": "after.json"}]})
+                               "observation": "buffered_tuple_or_error",
+                               "results": [{"before": "before.json", "after": "after.json"}]})
         case = import_case(self.corpus, "multi", PROVENANCE, scope="bundle", bundle=manifest)
         saved = self.corpus / case["inputs"]["bundle"]["path"]
         raw = json.loads(saved.read_text())
@@ -394,6 +394,7 @@ time.sleep(5)
                                  ("integer_ranges", [{"table": "T", "column": "x", "min": 0, "max": 1}]),
                                  ("key_row_bounds", [{"table": "T", "columns": ["x"], "max": 2}]),
                                  ("max_text_bytes", [{"table": "T", "column": "x", "max": 8}]),
+                                 ("not_null_columns", [{"table": "T", "column": "x"}]),
                                  ("max_decimal_abs_sum", [{"table": "T", "column": "x", "max_scaled": 3}]),
                                  ("functional_dependencies", [{"table": "T", "columns": ["x"], "determines": "y"}])):
             atomic_json(self.root / "stdout.txt", {"status": "VERIFIED_BOUNDED", "row_bound": 2, "task_bound": 2,
@@ -439,6 +440,7 @@ time.sleep(5)
                    "witness_row_bound": 2, "witness_table_row_bounds": {"S": 2, "T": 1},
                    "witness": {"S": [{"v": 1}, {"v": 2}], "T": [{}]}}
         (self.root / "stderr.txt").write_text("")
+
         def decode(result, enabled=True):
             atomic_json(self.root / "stdout.txt", result)
             code = 0 if result["status"] == "VERIFIED_BOUNDED" else 1

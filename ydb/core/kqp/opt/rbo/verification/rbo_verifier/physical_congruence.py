@@ -6,10 +6,10 @@ from functools import cache
 
 from .aggregate_inputs import fold_argument_deduplication
 from .analysis import ValidatedPlan, _order_insensitive_limits, project_effects, analyze_validated
-from .bounds import table_rows
+from .bounds import TableRowBounds, table_rows
 from .subquery_congruence import subquery_observation
 from .subquery_rules import is_key_only_group, simplify_probe_inputs
-from .distinct_unwrap import common_success
+from .distinct_unwrap import common_success, stored_unwraps
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
     MarkJoin, ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
@@ -151,13 +151,18 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
                 return None
             pending.extend(plan_node_inputs(nodes[current]))
 
+    safe_unwraps = set()
+    if isinstance(row_bound, TableRowBounds) and row_bound.not_null_columns:
+        safe_unwraps = {site for site, field in stored_unwraps(snapshot).items() if field in row_bound.not_null_columns}
+
     def total_projection(node):
         # A local limit changes how many rows evaluate these expressions.
         # A reviewed pure UDF can move with the selected row. Its arguments
         # must also be total, and the merge keys still need direct aliases.
         return (isinstance(node, Project) and node.ordered and not node.logical_window
-                and all(not c.error_on_null and not c.require_total and c.require_at_most_one is None
-                        and _total_probe_expression(c.expression, native_udfs=True) for c in node.columns))
+                and all((not c.error_on_null and not c.require_total or (node.id, c.output) in safe_unwraps)
+                        and c.require_at_most_one is None and _total_probe_expression(c.expression, native_udfs=True)
+                        for c in node.columns))
 
     merged_sources = {}
     routes = {}

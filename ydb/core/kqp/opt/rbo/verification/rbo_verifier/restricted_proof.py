@@ -31,6 +31,7 @@ def with_replay_bounds(proof, limits, tables):
 
     options = {
         "--table-rows": [f"{name(t)}={n}" for t, n in sorted(limits.caps.items())],
+        "--not-null": [f"{name(t)}.{c}" for t, c in sorted(limits.not_null_columns)],
         "--integer-range": [f"{name(t)}.{c}={lo}..{hi}" for (t, c), (lo, hi) in sorted(limits.integer_ranges.items())],
         "--determines": [f"{name(d.table)}:{','.join(d.columns)}={d.dependent}" for d in limits.dependencies],
         "--max-text-bytes": [f"{name(t)}.{c}={n}" for (t, c), n in sorted(limits.text_byte_limits.items())],
@@ -42,7 +43,7 @@ def with_replay_bounds(proof, limits, tables):
             limits.default, options["--table-rows"], tables,
             integer_ranges=options["--integer-range"], dependencies=options["--determines"],
             text_byte_limits=options["--max-text-bytes"], key_row_bounds=options["--max-key-rows"],
-            decimal_abs_sums=options["--max-decimal-abs-sum"])
+            decimal_abs_sums=options["--max-decimal-abs-sum"], not_null_columns=options["--not-null"])
     except ValueError:
         return proof  # A column can contain a delimiter in the option grammar.
     args = [f"--rows={limits.default}"]

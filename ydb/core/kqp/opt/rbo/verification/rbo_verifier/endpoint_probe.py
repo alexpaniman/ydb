@@ -13,6 +13,7 @@ from . import average_limits, bundle, conditional_proofs, decimal_probe
 from .aggregate_inputs import moment_requirements
 from .bounds import KeyRowBound, as_table_bounds, at_most_rows
 from .conditions import Condition, slot_status
+from .distinct_unwrap import stored_unwraps
 from .ir import Filter, Project, ScalarSubplan, Scan
 from .moment_examples import compact_scan_example, initial_rounding_example
 from .restricted_proof import with_replay_bounds
@@ -129,6 +130,15 @@ def restricted_lookup_proof(pairs, bound):
     return None
 
 
+def restricted_unwrap_proof(pairs, bound):
+    """Offer stored-column premises only when they prove the entire endpoint."""
+    columns = {field for pair in pairs for snapshot in pair for field in stored_unwraps(snapshot).values()}
+    if not columns:
+        return None
+    limits = as_table_bounds(bound)
+    return _prove_restriction(pairs, limits, replace(limits, not_null_columns=limits.not_null_columns | columns))
+
+
 def explain(pairs, bound):
     """Keep the original verdict even when some output columns agree unconditionally."""
     report = _restrictions(pairs, bound)
@@ -236,6 +246,12 @@ def _restrictions(pairs, bound):
             if proof := prove(conditional_proofs.concat_limits(terms, limits)):
                 report["restricted_proofs"] = {"max_text_bytes": proof}
             return report
+
+    if proof := restricted_unwrap_proof(pairs, limits):
+        return {
+            **unknown("a required Unwrap may receive NULL before rows are discarded"),
+            "restricted_proofs": {"not_null_columns": proof},
+        }
 
     for snapshot in initial:
         report = decimal_probe.restricted_sums(snapshot, bound, prove)

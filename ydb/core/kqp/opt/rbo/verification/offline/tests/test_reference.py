@@ -45,7 +45,7 @@ class ReferenceTest(unittest.TestCase):
         table = ir.Table("T", (ir.Column("k", "Int32", False), ir.Column("x", "Int64", True),
                                ir.Column("t", "String", True), ir.Column("d", "Decimal(7,2)", False)), ())
         args = ["--rows", "6", "--table-rows", "T=4", "--integer-range", "T.x=-5..10", "--determines", "T:k=x",
-                "--max-text-bytes", "T.t=7", "--max-key-rows", "T:k=1", "--max-decimal-abs-sum", "T.d=100"]
+                "--not-null", "T.t", "--max-text-bytes", "T.t=7", "--max-key-rows", "T:k=1", "--max-decimal-abs-sum", "T.d=100"]
         options = cli.parser().parse_args(args)
         limits = input_options.resolve_input_bounds(options, [table])
         report = bounds.bound_json(limits)
@@ -57,7 +57,7 @@ class ReferenceTest(unittest.TestCase):
         self.assertEqual(interrupted, {
             "requested_table_rows": ["T=4"], "requested_integer_ranges": ["T.x=-5..10"],
             "requested_functional_dependencies": ["T:k=x"], "requested_key_row_bounds": ["T:k=1"],
-            "requested_max_decimal_abs_sum": ["T.d=100"],
+            "requested_max_decimal_abs_sum": ["T.d=100"], "requested_not_null_columns": ["T.t"],
         })
         text = " ".join(reference.describe("limits").split())
         for option in input_options.RESTRICTIONS:

@@ -146,14 +146,10 @@ def verify(
     bounded = verdict["status"] in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE", "SCHEMA_MISMATCH", "UNKNOWN"}
     if "table_row_bounds" in verdict:
         raise LocalizationError("unexpected table_row_bounds in a uniform-bound run")
-    if "integer_ranges" in verdict:
-        raise LocalizationError("unexpected integer_ranges in an unrestricted column domain")
-    if "key_row_bounds" in verdict:
-        raise LocalizationError("unexpected key_row_bounds in an unrestricted column domain")
-    if "max_text_bytes" in verdict:
-        raise LocalizationError("unexpected max_text_bytes in an unrestricted column domain")
-    if "functional_dependencies" in verdict:
-        raise LocalizationError("unexpected functional_dependencies in an unrestricted column domain")
+    for field in ("integer_ranges", "key_row_bounds", "max_text_bytes", "max_decimal_abs_sum",
+                  "functional_dependencies", "not_null_columns"):
+        if field in verdict:
+            raise LocalizationError(f"unexpected {field} in an unrestricted column domain")
     for field, expected in {"row_bound": config.rows, "task_bound": TASK_BOUND}.items():
         if (bounded or field in verdict) and (type(verdict.get(field)) is not int or verdict[field] != expected):
             raise LocalizationError(f"verifier {field} does not match requested bound {expected}")

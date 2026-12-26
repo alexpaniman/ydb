@@ -2,7 +2,40 @@
 
 from dataclasses import dataclass, replace
 
-from .ir import Aggregate, Expr, Filter, Project, Scan, Snapshot, Sort, _total_probe_expression
+from .ir import Aggregate, Expr, Filter, Limit, Project, Scan, Snapshot, Sort, _total_probe_expression
+
+
+def stored_unwraps(snapshot: Snapshot):
+    """Trace direct checked operands across copies and row-selection operators.
+
+    Stop at any join, aggregate, computed field or subquery binding.
+    Presence of a stored value says nothing about a NULL added by padding.
+    """
+    nodes = snapshot.plan.node_map()
+    catalog = snapshot.table_map()
+    calls = {site for sub in snapshot.plan.subplans for site in sub.consumers}
+    result = {}
+    for project in snapshot.plan.nodes:
+        if not isinstance(project, Project) or project.id in calls:
+            continue
+        for checked in project.columns:
+            if not checked.require_total or not checked.error_on_null or checked.expression.kind != "column":
+                continue
+            field = checked.expression.column
+            node = nodes[project.input]
+            while isinstance(node, (Project, Filter, Sort, Limit)) and node.id not in calls:
+                if isinstance(node, Project):
+                    origin = next((c for c in node.columns if c.output == field), None)
+                    if origin is None or origin.expression.kind != "column":
+                        break
+                    field = origin.expression.column
+                node = nodes[node.input]
+            if isinstance(node, Scan):
+                source = next((c.source for c in node.columns if c.output == field), None)
+                if source is not None:
+                    table = catalog[node.table]
+                    result[project.id, checked.output] = (table.derived_from or table.name, source)
+    return result
 
 
 @dataclass(frozen=True)
