@@ -1358,8 +1358,37 @@ class EndpointCongruenceTest(unittest.TestCase):
         after = replace(before, stage_graph=StageGraph("root", stages, edges))
         self.compare((before, after), "VERIFIED_BOUNDED", proved=True)
         wrong = (replace(edges[0], kind="broadcast"), replace(edges[1], kind="map"), *edges[2:])
-        with self.assertRaisesRegex(SnapshotError, "task-preserving Map"):
+        with self.assertRaisesRegex(SnapshotError, "uniform shard keys"):
             ValidatedPlan(replace(after, stage_graph=replace(after.stage_graph, edges=wrong)))
+
+    def test_shard_layout_does_not_prove_a_recomputed_key_follows_the_scan(self):
+        logical, staged = joined("inner", ("hash_shuffle", "map"), ("ColumnShardHashV1", None))
+        probe, storage = logical.tables
+        storage = replace(storage, unique_keys=(UniqueKey(("k",), False),), primary_key=("k",),
+                          uniform_column_shard_keys=("k",))
+        left, right, join = logical.plan.nodes
+        output = "R.k"
+        # A true alias carries the scan's hash. Even reusing the original
+        # column name cannot establish that fact for a computed value.
+        for key, expression, expected in (
+                ("stored", Expr("column", column="stored"), "VERIFIED_BOUNDED"),
+                (output, Expr("literal", result_type="Int64", value=0, nullable=False), "COUNTEREXAMPLE")):
+            scan = replace(right, columns=(ScanColumn("k", key),))
+            projected = Project("p", scan.id, (Projection(output, expression),), True)
+            plan = replace(logical.plan, nodes=(left, scan, projected, replace(join, right="p")))
+            before = replace(logical, plan=plan, tables=(probe, storage))
+            graph = staged.stage_graph
+            root = replace(graph.stages[-1], inputs=(left.id, projected.id))
+            via = stage("via", ["p"], [scan.id])
+            incoming = StageEdge("via", "b", "via", 0, 0, 0, "map")
+            edge, mapped = graph.edges
+            edges = (incoming, edge, replace(mapped, producer="via"))
+            after = replace(before, stage_graph=replace(graph, stages=(*graph.stages[:-1], via, root), edges=edges))
+            self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
+            # A second shuffle breaks the task-index lineage.
+            shuffled = replace(incoming, kind="hash_shuffle", keys=(key,), hash_function="HashV2", use_spilling=False)
+            with self.assertRaisesRegex(SnapshotError, "task-preserving Map"):
+                ValidatedPlan(replace(after, stage_graph=replace(after.stage_graph, edges=(shuffled, *edges[1:]))))
 
     def test_column_store_shuffle_uses_the_mapped_scans_ordered_catalog_keys(self):
         logical, staged = joined("inner", ("hash_shuffle", "map"), ("ColumnShardHashV1", None))

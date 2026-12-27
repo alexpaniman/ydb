@@ -232,14 +232,18 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         return ()
 
     @cache
-    def forwarded_hash(key):
+    def forwarded_hash(key, storage=None):
         """Recover the ordered hash vector of rows forwarded by a Map.
 
         A preceding shuffle can be reused by several probes. Walk only
         local or one-to-one edges. Broadcast, merge and union lose ownership.
-        Column-store routers are scan-specific and checked separately below.
+        For a storage shuffle we need that particular scan and the keys
+        that were hashed there, even if an intermediate Map renamed them.
         """
         node = nodes[key]
+        if isinstance(node, Scan) and storage is not None:
+            origin, keys = shard_routes[storage.id]
+            return replace(storage, keys=keys) if locations[node.id] == origin else None
         if isinstance(node, (Project, Filter, Aggregate)):
             ports = (0,)
         else:
@@ -247,8 +251,11 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
         for index in ports:
             route = routes.get((key, index))
             if route is None or route.kind == "map":
-                route = forwarded_hash(plan_node_inputs(node)[index])
-            if not route or route.kind != "hash_shuffle" or route.hash_function == "ColumnShardHashV1":
+                route = forwarded_hash(plan_node_inputs(node)[index], storage)
+            elif storage is not None or route.hash_function == "ColumnShardHashV1":
+                # Crossing a second shuffle loses the original layout.
+                continue
+            if not route or route.kind != "hash_shuffle":
                 continue
             if isinstance(node, Project):
                 copies = {c.expression.column: c.output for c in node.columns
@@ -265,12 +272,10 @@ def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None)
     def hash_partition(edge, child, other):
         if edge is None or edge.kind == "hash_shuffle":
             return edge
-        if edge.kind == "map" and other is not None and other.id in shard_routes:
-            # column_shard_routes has checked this exact sibling Map and
-            # every step back to the scan owning the destination layout.
-            _, keys = shard_routes[other.id]
-            return replace(other, keys=keys)
-        return forwarded_hash(child.id) if edge.kind == "map" else None
+        if edge.kind != "map":
+            return None
+        storage = other if other is not None and other.id in shard_routes else None
+        return forwarded_hash(child.id, storage)
 
     def distributed_join(node):
         edges = [routes.get((node.id, i)) for i in (0, 1)]

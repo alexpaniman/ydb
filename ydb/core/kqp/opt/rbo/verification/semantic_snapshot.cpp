@@ -14070,6 +14070,7 @@ public:
     NJson::TJsonValue Export() {
         IndexGraph();
         IndexStageNodes();
+        IndexShardOrigins();
         IndexBoundaries();
         BuildEdgesAndInputs();
         ValidateTaskSemantics();
@@ -14238,36 +14239,38 @@ private:
         StagePortHubs[stageId] = hub;
     }
 
-    // The executor inherits shard placement through a single Map. The
-    // broadcast side of a Cross cannot change which task owns a left row.
-    // Python rechecks the full path and ordered storage keys in the typed IR.
-    const TOpRead* ColumnShardOrigin(const IOperator& op) const {
-        const auto* node = &op;
-        for (size_t depth = 0; depth < NodeOrder.size(); ++depth) {
-            if (node->GetKind() == EOperator::Source) {
-                return static_cast<const TOpRead*>(node);
+    void IndexShardOrigins() {
+        // The executor takes TaskIndexByHash from the fused scan or from
+        // the unique Map input (kqp_tasks_graph.cpp). The stage program
+        // can change the rows but cannot renumber its tasks. The verifier
+        // separately checks which keys, if any, still carry this routing.
+        for (const auto stageId : TopologicalStages) {
+            const auto& stage = *Graph.Stages()[stageId];
+            if (stage.IsSource()) {
+                continue;
             }
-            if (node->GetKind() == EOperator::Filter ||
-                (node->GetKind() == EOperator::Replicate && static_cast<const TOpReplicate&>(*node).IsPrimary()))
-            {
-                if (OperatorStage(*node->GetChild(0)) != OperatorStage(*node)) {
-                    return nullptr;
+            // ValidateTaskSemantics rejects a second Map.
+            for (const auto* edge : Graph.IncomingEdges(stage)) {
+                if (dynamic_cast<const TMapConnection*>(&edge->Connection())) {
+                    ShardOrigins[stageId] = ShardOrigins[DenseStageIds.at(edge->Producer().Id())];
+                    break;
                 }
-            } else if (node->GetKind() == EOperator::Join &&
-                       static_cast<const TOpJoin&>(*node).JoinKind == "Cross") {
-                const auto* right = Root.PlanProps.GetStageInputEdge(*node, 1);
-                const auto* left = Root.PlanProps.GetStageInputEdge(*node, 0);
-                if (!right || !dynamic_cast<const TBroadcastConnection*>(&right->Connection()) ||
-                    !left || !dynamic_cast<const TMapConnection*>(&left->Connection()))
-                {
-                    return nullptr;
-                }
-            } else {
-                return nullptr;
             }
-            node = node->GetChild(0).Get();
         }
-        return nullptr;
+
+        for (const auto* op : NodeOrder) {
+            if (op->GetKind() != EOperator::Join) {
+                continue;
+            }
+            const auto& join = static_cast<const TOpJoin&>(*op);
+            if ((join.LeftShuffleBy && join.LeftShuffleBy->Items().empty() && !HasExplicitPartition(*op, 0)) ||
+                (join.RightShuffleBy && join.RightShuffleBy->Items().empty() && !HasExplicitPartition(*op, 1)))
+            {
+                Unsupported(
+                    "StageGraph relies on an unsupported source co-partitioning "
+                    "assumption from shuffle elimination");
+            }
+        }
     }
 
     bool HasColumnShardMap(const IOperator& join, ui32 mapSide) const {
@@ -14289,7 +14292,7 @@ private:
         // A key range, like a pushed filter, selects rows on their
         // original shards. ExportStorageRead must still encode the
         // predicate or require explicit range checking by the adapter.
-        const auto* read = ColumnShardOrigin(*join.GetChild(mapSide));
+        const auto* read = ShardOrigins[OperatorStage(*join.GetChild(mapSide))];
         if (!read || read->StorageType != NYql::EStorageType::ColumnStorage || read->SortDir != ESortDir::None ||
             read->Limit)
         {
@@ -14367,34 +14370,22 @@ private:
             Unsupported("StageGraph operator membership cannot be indexed");
         }
 
-        TVector<size_t> sourceCounts(StageCount, 0);
+        ShardOrigins.assign(StageCount, nullptr);
         THashMap<const IOperator*, size_t> sameStageParents;
         for (auto* op : NodeOrder) {
             const auto stageId = OperatorStage(*op);
             StageNodes[stageId].push_back(op);
             sameStageParents.emplace(op, 0);
 
-            if (op->GetKind() == EOperator::Join) {
-                const auto& join = static_cast<const TOpJoin&>(*op);
-                if ((join.LeftShuffleBy && join.LeftShuffleBy->Items().empty() && !HasExplicitPartition(*op, 0)) ||
-                    (join.RightShuffleBy && join.RightShuffleBy->Items().empty() && !HasExplicitPartition(*op, 1)))
-                {
-                    Unsupported(
-                        "StageGraph relies on an unsupported source co-partitioning "
-                        "assumption from shuffle elimination");
-                }
-            }
-
             if (op->GetKind() != EOperator::Source) {
                 continue;
             }
-            ++sourceCounts[stageId];
             const auto& stage = *Graph.Stages()[stageId];
             const auto& read = static_cast<const TOpRead&>(*op);
-            if (!stage.IsSource() || stage.StorageType() != read.StorageType)
-            {
+            if (ShardOrigins[stageId] || !stage.IsSource() || stage.StorageType() != read.StorageType) {
                 Unsupported("StageGraph source operator and source distribution traits disagree");
             }
+            ShardOrigins[stageId] = &read;
         }
 
         for (auto* parent : NodeOrder) {
@@ -14418,9 +14409,7 @@ private:
             IndexStagePorts(stageId, sameStageParents);
             const auto* portHub = StagePortHubs[stageId];
             const bool sourceStage = Graph.Stages()[stageId]->IsSource();
-            if ((sourceStage && sourceCounts[stageId] != 1) ||
-                (!sourceStage && sourceCounts[stageId] != 0))
-            {
+            if (sourceStage != (ShardOrigins[stageId] != nullptr)) {
                 Unsupported("StageGraph source stage membership is inconsistent");
             }
             // TryFuseColumnRead removes exactly the scan's Map edge. Keep
@@ -14981,6 +14970,7 @@ private:
     ui32 RootStageId = 0;
     TVector<TVector<IOperator*>> StageNodes;
     TVector<const IOperator*> FusedInputs;
+    TVector<const TOpRead*> ShardOrigins;
     TVector<IOperator*> StageSinks;
     TVector<const TReplicate*> StagePortHubs;
     THashSet<const IOperator*> ReplicateStageSinks;

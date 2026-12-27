@@ -1188,42 +1188,24 @@ def stage_input_slots(plan: Plan, stage: Stage) -> tuple[tuple[str, int, str], .
     )
 
 
-def _shard_origin(graph, stages, nodes, mapped, node_id, path):
-    """Trace task ownership back to a scan without inventing a distribution.
+def _shard_origin(stages, nodes, map_inputs, stage_id, path):
+    """Trace executor task indices, without making claims about row values.
 
-    A local selection, an identity Replicate port and a broadcast Cross on
-    the right all keep the probe fields on their original task. A renamed
-    key, an outer join or a second layout cannot enter this proof.
+    A compute stage inherits TaskIndexByHash from its unique Map input.
+    Fused scans have already been separated from their local consumer.
+    The hash shortcut must independently check the lineage of every key.
     """
-    source = stages[mapped.producer]
-    node = nodes[node_id]
-    while True:
-        if (isinstance(node, Project) and node.input in source.nodes and node.ordered and not node.logical_window
-                and all(c.expression.kind == "column" and c.expression.column == c.output
-                        and not c.error_on_null and not c.require_total and c.require_at_most_one is None
-                        for c in node.columns)):
-            # Stage validation has checked the private Replicate branch.
-            # Only the underlying scan determines its partition function.
-            node = nodes[node.input]
-            if isinstance(node, Scan):
-                break
-        if len(source.outputs) != 1:
-            _fail(path, "ColumnShardHashV1 requires a single-output Map path")
-        if isinstance(node, Filter) and node.input in source.nodes:
-            node = nodes[node.input]
-            continue
-        if (isinstance(node, Join) and node.kind in {"cross", "inner"} and not node.keys
-                and source.inputs == (node.left, node.right)):
-            incoming = {e.consumer_input: e for e in graph.edges if e.consumer == source.id}
-            if incoming[0].kind == "map" and incoming[1].kind == "broadcast":
-                source = stages[incoming[0].producer]
-                node = nodes[node.left]
-                continue
-        break
-    if (source.source_storage != "column" or not isinstance(node, Scan) or node.id not in source.nodes
-            or node.pushed_limit is not None):
-        _fail(path, "ColumnShardHashV1 requires a task-preserving Map path from a column-store scan")
-    return source, node
+    for _ in range(len(stages)):
+        stage = stages[stage_id]
+        if stage.source_storage == "column":
+            scans = [nodes[n] for n in stage.nodes if isinstance(nodes[n], Scan)]
+            if len(scans) == 1 and scans[0].pushed_limit is None:
+                return stage, scans[0]
+            break
+        if stage_id not in map_inputs:
+            break
+        stage_id = map_inputs[stage_id]
+    _fail(path, "ColumnShardHashV1 requires a task-preserving Map path from a column-store scan")
 
 
 def column_shard_routes(snapshot, schemas):
@@ -1232,6 +1214,8 @@ def column_shard_routes(snapshot, schemas):
     if graph is None or not any(e.hash_function == "ColumnShardHashV1" for e in graph.edges):
         return {}
     stages, nodes, tables = graph.stage_map(), snapshot.plan.node_map(), snapshot.table_map()
+    # Task-count validation has ruled out competing Map inputs.
+    map_inputs = {e.consumer: e.producer for e in graph.edges if e.kind == "map"}
     routes = {}
     for edge in graph.edges:
         if edge.hash_function != "ColumnShardHashV1":
@@ -1243,10 +1227,10 @@ def column_shard_routes(snapshot, schemas):
         mapped = siblings[0]
         slots = stage_input_slots(snapshot.plan, stages[edge.consumer])
         join, ordinal, producer = slots[edge.consumer_input]
-        other_join, other_ordinal, mapped_input = slots[mapped.consumer_input]
+        other_join, other_ordinal, _ = slots[mapped.consumer_input]
         if other_join != join or not isinstance(nodes[join], (Join, MarkJoin)) or other_ordinal == ordinal:
             _fail(path, "ColumnShardHashV1 requires a sibling Map into the same join")
-        source, scan = _shard_origin(graph, stages, nodes, mapped, mapped_input, path)
+        source, scan = _shard_origin(stages, nodes, map_inputs, mapped.producer, path)
         table = tables[scan.table]
         names = {field.source: field.output for field in scan.columns}
         if not table.uniform_column_shard_keys or not all(k in names for k in table.uniform_column_shard_keys):

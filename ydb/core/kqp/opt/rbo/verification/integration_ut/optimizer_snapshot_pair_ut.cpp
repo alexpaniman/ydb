@@ -1312,6 +1312,36 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             NJson::WriteJson(archive["execution"]["graph"], false));
     }
 
+    Y_UNIT_TEST(NativeShardLayoutSurvivesLocalGroupingAndBroadcast) {
+        TKikimrRunner kikimr;
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto created = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/t1` (a Int64 NOT NULL, b Int64 NOT NULL, PRIMARY KEY(a)) WITH (STORE = COLUMN);
+            CREATE TABLE `/Root/t2` (a Int64 NOT NULL, b Int64 NOT NULL, PRIMARY KEY(a)) WITH (STORE = COLUMN);
+        )").GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        const auto plans = CaptureBoundaries(kikimr, R"(--!syntax_v1
+            SELECT t1.a FROM `/Root/t1` AS t1
+            WHERE EXISTS (
+                SELECT t2.b FROM `/Root/t2` AS t2 WHERE t2.a <= t1.a GROUP BY t2.b HAVING count(*) > 3
+            )
+            ORDER BY t1.a;
+        )", true);
+        UNIT_ASSERT(!plans.empty());
+        const auto& final = plans.back();
+        NJson::TJsonValue archive;
+        UNIT_ASSERT_C(NJson::ReadJsonTree(final.NativeStructureJson, &archive, true), final.NativeStructureError);
+        UNIT_ASSERT_C(archive["execution"].IsMap(), archive["execution_error"].GetStringSafe());
+        const auto& graph = archive["execution"]["graph"];
+        bool hasStorageShuffle = false;
+        bool hasBroadcast = false;
+        for (const auto& edge : graph["edges"].GetArraySafe()) {
+            hasStorageShuffle |= edge["hash_function"].GetStringSafe() == "ColumnShardHashV1";
+            hasBroadcast |= edge["kind"].GetStringSafe() == "broadcast";
+        }
+        UNIT_ASSERT_C(hasStorageShuffle && hasBroadcast, NJson::WriteJson(graph, false));
+    }
+
     Y_UNIT_TEST(NativeMarkJoinMapsTheRangeFilteredColumnShards) {
         TKikimrRunner kikimr;
         CreateExistsColumnTables(kikimr);
