@@ -1336,8 +1336,11 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         bool hasStorageShuffle = false;
         bool hasBroadcast = false;
         for (const auto& edge : graph["edges"].GetArraySafe()) {
-            hasStorageShuffle |= edge["hash_function"].GetStringSafe() == "ColumnShardHashV1";
-            hasBroadcast |= edge["kind"].GetStringSafe() == "broadcast";
+            const auto& kind = edge["kind"].GetStringSafe();
+            if (kind == "hash_shuffle") {
+                hasStorageShuffle |= edge["hash_function"].GetStringSafe() == "ColumnShardHashV1";
+            }
+            hasBroadcast |= kind == "broadcast";
         }
         UNIT_ASSERT_C(hasStorageShuffle && hasBroadcast, NJson::WriteJson(graph, false));
     }
