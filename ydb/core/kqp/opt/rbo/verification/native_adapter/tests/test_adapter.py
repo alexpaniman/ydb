@@ -2249,6 +2249,45 @@ class AdapterTest(unittest.TestCase):
                 with self.assertRaisesRegex(AdapterError, "entire input range"):
                     evaluate(invalid)
 
+    def test_strict_decimal_join_keys_require_exact_widening(self):
+        from native_adapter.scalars import Scalar, numeric_cast
+        for nullable in (False, True):
+            key = Scalar({"kind": "column", "column": "k"}, "Decimal(10,2)", nullable)
+            for target in ("Decimal(10,2)", "Decimal(11,3)", "Decimal(35,2)"):
+                self.assertEqual(numeric_cast("StrictCast", key, (target, nullable)),
+                                 numeric_cast("SafeCast", key, (target, nullable)))
+                self.assertEqual(numeric_cast("StrictCast", key, (target, True)).signature, (target, True))
+            if nullable:
+                with self.assertRaisesRegex(AdapterError, "remove NULL"):
+                    numeric_cast("StrictCast", key, ("Decimal(11,3)", False))
+            else:
+                for invalid in ("Decimal(11,1)", "Decimal(11,4)", "Decimal(9,2)", "Int32"):
+                    with self.assertRaisesRegex(AdapterError, "StrictCast"):
+                        numeric_cast("StrictCast", key, (invalid, False))
+
+    def test_narrow_decimal_join_key_filters_the_result_of_safe_cast(self):
+        from native_adapter.scalars import Scalar, numeric_cast
+        from rbo_verifier import decimal, smt
+        from rbo_verifier.expression_types import infer_expression
+        from rbo_verifier.snapshot_reader import parse_expression
+        from rbo_verifier.ir import Column
+        from rbo_verifier.scalar import Encoder, Value
+
+        samples = ((-10, -1), (12, None), (15, None), (20, 2), (10**11, None),
+                   (decimal.INF, decimal.INF), (-decimal.INF, -decimal.INF), (decimal.NAN, None))
+        for nullable in (False, True):
+            key = Scalar({"kind": "column", "column": "k"}, "Decimal(12,1)", nullable)
+            cast = numeric_cast("StrictCast", key, ("Decimal(10,0)", True))
+            expr = parse_expression(cast.expression, "key")
+            infer_expression(expr, {"k": Column("k", *key.signature)}, "key")
+            cases = (*samples, (None, None)) if nullable else samples
+            for raw, expected in cases:
+                row = {"k": Value(key.type, smt.bool_value(raw is None), smt.int_value(raw or 0))}
+                result = Encoder(smt.Script()).evaluate(expr, row)
+                self.assertEqual(result.is_null, smt.bool_value(expected is None), raw)
+                if expected is not None:
+                    self.assertEqual(result.value, smt.int_value(expected))
+
     def test_only_a_dead_named_member_and_its_plain_aliases_can_be_erased(self):
         f = Fixture()
         f.raw["registry"].append({"id": "3", "alias_hex": hx("t"), "column_hex": hx("again")})

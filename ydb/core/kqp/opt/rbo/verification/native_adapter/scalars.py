@@ -477,13 +477,33 @@ def _from_bool(source, target):
                    "type": name, "nullable": nullable}, *target)
 
 
+def _strict_decimal(source, name, nullable):
+    """Match CastResult and ExpandCastOverOptionalData<true> in YQL."""
+    src, dst = decimal.parse_type(source.type), decimal.parse_type(name)
+    require(decimal.cast_is_possible(src, dst) and dst.integral_digits >= 1, "impossible Decimal StrictCast")
+    value = numeric_cast("SafeCast", source, (name, source.nullable))
+    if dst.scale >= src.scale and dst.integral_digits >= src.integral_digits:
+        # Exact widening preserves specials, including NaN.
+        return _just("Just", [value]) if nullable and not source.nullable else value
+    require(nullable, "lossy Decimal StrictCast needs an optional result")
+    # Keep the weak cast only if YQL equality succeeds. This also handles
+    # non-finite inputs, which a check on the scaled integer would miss.
+    keep = _comparison("==", [source, value])
+    if keep.nullable:
+        keep = _coalesce("Coalesce", [keep, Scalar({"kind": "literal", "type": "Bool", "value": False}, "Bool", False)])
+    missing = Scalar({"kind": "null", "type": name}, name, True)
+    return _conditional("If", [keep, value, missing])
+
+
 def numeric_cast(callable_name, source, target):
     name, nullable = target
     if callable_name == "StrictCast":
-        # Materialized join keys may widen an integer. Partial conversions
-        # can fail even on present inputs and need their own error semantics.
-        require(source.type in INTEGER_TYPES and name in INTEGER_TYPES and (nullable or not source.nullable),
-                "StrictCast requires an integral input and a null-preserving target")
+        require(nullable or not source.nullable, "StrictCast cannot remove NULL")
+        if is_decimal_type(source.type) and is_decimal_type(name):
+            return _strict_decimal(source, name, nullable)
+        # For integers admit only total, exact widenings.
+        require(source.type in INTEGER_TYPES and name in INTEGER_TYPES,
+                "StrictCast requires integral or Decimal widening")
         low, high = integer_bounds(source.type)
         dest_low, dest_high = integer_bounds(name)
         require(dest_low <= low and high <= dest_high, "StrictCast must cover the entire input range")
