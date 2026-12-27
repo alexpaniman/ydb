@@ -151,6 +151,14 @@ class ExpressionRendererTest(unittest.TestCase):
                 'right=literal(type="Int64", value=2), null_safe=true)',
             ),
             (
+                ir.Expr(kind="decimal_row_lt", args=(_column("a"), _column("b"))),
+                'decimal_row_lt(left=column("a"), right=column("b"))',
+            ),
+            (
+                ir.Expr(kind="decimal_column_lt", args=(_column("a"), _column("b"))),
+                'decimal_column_lt(left=column("a"), right=column("b"))',
+            ),
+            (
                 ir.Expr(kind="lt", args=(one, two)),
                 'lt(left=literal(type="Int64", value=1), '
                 'right=literal(type="Int64", value=2))',
@@ -1229,6 +1237,12 @@ stage_graph root_stage="root" stages=3 edges=2 assumptions=[]
         routed = replace(before, tables=(replace(table, uniform_column_shard_keys=("k",)),))
         self.assertIn('uniform_column_shard_keys=["k"]', render_snapshot(routed))
         self.assertNotEqual(snapshot_digest(before), snapshot_digest(routed))
+
+    def test_scan_open_error_is_visible(self):
+        scan = ir.Scan("s", "T", (ir.ScanColumn("k", "k"),), None, None, storage="column")
+        self.assertNotIn("open_error", render_node(scan))
+        changed = replace(scan, open_error=_literal(True, "Bool"))
+        self.assertIn('open_error=literal(type="Bool", value=true)', render_node(changed))
 
     def test_semantic_digest_is_stable_and_field_sensitive(self):
         snapshot = _stage_snapshot()

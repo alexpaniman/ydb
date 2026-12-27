@@ -147,7 +147,7 @@ def render_expression(expression: ir.Expr) -> str:
             f"in(lookup={render_expression(expression.args[0])}, "
             f"items={_list(expression.args[1:], render_expression)})"
         )
-    if kind in operations.COMPARISONS:
+    if kind in operations.COMPARISONS or kind in operations.DECIMAL_KEY_ORDERS:
         fields = (
             f"left={render_expression(expression.args[0])}, "
             f"right={render_expression(expression.args[1])}"
@@ -254,6 +254,7 @@ def render_node(node: ir.PlanNode) -> str:
             f"pushed_limit={_optional(node.pushed_limit, render_expression)}"
             + (f" predicate_columns={_list(node.predicate_columns, _scan_column)}" if node.predicate_columns else "")
             + (f" storage={_quote(node.storage)}" if node.storage is not None else "")
+            + (f" open_error={render_expression(node.open_error)}" if node.open_error is not None else "")
         )
     if isinstance(node, ir.Project):
         columns = _list(
