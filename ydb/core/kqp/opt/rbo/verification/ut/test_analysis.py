@@ -4,7 +4,7 @@ import unittest
 from dataclasses import FrozenInstanceError, replace
 from unittest.mock import patch
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis, relation, smt, stages, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import analysis, ir, relation, smt, stages, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn,
     Snapshot, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, Table, UnionAll, UnionInput,
@@ -141,13 +141,13 @@ class AnalyzedPlanTest(unittest.TestCase):
             StageEdge("copied_input", "groups", "result", 0, 0, 0, "broadcast"),
         ))
         snapshot = Snapshot((Table("A", (Column("k", "Uint64", False),), ()),), plan, graph)
-        analysis.validate_snapshot(snapshot)
+        ir.validate_snapshot(snapshot)
         self.assertNotIn("right", analysis._order_insensitive_limits(snapshot, plan.node_map()))
         wide = replace(plan, nodes=tuple(
             replace(node, count=literal(2)) if node.id == "right" else node for node in plan.nodes
         ))
         snapshot = replace(snapshot, plan=wide)
-        analysis.validate_snapshot(snapshot)
+        ir.validate_snapshot(snapshot)
         self.assertIn("right", analysis._order_insensitive_limits(snapshot, wide.node_map()))
 
     def test_root_schema_mismatch_precedes_relational_fanout_rejection(self):
@@ -164,7 +164,7 @@ class AnalyzedPlanTest(unittest.TestCase):
         ), "union", ("a.k",), ()))
         # Both snapshots pass strict IR/schema validation. Relational fanout is
         # unsupported, but must not hide a directly observable schema mismatch.
-        self.assertEqual(analysis.validate_snapshot(fanout)["union"]["a.k"].type, "Int64")
+        self.assertEqual(ir.validate_snapshot(fanout)["union"]["a.k"].type, "Int64")
         mutations = (
             ("type", Expr("literal", value=True, result_type="Bool", nullable=False)),
             ("nullability", Expr("null", result_type="Int64", nullable=True)),
@@ -183,7 +183,7 @@ class AnalyzedPlanTest(unittest.TestCase):
 
     def test_problem_validates_each_side_once(self):
         before, after = _snapshot(), _snapshot(staged=True)
-        with patch.object(analysis, "validate_snapshot", wraps=analysis.validate_snapshot) as validate:
+        with patch.object(ir, "validate_snapshot", wraps=ir.validate_snapshot) as validate:
             verify.build_problem(before, after, 1)
         self.assertEqual(validate.call_count, 2)
 
@@ -192,7 +192,7 @@ class AnalyzedPlanTest(unittest.TestCase):
         scan, keep = before.plan.nodes
         discard = replace(keep, predicate=replace(keep.predicate, value=False))
         anchor = replace(before, plan=replace(before.plan, nodes=(scan, discard)))
-        with patch.object(analysis, "validate_snapshot", wraps=analysis.validate_snapshot) as validate:
+        with patch.object(ir, "validate_snapshot", wraps=ir.validate_snapshot) as validate:
             problem = verify.build_transformation_pair_problem(
                 before, after, 1, observation_snapshot=anchor, explicit_rows=True)
         self.assertEqual([call.args[0] for call in validate.call_args_list], [before, after, anchor])
@@ -278,7 +278,7 @@ class AnalyzedPlanTest(unittest.TestCase):
         snapshot = _snapshot(staged=True)
         script = smt.Script()
         database = relation.Database(snapshot, 1, script)
-        with patch.object(analysis, "validate_snapshot", wraps=analysis.validate_snapshot) as validate:
+        with patch.object(ir, "validate_snapshot", wraps=ir.validate_snapshot) as validate:
             evaluator = stages.Evaluator(snapshot, database, Encoder(script), stages.Router(script))
             evaluator.root()
         self.assertEqual(validate.call_count, 1)
