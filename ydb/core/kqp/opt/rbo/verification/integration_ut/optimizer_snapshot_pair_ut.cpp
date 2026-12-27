@@ -120,9 +120,12 @@ NYql::TKikimrConfiguration::TPtr MakeConfiguration() {
 
 TIntrusivePtr<IKqpHost> MakeHost(
     Tests::TServer& server,
-    NYql::IModuleResolver::TPtr moduleResolver,
     std::shared_ptr<IRBOSemanticSnapshotSink> sink)
 {
+    // RunCall can return before its actor releases the host. The resolver
+    // must own the context backing its expression nodes until then.
+    NYql::IModuleResolver::TPtr moduleResolver;
+    UNIT_ASSERT(NYql::GetYqlDefaultModuleResolverWithContext(moduleResolver));
     return CreateKqpHost(
         MakeGateway(server),
         TestCluster,
@@ -627,15 +630,8 @@ TVector<TRBOSemanticSnapshotBoundaryResultV1> CaptureBoundaries(
     bool native,
     const TString& stage = {})
 {
-    NYql::TExprContext moduleContext;
-    NYql::IModuleResolver::TPtr moduleResolver;
-    UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
     auto sink = std::make_shared<TRecordingSemanticSnapshotSink>(std::nullopt, stage, native);
-    auto host = MakeHost(
-        kikimr.GetTestServer(),
-        std::move(moduleResolver),
-        sink);
+    auto host = MakeHost(kikimr.GetTestServer(), sink);
     IKqpHost::TPrepareSettings settings;
     settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
     const auto prepared = kikimr.GetTestServer().GetRuntime()->RunCall([host, query, settings] {
@@ -770,10 +766,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         IKqpHost::TPrepareSettings settings;
         settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
         auto capture = [&](std::optional<ui64> ordinal, TString stage) {
-            NYql::IModuleResolver::TPtr moduleResolver;
-            UNIT_ASSERT(NYql::GetYqlDefaultModuleResolverWithContext(moduleResolver));
             auto sink = std::make_shared<TRecordingSemanticSnapshotSink>(ordinal, std::move(stage));
-            auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+            auto host = MakeHost(kikimr.GetTestServer(), sink);
             const auto prepared = kikimr.GetTestServer().GetRuntime()->RunCall([host, query, settings] {
                 return host->SyncPrepareDataQuery(query, settings);
             });
@@ -818,12 +812,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
     Y_UNIT_TEST(RealHostProducesInitialAndFinalSnapshots) {
         TKikimrRunner kikimr;
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Key FROM `/Root/KeyValue` LIMIT 1;
             )";
@@ -906,11 +896,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
 
     Y_UNIT_TEST(RealHostCapturesMultipleRootsWithLocalStageIds) {
         TKikimrRunner kikimr;
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         IKqpHost::TPrepareSettings settings;
         settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
         const TString query = R"(--!syntax_v1
@@ -2103,12 +2090,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
 
         TVector<TRBOSemanticSnapshotBoundaryResultV1> complete;
         {
-            NYql::TExprContext moduleContext;
-            NYql::IModuleResolver::TPtr moduleResolver;
-            UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
             auto sink = std::make_shared<TRecordingSemanticSnapshotSink>(10'000);
-            auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+            auto host = MakeHost(kikimr.GetTestServer(), sink);
             const auto prepared = kikimr.GetTestServer().GetRuntime()->RunCall([host, query, settings] {
                 return host->SyncPrepareDataQuery(query, settings);
             });
@@ -2164,13 +2147,9 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
 
         TVector<TRBOSemanticSnapshotBoundaryResultV1> stopped;
         {
-            NYql::TExprContext moduleContext;
-            NYql::IModuleResolver::TPtr moduleResolver;
-            UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
             auto sink = std::make_shared<TRecordingSemanticSnapshotSink>(
                 *hashPropagationOrdinal);
-            auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+            auto host = MakeHost(kikimr.GetTestServer(), sink);
             const auto prepared = kikimr.GetTestServer().GetRuntime()->RunCall([host, query, settings] {
                 return host->SyncPrepareDataQuery(query, settings);
             });
@@ -2199,12 +2178,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateOrderedColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT A, B
                 FROM `/Root/RboOrdered`
@@ -2287,12 +2262,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateTextOrderedColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Bytes, Text
                 FROM `/Root/RboTextOrdered`
@@ -2374,12 +2345,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateTextOrderedColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Id, Substring(Bytes, 1, 5) AS Prefix
                 FROM `/Root/RboTextOrdered`;
@@ -2440,12 +2407,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateTextOrderedColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT
                     Id,
@@ -2506,12 +2469,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateOrderedColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT A + 1l AS Adjusted
                 FROM `/Root/RboOrdered`;
@@ -2568,12 +2527,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateOrderedColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT COUNT(*) > 1 AS HasMultipleRows
                 FROM `/Root/RboOrdered`;
@@ -2886,12 +2841,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateSqlInColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT
                     S IN ('first', 'second') AS StringMatched,
@@ -2952,12 +2903,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         auto kikimr = MakeTpcdsRunner();
         CreateDecimalColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Id
                 FROM `/Root/RboDecimal`
@@ -3029,12 +2976,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         auto kikimr = MakeTpcdsRunner();
         CreateDecimalColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT
                     D + Decimal("1.25", 7, 2) AS DecimalSum,
@@ -3129,12 +3072,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         auto kikimr = MakeTpcdsRunner();
         CreateDecimalColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT
                     CAST(COUNT(*) AS Decimal(15, 4)) /
@@ -3282,12 +3221,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         auto kikimr = MakeTpcdsRunner();
         CreateDecimalColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT SUM(D) AS Total
                 FROM `/Root/RboDecimal`;
@@ -3370,12 +3305,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         auto kikimr = MakeTpcdsRunner();
         CreateDecimalColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Id, D
                 FROM `/Root/RboDecimal`
@@ -3774,12 +3705,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateOrderedColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Id, A, B, Payload
                 FROM `/Root/RboOrdered`
@@ -4025,17 +3952,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateDateColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(
-            moduleContext,
-            moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(
-            kikimr.GetTestServer(),
-            std::move(moduleResolver),
-            sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
             SELECT
                 Id,
@@ -4141,12 +4059,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateDateColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Id, D
                 FROM `/Root/RboDate`
@@ -4209,12 +4123,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateDateColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Id, D
                 FROM `/Root/RboDate`
@@ -4272,12 +4182,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateDateColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Id, D
                 FROM `/Root/RboDate`
@@ -4339,12 +4245,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         TKikimrRunner kikimr;
         CreateOrderedColumnTable(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         const TString query = R"(--!syntax_v1
                 SELECT Id, A, B
                 FROM `/Root/RboOrdered`
@@ -4408,17 +4310,10 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
     }
 
     Y_UNIT_TEST(RealHostCapturesExactTpcdsGlobalRanks) {
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(
-            NYql::GetYqlDefaultModuleResolverWithContext(moduleResolver));
-
         auto kikimr = MakeTpcdsRunner();
         CreateTpcdsColumnTables(kikimr);
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(
-            kikimr.GetTestServer(),
-            std::move(moduleResolver),
-            sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         IKqpHost::TPrepareSettings settings;
         settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
         const TString query = TpcdsQuery(49);
@@ -4567,18 +4462,11 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
     }
 
     Y_UNIT_TEST(RealHostCapturesExactTpcdsQuery51RowsWindows) {
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(
-            NYql::GetYqlDefaultModuleResolverWithContext(moduleResolver));
-
         auto kikimr = MakeTpcdsRunner();
         CreateTpcdsColumnTables(kikimr);
 
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(
-            kikimr.GetTestServer(),
-            std::move(moduleResolver),
-            sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         IKqpHost::TPrepareSettings settings;
         settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
         const TString query = TpcdsQuery(51);
@@ -4767,15 +4655,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         };
 
         for (const auto& test : cases) {
-            NYql::IModuleResolver::TPtr moduleResolver;
-            UNIT_ASSERT(
-                NYql::GetYqlDefaultModuleResolverWithContext(moduleResolver));
-
             auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-            auto host = MakeHost(
-                kikimr.GetTestServer(),
-                std::move(moduleResolver),
-                sink);
+            auto host = MakeHost(kikimr.GetTestServer(), sink);
             IKqpHost::TPrepareSettings settings;
             settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
             const TString query = TpcdsQuery(test.Query);
@@ -4890,12 +4771,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         auto kikimr = MakeTpcdsRunner();
         CreateTpcdsColumnTables(kikimr);
 
-        NYql::TExprContext moduleContext;
-        NYql::IModuleResolver::TPtr moduleResolver;
-        UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
-
         auto sink = std::make_shared<TRecordingSemanticSnapshotSink>();
-        auto host = MakeHost(kikimr.GetTestServer(), std::move(moduleResolver), sink);
+        auto host = MakeHost(kikimr.GetTestServer(), sink);
         IKqpHost::TPrepareSettings settings;
         settings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
         const auto prepared = kikimr.GetTestServer().GetRuntime()->RunCall([host, settings] {
