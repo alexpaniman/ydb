@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Callable, TypeAlias
 
-from . import aggregate, decimal, smt
+from . import aggregate, decimal, floating, smt
 from . import keys as key_facts
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import (
@@ -472,6 +472,8 @@ def _pad_merge_alternatives(family: RelationFamily, scalar: ScalarEncoder) -> Re
 
 
 def _canonical(value: Value) -> smt.Term:
+    if value.type == DOUBLE:
+        return smt.ite(value.is_null, smt.ZERO, floating.hash_key(floating.Binary64(value.value)))
     default = smt.FALSE if value.value.sort == smt.BOOL else smt.ZERO
     return smt.ite(value.is_null, default, value.value)
 

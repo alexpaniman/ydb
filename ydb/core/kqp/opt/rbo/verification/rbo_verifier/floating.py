@@ -192,6 +192,14 @@ def _order_key(value: Binary64) -> smt.Term:
     return smt.ite(smt.lt(value.bits, sign), value.bits, smt.sub(sign, value.bits))
 
 
+def hash_key(value: Binary64) -> smt.Term:
+    """Identity of a HashV2 input class, preserving the original row's bits."""
+    # Row and block DQ both use NUdf::GetFloatHash. NaNs share a
+    # sentinel, and std::hash<double> agrees on the two signs of zero.
+    # A symbolic router can still collide on any two different keys.
+    return smt.ite(is_nan(value), smt.int_value(_LIMIT), _order_key(value))
+
+
 def equal(left: Binary64, right: Binary64) -> smt.Term:
     """Ordinary SQL equality: NaNs differ, signed zeros compare equal."""
     return smt.and_(smt.not_(is_nan(left)), smt.not_(is_nan(right)), smt.eq(_order_key(left), _order_key(right)))

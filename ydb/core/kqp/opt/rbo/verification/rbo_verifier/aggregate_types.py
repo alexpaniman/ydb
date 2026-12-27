@@ -50,12 +50,20 @@ def infer_aggregate_schema(
     """Check grouping and combinations of reductions before each individual result."""
     binary64_mode = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
     _unique(node.keys, f"node {node.id!r}.keys")
-    logical_double = binary64_mode and snapshot.stage_graph is None and node.phase == "undefined"
+    # DISTINCT arguments can be grouped locally and after the hash
+    # exchange. A plain count or sum of counts also ignores the choice
+    # of representative among zeros or NaNs.
+    logical_group = snapshot.stage_graph is None and node.phase == "undefined"
+    count_op = {"intermediate": "count", "final": "sum"}.get(node.phase)
+    staged_keys = (snapshot.stage_graph is not None and count_op is not None and not node.distinct_all
+                   and all(t.function == count_op and t.output_type == "Uint64" and not t.distinct
+                           and not t.unwrap and t.state is None for t in node.aggregates))
+    double_keys = binary64_mode and (logical_group or staged_keys)
     for key in node.keys:
         if key not in input_schema:
             _fail(f"node {node.id!r}.keys", f"column {key!r} is not available")
         key_type = input_schema[key].type
-        if key_type in OPAQUE_INPUT_TYPES or key_type == DOUBLE and not logical_double:
+        if key_type in OPAQUE_INPUT_TYPES or key_type == DOUBLE and not double_keys:
             _fail(f"node {node.id!r}.keys", f"aggregate keys may not consume {key_type}")
     if not node.aggregates:
         if node.distinct_all:
@@ -125,9 +133,9 @@ def _result_column(
     logical_double = binary64_mode and not staged and node.phase == "undefined"
     integral_average = trait.integral_average
     double_reduction = trait.binary64_reduction
-    if double_reduction and (not binary64_mode or staged
+    if double_reduction and (not binary64_mode or (staged and node.phase not in {"intermediate", "final"})
                              or trait.unwrap or node.distinct_all):
-        _fail(trait_path, f"Double {trait.function} requires logical aggregation in binary64 mode")
+        _fail(trait_path, f"Double {trait.function} requires binary64 mode and a checked reduction phase")
     variance = trait.function == "stddev_samp"
     if variance and not binary64_mode:
         _fail(trait_path, "stddev_samp requires explicit binary64 semantics")

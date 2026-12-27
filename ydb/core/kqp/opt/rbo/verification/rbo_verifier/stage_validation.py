@@ -13,7 +13,8 @@ from . import decimal
 from .types import BOOL, DOUBLE, INTEGER_TYPES, VOID
 from .expression_types import validate_order_column
 from .ir import (
-    Aggregate, Column, Expr, Filter, HASH_FUNCTIONS, Join, MarkJoin, Plan, PointLookup, Project, STAGE_CONNECTION_FIELDS,
+    Aggregate, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, HASH_FUNCTIONS, Join, MarkJoin, Plan, PointLookup,
+    Project, STAGE_CONNECTION_FIELDS,
     Scan, Snapshot, SortOrder, Stage, StageEdge, StageGraph, StageOutput, UnionAll, _bool, _fail, _index, _string,
     _unique, column_shard_routes, plan_node_inputs, stage_input_slots,
 )
@@ -417,8 +418,9 @@ def validate_stage_graph(
                     edge_path,
                     "intermediate avg state may only be transported as payload",
                 )
-            if columns[column].type == DOUBLE:
-                _fail(f"{edge_path}.keys", "hash routing may not consume Double")
+            if columns[column].type == DOUBLE and (snapshot.semantic_mode != BINARY64_SEMANTIC_MODE
+                                                   or edge.hash_function != "HashV2"):
+                _fail(f"{edge_path}.keys", "hash routing may not consume Double without binary64 HashV2")
             if columns[column].type == VOID:
                 _fail(
                     f"{edge_path}.keys",

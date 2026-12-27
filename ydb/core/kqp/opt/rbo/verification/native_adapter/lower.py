@@ -937,9 +937,9 @@ class Lowerer:
                 output_type, nullable = schema[output]
                 semantic_trait = {**trait, "type": output_type, "nullable": nullable}
                 if trait["function"] in {"sum", "min", "max"} and output_type == "Double":
-                    require(self.execution is None and not fields["distinct_all"]
+                    require((self.execution is None or phase in {"Intermediate", "Final"}) and not fields["distinct_all"]
                             and (not trait["unwrap"] or phase == "Final" and fields["keys"]),
-                            "expected logical Double reduction")
+                            "expected a complete or phased Double reduction")
                     self.uses_binary64 = True
                 if trait["function"] in {"avg", "variance_1_1"}:
                     source = sources[0].get(trait["input"])
@@ -982,9 +982,9 @@ class Lowerer:
                         semantic_trait["state"] = {"sum_type": decimal.sum_type(source[0]),
                                                    "count_type": "Uint64", "nullable": source[1]}
                     elif source[0] == "Double":
-                        require(self.execution is None and not fields["distinct_all"]
+                        require((self.execution is None or phase in {"Intermediate", "Final"}) and not fields["distinct_all"]
                                 and (not trait["unwrap"] or phase == "Final" and fields["keys"]),
-                                "expected logical AVG of Double")
+                                "expected a complete or phased AVG of Double")
                         self.uses_binary64 = True
                         semantic_trait["state"] = {"kind": "binary64_average_v1", "source_type": "Double",
                                                    "sum_type": "Double", "count_type": "Uint64", "nullable": source[1]}

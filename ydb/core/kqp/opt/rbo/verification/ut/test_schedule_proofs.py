@@ -131,6 +131,16 @@ class ScheduleProofTest(unittest.TestCase):
             self.assertEqual(verdict.status, "COUNTEREXAMPLE")
             self.assertEqual(verdict.witness, {"t": [{}]})
 
+    def test_hash_key_matches_aggregate_equality_for_every_pair_of_binary64_payloads(self):
+        script = smt.Script()
+        a, b = [floating.Binary64(script.fresh_constant(label, smt.INT)) for label in ("a", "b")]
+        script.assert_term(floating.domain(a))
+        script.assert_term(floating.domain(b))
+        same_class = smt.eq(floating.hash_key(a), floating.hash_key(b))
+        script.assert_obligation(smt.not_(smt.eq(same_class, floating.aggregate_equal(a, b))))
+        result = smt_process.run_solver(SOLVER, script.render(timeout_ms=5000), 10)
+        self.assertEqual(result.stdout.strip(), "unsat", result.stderr)
+
     def test_sign_split_matches_magnitude_for_every_binary64_payload(self):
         script = smt.Script()
         bits = script.fresh_constant("bits", smt.INT)

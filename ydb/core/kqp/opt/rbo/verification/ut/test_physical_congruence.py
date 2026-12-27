@@ -282,7 +282,54 @@ def distinct_unwrap_pair(*, second=False, fallback=0, mapped=False):
 
 
 @unittest.skipUnless(SOLVER, "requires Z3")
+def phased_double(function):
+    table = Table("T", (Column("v", "Double", True),), ())
+    scan = Scan("read", "T", (ScanColumn("v", "v"),), None, None, storage="column")
+    if function == "keys":
+        keys, traits, output = ("v",), (), ("v",)
+        edge = StageEdge("e", "source", "root", 0, 0, 0, "hash_shuffle", keys=keys, hash_function="HashV2", use_spilling=False)
+    else:
+        state = AverageStateType("Double", "Uint64", True, "binary64_average_v1", "Double") if function == "avg" else None
+        trait = AggregateTrait("v", function, "x", "Double", True, False, False, state)
+        keys, traits, output = (), (trait,), ("x",)
+        edge = StageEdge("e", "source", "root", 0, 0, 0, "union_all", parallel=False)
+    group = Aggregate("group", scan.id, keys, traits, "undefined", False)
+    logical = Snapshot((table,), Plan((scan, group), group.id, output, ()), semantic_mode=BINARY64_SEMANTIC_MODE)
+    partial = replace(group, id="partial", phase="intermediate", aggregates=tuple(replace(t, output="p") for t in traits))
+    final = replace(group, input=partial.id, phase="final", aggregates=tuple(replace(t, input="p") for t in traits))
+    graph = StageGraph("root", (stage("source", [scan.id, partial.id], storage="column"),
+                                stage("root", [final.id], [partial.id])), (edge,))
+    return logical, replace(logical, plan=replace(logical.plan, nodes=(scan, partial, final)), stage_graph=graph)
+
+
 class EndpointCongruenceTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_phased_double_keeps_the_reduction_tree_and_key_payload(self):
+        for function in ("sum", "min", "max", "avg", "keys"):
+            with self.subTest(function=function):
+                before, after = phased_double(function)
+                self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 2))
+                # One physical value suffices to check a final reduction
+                # consuming its actual partial state or surviving key.
+                problem = verify.build_problem(before, after, 1, 5000, use_physical_congruence=True)
+                self.assertEqual(verify.solve(problem, SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
+
+    def test_double_grouping_requires_a_checked_router_and_stable_lanes(self):
+        _, after = phased_double("keys")
+        graph = after.stage_graph
+        for function in ("HashV1", "ColumnShardHashV1"):
+            route = replace(graph.edges[0], hash_function=function)
+            with self.assertRaisesRegex(SnapshotError, "binary64 HashV2"):
+                ValidatedPlan(replace(after, stage_graph=replace(graph, edges=(route,))))
+        scan, partial, final = after.plan.nodes
+        count = AggregateTrait("v", "count", "p", "Uint64", False, False, False)
+        summed = replace(count, input="p", function="sum", output="n")
+        nodes = scan, replace(partial, aggregates=(count,)), replace(final, aggregates=(summed,))
+        ValidatedPlan(replace(after, plan=replace(after.plan, nodes=nodes, output=("v", "n"))))
+        mixed = replace(partial, aggregates=(AggregateTrait("v", "max", "p", "Double", True, False, False),))
+        with self.assertRaisesRegex(SnapshotError, "keys: aggregate keys may not consume Double"):
+            ValidatedPlan(replace(after, plan=replace(after.plan, nodes=(scan, mixed, final))))
+
     def test_inlining_global_scalars_keeps_decimal_visits_under_the_guards(self):
         bound = 10**18
         for single in (True, False):

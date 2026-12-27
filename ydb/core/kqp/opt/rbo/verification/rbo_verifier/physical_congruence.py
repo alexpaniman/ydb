@@ -20,10 +20,15 @@ from .join import Payload, shape
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .output_contract import padded_column
 from .stage_validation import replicate_input
-from .types import INTEGER_TYPES, STRING_TYPES, is_decimal_type, is_exact_group_type, shuffle_key_type
+from .types import DOUBLE, INTEGER_TYPES, STRING_TYPES, is_decimal_type, is_exact_group_type, shuffle_key_type
 
 
 def _combined_group(partial, final):
+    # Floating sums depend on the reduction tree. Extrema can preserve
+    # different bits inside a peer class. Leave both phases to the
+    # schedule-aware SMT evaluator, even for one surviving partial.
+    if any(t.binary64_reduction for t in (*partial.aggregates, *final.aggregates)):
+        return None
     # Every partial is consumed once. Grouped partials cover disjoint input
     # subbags. The final groups must merge precisely the same grouping keys.
     by_output = {trait.output: trait for trait in partial.aggregates}
@@ -1755,6 +1760,14 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
     from .some_reduction import equivalent, staged_some
     if before.snapshot.has_scan_error or after.snapshot.has_scan_error:
         return False  # Evaluate failures on the shared input, including every buffered result.
+    # A regrouping can change both rounding and which signed zero or NaN
+    # payload survives. Keep both stages in the schedule-aware evaluator.
+    for node in after.snapshot.plan.nodes:
+        if isinstance(node, Aggregate) and (
+            any(t.binary64_reduction for t in node.aggregates)
+            or any(after.schemas[node.input][k].type == DOUBLE for k in node.keys)
+        ):
+            return False
     if staged_some(after.snapshot):
         return equivalent(before.snapshot, after.snapshot, row_bound)
     candidate = _logical_endpoint(after.snapshot, after.schemas, row_bound=row_bound)

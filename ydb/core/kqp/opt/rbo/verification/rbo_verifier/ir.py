@@ -425,7 +425,7 @@ class AggregateTrait:
 
     @property
     def binary64_reduction(self) -> bool:
-        """A logical reduction of raw Double payloads, excluding Welford states."""
+        """A reduction of raw Double payloads, excluding Welford states."""
         return self.binary64_average or (self.function in {"sum", "min", "max"} and self.output_type == DOUBLE)
 
     @property
