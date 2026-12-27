@@ -4,12 +4,13 @@ List operations follow kqp_olap_compiler.cpp. KqpOlapApply instead carries
 a YQL lambda. Both paths check types before admitting a predicate.
 """
 
+from rbo_verifier.ir import DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, TEMPORAL_CASTS, TOTAL_TEXT_PREDICATES, temporal_peers,
+    DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, TEMPORAL_CASTS, TOTAL_TEXT_PREDICATES, UNICODE_TEXT, temporal_peers,
 )
 
 from .archive import require, unhex
-from .contracts import ASCII_STRING_PREDICATES
+from .contracts import ASCII_STRING_PREDICATES, REVIEWED
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, ascii_predicate
 from .udfs import PARSED_DATE
 
@@ -27,6 +28,8 @@ _COMPARISONS = {"eq": "==", "neq": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte
 _TEXT = {"string_contains": "StringContains", "starts_with": "StartsWith", "ends_with": "EndsWith"}
 _UNARY = {"minus": "Minus", "abs": "Abs", "just": "Just", "size": "Size"}
 _ARITHMETIC = {"add", "sub", "mul", "div", "rem", "integer_abs", "cast_integral", "widen_integral", "wrap_integral"}
+_TOTAL_UDFS = {PARSED_DATE} | {NATIVE_UDF_FINGERPRINT_PREFIX + name for name in REVIEWED}
+_TOTAL_TEXT = {"Size", "StartsWith", "EndsWith", "StringContains", *TOTAL_TEXT_PREDICATES, *UNICODE_TEXT}
 
 
 def _call(name, *args):
@@ -35,13 +38,12 @@ def _call(name, *args):
 
 def _binary(name, left, right):
     types = {left.type, right.type}
-    same_sign = types <= INTEGER_TYPES and left.type.startswith("Uint") == right.type.startswith("Uint")
     if name in _COMPARISONS:
-        # The YQL kernels compare String and Utf8 by bytes. Integer
-        # comparisons here require both operands to have the same sign.
+        # MiniKQL uses sign-aware comparisons even for mixed Int/Uint.
+        # Arithmetic instead converts to the registered result slot.
         mixed_double = "Double" in types and types <= INTEGER_TYPES | {"Double"}
         require(len(types) == 1 or types <= STRING_TYPES or types <= _FLOATS or temporal_peers(left.type, right.type)
-                or mixed_double or same_sign,
+                or mixed_double or types <= INTEGER_TYPES,
                 "unsupported OLAP comparison types")
         return _call(_COMPARISONS[name], left, right)
     if name in _TEXT:
@@ -56,7 +58,7 @@ def _binary(name, left, right):
     floating = types <= INTEGER_TYPES | _FLOATS and not types.isdisjoint(_FLOATS)
     if name in {"+", "-"} and types <= DATE_TIME_BOUNDS.keys():
         return _call(name, left, right)  # The scalar handler checks the temporal overload.
-    require(name in {"+", "-", "*", "/", "%"} and (same_sign or floating), "unsupported OLAP binary predicate")
+    require(name in {"+", "-", "*", "/", "%"} and (types <= INTEGER_TYPES or floating), "unsupported OLAP binary predicate")
     return _call(name, left, right)
 
 
@@ -66,17 +68,16 @@ def _total(expr):
     if kind == "literal":
         return expr["type"] in _TYPES
     if kind == "opaque":
-        # The checked numeric date parser returns NULL for invalid input.
-        return expr["fingerprint"] == PARSED_DATE and all(_total(a) for a in expr["args"])
+        # Only identities with a checked total contract may move across a filter.
+        return expr["fingerprint"] in _TOTAL_UDFS and all(_total(a) for a in expr["args"])
     if kind == "text_call":
-        return expr["name"] in ("Size", "StartsWith", "EndsWith", "StringContains", *TOTAL_TEXT_PREDICATES) and all(
-            _total(a) for a in expr["args"])
+        return expr["name"] in _TOTAL_TEXT and all(_total(a) for a in expr["args"])
     if kind in _ARITHMETIC:
         # A bad integer divisor and out-of-domain time arithmetic yield NULL.
         temporal = kind in {"add", "sub"} and expr["type"] in DATE_TIME_BOUNDS
         if not temporal and expr["type"] not in INTEGER_TYPES | {"Double"}:
             return False
-    elif kind not in {"null", "column", "bound", "utf8_bytes", "if_present", "if", "cast_double", *TEMPORAL_CASTS,
+    elif kind not in {"null", "column", "bound", "utf8_bytes", "if_present", "if", "cast_double", *DOUBLE_UNARY, *TEMPORAL_CASTS,
                       "eq", "lt", "gt", "lte", "gte", "and", "or", "not", "exists"}:
         return False
     return all(_total(value) for value in expr.values() if isinstance(value, dict)) and all(
@@ -168,7 +169,7 @@ def olap_predicates(reader, node, schema, row, body, flow_type):
             require(name in _UNARY, "unsupported OLAP unary operation")
             arg = value(parts[1], depth + 1)
             if name in ("minus", "abs"):
-                require(arg.type in INTEGER_TYPES, "expected OLAP integer")
+                require(arg.type in INTEGER_TYPES | {"Double"}, "expected OLAP number")
             return _call(_UNARY[name], arg)
         args = [value(child, depth + 1) for child in parts[1:-1]]
         if len(args) == 3:
@@ -223,8 +224,9 @@ def olap_predicates(reader, node, schema, row, body, flow_type):
             require(nodes[parameter]["argument_index"] in (index, 65535), "invalid OLAP kernel argument index")
             bindings[parameter] = column_argument(operand)
         predicate = reader.scalar(result, None, {}, column_arguments=bindings)
-        require(predicate.signature == ("Bool", False), "OLAP kernel must return a required Boolean")
-
+        # CompileYqlKernelScalarApply preserves the lambda's return type.
+        # An enclosing ?? consumes NULL and checks the result descriptor.
+        require(predicate.type == "Bool", "OLAP kernel must return a Boolean")
         require(_total(predicate.expression), "unsupported scalar in OLAP filter kernel")
         return predicate
 

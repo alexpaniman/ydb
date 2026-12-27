@@ -2,6 +2,7 @@
 
 from calendar import monthrange
 from datetime import date, timedelta
+from functools import cache
 import re
 
 from rbo_verifier import regexp
@@ -161,15 +162,24 @@ class UdfCalls:
             require(self.lowerer.atom(flag) == expected, "Udf settings differ")
         self.validated.add(key)
 
-    def application(self, node_id, name, args, result, *, optional_last=False, **settings):
+    def application(self, node_id, name, args, result, *, optional_last=False, infer=None, **settings):
         size = 1 + len(args)
         if optional_last and len(self.nodes[node_id]["children"]) == size - 1:
             size -= 1
         udf, *operands = self.children(node_id, "Callable", size, "Apply")
         self.check(udf, name, args, result, optional_last=optional_last, **settings)
-        _value_type(self.nodes[node_id], result)
+        # A copied OLAP program can drop annotations on both the Apply and
+        # its children. The callable and cached descriptors above are still
+        # mandatory. For a missing child type check its actual inferred slot.
+        if infer is None or self.nodes[node_id]["type"] is not None:
+            _value_type(self.nodes[node_id], result)
         for child, expected in zip(operands, args):
-            _value_type(self.nodes[child], expected)
+            if infer is None or self.nodes[child]["type"] is not None:
+                _value_type(self.nodes[child], expected)
+            else:
+                value = infer(child)
+                require(value.signature == (expected.removesuffix("?"), expected.endswith("?")),
+                        "kernel argument differs from Udf signature")
         return operands
 
     def name(self, node_id, *, application="Apply"):
@@ -179,18 +189,22 @@ class UdfCalls:
         udf = self.children(node["children"][0], "Callable", 8, "Udf")
         return self.lowerer.atom(udf[0])
 
-    def is_string_predicate(self, node_id):
-        """Select candidates for independent Bool inference in an OLAP lambda."""
+    def kernel_result(self, node_id):
+        """Only infer results of calls checked again against the UDF signature."""
         node = self.nodes[node_id]
         if unhex(node["content_hex"]) == "NamedApply":
             name = self.name(node_id, application="NamedApply")
-            return name in STRING_PREDICATES or name in ASCII_STRING_PREDICATES
-        if not node["children"]:
-            return False
+            return ("Bool", False) if name in STRING_PREDICATES or name in ASCII_STRING_PREDICATES else None
+        require(node["children"], "expected a kernel callable")
         fn = self.nodes[node["children"][0]]
         if fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "AssumeStrict":
-            return True
-        return self.name(node_id) in regexp.OPERATIONS
+            return ("Bool", False)
+        name = self.name(node_id)
+        if name in regexp.OPERATIONS or name in STRING_PREDICATES:
+            return ("Bool", False)
+        if name in UNICODE_TEXT:
+            return ("Uint64" if name == "Unicode.GetLength" else "Utf8", False)
+        return None
 
     def tree(self, node, shape):
         if isinstance(shape, str):
@@ -407,9 +421,9 @@ class UdfCalls:
                              user=(source,), blocks=True, automap=False)
         return Scalar({"kind": kind, "arg": arg.expression, "type": result, "nullable": nullable}, result, nullable)
 
-    def unicode_substring(self, node_id, operand):
+    def unicode_substring(self, node_id, operand, *, infer):
         src, *bounds = self.application(node_id, "Unicode.Substring", ("Utf8", "Uint64?", "Uint64?"),
-                                        "Utf8", blocks=True, optional_last=True)
+                                        "Utf8", blocks=True, optional_last=True, infer=infer)
         args = [operand(src).expression]
         for bound in bounds:
             value = operand(bound)
@@ -431,7 +445,7 @@ class UdfCalls:
         require(name in STRING_PREDICATES or name in ASCII_STRING_PREDICATES, "unsupported named Udf")
         return self.string_predicate(node_id, name, operand, named=True)
 
-    def string_predicate(self, node_id, name, operand, *, named=False):
+    def string_predicate(self, node_id, name, operand, *, named=False, infer=None):
         signature = ("String?", "String")
         blocks = name == "String.Contains" or name in ASCII_STRING_PREDICATES
         if named:
@@ -445,7 +459,7 @@ class UdfCalls:
             if self.nodes[node_id]["type"] is not None or self.nodes[positional]["type"] is not None:
                 _annotation(self.nodes[positional], 2, "Tuple<String?,String>")
         else:
-            src, pattern = self.application(node_id, name, signature, "Bool", automap=False, blocks=blocks)
+            src, pattern = self.application(node_id, name, signature, "Bool", automap=False, blocks=blocks, infer=infer)
         text, needle = operand(src), operand(pattern)
         require(text.signature == ("String", True) and needle.signature == ("String", False),
                 "string predicate operands disagree with the callable signature")
@@ -462,7 +476,12 @@ class UdfCalls:
         no_match = Scalar({"kind": "literal", "type": "Bool", "value": False}, "Bool", False)
         return DEFAULT_SCALAR_HANDLERS["Coalesce"]("Coalesce", [result, no_match])
 
-    def scalar(self, node_id, operand):
+    def scalar(self, node_id, operand, *, kernel=False):
+        if kernel:
+            # Signature inference and evaluation must share the same lowered
+            # arguments. Keep this cache local to the current lambda scope.
+            operand = cache(operand)
+        infer = operand if kernel else None
         fn = self.nodes[self.nodes[node_id]["children"][0]] if self.nodes[node_id]["children"] else None
         if fn and fn["kind"] == "Callable" and unhex(fn["content_hex"]) == "AssumeStrict":
             return self.re2_predicate(node_id, operand, "Like")
@@ -496,12 +515,12 @@ class UdfCalls:
                         return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [text])
             return total_call(name, values, contract.result)
         if name in STRING_PREDICATES:
-            return self.string_predicate(node_id, name, operand)
+            return self.string_predicate(node_id, name, operand, infer=infer)
         if name == "Unicode.Substring":
-            return self.unicode_substring(node_id, operand)
+            return self.unicode_substring(node_id, operand, infer=infer)
         if name in UNICODE_TEXT:
             result = "Uint64" if name == "Unicode.GetLength" else "Utf8"
-            args = self.application(node_id, name, ("Utf8",) * UNICODE_TEXT[name], result, blocks=True)
+            args = self.application(node_id, name, ("Utf8",) * UNICODE_TEXT[name], result, blocks=True, infer=infer)
             return Scalar({"kind": "text_call", "name": name, "args": [operand(a).expression for a in args],
                            "type": result, "nullable": False}, result, False)
         if name in UNICODE_CASE or name in ASCII_CASE:

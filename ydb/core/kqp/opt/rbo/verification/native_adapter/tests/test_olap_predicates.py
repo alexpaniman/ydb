@@ -30,6 +30,7 @@ class PredicateTest(unittest.TestCase):
     def test_comparison_at_a_missing_field(self):
         def query(op, first, fallback):
             f = Fixture()
+
             def condition(_):
                 literal = f.call("Bool", [f.expr("Atom", str(fallback).lower())], data_type("Bool"))
                 if op is None:
@@ -120,10 +121,101 @@ class PredicateTest(unittest.TestCase):
                 result = _storage_filter(f, comparison)["left"]
                 self.assertEqual((result["kind"], result["type"], result["nullable"]), ("rem", "Int64", True))
 
+    def test_promoted_kernel_and_direct_comparison_agree(self):
+        f = Fixture(nullable=True)
+        u = Calls(f)
+        f.scope["1"] = ("Double", True)
+        column = (u.atom("1"), {"kind": "column", "column": "1"})
+        zero = (f.literal(0), {"kind": "literal", "type": "Int32", "value": 0})
+        for left, right in ((column, zero), (zero, column)):
+            test = u.list(u.atom("gt"), left[0], right[0], f.descriptor("Bool", True))
+            predicate = {"kind": "gt", "left": left[1], "right": right[1]}
+            self.assertEqual(_storage_filter(f, test), storage_predicate(predicate, f.scope))
+            invalid = {**predicate, "extra": 7}
+            self.assertEqual(storage_predicate(invalid, f.scope), invalid)
+        for op, kind in (("minus", "negate_double"), ("abs", "abs_double")):
+            value = u.list(u.atom(op), u.atom("1"))
+            test = u.list(u.atom("gt"), value, f.literal(0), f.descriptor("Bool", True))
+            self.assertEqual(_storage_filter(f, test)["left"]["kind"], kind)
+
+    def test_mixed_sign_kernel_comparison_and_remainder_have_different_promotions(self):
+        f = Fixture(nullable=True)
+        u = Calls(f)
+        f.scope["1"] = ("Uint64", True)
+        value = u.list(u.atom("minus"), u.atom("1"))
+        test = u.list(u.atom("gt"), value, f.literal(-1), f.descriptor("Bool", True))
+        result = _storage_filter(f, test)
+        self.assertEqual((result["left"]["type"], result["right"]["type"]), ("Uint64", "Int32"))
+        f.scope["1"] = ("Int64", True)
+        rhs = u.literal("Uint32", 2)
+        value = u.list(u.atom("%"), u.atom("1"), rhs, f.descriptor("Int64", True))
+        test = u.list(u.atom("eq"), value, f.literal(0), f.descriptor("Bool", True))
+        self.assertEqual(_storage_filter(f, test)["left"]["right"], {"kind": "literal", "type": "Int64", "value": 2})
+
+    def test_optional_kernel_boolean_is_consumed_by_coalesce(self):
+        f = Fixture(nullable=True)
+        u = Calls(f)
+        members = [u.list(u.atom(name), f.descriptor(*slot)) for name, slot in f.scope.items()]
+        struct = f.call("StructType", members, {"kind": 9, "text": "Type<Struct>", "flags": 0})
+        source = f.call("KqpOlapApplyColumnArg", [struct, u.atom("1")], None)
+        left = f.expr("Argument", "left")
+        args = f.expr("Arguments", children=[left])
+        truth = f.call(">", [left, f.literal(0)], None)
+        body = f.call("Xor", [truth, u.literal("Bool", "true")], None)
+        handler = f.expr("Lambda", children=[args, body])
+        kernel = f.call("KqpOlapApply", [handler, u.list(source), u.atom("")], None)
+        condition = u.list(u.atom("??"), kernel, u.literal("Bool", "false"), f.descriptor("Bool"))
+        result = _storage_filter(f, condition)
+        self.assertEqual(result["optional"]["kind"], "not")
+        self.assertFalse(result["missing"]["value"])
+        with self.assertRaisesRegex(AdapterError, "required Boolean"):
+            _storage_filter(f, f.call("KqpOlapNot", [kernel], None))
+
+    def test_kernel_if_present_binds_the_input_slot_and_checks_present_annotations(self):
+        f = Fixture()
+        u = Calls(f)
+        source = f.expr("Argument", "source")
+        item = f.expr("Argument", "item")
+        args = f.expr("Arguments", children=[item])
+        other = u.literal("Double", 0)
+        comparison = f.call("AggrNotEquals", [item, other], None)
+        handler = f.expr("Lambda", children=[args, comparison])
+        test = f.call("IfPresent", [source, handler, u.literal("Bool", "true")], None)
+        bindings = {source: Scalar({"kind": "column", "column": "x"}, "Double", True)}
+        result = Lowerer(f.raw).scalar(test, None, {}, column_arguments=bindings)
+        self.assertTrue(result.expression["present"]["arg"]["null_safe"])
+        with self.assertRaisesRegex(AdapterError, "identical operand"):
+            wrong = {source: Scalar({"kind": "column", "column": "x"}, "Int64", True)}
+            Lowerer(f.raw).scalar(test, None, {}, column_arguments=wrong)
+        f.expressions[int(item[1:])]["type"] = data_type("Double", True)
+        with self.assertRaisesRegex(AdapterError, "handler argument"):
+            Lowerer(f.raw).scalar(test, None, {}, column_arguments=bindings)
+
+    def test_kernel_unicode_arguments_still_match_the_udf_signature(self):
+        f = Fixture()
+        u = Calls(f)
+        arg = f.expr("Argument", "column")
+        app = u.apply("Unicode.GetLength", ("Utf8",), "Uint64", [arg], blocks=True)
+        f.expressions[int(app[1:])]["type"] = None
+
+        def evaluate(kind):
+            value = Scalar({"kind": "column", "column": "x"}, kind, False)
+            return Lowerer(f.raw).scalar(app, None, {}, column_arguments={arg: value})
+
+        self.assertEqual(evaluate("Utf8").signature, ("Uint64", False))
+        with self.assertRaisesRegex(AdapterError, "kernel argument differs"):
+            evaluate("String")
+        with self.assertRaisesRegex(AdapterError, "untyped Apply"):
+            Lowerer(f.raw).scalar(app, None, {})
+        f.expressions[int(app[1:])]["type"] = data_type("Int64")
+        with self.assertRaisesRegex(AdapterError, "expected Uint64"):
+            evaluate("Utf8")
+
     def test_single_precision_arithmetic_keeps_its_own_identity(self):
         f = Fixture(nullable=True)
         u = Calls(f)
         row = f.expr("Argument", "row", annotation=fixtures.struct_type(f.scope))
+
         def make(kind, op, text):
             value = f.call(op, [f.member(row, "1"), u.literal(kind, text)], data_type(kind, True))
             return f.call("<", [value, u.literal("Double", "1.")], data_type("Bool", True))
@@ -150,6 +242,7 @@ class PredicateTest(unittest.TestCase):
         def query(op, reverse=False):
             f = Fixture(nullable=True)
             u = Calls(f)
+
             def condition(row):
                 args = [f.member(row, "1"), u.literal("Float", "2.")]
                 value = f.call(op, args[::-1] if reverse else args, data_type("Float", True))
@@ -170,7 +263,7 @@ class PredicateTest(unittest.TestCase):
         self.assertEqual(comparison["kind"], "gte")
         for side, arg in (("left", left), ("right", right)):
             self.assertEqual(comparison[side], {"kind": "to_timestamp64", "arg": arg,
-                                               "type": "Timestamp64", "nullable": side == "left"})
+                                                "type": "Timestamp64", "nullable": side == "left"})
         # Leave unsupported forms for ordinary IR validation. Do not lose
         # an unknown flag or reinterpret a duration as an instant.
         for invalid in ({**predicate, "extra": True}, {**predicate, "left": {**left, "extra": True}},

@@ -44,7 +44,8 @@ def _boolean_call(name, args):
     return Scalar(expression, "Bool", any(arg.nullable for arg in args))
 
 
-NULL_SAFE_EQUALITY = ("IsNotDistinctFrom", "IsDistinctFrom")
+AGGREGATE_EQUALITY = ("AggrEquals", "AggrNotEquals")
+NULL_SAFE_EQUALITY = ("IsNotDistinctFrom", "IsDistinctFrom", *AGGREGATE_EQUALITY)
 EQUALITY_CALLS = ("==", "!=", *NULL_SAFE_EQUALITY)
 COMPARISON_CALLS = (*EQUALITY_CALLS, "<", "<=", ">", ">=")
 
@@ -54,6 +55,8 @@ def _comparison(name, args):
     null_safe = name in NULL_SAFE_EQUALITY
     compatible = equality_comparison_compatible if equality else ordering_comparison_compatible
     require(len(args) == 2, "comparison needs two operands")
+    if name in AGGREGATE_EQUALITY:
+        require(args[0].signature == args[1].signature, f"{name} requires identical operand types")
     if args[0].type != args[1].type and temporal_peers(args[0].type, args[1].type):
         # Compare exact signed microseconds. The core deliberately rejects
         # raw comparisons between different temporal slots.
@@ -77,7 +80,7 @@ def _comparison(name, args):
         require(args[0].type == args[1].type or not any(is_decimal_type(arg.type) for arg in args),
                 "null-safe Decimal equality requires the same type")
         expression["null_safe"] = True
-    if name in {"!=", "IsDistinctFrom"}:
+    if name in {"!=", "IsDistinctFrom", "AggrNotEquals"}:
         expression = {"kind": "not", "arg": expression}
     return Scalar(expression, "Bool", not null_safe and any(arg.nullable for arg in args))
 
@@ -666,11 +669,12 @@ def double_literal(text):
 
 
 def bool_xor(name, args):
-    """MiniKQL Xor returns NULL if either Boolean is missing."""
-    require(len(args) == 2 and all(arg.type == "Bool" for arg in args), "Xor requires two Bool operands")
-    left, right = (arg.expression for arg in args)
-    return Scalar({"kind": "not", "arg": {"kind": "eq", "left": left, "right": right}},
-                  "Bool", any(arg.nullable for arg in args))
+    """Parity under ordinary Boolean inequality propagates any missing input."""
+    require(1 <= len(args) <= 64 and all(arg.type == "Bool" for arg in args), "Xor requires 1 to 64 Bool operands")
+    # Keep the IR shallow for a flattened n-ary Xor.
+    while len(args) > 1:
+        args = [_comparison("!=", args[i:i + 2]) if i + 1 < len(args) else args[i] for i in range(0, len(args), 2)]
+    return args[0]
 
 
 DEFAULT_SCALAR_HANDLERS = {

@@ -1760,6 +1760,28 @@ class AdapterTest(unittest.TestCase):
                 if not xor.nullable:
                     self.assertEqual(value.value, smt.bool_value(left != right))
 
+    def test_flat_xor_preserves_nulls_and_parity(self):
+        from native_adapter.scalars import Scalar
+        from rbo_verifier import smt
+        from rbo_verifier.snapshot_reader import parse_expression
+        from rbo_verifier.scalar import Encoder
+
+        yes = Scalar({"kind": "literal", "type": "Bool", "value": True}, "Bool", False)
+        missing = Scalar({"kind": "null", "type": "Bool"}, "Bool", True)
+        xor = DEFAULT_SCALAR_HANDLERS["Xor"]
+        for n in (1, 3, 5, 64):
+            for term in (yes, missing):
+                args = [yes] * n
+                args[n // 2] = term
+                result = xor("Xor", args)
+                value = Encoder(smt.Script()).evaluate(parse_expression(result.expression, "xor"), {})
+                self.assertEqual(value.is_null, smt.bool_value(term.nullable))
+                if not term.nullable:
+                    self.assertEqual(value.value, smt.bool_value(bool(n % 2)))
+        for args in ([], [yes] * 65, [yes, Scalar({}, "Int64", False), yes]):
+            with self.assertRaisesRegex(AdapterError, "Xor"):
+                xor("Xor", args)
+
     def test_registered_integer_arithmetic_slots_and_wrap(self):
         from rbo_verifier import smt
         from rbo_verifier.expression_types import infer_expression

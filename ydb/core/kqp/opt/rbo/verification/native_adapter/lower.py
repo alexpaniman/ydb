@@ -335,8 +335,10 @@ class Lowerer:
                 value = column_arguments[node_id]
                 require(node["type"] is None or scalar_type(node["type"]) == value.signature, "kernel argument type differs")
                 return value
-            require(node_id in bindings, "scalar references a free argument")
-            return Scalar({"kind": "bound", "depth": bindings.index(node_id)}, *scalar_type(node["type"]))
+            for index, (parameter, item_type) in enumerate(bindings):
+                if node_id == parameter:
+                    return Scalar({"kind": "bound", "depth": index}, item_type, False)
+            raise AdapterError("scalar references a free argument")
         require(node["kind"] == "Callable", "free argument or non-callable scalar")
         name = unhex(node["content_hex"])
         self.safe(node, unordered=name in EQUALITY_CALLS or name in {"And", "Or", "Min", "Max"})
@@ -365,12 +367,12 @@ class Lowerer:
                 annotated = self.descriptor(children[1], require_annotation=True)
             elif name == "Decimal" and len(children) == 3:
                 annotated = (f"Decimal({self.atom(children[1])},{self.atom(children[2])})", False)
-            elif name in {"Apply", "NamedApply"} and column_arguments and self.udfs.is_string_predicate(node_id):
-                # Only the application in the ColumnShard lambda may lose
-                # its annotation. The callable still has to check below.
-                annotated = ("Bool", False)
+            elif name in {"Apply", "NamedApply"} and column_arguments:
+                annotated = self.udfs.kernel_result(node_id)
+                require(annotated is not None, f"untyped {name} has no independent inference rule")
             else:
-                require(name in {"Member", "SqlIn", "IfPresent"} or name in self.handlers, f"untyped {name} has no independent inference rule")
+                require(name in {"Member", "SqlIn", "IfPresent"} or name in self.handlers
+                        or (name == "ToString" and column_arguments), f"untyped {name} has no independent inference rule")
 
         def operand(child):
             return self.scalar(child, row_argument, scope, depth + 1, bindings, column_arguments,
@@ -448,15 +450,15 @@ class Lowerer:
         elif name == "SqlIn":
             result = self.sql_in(children, operand, annotated)
         elif name == "Apply":
-            result = self.udfs.scalar(node_id, operand)
+            result = self.udfs.scalar(node_id, operand, kernel=bool(column_arguments))
         elif name == "NamedApply":
             result = self.udfs.named(node_id, operand)
         elif name == "ToString":
             require(len(children) == 1, "ToString needs one argument")
             value = operand(children[0])
-            require(value.type in STRING_TYPES | INTEGER_TYPES | UTC_TYPES.keys() and annotated == ("String", value.nullable),
+            require(value.type in STRING_TYPES | INTEGER_TYPES | UTC_TYPES.keys(),
                     "ToString requires String, Utf8, an integer or a UTC instant")
-            result = numeric_cast(name, value, annotated)
+            result = numeric_cast(name, value, ("String", value.nullable))
         elif (name in {"Map", "IfPresent"} and len(children) == (3 if name == "IfPresent" else 2)
               and self.udfs.calendar_source(children[0], kernel=bool(column_arguments))):
             if name == "Map" and annotated == (TZ_TIMESTAMP, True):
@@ -467,11 +469,16 @@ class Lowerer:
             require(len(children) == (3 if name == "IfPresent" else 2), f"invalid optional {name} arity")
             optional = operand(children[0])
             handler, argument, body = self.lambda_body(children[1])
-            require(optional.nullable and scalar_type(argument["type"]) == (optional.type, False),
+            # A copied OLAP lambda can lose annotations. Bind the required
+            # item type from the checked input and verify any annotation.
+            inferred = bool(column_arguments) and name == "IfPresent" and argument["type"] is None
+            require(optional.nullable and (inferred or scalar_type(argument["type"]) == (optional.type, False)),
                     f"{name} handler argument differs from its unwrapped input")
-            require(argument["id"] != row_argument and argument["id"] not in bindings
-                    and not (column_arguments and argument["id"] in column_arguments), "reused lambda binding")
-            present = self.scalar(body, row_argument, scope, depth + 1, (argument["id"], *bindings), column_arguments)
+            parameter = argument["id"]
+            require(parameter != row_argument and all(parameter != key for key, _ in bindings)
+                    and not (column_arguments and parameter in column_arguments), "reused lambda binding")
+            inner = ((parameter, optional.type), *bindings)
+            present = self.scalar(body, row_argument, scope, depth + 1, inner, column_arguments)
             require(handler["type"] is None or scalar_type(handler["type"]) == present.signature,
                     f"{name} handler annotation differs from its body")
             if name == "IfPresent":

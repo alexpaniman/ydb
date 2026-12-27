@@ -690,8 +690,8 @@ def _parse_date(value, columns):
     return {"kind": "text_call", "name": "ParseDate", "args": [source], "type": "Date", "nullable": True}
 
 
-def _time_comparison(value, columns):
-    """Direct storage exports can omit the common temporal comparison type."""
+def _direct_comparison(value, columns):
+    """Direct exports can omit temporal alignment and promotion to Double."""
     operators = {"eq": "==", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
     if (set(value) != {"kind", "left", "right"} or not isinstance(value["kind"], str)
             or value["kind"] not in operators):
@@ -707,7 +707,9 @@ def _time_comparison(value, columns):
             args.append(Scalar(arg, arg["type"], False))
         else:
             return None
-    if args[0].type == args[1].type or not temporal_peers(args[0].type, args[1].type):
+    types = {arg.type for arg in args}
+    mixed_double = "Double" in types and types <= INTEGER_TYPES | {"Double"}
+    if len(types) == 1 or not (mixed_double or temporal_peers(args[0].type, args[1].type)):
         return None
     name = operators[value["kind"]]
     return DEFAULT_SCALAR_HANDLERS[name](name, args).expression
@@ -723,7 +725,7 @@ def storage_predicate(value, columns=None):
         return like
     if columns and (cast := _parse_date(value, columns)) is not None:
         return cast
-    if columns and (comparison := _time_comparison(value, columns)) is not None:
+    if columns and (comparison := _direct_comparison(value, columns)) is not None:
         return comparison
     fingerprints = {"yql-string-predicate-v1:string_contains": "StringContains",
                     "yql-string-predicate-v1:ends_with": "EndsWith"}
