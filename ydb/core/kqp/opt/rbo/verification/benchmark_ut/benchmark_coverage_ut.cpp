@@ -1542,6 +1542,33 @@ void RunCoverage(const TSuite& suite, ECoverageRun run) {
             << reportPath.GetPath());
 }
 
+// Recheck the known counterexamples with the same native boundaries and
+// solver as the proof floor. The formula dashboard still covers every input.
+void CheckCounterexamples(const TSuite& suite, const std::set<ui32>& queries) {
+    const auto config = ResolveCoverageRun(LoadCoveragePolicy(), suite, ECoverageRun::ProofFloor);
+    NYql::IModuleResolver::TPtr moduleResolver;
+    UNIT_ASSERT(NYql::GetYqlDefaultModuleResolverWithContext(moduleResolver));
+    auto kikimr = MakeRunner();
+    CreateTables(kikimr, suite);
+    for (const ui32 id : queries) {
+        UNIT_ASSERT(!config.Selected.contains(id));
+        const bool scalarError = suite.Name == Tpcds.Name;
+        const auto mode = scalarError && id == 14 ? "generic-spilling" : "data";
+        const auto outcome = ClassifyQuery(kikimr, moduleResolver, suite, id,
+            config.TimeoutMs, config.Solver, config.Mode, mode);
+        UNIT_ASSERT_VALUES_EQUAL_C(outcome.Status, "COUNTEREXAMPLE",
+            suite.Name << " q" << id << " " << outcome.PrepareReason << " " << outcome.Reason);
+        const auto& verdict = outcome.Json["verdict"];
+        UNIT_ASSERT_VALUES_EQUAL(verdict["row_bound"].GetUIntegerSafe(), RowBound);
+        if (scalarError) {
+            UNIT_ASSERT_VALUES_EQUAL(verdict["witness_error_side"].GetStringSafe(), "after");
+        } else {
+            UNIT_ASSERT(!verdict.Has("witness_error_side"));
+            UNIT_ASSERT_VALUES_EQUAL(verdict["witness_row_bound"].GetUIntegerSafe(), 1);
+        }
+    }
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(TRBOBenchmarkCoverage) {
@@ -1555,6 +1582,10 @@ Y_UNIT_TEST_SUITE(TRBOBenchmarkCoverage) {
             return queries;
         };
         const auto tpchQueries = allQueries(22);
+        auto tpchProofQueries = tpchQueries;
+        // Decimal NaN compares differently in a packed hash key and scalar '='.
+        tpchProofQueries.erase(2);
+        tpchProofQueries.erase(15);
         const auto tpcdsFormulaQueries = allQueries(99);
         auto tpcdsProofQueries = tpcdsFormulaQueries;
         // Three scalar-error witnesses and one pending integral AVG proof.
@@ -1574,7 +1605,7 @@ Y_UNIT_TEST_SUITE(TRBOBenchmarkCoverage) {
             policy.Suites.at(Tpch.Name).RequiredFormulaQueries ==
             tpchQueries);
         UNIT_ASSERT(
-            policy.Suites.at(Tpch.Name).RequiredVerifiedQueries == tpchQueries);
+            policy.Suites.at(Tpch.Name).RequiredVerifiedQueries == tpchProofQueries);
         UNIT_ASSERT_VALUES_EQUAL(
             SnapshotPairFloorQueries(policy.Suites.at(Tpch.Name)).size(),
             22);
@@ -2144,6 +2175,14 @@ Y_UNIT_TEST_SUITE(TRBOBenchmarkCoverage) {
 
     Y_UNIT_TEST(ProofFloorTpcdsCorpus) {
         RunCoverage(Tpcds, ECoverageRun::ProofFloor);
+    }
+
+    Y_UNIT_TEST(TpchDecimalJoinCounterexamples) {
+        CheckCounterexamples(Tpch, {2, 15});
+    }
+
+    Y_UNIT_TEST(TpcdsScalarErrorCounterexamples) {
+        CheckCounterexamples(Tpcds, {6, 14, 54});
     }
 }
 
