@@ -2,6 +2,10 @@ PY3TEST()
 
 SIZE(MEDIUM)
 
+# Keep the solver-backed tests within the medium suite's ten-minute limit.
+FORK_SUBTESTS()
+SPLIT_FACTOR(4)
+
 TEST_SRCS(
     test_average_limits.py
     test_cardinality_projection.py

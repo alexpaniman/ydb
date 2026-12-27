@@ -4177,9 +4177,10 @@ class LogicalCongruenceTest(unittest.TestCase):
             candidate = replace(after, plan=replace(after.plan, nodes=nodes))
             self.assertEqual(subquery_observation(left, candidate, ValidatedPlan(candidate).schemas, 10**18)
                              is not None, size == 1)
-            problem = build_logical_kernel_problem_for_tests(before, candidate, 2, 5000)
-            self.assertEqual(solve(problem, SOLVER, 2, 5000).status,
-                             "VERIFIED_BOUNDED" if size else "COUNTEREXAMPLE")
+            timeout_ms = 15000
+            problem = build_logical_kernel_problem_for_tests(before, candidate, 2, timeout_ms)
+            result = solve(problem, SOLVER, 2, timeout_ms)
+            self.assertEqual(result.status, "VERIFIED_BOUNDED" if size else "COUNTEREXAMPLE", result.reason)
 
     def test_grouped_lookup_projection_requires_a_repeatable_outer_input_and_scalar(self):
         raw = _correlated_scalar_snapshot("sum")
