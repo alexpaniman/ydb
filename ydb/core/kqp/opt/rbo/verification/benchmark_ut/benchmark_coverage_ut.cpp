@@ -1288,7 +1288,7 @@ void RunCoverage(const TSuite& suite, ECoverageRun run) {
     TMap<TString, ui32> prepareSummary;
     TMap<std::pair<TString, TString>, TVector<ui32>> unsupported;
     TMap<TString, TVector<ui32>> optimizerFailures;
-    bool fatal = false;
+    TString firstFatalOutcome;
 
     const auto record = [&](ui32 queryId, TString source, TOutcome outcome) {
         ++summary[outcome.Status];
@@ -1313,7 +1313,10 @@ void RunCoverage(const TSuite& suite, ECoverageRun run) {
                 verifierEntryQueries.insert(queryId);
             }
         }
-        fatal = fatal || outcome.Fatal;
+        if (outcome.Fatal && firstFatalOutcome.empty()) {
+            firstFatalOutcome = TStringBuilder() << suite.Name << " q" << queryId
+                << " " << outcome.Status << " " << outcome.Reason;
+        }
         outcome.Json["suite"] = suite.Name;
         if (!outcome.Json.Has("query_mode")) {
             outcome.Json["query_mode"] = queryMode;
@@ -1350,6 +1353,10 @@ void RunCoverage(const TSuite& suite, ECoverageRun run) {
         }
 
         auto kikimr = MakeRunner();
+        // RunCall waits for the host to finish preparing a query. On a busy
+        // worker TPC-DS Q64 alone can exceed the default one-minute wait.
+        // The verifier and solver still have their own time limits.
+        kikimr.GetTestServer().GetRuntime()->SetDispatchTimeout(TDuration::Minutes(3));
         CreateTables(kikimr, suite);
 
         for (const ui32 queryId : selected) {
@@ -1478,7 +1485,6 @@ void RunCoverage(const TSuite& suite, ECoverageRun run) {
                 "coverage policy evaluation failed: non-standard exception");
         }
     }
-    fatal = fatal || !policyEvaluation.Violations.empty();
 
     NJson::TJsonValue summaryJson(NJson::JSON_MAP);
     for (const auto& [status, count] : summary) {
@@ -1537,9 +1543,10 @@ void RunCoverage(const TSuite& suite, ECoverageRun run) {
          << NJson::WriteJson(report["policy"], false, true) << Endl
          << "Coverage report: " << reportPath.GetPath() << Endl;
     UNIT_ASSERT_C(
-        !fatal,
-        "correctness, harness, or coverage policy failure; see "
-            << reportPath.GetPath());
+        firstFatalOutcome.empty() && policyEvaluation.Violations.empty(),
+        "coverage failure " << firstFatalOutcome << " "
+            << NJson::WriteJson(report["policy"]["violations"], false, true)
+            << " (see " << reportPath.GetPath() << ")");
 }
 
 // Recheck the known counterexamples with the same native boundaries and
