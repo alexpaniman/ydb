@@ -20,6 +20,7 @@ can expose one cause. These rows do not give a new defect count.
 | [TPC-H Q2 and Q15](runtime_ut/README.md#decimal-joins), one eligible part or supplier | New RBO returns one row when the cost or revenue is NaN. Q15 can reach that value even with finite inputs. | Legacy returns the expected empty result. Both modes agree on the NULL, finite and infinity controls. |
 | [Decimal joins](runtime_ut/replay_decimal_joins.py), two NaN keys | A correlated IN yields true in new RBO. A direct inner join returns a row in both modes. | Legacy returns false for IN. Scalar equality of a NaN with itself returns false in both modes. |
 | [Repeated empty grouping sets](runtime_ut/README.md#repeated-empty-grouping-sets), unused inner count | New RBO aborted on both empty and populated tables. Another populated run returned `INTERNAL_ERROR`. | Legacy returns 2. Keeping the inner count visible via `SUM(n)` works in both modes. |
+| [COUNT DISTINCT in grouping sets](#count-distinct-can-overcount-a-grand-total), two groups with a shared value | New RBO reports 2 instead of 1 in the grand total for ROLLUP, CUBE and repeated empty grouping sets. | Legacy returns 1. Both modes return 1 for the one-row controls. |
 | Scalar subquery in a projection, empty outer relation | New RBO errors when the scalar has two distinct values. | Legacy returns no rows. |
 | [Date parser](runtime_ut/replay_kernel_versions.py) using `%z` in a column filter | New RBO reports that the format requires YQL 2025.05, even on a NULL date. | Legacy and pushdown off return the expected IDs. All modes succeed on an empty table. |
 | [Interval SUM](runtime_ut/replay_interval_sum.py) over three copies of 30,000 days | Scalar and window SUM return 30,000 days in new RBO. | The widened sum overflows on conversion to Interval. Legacy returns NULL. Both return NULL for two rows. |
@@ -56,6 +57,9 @@ for case in q6 q14 q54 projected outer_join_schema; do
 done
 python3 runtime_ut/replay_decimal_joins.py --work "$work/joins"
 python3 runtime_ut/replay_grouping_sets.py --work "$work/grouping"
+for case in distinct_rollup distinct_cube distinct_grouping_sets; do
+    python3 runtime_ut/replay_scalar_demand.py "$case" --work "$work/distinct"
+done
 python3 runtime_ut/replay_kernel_versions.py --work "$work/filters"
 python3 runtime_ut/replay_interval_sum.py --work "$work/interval"
 python3 runtime_ut/replay_decimal_ranges.py --all --work "$work/decimal"
@@ -232,6 +236,11 @@ The [single-node replay](runtime_ut/README.md#count-distinct-and-grouping-sets)
 used printable strings and confirmed all three differences. The one-row
 controls agreed. For CUBE, both the grand total and the group on `b`
 overcount. With two copies of `()`, both grand totals overcount.
+
+On main `32979253d20` we repeated the three two-row checks with the
+exact SMT inputs. In each witness one `a` was NULL and the strings
+contained zero bytes. All three overcounts reproduced. The examples
+with printable strings and the one-row controls above also reproduced.
 
 ## Equal Decimal values can reach different tasks before a semi join
 

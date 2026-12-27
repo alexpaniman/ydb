@@ -41,7 +41,7 @@ through inner joins and preserve independent Window tie choices.
 
 ## Fresh main replay
 
-The verifier at `dd7e8ecab1d` checks the optimizer from YDB main
+The verifier at `74cb0cda681` checks the optimizer from YDB main
 `32979253d20`. All 403 SQL inputs produced native plans, entered
 verification and emitted two-row SMT formulas. The inputs comprise
 22 TPC-H, 99 TPC-DS, 43 ClickBench, 113 JOB, 113 IMDB and 13 SSB queries.
@@ -93,9 +93,21 @@ inputs to measure a verifier change.
 
 The [regression inputs](tools/regression_inputs.py) produced 5,272 cases
 in 75 suites. Main prepared 5,255, including twelve Decimal AVG cases
-on retry with spilling. All 5,255 enter the two-row physical check.
-At 10¹⁸ the explicit-row expansion limit can still exclude plans without
-a structural proof. The 17 preparation failures are listed separately.
+on retry with spilling. All 5,255 enter the two-row physical check and
+emit a two-row SMT formula with the structural shortcuts disabled.
+With a 20-second solver budget per case, the physical comparisons gave
+the following results for the same queries at both bounds.
+
+| Rows per table | Proved | Counterexample | Unknown | Explicit row limit | Total |
+|---|---:|---:|---:|---:|---:|
+| 2 | 3,742 | 164 | 1,349 | 0 | 5,255 |
+| 10¹⁸ | 2,433 | 166 | 1,276 | 1,380 | 5,255 |
+
+Two additional counterexamples at the larger bound use three rows to
+expose [Interval SUM overflow](runtime_ut/README.md#interval-sum-overflow).
+The 1,380 comparisons that need more than 4,096 explicit rows have no
+applicable structural proof. They remain open. The 17 preparation
+failures are listed separately.
 
 | Suite | Cases | Preparation failure |
 |---|---|---|
@@ -110,7 +122,8 @@ Separately, [generated rule cases](tools/generate_rules.py) gave 2,406
 logical inputs. Main rejected 64 at physical preparation with duplicate
 sort indices. Of the 2,342 prepared queries, 2,097 proved at two rows,
 126 gave witnesses, 64 had an output schema mismatch and 55 were
-inconclusive. These counts include variations of the same rewrite.
+inconclusive. All 2,278 cases with matching schemas emitted two-row
+SMT formulas. These counts include variations of the same rewrite.
 
 ## Current offline results
 
