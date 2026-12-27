@@ -1869,7 +1869,9 @@ class SnapshotTest(unittest.TestCase):
             "stages": [{"id": "source", "nodes": ["scan"], "inputs": [],
                         "outputs": [{"index": 0, "node": "scan"}], "source_storage": "row"}],
         }
-        for predicate in (lower, upper, scan["predicate"],
+        point = dict(lower, kind="eq")
+        parameter = {"kind": "parameter", "type": "Int64", "name": "$p", "nullable": False}
+        for predicate in (point, dict(point, right=parameter), lower, upper, scan["predicate"],
                           {"kind": "literal", "type": "Bool", "value": False},
                           {"kind": "literal", "type": "Bool", "value": True}):
             accepted = copy.deepcopy(value)
@@ -1900,6 +1902,9 @@ class SnapshotTest(unittest.TestCase):
         mutations.append(null_distinct)
         for predicate in (
             {"kind": "literal", "type": "Bool", "value": 0},
+            dict(point, null_safe=True),
+            dict(point, right=dict(parameter, nullable=True)),
+            dict(point, right=dict(parameter, type="Int32")),
             {"kind": "and", "args": [upper, lower]},
             {"kind": "and", "args": [lower, lower]},
             {"kind": "and", "args": [lower, upper, lower]},

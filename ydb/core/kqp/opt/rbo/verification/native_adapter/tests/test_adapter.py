@@ -321,12 +321,12 @@ class LiteralRowRangeTest(unittest.TestCase):
         from native_adapter.storage import check_inline_row_range
 
         key = {"kind": "column", "column": "a"}
-        p = {"kind": "parameter", "parameter": "$p", "type": "Int32", "nullable": False}
+        p = {"kind": "parameter", "name": "$p", "type": "Int32", "nullable": False}
         lo = {"kind": "gt", "left": key, "right": p}
         hi = {**lo, "kind": "lt"}
         check_inline_row_range({"kind": "eq", "left": key, "right": p})
         check_inline_row_range({"kind": "and", "args": [lo, {**hi, "kind": "lte"}]})
-        check_inline_row_range({"kind": "and", "args": [lo, {**hi, "right": {**p, "parameter": "$q"}}]})
+        check_inline_row_range({"kind": "and", "args": [lo, {**hi, "right": {**p, "name": "$q"}}]})
         with self.assertRaisesRegex(AdapterError, "recapture"):
             check_inline_row_range({"kind": "and", "args": [lo, hi]})
 

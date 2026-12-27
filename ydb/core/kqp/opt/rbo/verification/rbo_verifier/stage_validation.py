@@ -229,7 +229,7 @@ def _validate_row_read_range_predicate(snapshot: Snapshot, scan: Scan, path: str
     if any(key.type not in {"Int32", "Int64"} or key.nullable for key in keys):
         _fail(path, "row read interval requires non-null Int32 or Int64 keys")
     if len(keys) == 1 and predicate.kind != "and":
-        check(predicate, keys[0], {"gt", "gte", "lt", "lte"})
+        check(predicate, keys[0], {"eq", "gt", "gte", "lt", "lte"})
         return
     # A two-sided interval may follow exact equalities on the leading keys.
     terms = predicate.args
