@@ -328,7 +328,35 @@ def _concrete_rank_values(keys):
     return ranks, ranked, values, enabled, choices, script
 
 
+def framed(connection=None, *, unit="rows", kind="window_frame_count", private=True):
+    raw = _staged_snapshot(connection, 1) if connection else _snapshot(1)
+    raw["unordered_result"] = private
+    node = raw["plan"]["nodes"][-1]
+    node["op"] = "logical_window"
+    expr = node["columns"][-1]["expression"]
+    expr.update(kind=kind, partition_by=["key_a"], order_by=[dict(column="id", ascending=True, nulls_first=True)])
+    if kind == "window_frame_count":
+        expr.update(input="id", frame=dict(unit=unit, start=None, end=0))
+    return parse_snapshot(raw)
+
+
 class WindowRankTest(unittest.TestCase):
+    def test_staged_frame_cannot_publish_its_private_window_order(self):
+        with self.assertRaisesRegex(SnapshotError, "fresh result sort or bag observation"):
+            framed({"kind": "union_all", "parallel": False}, private=False)
+
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_frames_and_dense_rank_only_see_rows_on_their_own_task(self):
+        for unit, kind in (("range", "window_frame_count"), ("rows", "window_frame_count"),
+                           ("rows", "window_dense_rank")):
+            before = framed(unit=unit, kind=kind)
+            for key, expected in (("key_a", "VERIFIED_BOUNDED"), ("id", "COUNTEREXAMPLE")):
+                with self.subTest(key=key, unit=unit, kind=kind):
+                    route = dict(kind="hash_shuffle", keys=[key], hash_function="HashV2", use_spilling=False)
+                    after = framed(route, unit=unit, kind=kind)
+                    problem = build_problem(before, after, 2, 5000, use_physical_congruence=True)
+                    self.assertEqual(solve(problem, SOLVER, 2, 5000).status, expected)
+
     def test_running_sum_and_row_number_share_a_tie_order(self):
         project = parse_snapshot(_snapshot(2)).plan.nodes[1]
         number = replace(project.columns[-1].expression, kind="window_row_number",

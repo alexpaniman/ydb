@@ -107,12 +107,14 @@ def struct_type(raw, carriers=None, repeated=()):
 
 
 class Lowerer:
-    def __init__(self, archive, scalar_handlers=None, *, endpoint=False, assumed_udfs=None, explicit_rows=False):
+    def __init__(self, archive, scalar_handlers=None, *, endpoint=False, assumed_udfs=None,
+                 explicit_rows=False, explicit_windows=False):
         self.archive = archive if isinstance(archive, NativeArchive) else NativeArchive(archive)
         self.assumed_udfs = assumed_udfs or {}
         self.raw = self.archive.raw
         self.endpoint = endpoint
         self.explicit_rows = explicit_rows
+        self.explicit_windows = explicit_windows or explicit_rows
         self.execution = self.raw.get("execution") if endpoint else None
         self.unstaged_filtered_reads = set()
         self.parameter_tables = {}
@@ -690,7 +692,8 @@ class Lowerer:
             self.safe(expression)
             require(len(expression["children"]) in (1, 2), "Unwrap requires a value and optional literal message")
             value = self.scalar(expression["children"][0], argument["id"], scope)
-            require(value.nullable and (self.checked_unwrap_type(value.type) or self.explicit_rows and value.type == "Double"),
+            checked_double = value.type == "Double" and (self.explicit_rows or self.endpoint and self.uses_binary64)
+            require(value.nullable and (self.checked_unwrap_type(value.type) or checked_double),
                     "expected a supported nullable value for checked Unwrap")
             if len(expression["children"]) == 2:
                 message = self.scalar(expression["children"][1], argument["id"], scope)
@@ -892,7 +895,7 @@ class Lowerer:
             self.roles(node, set())
             if kind == "Window":
                 result = relational.window(node, sources[0], staged=self.execution is not None,
-                                           explicit_rows=self.explicit_rows)
+                                           explicit_rows=self.explicit_windows)
                 if any(c["expression"].get("type") == "Double" for c in result["columns"]):
                     self.uses_binary64 = True
                 return result

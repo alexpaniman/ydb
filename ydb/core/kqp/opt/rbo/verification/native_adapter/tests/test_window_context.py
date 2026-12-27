@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 from native_adapter import AdapterError, NativeArchive
-from native_adapter.cli import main
+from native_adapter.cli import load_for_verification, main
 from native_adapter.lower import Lowerer, lower
 from native_adapter.window_context import read_program
 from rbo_verifier.ir import Snapshot, SnapshotError, parse_snapshot
@@ -68,7 +68,7 @@ def filtered_top(raw, *, fused=False, count=3, offset=None, op=">", key="x", thr
         f.scope = {iu: ("Int64", k != "k") for k, iu in columns.items()}
         name = columns[key]
         pred = f.lambda_(lambda row: f.call(op, [f.member(row, name), f.literal(threshold)],
-                                           data_type("Bool", True)), data_type("Bool", True))
+                                            data_type("Bool", True)), data_type("Bool", True))
         ident = "filter_" + scan["id"]
         for node in raw["operators"]:
             node["children"] = [ident if c == scan["id"] else c for c in node["children"]]
@@ -385,6 +385,32 @@ class AssignedWindowTest(unittest.TestCase):
 
 
 class ExplicitWindowTest(unittest.TestCase):
+    def test_native_endpoint_keeps_stages_and_checks_general_frames(self):
+        raw = pipeline()
+        scan = Lowerer(raw, explicit_rows=True).run()["plan"]["nodes"][0]
+        raw.update(stage_graph_present=True, logical_complete=False)
+        raw["stage_graph"]["stage_ids"] = [5]
+        for operator in raw["operators"]:
+            operator["complete"] = False
+            if operator["kind"] != "Root":
+                operator.update(stage_id=5, physical_properties_present=True)
+        stage = {"id": "s0", "inputs": [], "nodes": ["o2", "o3", "o4", "o0"],
+                 "outputs": [{"index": 0, "node": "o0"}], "source_storage": "row"}
+        raw["execution"] = {"reads": {"o2": scan}, "graph": {
+            "assumptions": [], "root_stage": "s0", "stages": [stage], "edges": []}}
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "window.json"
+            path.write_text(json.dumps(raw))
+            plan, _ = load_for_verification(path, endpoint=True)
+            self.assertEqual(plan.stage_graph.stages[0].nodes, ("o2", "o3", "o4", "o0"))
+            window = plan.plan.node_map()["o3"]
+            self.assertTrue(window.logical_window)
+            self.assertEqual([c.expression.kind for c in window.columns[-2:]], ["window_frame_sum", "window_frame_max"])
+            raw["operators"][2]["fields"]["frame"]["begin_value"] = 1 << 64
+            path.write_text(json.dumps(raw))
+            with self.assertRaisesRegex(SnapshotError, "invalid window frame bound"):
+                load_for_verification(path, endpoint=True)
+
     def test_integer_abs_order_retains_large_bound_rank_proof(self):
         def ranking(absolute):
             f = Fixture(nullable=True)
@@ -576,7 +602,7 @@ class PartitionExpansionTest(unittest.TestCase):
                 return code, json.loads(stream.getvalue())
 
             for grouped, kind, expected in ((True, "key_rows", "--max-key-rows=T:y=2"),
-                                             (False, "table_rows", "--table-rows=T=2")):
+                                            (False, "table_rows", "--table-rows=T=2")):
                 before, after = partition_pair(grouped=grouped, function="avg")
                 left.write_text(json.dumps(filtered_top(before)))
                 right.write_text(json.dumps(filtered_top(copy.deepcopy(after), fused=True)))

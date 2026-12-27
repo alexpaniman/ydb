@@ -84,8 +84,6 @@ def _validate_logical_window(snapshot, node, input_columns):
         if numbered:
             if not (first.partition_by or first.order_by):
                 _fail(path, "staged ROW_NUMBER requires partition or order keys")
-        elif first.kind not in WINDOW_ROWS_KINDS:
-            _fail(path, "only a running Window or ROW_NUMBER may use logical_window in a stage")
         # A physical Window sorts by partition and order within one task. The
         # ordinary evaluator only needs the order inside each partition.
         # A local LIMIT directly on a running Window needs the full sequence
@@ -417,9 +415,8 @@ def _validate_window_rank_dataflow(
                 continue
             if not isinstance(node, Project) or count != 1 or expr.kind not in WINDOW_ORDERED_KINDS:
                 _fail(f"node {node.id!r}.expression[{index}]", "ranking windows require one complete top-level Project expression")
-            if (expr.kind in WINDOW_FRAME_KINDS or expr.kind == "window_dense_rank") and (
-                    not node.logical_window or snapshot.stage_graph is not None):
-                _fail(f"node {node.id!r}", "moving reductions and dense rank require an unstaged logical Window")
+            if (expr.kind in WINDOW_FRAME_KINDS or expr.kind == "window_dense_rank") and not node.logical_window:
+                _fail(f"node {node.id!r}", "moving reductions and dense rank require a logical Window")
             if expr.kind == "window_row_number" and not node.logical_window:
                 _fail(f"node {node.id!r}", "ROW_NUMBER requires a logical Window")
             if expr.kind == "window_rank" and not expr.order_by and not node.logical_window:

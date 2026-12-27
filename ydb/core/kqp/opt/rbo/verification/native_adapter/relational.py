@@ -338,10 +338,10 @@ def window(node, source, *, staged=False, explicit_rows=False):
     frame, order, partition, functions = window_specification(node, source)
     has_number = any(f["kind"] == "Native" and f["function"] == "rownumber" for f in functions)
     full = frame["begin"] == "UnboundedPreceding" and frame["end"] == "UnboundedFollowing"
-    explicit_frame = explicit_rows and not staged and frame["type"] in {"Rows", "Range"}
+    explicit_frame = explicit_rows and frame["type"] in {"Rows", "Range"}
     moving = _moving_frame(frame) if explicit_frame and order and not full else None
     rankings = {"rank": "window_rank", "rownumber": "window_row_number"}
-    if explicit_rows and not staged:
+    if explicit_rows:
         rankings["denserank"] = "window_dense_rank"
     rank_index = 0
     columns = [column(name, name) for name in source]
@@ -386,7 +386,7 @@ def window(node, source, *, staged=False, explicit_rows=False):
                                   partition_by=partition, order_by=order, frame="rows_unbounded_preceding_current_row")
         columns.append({"output": string(item["output"]), "expression": expression})
     operation = "logical_window" if order or has_number or any(item["kind"] == "Aggregate" for item in functions) else "project"
-    if staged:
+    if staged and not explicit_rows:
         # ROW_NUMBER and a running frame both depend on internal peer order.
         # Keep the Window boundary so the verifier checks its consumers.
         running = any(c["expression"]["kind"].startswith("window_rows_") for c in columns)
