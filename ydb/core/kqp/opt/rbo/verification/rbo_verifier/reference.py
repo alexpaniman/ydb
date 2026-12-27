@@ -247,7 +247,7 @@ def _expressions():
 # without describing its semantics fails reference generation.
 _NODE_GUIDE = {
     ir.EmptySource: ("relation", "Emit one row with no columns. This lets a scalar query run without a table."),
-    ir.Scan: ("relation", "Read shared input slots. Apply the predicate and expose only the requested columns."),
+    ir.Scan: ("relation", "Check for range errors even on empty input. Filter shared rows and expose the requested columns."),
     ir.PointLookup: ("relation", "Match each probe on the complete physical key. Two NULL key parts match."),
     ir.Project: ("project_evaluation", "Evaluate output columns and errors per row. Windows may require the whole input."),
     ir.Filter: ("relation", "Keep each occurrence whose predicate is TRUE. Both FALSE and NULL discard it."),

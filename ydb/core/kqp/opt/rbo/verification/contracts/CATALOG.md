@@ -165,7 +165,7 @@ Type identity matters even when two payloads have the same SMT sort.
 
 ## Canonical expression kinds
 
-116 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/operations.py](../rbo_verifier/operations.py).
+118 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/operations.py](../rbo_verifier/operations.py).
 
 | Group | Rule | Arity | Result | Kinds |
 | --- | --- | --- | --- | --- |
@@ -174,6 +174,7 @@ Type identity matters even when two payloads have the same SMT sort.
 | `Boolean folds` | logic | 1..1023 | inferred | and, or |
 | `Boolean tests` | logic | 1 | inferred | exists, not |
 | `Comparisons` | comparison | 2 | inferred | eq, gt, gte, lt, lte |
+| `Decimal storage order` | decimal_key_order | 2 | inferred | decimal_column_lt, decimal_row_lt |
 | `Static membership` | membership | 2..513 | inferred | in |
 | `List membership` | membership | 1 | declared | in_parameter |
 | `Branches` | conditional | 3 | declared | if, if_present |
@@ -206,6 +207,7 @@ Each rule checks an expression before symbolic execution. A window value comes f
 | `input` | `_Scope._check_input` | `Encoder._encode_input` |
 | `logic` | `_Scope._check_logic` | `Encoder._encode_logic` |
 | `comparison` | `_Scope._check_comparison` | `Encoder._encode_comparison` |
+| `decimal_key_order` | `_Scope._check_decimal_key_order` | `Encoder._encode_decimal_key_order` |
 | `membership` | `_Scope._check_membership` | `Encoder._encode_membership` |
 | `conditional` | `_Scope._check_conditional` | `Encoder._encode_conditional` |
 | `arithmetic` | `_Scope._check_arithmetic` | `Encoder._encode_arithmetic` |
@@ -237,7 +239,7 @@ Logical windows are projects with window expressions. Column order and output na
 | IR class | Source | Fields | Interpretation |
 | --- | --- | --- | --- |
 | `EmptySource` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id | Emit one row with no columns. This lets a scalar query run without a table. |
-| `Scan` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, table, columns, predicate, pushed_limit, predicate_columns, storage | Read shared input slots. Apply the predicate and expose only the requested columns. |
+| `Scan` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, table, columns, predicate, pushed_limit, predicate_columns, storage, open_error | Check for range errors even on empty input. Filter shared rows and expose the requested columns. |
 | `PointLookup` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, input, table, keys, columns | Match each probe on the complete physical key. Two NULL key parts match. |
 | `Project` | [rbo_verifier/project_evaluation.py](../rbo_verifier/project_evaluation.py) | id, input, columns, ordered, logical_window | Evaluate output columns and errors per row. Windows may require the whole input. |
 | `Filter` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, input, predicate | Keep each occurrence whose predicate is TRUE. Both FALSE and NULL discard it. |
