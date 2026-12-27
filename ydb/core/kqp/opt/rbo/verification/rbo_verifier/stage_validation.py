@@ -271,6 +271,57 @@ def replicate_input(nodes, sinks, members, schemas):
     return candidate
 
 
+def interval_sum_source(nodes, partial):
+    """Trace each contribution to at most one occurrence of one base row."""
+    node = nodes[partial.input]
+    argument = partial.aggregates[0].input
+    literal = None
+    while isinstance(node, (Project, Filter)):
+        if isinstance(node, Project):
+            if node.logical_window:
+                return None, None
+            if argument is not None:
+                expr = next(c.expression for c in node.columns if c.output == argument)
+                if expr.kind == "literal" and expr.result_type == "Interval":
+                    literal = expr.value
+                argument = expr.column if expr.kind == "column" else None
+        node = nodes[node.input]
+    return (node, literal) if isinstance(node, Scan) else (None, None)
+
+
+def _validate_interval_sums(graph, nodes, owner):
+    """Only a matching final SUM may observe a partial. Flushing is private."""
+    groups = {n.id: n for n in nodes.values() if isinstance(n, Aggregate) and any(t.interval_sum for t in n.aggregates)}
+    if not groups:
+        return
+    path = "snapshot.stage_graph"
+    stages = graph.stage_map()
+    matched = set()
+    for final in groups.values():
+        if final.phase != "final":
+            continue
+        partial = groups.get(final.input)
+        if (partial is None or partial.phase != "intermediate" or final.keys != partial.keys
+                or len(final.aggregates) != 1 or len(partial.aggregates) != 1
+                or final.aggregates[0].input != partial.aggregates[0].output):
+            _fail(path, "Interval SUM requires matching partial and final groups")
+        scan, _ = interval_sum_source(nodes, partial)
+        source = stages[owner[partial.id]]
+        dest = stages[owner[final.id]]
+        edges = [edge for edge in graph.edges if edge.producer == source.id]
+        if (scan is None or owner[scan.id] != source.id or source.inputs or len(source.outputs) != 1
+                or source.outputs[0].node != partial.id or dest.inputs != (partial.id,)
+                or len(edges) != 1 or edges[0].consumer != dest.id):
+            _fail(path, "Interval SUM needs a private reduction over one scan")
+        edge = edges[0]
+        if not (edge.kind == "union_all" and not edge.parallel
+                or edge.kind == "hash_shuffle" and edge.keys and set(edge.keys) <= set(final.keys)):
+            _fail(path, "Interval SUM requires a serial gather or shuffle on the grouping key")
+        matched.update((partial.id, final.id))
+    if groups.keys() != matched:
+        _fail(path, "Interval SUM partials cannot be exposed")
+
+
 def validate_stage_graph(
     snapshot: Snapshot,
     schemas: Mapping[str, Mapping[str, Column]],
@@ -517,6 +568,7 @@ def validate_stage_graph(
 
     infer_stage_task_counts(graph, path)
     column_shard_routes(snapshot, schemas)
+    _validate_interval_sums(graph, plan_nodes, owner)
 
 
 def infer_stage_task_counts(graph: StageGraph, path: str) -> dict[str, int]:

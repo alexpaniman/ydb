@@ -429,6 +429,10 @@ class AggregateTrait:
         return self.binary64_average or (self.function in {"sum", "min", "max"} and self.output_type == DOUBLE)
 
     @property
+    def interval_sum(self) -> bool:
+        return self.function == "sum" and self.output_type == "Interval"
+
+    @property
     def uses_floating_schedule(self) -> bool:
         return self.binary64_reduction or self.function == "stddev_samp"
 

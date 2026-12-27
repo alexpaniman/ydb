@@ -265,10 +265,10 @@ def _result_column(
         elif trait.state is not None:
             _fail(trait_path, f"Double {trait.function} cannot consume aggregate state")
     elif trait.function == "sum" and input_column.type == "Interval":
-        if (node.phase != "undefined" or staged or trait.distinct
-                or trait.unwrap or trait.state is not None or trait.output_type != "Interval"
-                or not trait.output_nullable):
-            _fail(trait_path, "Interval SUM must be a complete logical Optional<Interval> reduction")
+        phases = {"intermediate", "final"} if staged else {"undefined"}
+        if (node.phase not in phases or trait.distinct or trait.unwrap or trait.state is not None
+                or trait.output_type != "Interval" or not trait.output_nullable):
+            _fail(trait_path, "Interval SUM requires a checked Optional<Interval> reduction")
     elif trait.function == "sum":
         expected_type = sum_result_type(input_column.type)
         if expected_type is None:

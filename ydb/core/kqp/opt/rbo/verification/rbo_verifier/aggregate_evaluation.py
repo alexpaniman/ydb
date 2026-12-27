@@ -546,6 +546,12 @@ class AggregateEvaluator:
                                                    reverse, phase=node.phase)
         if trait.function == "some":
             return aggregate_kernel.some(trait, values, non_null, source.ordinals)
+        if trait.interval_sum and node.phase == "intermediate":
+            from .stage_validation import interval_sum_source
+            scan, increment = interval_sum_source(self.context.snapshot.plan.node_map(), node)
+            # Use the entire scan, including rows assigned to other tasks.
+            size = len(self.database.relations[scan.table].rows)
+            return aggregate_kernel.interval_partial(values, non_null, size, increment)
         if (
             trait.function == "sum"
             and decimal.is_type(trait.output_type)

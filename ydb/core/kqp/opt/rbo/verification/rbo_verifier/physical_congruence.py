@@ -27,7 +27,8 @@ def _combined_group(partial, final):
     # Floating sums depend on the reduction tree. Extrema can preserve
     # different bits inside a peer class. Leave both phases to the
     # schedule-aware SMT evaluator, even for one surviving partial.
-    if any(t.binary64_reduction for t in (*partial.aggregates, *final.aggregates)):
+    # Interval AggrAdd may overflow before the final conversion.
+    if any(t.binary64_reduction or t.interval_sum for t in (*partial.aggregates, *final.aggregates)):
         return None
     # Every partial is consumed once. Grouped partials cover disjoint input
     # subbags. The final groups must merge precisely the same grouping keys.
@@ -1764,7 +1765,7 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
     # payload survives. Keep both stages in the schedule-aware evaluator.
     for node in after.snapshot.plan.nodes:
         if isinstance(node, Aggregate) and (
-            any(t.binary64_reduction for t in node.aggregates)
+            any(t.binary64_reduction or t.interval_sum for t in node.aggregates)
             or any(after.schemas[node.input][k].type == DOUBLE for k in node.keys)
         ):
             return False

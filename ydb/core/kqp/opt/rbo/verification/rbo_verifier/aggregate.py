@@ -251,6 +251,34 @@ def binary64_total(
     return Value("Double", missing, mean.bits)
 
 
+def interval_partial(values, guards, source_bound, increment):
+    """A physical SUM adds Optional<Interval> at every tree node.
+
+    AggrAdd(NULL,x) returns x. With two inputs there is no intermediate
+    overflow followed by another addition. The same holds for a constant
+    whose every proper subset fits, independent of task assignment.
+    """
+    if source_bound <= 2 or (increment is not None and (source_bound - 1) * abs(increment) < MAX_TIMESTAMP):
+        return _interval_total(values, guards)
+    # When even a pair overflows, the only possible states are NULL
+    # (identity) and the literal. Their operation is parity, for every
+    # visit order, merge tree and partial flush boundary.
+    if increment is not None and 2 * abs(increment) >= MAX_TIMESTAMP:
+        even = smt.eq(smt.mod(count(guards).value, 2), smt.ZERO)
+        return Value("Interval", even, smt.int_value(increment))
+    raise RelationError("Interval SUM can overflow inside an order-dependent partial reduction")
+
+
+def _interval_total(values, guards):
+    # YQL widens to Decimal(35,0) before addition and casts only the
+    # final value. A validated physical final consumes at most two
+    # non-NULL states per key after local reductions are combined.
+    _require_sum_headroom(len(values) * (MAX_TIMESTAMP - 1), "Decimal(35,0)", "Interval sum")
+    total = smt.add(*(smt.ite(g, v.value, smt.ZERO) for g, v in zip(guards, values)))
+    valid = smt.and_(smt.or_(*guards), date_domain(total, "Interval"))
+    return Value("Interval", smt.not_(valid), total)
+
+
 def reduce(
     trait: AggregateTrait,
     phase: str,
@@ -276,13 +304,9 @@ def reduce(
         )
     if trait.function == "sum":
         if trait.output_type == "Interval":
-            # Both native SUM factories widen microseconds to Decimal(35,0)
-            # before addition. Only the final cast can return an out-of-range
-            # NULL. No individual update may wrap or clip the running sum.
-            _require_sum_headroom(len(values) * (MAX_TIMESTAMP - 1), "Decimal(35,0)", "Interval sum")
-            total = smt.add(*(smt.ite(g, v.value, smt.ZERO) for g, v in zip(guards, values)))
-            valid = smt.and_(smt.or_(*guards), date_domain(total, "Interval"))
-            return Value("Interval", smt.not_(valid), total)
+            if phase == "intermediate":
+                raise RelationError("partial Interval SUM requires a checked source bound")
+            return _interval_total(values, guards)
         if decimal.is_type(trait.output_type):
             return decimal_sum(
                 tuple(

@@ -302,7 +302,61 @@ def phased_double(function):
     return logical, replace(logical, plan=replace(logical.plan, nodes=(scan, partial, final)), stage_graph=graph)
 
 
+def phased_interval(micros):
+    table = Table("T", (Column("x", "Interval", True),), ())
+    scan = Scan("read", "T", (ScanColumn("x", "x"),), None, None, storage="column")
+    value = (Expr("column", column="x") if micros is None else
+             Expr("literal", result_type="Interval", nullable=False, value=micros))
+    item = Project("item", scan.id, (Projection("v", value),), False)
+    trait = AggregateTrait("v", "sum", "total", "Interval", True, False, False)
+    group = Aggregate("group", item.id, (), (trait,), "undefined", False)
+    logical = Snapshot((table,), Plan((scan, item, group), group.id, ("total",), ()))
+    partial = replace(group, id="partial", phase="intermediate", aggregates=(replace(trait, output="p"),))
+    final = replace(group, input=partial.id, phase="final", aggregates=(replace(trait, input="p"),))
+    graph = StageGraph("root", (stage("source", [scan.id, item.id, partial.id], storage="column"),
+                                stage("root", [final.id], [partial.id])),
+                       (StageEdge("e", "source", "root", 0, 0, 0, "union_all", parallel=False),))
+    physical = replace(logical, plan=replace(logical.plan, nodes=(scan, item, partial, final)), stage_graph=graph)
+    return logical, physical
+
+
 class EndpointCongruenceTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_interval_overflow_can_reset_a_partial_sum_before_the_next_row(self):
+        day = 86_400_000_000
+        for increment, bound, expected in (
+                (None, 2, "VERIFIED_BOUNDED"),
+                (day, 4, "VERIFIED_BOUNDED"),
+                (20_000 * day, 3, "VERIFIED_BOUNDED"),
+                (30_000 * day, 2, "VERIFIED_BOUNDED"),
+                (30_000 * day, 3, "COUNTEREXAMPLE"),
+                (-30_000 * day, 3, "COUNTEREXAMPLE")):
+            with self.subTest(increment=increment, bound=bound):
+                before, after = phased_interval(increment)
+                problem = verify.build_problem(before, after, bound, 5000, use_physical_congruence=True)
+                self.assertIsNone(problem.proof_method)
+                result = verify.solve(problem, SOLVER, bound, 5000)
+                self.assertEqual(result.status, expected)
+                if expected == "COUNTEREXAMPLE":
+                    self.assertEqual(len(result.witness["T"]), 3)
+
+    def test_order_dependent_interval_overflow_requires_more_than_a_logical_sum(self):
+        for increment in (None, 20_000 * 86_400_000_000):
+            before, after = phased_interval(increment)
+            with self.assertRaisesRegex(verify.VerificationError, "order-dependent"):
+                verify.build_problem(before, after, 4, 5000, use_physical_congruence=True)
+
+    def test_interval_partials_must_not_escape_or_be_replicated(self):
+        _, after = phased_interval(None)
+        graph = after.stage_graph
+        for edge in (replace(graph.edges[0], parallel=True), replace(graph.edges[0], kind="broadcast", parallel=None)):
+            with self.assertRaises(SnapshotError):
+                ValidatedPlan(replace(after, stage_graph=replace(graph, edges=(edge,))))
+        partial = replace(after.plan, nodes=after.plan.nodes[:-1], output=("p",), root="partial")
+        alone = StageGraph("source", (graph.stages[0],), ())
+        with self.assertRaisesRegex(SnapshotError, "partials cannot be exposed"):
+            ValidatedPlan(replace(after, plan=partial, stage_graph=alone))
+
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_phased_double_keeps_the_reduction_tree_and_key_payload(self):
         for function in ("sum", "min", "max", "avg", "keys"):
