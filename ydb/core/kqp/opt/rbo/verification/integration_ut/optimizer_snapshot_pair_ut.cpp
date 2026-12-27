@@ -532,14 +532,21 @@ PRAGMA TablePathPrefix = '/Root/test/ds';
         ToString(queryId) + ".yql").ReadAll();
 }
 
+enum class EVerificationMode {
+    SemanticEndpoint,
+    SemanticPrefix,
+    NativeEndpoint,
+    NativePair,
+};
+
 NJson::TJsonValue BuildVerificationProblem(
     const TRBOSemanticSnapshotBoundaryResultV1& initial,
     const TRBOSemanticSnapshotBoundaryResultV1& final,
     ui64 timeoutMs = 10'000,
-    bool diagnosticTransformationPrefix = false,
-    const TString& query = {},
-    bool nativeEndpoint = false)
+    EVerificationMode mode = EVerificationMode::SemanticEndpoint,
+    const TString& query = {})
 {
+    const bool native = mode == EVerificationMode::NativeEndpoint || mode == EVerificationMode::NativePair;
     auto tempDir = TTempDir::NewTempDir(GetOutputPath().GetPath());
     tempDir.DoNotRemove();
     Cerr << "Verification artifacts: " << tempDir.Path().GetPath() << Endl;
@@ -549,41 +556,48 @@ NJson::TJsonValue BuildVerificationProblem(
     const auto initialPath = tempDir.Path() / "initial.json";
     const auto finalPath = tempDir.Path() / "final.json";
     const auto formulaPath = tempDir.Path() / "problem.smt2";
-    TFileOutput(initialPath.GetPath()).Write(nativeEndpoint ? initial.NativeStructureJson : initial.Json);
-    TFileOutput(finalPath.GetPath()).Write(nativeEndpoint ? final.NativeStructureJson : final.Json);
+    TFileOutput(initialPath.GetPath()).Write(native ? initial.NativeStructureJson : initial.Json);
+    TFileOutput(finalPath.GetPath()).Write(native ? final.NativeStructureJson : final.Json);
 
     TShellCommand command(BinaryPath(
         "ydb/core/kqp/opt/rbo/verification/bin/kqp_rbo_verify"));
-    if (nativeEndpoint) {
+    if (mode == EVerificationMode::NativeEndpoint) {
         command << "--native-endpoint";
+    } else if (mode == EVerificationMode::NativePair) {
+        command << "--native";
     }
     command
         << initialPath.GetPath()
         << finalPath.GetPath()
         << "--rows" << "2"
         << "--timeout-ms" << ToString(timeoutMs);
-    if (!nativeEndpoint) {
+    if (!native) {
         // The native endpoint also checks restricted proofs on a reachable
         // exclusion. Requesting the explicit formula disables that pass.
         command << "--emit-smt" << formulaPath.GetPath();
     }
-    if (diagnosticTransformationPrefix) {
+    if (mode == EVerificationMode::SemanticPrefix) {
         command << "--diagnostic-transformation-prefix";
+    } else if (mode == EVerificationMode::NativePair) {
+        command << "--diagnostic-observation-snapshot" << initialPath.GetPath();
     }
     command << "--solver" << HermeticSolver();
     command.Run();
-    TFileOutput((tempDir.Path() / "verdict.json").GetPath()).Write(command.GetOutput());
+    // Admission failures are emitted on stderr with exit code 2.
+    const auto& report = command.GetOutput().empty() ? command.GetError() : command.GetOutput();
+    TFileOutput((tempDir.Path() / "verdict.json").GetPath()).Write(report);
     TFileOutput((tempDir.Path() / "verifier.stderr").GetPath()).Write(command.GetError());
     UNIT_ASSERT_C(
         command.GetExitCode().Defined(),
         command.GetError() << command.GetOutput());
 
     NJson::TJsonValue verdict;
-    UNIT_ASSERT_C(!command.GetOutput().empty(), command.GetError());
-    UNIT_ASSERT_C(
-        NJson::ReadJsonTree(command.GetOutput(), &verdict, true),
-        command.GetOutput());
+    UNIT_ASSERT_C(NJson::ReadJsonTree(report, &verdict, true), report);
     const TString status = verdict["status"].GetStringSafe();
+    if (mode == EVerificationMode::NativePair && status == "UNSUPPORTED") {
+        UNIT_ASSERT_VALUES_EQUAL_C(command.GetExitCode().GetRef(), 2, report);
+        return verdict;
+    }
     const int expectedExitCode =
         status == "VERIFIED_BOUNDED"
             ? 0
@@ -597,7 +611,7 @@ NJson::TJsonValue BuildVerificationProblem(
         command.GetExitCode().GetRef(),
         expectedExitCode,
         command.GetError() << command.GetOutput());
-    UNIT_ASSERT_C(nativeEndpoint || formulaPath.Exists(), command.GetOutput());
+    UNIT_ASSERT_C(native || formulaPath.Exists(), command.GetOutput());
     return verdict;
 }
 
@@ -610,13 +624,14 @@ struct TSnapshotPair {
 TVector<TRBOSemanticSnapshotBoundaryResultV1> CaptureBoundaries(
     TKikimrRunner& kikimr,
     const TString& query,
-    bool native)
+    bool native,
+    const TString& stage = {})
 {
     NYql::TExprContext moduleContext;
     NYql::IModuleResolver::TPtr moduleResolver;
     UNIT_ASSERT(NYql::GetYqlDefaultModuleResolver(moduleContext, moduleResolver));
 
-    auto sink = std::make_shared<TRecordingSemanticSnapshotSink>(std::nullopt, TString{}, native);
+    auto sink = std::make_shared<TRecordingSemanticSnapshotSink>(std::nullopt, stage, native);
     auto host = MakeHost(
         kikimr.GetTestServer(),
         std::move(moduleResolver),
@@ -626,12 +641,18 @@ TVector<TRBOSemanticSnapshotBoundaryResultV1> CaptureBoundaries(
     const auto prepared = kikimr.GetTestServer().GetRuntime()->RunCall([host, query, settings] {
         return host->SyncPrepareDataQuery(query, settings);
     });
-    UNIT_ASSERT_C(prepared.Success(), prepared.Issues().ToString());
+    // A requested stage stops preparation as soon as its snapshot is saved.
+    UNIT_ASSERT_C(prepared.Success() == stage.empty(), prepared.Issues().ToString());
 
     auto results = sink->Extract();
-    UNIT_ASSERT_VALUES_EQUAL(results.size(), 2);
+    UNIT_ASSERT_VALUES_EQUAL_C(results.size(), 2, prepared.Issues().ToString());
     UNIT_ASSERT(results[0].Boundary == ERBOSemanticSnapshotBoundaryV1::Initial);
-    UNIT_ASSERT(results[1].Boundary == ERBOSemanticSnapshotBoundaryV1::Final);
+    if (stage.empty()) {
+        UNIT_ASSERT(results[1].Boundary == ERBOSemanticSnapshotBoundaryV1::Final);
+    } else {
+        UNIT_ASSERT(results[1].Boundary == ERBOSemanticSnapshotBoundaryV1::TransformationPrefix);
+        UNIT_ASSERT_VALUES_EQUAL(results[1].CompletedStage, stage);
+    }
     return results;
 }
 
@@ -645,7 +666,7 @@ TSnapshotPair CaptureRealHostSnapshotPair(
     UNIT_ASSERT(initial["stage_graph"].IsNull());
     UNIT_ASSERT(final["stage_graph"].IsMap());
 
-    auto verdict = BuildVerificationProblem(results[0], results[1], 10'000, false, query);
+    auto verdict = BuildVerificationProblem(results[0], results[1], 10'000, EVerificationMode::SemanticEndpoint, query);
     return {
         .Initial = std::move(initial),
         .Final = std::move(final),
@@ -785,7 +806,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             results[0],
             results[1],
             10'000,
-            true);
+            EVerificationMode::SemanticPrefix);
         UNIT_ASSERT_VALUES_EQUAL(
             verdict["status"].GetStringSafe(),
             "VERIFIED_BOUNDED");
@@ -946,7 +967,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             UNIT_ASSERT(boundary.ResultOrdinal);
             UNIT_ASSERT_VALUES_EQUAL(*boundary.ResultOrdinal, 0);
         }
-        const auto verdict = BuildVerificationProblem(plans.front(), plans.back(), 10'000, false, query, true);
+        const auto verdict = BuildVerificationProblem(plans.front(), plans.back(), 10'000, EVerificationMode::NativeEndpoint, query);
         UNIT_ASSERT_VALUES_EQUAL(verdict["status"].GetStringSafe(), "VERIFIED_BOUNDED");
     }
 
@@ -2842,7 +2863,7 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         auto kikimr = MakeTpcdsRunner(true, 2);
         CreateRuntimeStringTable(kikimr, 2);
         const auto plans = CaptureBoundaries(kikimr, query, true);
-        const auto verdict = BuildVerificationProblem(plans.front(), plans.back(), 10'000, false, query, true);
+        const auto verdict = BuildVerificationProblem(plans.front(), plans.back(), 10'000, EVerificationMode::NativeEndpoint, query);
         UNIT_ASSERT_VALUES_EQUAL_C(verdict["status"].GetStringSafe(), "UNKNOWN", NJson::WriteJson(verdict, false));
         UNIT_ASSERT_STRING_CONTAINS(verdict["reason"].GetStringSafe(), "unwrap may receive NULL");
         const auto& restricted = verdict["restricted_proofs"]["not_null_columns"];
@@ -3414,12 +3435,84 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         UNIT_ASSERT_VALUES_EQUAL(verdict["task_bound"].GetIntegerSafe(), 2);
     }
 
+    Y_UNIT_TEST(RealHostVerifiesPrunedGroupingSetMultiplicity) {
+        auto kikimr = MakeTpcdsRunner();
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto created = session.ExecuteSchemeQuery(
+            "CREATE TABLE `/Root/RboGroups` (Id Int64 NOT NULL, PRIMARY KEY (Id));").GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        const TString query = R"(
+            PRAGMA YqlSelect = 'force';
+            SELECT COUNT(*) AS Groups FROM (
+                SELECT COUNT(*) AS Unused FROM `/Root/RboGroups`
+                GROUP BY GROUPING SETS ((Id), ())
+            ) AS g;
+        )";
+        // The group keys still determine cardinality even after all result
+        // columns are pruned. Expansion also creates a scalar group without traits.
+        for (const TString& stage : {TString("Early pruning"), TString("Expand aggregation")}) {
+            const auto plans = CaptureBoundaries(kikimr, query, true, stage);
+            for (const auto& plan : plans) {
+                UNIT_ASSERT_C(plan.IsSupported(), stage << ": " << plan.UnsupportedReason);
+            }
+            for (auto mode : {EVerificationMode::NativePair, EVerificationMode::SemanticPrefix}) {
+                const auto verdict = BuildVerificationProblem(plans.front(), plans.back(), 10'000, mode, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(verdict["status"].GetStringSafe(), "VERIFIED_BOUNDED",
+                    stage << ": " << NJson::WriteJson(verdict, false));
+            }
+        }
+    }
+
     Y_UNIT_TEST(RealHostPreservesUnusedGroupingSetMultiplicity) {
         auto kikimr = MakeTpcdsRunner();
         auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
         const auto created = tableSession.ExecuteSchemeQuery(
             "CREATE TABLE `/Root/RboEmptyGrouping` (Id Int64 NOT NULL, PRIMARY KEY (Id));").GetValueSync();
         UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        const TString query = R"(
+            PRAGMA YqlSelect = 'force';
+            SELECT COUNT(*) AS Groups FROM (
+                SELECT COUNT(*) AS Unused FROM `/Root/RboEmptyGrouping`
+                GROUP BY GROUPING SETS ((), ())
+            ) AS g;
+        )";
+        const auto plans = CaptureBoundaries(kikimr, query, true, "Early pruning");
+        UNIT_ASSERT_C(plans.front().IsSupported(), plans.front().UnsupportedReason);
+        const auto compare = [&](const auto& candidate) {
+            return BuildVerificationProblem(plans.front(), candidate, 10'000, EVerificationMode::NativePair, query);
+        };
+        // Independent reference: each global COUNT emits one row, even on an
+        // empty table. Losing a UNION ALL arm must be observable.
+        for (const bool both : {true, false}) {
+            const TString branch = "SELECT COUNT(*) AS n FROM `/Root/RboEmptyGrouping`";
+            const TString reference = TStringBuilder()
+                << "PRAGMA YqlSelect = 'force'; SELECT COUNT(*) AS Groups FROM ("
+                << branch << (both ? TString(" UNION ALL ") + branch : TString{}) << ") AS g;";
+            const auto candidate = CaptureBoundaries(kikimr, reference, true, "Early pruning");
+            const auto verdict = compare(candidate.back());
+            UNIT_ASSERT_VALUES_EQUAL_C(verdict["status"].GetStringSafe(),
+                (both ? "VERIFIED_BOUNDED" : "COUNTEREXAMPLE"), NJson::WriteJson(verdict, false));
+        }
+
+        const auto verdict = compare(plans.back());
+        if (plans.back().IsSupported()) {
+            UNIT_ASSERT_VALUES_EQUAL_C(verdict["status"].GetStringSafe(), "VERIFIED_BOUNDED",
+                NJson::WriteJson(verdict, false));
+        } else {
+            // Main can replace the GroupingSets template with EmptySource.
+            // Assert both diagnostics before the next stage dereferences it.
+            // replay_grouping_sets.py runs the unsafe query in its own process.
+            UNIT_ASSERT_STRING_CONTAINS(plans.back().UnsupportedReason, "GroupingSets must have one Aggregate template input");
+            UNIT_ASSERT_VALUES_EQUAL(verdict["status"].GetStringSafe(), "UNSUPPORTED");
+            UNIT_ASSERT_STRING_CONTAINS(verdict["reason"].GetStringSafe(), "GroupingSets requires an Aggregate template");
+        }
+        const TString visible = R"(
+            PRAGMA YqlSelect = 'force';
+            SELECT COUNT(*) AS Groups, SUM(n) AS RowsTotal FROM (
+                SELECT COUNT(*) AS n FROM `/Root/RboEmptyGrouping`
+                GROUP BY GROUPING SETS ((), ())
+            ) AS g;
+        )";
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         for (const bool populated : {false, true}) {
             if (populated) {
@@ -3430,15 +3523,19 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
                     .BulkUpsert("/Root/RboEmptyGrouping", std::move(rows)).GetValueSync();
                 UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
             }
-            const auto result = session.ExecuteQuery(R"(
-                PRAGMA YqlSelect = 'force';
-                SELECT COUNT(*) AS Groups FROM (
-                    SELECT COUNT(*) AS Unused FROM `/Root/RboEmptyGrouping`
-                    GROUP BY GROUPING SETS ((), ())
-                ) AS g;
-            )", NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+            const auto result = session.ExecuteQuery(visible, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[2u]]");
+            NYdb::TResultSetParser parser(result.GetResultSet(0));
+            UNIT_ASSERT(parser.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("Groups").GetUint64(), 2);
+            const auto total = parser.ColumnParser("RowsTotal").GetOptionalUint64();
+            UNIT_ASSERT(total && *total == (populated ? 4u : 0u));
+            UNIT_ASSERT(!parser.TryNextRow());
+            if (plans.back().IsSupported()) {
+                const auto original = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+                UNIT_ASSERT_C(original.IsSuccess(), original.GetIssues().ToString());
+                UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(original.GetResultSet(0)), "[[2u]]");
+            }
         }
     }
 
