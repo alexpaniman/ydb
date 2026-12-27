@@ -318,6 +318,12 @@ def _row_literal_range(reader, root, key, catalog, used, scan_columns):
     require(lo or hi, "missing both row boundaries")
     require(lo[:-1] == hi[:-1], "row interval needs an identical point prefix")
 
+    # FillKeyRange marks identical serialized bounds (including the flag
+    # and parameter names) as a point before binding. ExtractRanges uses
+    # that point only for a complete key, even with two exclusive ends.
+    if len(lo) == len(key) and lo == hi and lo_inclusive == hi_inclusive:
+        lo_inclusive = hi_inclusive = True
+
     # MakeKeyRange pads an inclusive lower or exclusive upper prefix with
     # NULL. The other prefixes end at +infinity. For required keys this
     # compares exactly the supplied prefix, leaving the suffix unrestricted.
@@ -713,6 +719,20 @@ def _direct_comparison(value, columns):
         return None
     name = operators[value["kind"]]
     return DEFAULT_SCALAR_HANDLERS[name](name, args).expression
+
+
+def check_inline_row_range(predicate):
+    """Reject the obsolete full-key predicate emitted before point reads were modeled."""
+    # The inline literal-range exporter accepts only a complete Int32/64
+    # key. Composite keys use _row_literal_range and may have strict prefixes.
+    if not isinstance(predicate, dict) or predicate.get("kind") != "and":
+        return
+    args = predicate.get("args")
+    if isinstance(args, list) and len(args) == 2 and all(isinstance(a, dict) for a in args):
+        lo, hi = args
+        require(not (lo.get("kind") == "gt" and hi.get("kind") == "lt"
+                     and lo.get("left") == hi.get("left") and lo.get("right") == hi.get("right")),
+                "obsolete equal exclusive row range, recapture with the current exporter")
 
 
 def storage_predicate(value, columns=None):

@@ -317,6 +317,19 @@ class DecimalRangeTest(unittest.TestCase):
 
 
 class LiteralRowRangeTest(unittest.TestCase):
+    def test_old_inline_exclusive_point_requires_recapture(self):
+        from native_adapter.storage import check_inline_row_range
+
+        key = {"kind": "column", "column": "a"}
+        p = {"kind": "parameter", "parameter": "$p", "type": "Int32", "nullable": False}
+        lo = {"kind": "gt", "left": key, "right": p}
+        hi = {**lo, "kind": "lt"}
+        check_inline_row_range({"kind": "eq", "left": key, "right": p})
+        check_inline_row_range({"kind": "and", "args": [lo, {**hi, "kind": "lte"}]})
+        check_inline_row_range({"kind": "and", "args": [lo, {**hi, "right": {**p, "parameter": "$q"}}]})
+        with self.assertRaisesRegex(AdapterError, "recapture"):
+            check_inline_row_range({"kind": "and", "args": [lo, hi]})
+
     @staticmethod
     def read(lower, upper, *, inclusive=True, view=""):
         from native_adapter.storage import storage_range
@@ -353,7 +366,7 @@ class LiteralRowRangeTest(unittest.TestCase):
         rows = [(41, 0), (42, -1), (42, 0), (42, 1), (43, 0)]
         for lower, upper, inclusive, expected in (
             ([42], [42], True, rows[1:4]), ([42], [42], False, []),
-            ([42, 0], [42, 0], True, rows[2:3]), ([42, 0], [42, 0], False, []),
+            ([42, 0], [42, 0], True, rows[2:3]), ([42, 0], [42, 0], False, rows[2:3]),
             ([42, -1], [42, 1], False, rows[2:3]), ([43], [41], True, []),
         ):
             with self.subTest(lower=lower, upper=upper, inclusive=inclusive):

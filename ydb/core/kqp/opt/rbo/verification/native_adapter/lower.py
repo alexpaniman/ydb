@@ -22,7 +22,7 @@ from .scalars import (
     float_literal, numeric_cast, tuple_comparison,
 )
 from .storage import (
-    check_ordered_reads, olap_filter, olap_json_projection, ordered_column_prefix, ordered_row_read,
+    check_inline_row_range, check_ordered_reads, olap_filter, olap_json_projection, ordered_column_prefix, ordered_row_read,
     storage_predicate, storage_range,
 )
 from .subplans import Subplans
@@ -1195,6 +1195,8 @@ class Lowerer:
             limit = self.scalar(roles["limit"], None, {}).expression if roles["limit"] is not None else None
             require(limit == semantic["pushed_limit"], "physical read limit differs from native expression")
             if semantic.get("predicate") is not None:
+                if semantic.get("storage") == "row" and roles["literal_range"] is not None and "native_range" not in semantic:
+                    check_inline_row_range(semantic["predicate"])
                 semantic = {**semantic, "predicate": storage_predicate(semantic["predicate"], schema)}
             if "native_olap_filter" in semantic:
                 semantic = dict(semantic)

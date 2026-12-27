@@ -5289,7 +5289,7 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         }
     }
 
-    Y_UNIT_TEST(NativeRowEqualExclusiveBoundsStayEmpty) {
+    Y_UNIT_TEST(NativeRowIdenticalExclusiveBoundsReadAPoint) {
         for (const TString& keyType : TVector<TString>{"Int32", "Int64"}) {
             for (bool parameter : {false, true}) {
                 const TString key = parameter ? "$p" : "42";
@@ -5300,12 +5300,17 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
                 point.LowerInclusive = point.UpperInclusive = true;
                 const auto before = NativeRowLiteralRange(empty, false, false);
                 const auto after = NativeRowLiteralRange(empty, true, true);
-                const auto changed = NativeRowLiteralRange(point, true, true);
+                const auto inclusive = NativeRowLiteralRange(point, false, false);
                 Parse(before);
                 Parse(after);
-                Parse(changed);
-                UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, after.Json), "VERIFIED_BOUNDED");
-                UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, changed.Json), "COUNTEREXAMPLE");
+                Parse(inclusive);
+                UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, after.Json), "COUNTEREXAMPLE");
+                UNIT_ASSERT_VALUES_EQUAL(Verify(inclusive.Json, after.Json), "VERIFIED_BOUNDED");
+                auto halfOpen = empty;
+                halfOpen.UpperInclusive = true;
+                const auto mixed = NativeRowLiteralRange(halfOpen, true, true);
+                Parse(mixed);
+                UNIT_ASSERT_VALUES_EQUAL(Verify(before.Json, mixed.Json), "VERIFIED_BOUNDED");
             }
         }
     }
@@ -5313,6 +5318,13 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
     Y_UNIT_TEST(NativeRowRangeRequiredParametersShareLogicalInputs) {
         const TNativeRowRangeOptions options{
             .Lower = TString("$lower"), .Upper = TString("$upper"), .Parameters = true};
+        auto strict = options;
+        strict.LowerInclusive = strict.UpperInclusive = false;
+        const auto logical = NativeRowLiteralRange(strict, false, false);
+        const auto physical = NativeRowLiteralRange(strict, true, true);
+        Parse(logical);
+        Parse(physical);
+        UNIT_ASSERT_VALUES_EQUAL(Verify(logical.Json, physical.Json), "VERIFIED_BOUNDED");
         const auto before = NativeRowLiteralRange(options, false, false);
         const auto after = NativeRowLiteralRange(options, true, true);
         Parse(before);

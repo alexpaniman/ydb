@@ -5302,10 +5302,21 @@ For one required Decimal key the reader accepts a single `RangeFor`
 under `RangeUnion`, `RangeMultiply` with cap 10,000 and `RangeFinalize`.
 The required literal or parameter and the descriptor must have the
 exact key type. The [YQL range expander](../../../../../../yql/essentials/core/yql_opt_range.cpp)
-turns `===` into ordinary equality and excludes NaN from ordered comparisons.
-Inequality includes the NaN point. These semantics justify using a scalar
-comparison for membership. The result does not generalize to a raw Decimal
-storage point, where a NaN key can identify a row.
+intersects a computed point with the non-NaN domain. Inequality includes
+the NaN point. These two cases admit SQL equality and its complement.
+For ordered ranges the reader reconstructs the physical bounds. A lower
+bound from `>` or `>=` ends at an exclusive NaN key. An upper bound from
+`<` or `<=` starts at the beginning of the table.
+
+Decimal row keys use signed numeric order including the special values.
+Column storage [compares the bytes](../../../../../library/formats/arrow/switch/compare.h)
+of the little-endian 128-bit representation as unsigned bytes. The two
+[SMT comparisons](rbo_verifier/decimal.py) keep these orders separate
+from SQL comparisons. A reversed column interval can fail before reading
+any rows. The reader records this as `open_error` and the verifier checks
+it even for an empty table. This contract requires an unconditional scan
+without a pushed limit. The [runtime replay](runtime_ut/replay_decimal_ranges.py)
+checks literals and parameters against both storage engines.
 
 For row-store literal boundaries the native reader checks the key types,
 order, bindings and inclusive flags. Both ends must give the same number
@@ -5315,9 +5326,13 @@ and two comparisons on the last field. In [MakeKeyRange](../../../executer_actor
 NULL padding is below any required suffix and missing cells are above it.
 Hence a pair of inclusive boundaries on the same prefix retains all its
 suffixes. [FillKeyRange](../../../query_compiler/kqp_query_compiler.cpp)
-requires both endpoints to be inclusive to mark a point. `ExtractRanges`
-also checks the full key length. Equal exclusive endpoints give an empty
-interval. This argument assumes the compiler fix in `ffdf5f19c42`.
+marks byte-identical serialized endpoints as a point before binding
+parameters. For a complete key, `ExtractRanges` follows that flag even
+when both endpoints are exclusive. Thus `k > 42 AND k < 42` can read
+the row at 42. A shorter prefix, bounds with different inclusive flags,
+or two distinct parameters bound to the same value still use interval
+semantics. Recapture older inline predicates for identical exclusive
+endpoints before checking them on this compiler.
 
 On column storage a composite primary-key read uses the computed range
 expression. For required integral and date/time keys the exporter follows

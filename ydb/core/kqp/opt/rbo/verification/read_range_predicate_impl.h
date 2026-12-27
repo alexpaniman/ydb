@@ -658,8 +658,15 @@ private:
         if (Range.ExpectedMaxRanges && *Range.ExpectedMaxRanges != 1) {
             Unsupported("Row literal read range ExpectedMaxRanges must be absent or one");
         }
-        // FillKeyRange marks a point only when both bounds are inclusive.
-        // Equal exclusive bounds therefore keep both strict inequalities.
+        // FillKeyRange compares serialized bounds, including the inclusive
+        // bit and any parameter name, before parameters are bound. For the
+        // complete Int32/Int64 key checked above, ExtractRanges then does a
+        // point lookup even when both equal bounds are exclusive.
+        if (lower.Value && lower.Inclusive == upper.Inclusive && lower.Value == upper.Value) {
+            auto point = BinaryExpr("eq", ColumnExpr(KeyOutput), *lower.Value);
+            AuditExactScalarExpression(point);
+            return point;
+        }
         auto args = JsonArray();
         if (lower.Value) {
             args.AppendValue(BinaryExpr(lower.Inclusive ? "gte" : "gt",
