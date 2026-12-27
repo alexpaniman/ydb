@@ -35,6 +35,10 @@ DEPENDS(
     ydb/core/kqp/opt/rbo/verification/bin
 )
 
+# The native fixtures also invoke the offline verifier and Z3. Split them
+# across processes to keep each batch within the medium test limit.
+FORK_SUBTESTS()
+SPLIT_FACTOR(4)
 SIZE(MEDIUM)
 REQUIREMENTS(cpu:2)
 

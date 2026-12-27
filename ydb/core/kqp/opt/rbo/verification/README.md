@@ -397,6 +397,17 @@ For native builds and tests, run `balance ./ya make` in the worktree root.
 Keep `balance` for filtered tests and retries too. These can compile and
 link dependencies even when the test itself is small.
 
+For the full verifier suite on a busy Linux worker, use the following
+command. The Flake8 estimate schedules the larger Python test files in
+smaller batches. All checks still run with the usual one-minute lint limit.
+
+```bash
+set -o pipefail
+balance ./ya make --build relwithdebinfo --auto-clean=no \
+  -DRBO_LOW_MEMORY_LINK=yes -DFLAKE8_FILE_PROCESSING_TIME=15 \
+  --keep-going -tA ydb/core/kqp/opt/rbo/verification 2>&1 | tail -40
+```
+
 On memory-constrained Linux hosts [the local build guard](tools/run_limited.py)
 can also cap the local process tree. With `RBO_BUILD_CPUS=1` it pins that
 tree to one CPU, sets an 8 GiB data limit and a 64 GiB address-space limit
