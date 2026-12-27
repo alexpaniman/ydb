@@ -99,8 +99,12 @@ def lower_source(lowerer, node, row_type):
         columns.append({"source": key, "output": ident})
     if name is None:
         return _empty_list(lowerer, node, schema)
-    require(node["stage_id"] is None and not node["physical_properties_present"],
-            "AS_TABLE requires a logical leaf")
+    if lowerer.execution is None:
+        require(node["stage_id"] is None and not node["physical_properties_present"],
+                "AS_TABLE requires a logical leaf")
+    else:
+        require(node["stage_id"] is not None and node["physical_properties_present"],
+                "missing routed AS_TABLE leaf")
     # Repeated parameters share all rows, including duplicates. No key,
     # storage width, distribution or physical scan order is implied.
     table = {"name": f"AS_TABLE({name})", "unique_keys": [], "columns": [

@@ -1,4 +1,4 @@
-"""Logical AS_TABLE declarations, column binding and list multiplicity."""
+"""AS_TABLE declarations, column binding, task placement and list multiplicity."""
 
 import copy
 import unittest
@@ -6,8 +6,8 @@ import unittest
 from native_adapter import AdapterError
 from native_adapter.lower import lower
 from native_adapter.tests.test_adapter import Fixture, SOLVER, hx, row_type
-from rbo_verifier.ir import Scan, parse_snapshot
-from rbo_verifier.verify import build_transformation_pair_problem, solve
+from rbo_verifier.ir import Scan, SnapshotError, parse_snapshot, stage_task_counts
+from rbo_verifier.verify import build_problem, build_transformation_pair_problem, solve
 
 
 def source(*, name="$rows", nullable=False):
@@ -46,7 +46,41 @@ def with_second_source(other):
     return f
 
 
+def parameter_stage():
+    raw = source(nullable=True).raw
+    raw["stage_graph_present"] = True
+    raw["stage_graph"]["stage_ids"] = [5]
+    for node in raw["operators"]:
+        node["complete"] = False
+        if node["kind"] != "Root":
+            node.update(stage_id=5, physical_properties_present=True)
+    stage = {"id": "s0", "inputs": [], "nodes": ["o2", "o1", "o0"],
+             "outputs": [{"index": 0, "node": "o0"}], "source_storage": None}
+    raw["execution"] = {"reads": {}, "graph": {
+        "assumptions": [], "root_stage": "s0", "stages": [stage], "edges": []}}
+    return raw
+
+
 class TableParameterTest(unittest.TestCase):
+    def test_external_parameter_requires_one_compute_task_and_no_storage_properties(self):
+        raw = parameter_stage()
+        self.assertEqual(stage_task_counts(parse_snapshot(lower(raw))), {"s0": 1})
+        for storage in ("row", "column"):
+            raw["execution"]["graph"]["stages"][0]["source_storage"] = storage
+            with self.assertRaisesRegex(SnapshotError, "unpartitioned parameter"):
+                parse_snapshot(lower(raw))
+        raw = parameter_stage()
+        raw["operators"][-1]["physical_properties_present"] = False
+        with self.assertRaisesRegex(AdapterError, "missing routed"):
+            lower(raw)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_compute_task_observes_each_parameter_row_once(self):
+        before = parse_snapshot(lower(source(nullable=True).raw))
+        after = parse_snapshot(lower(parameter_stage()))
+        problem = build_problem(before, after, 2, 5000, explicit_rows=True)
+        self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+
     def test_scan_resolves_output_ids_by_registry_name(self):
         f = source(nullable=True)
         raw = f.raw

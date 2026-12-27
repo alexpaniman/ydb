@@ -7,6 +7,7 @@ A physical comparison consumes the same task bounds as this pass.
 from __future__ import annotations
 
 from dataclasses import replace
+import re
 from typing import Mapping
 
 from . import decimal
@@ -348,7 +349,19 @@ def validate_stage_graph(
             outputs[(stage.id, output.index)] = output.node
 
         scans = [plan_nodes[node_id] for node_id in stage.nodes if isinstance(plan_nodes[node_id], Scan)]
-        if stage.source_storage is None and scans:
+        # The adapter reserves this synthetic relation for a declared
+        # List<Struct> on an external EmptySource. DQ iterates the entire
+        # parameter once in a compute task, without storage partitioning.
+        parameter_scans = [s for s in scans if re.fullmatch(r"AS_TABLE\(\$[A-Za-z_][A-Za-z_0-9]*\)", s.table)]
+        if parameter_scans:
+            scan = parameter_scans[0]
+            table = snapshot.table_map()[scan.table]
+            if (len(scans) != 1 or stage.inputs or stage.source_storage is not None or scan.storage is not None
+                    or scan.pushed_limit is not None or scan.predicate is not None or scan.open_error is not None
+                    or scan.predicate_columns or table.unique_keys or table.primary_key is not None
+                    or table.derived_from is not None or table.uniform_column_shard_keys):
+                _fail(stage_path, "AS_TABLE requires one unpartitioned parameter source")
+        elif stage.source_storage is None and scans:
             _fail(f"{stage_path}.source_storage", "a scan stage must declare source storage")
         if stage.source_storage is not None:
             if len(scans) != 1 or stage.inputs:
