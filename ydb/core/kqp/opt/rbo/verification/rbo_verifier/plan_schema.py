@@ -38,6 +38,7 @@ def validate_node_options(node: PlanNode, path: str) -> None:
         if node.limit is not None:
             _validate_limit_literal(node.limit, f"{path}.limit")
     elif isinstance(node, Scan):
+        _bool(node.error_on_nonempty, f"{path}.error_on_nonempty")
         if node.storage not in (None, "row", "column"):
             _fail(path, "scan storage must be row or column")
         if node.pushed_limit is not None:
@@ -74,9 +75,12 @@ def infer_plan_schemas(
     if snapshot.has_scan_error:
         # A scan may not be opened under a skipped subplan or an early
         # limit. Only the unconditional single-source contract is covered.
-        if (snapshot.plan.subplans or any(not isinstance(node, (Scan, Filter, Project)) for node in nodes.values())
+        def consumes_input(node):
+            return isinstance(node, (Scan, Filter, Project)) or isinstance(node, Sort) and node.limit is None
+
+        if (snapshot.plan.subplans or not all(map(consumes_input, nodes.values()))
                 or sum(isinstance(node, Scan) for node in nodes.values()) != 1):
-            _fail("snapshot.plan", "scan opening errors require a single unconditional read with filters and maps")
+            _fail("snapshot.plan", "scan errors require a single unconditional read with filters, maps or full sorts")
     binary64_mode = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
     schemas: dict[str, dict[str, Column]] = {}
     visiting: set[str] = set()
@@ -178,6 +182,10 @@ def _scan(node: Scan, tables: Mapping[str, Table], binary64_mode: bool) -> dict[
     if table is None:
         _fail(f"node {node.id!r}", f"unknown table {node.table!r}")
     table_columns = table.column_map()
+    if node.error_on_nonempty and (
+            node.storage != "column" or node.pushed_limit is not None or table.derived_from is not None
+            or node.predicate is not None or node.open_error is not None):
+        _fail(f"node {node.id!r}.error_on_nonempty", "filter initialization requires a full column read")
     if node.open_error is not None:
         path = f"node {node.id!r}.open_error"
         if node.storage != "column" or node.pushed_limit is not None or table.derived_from is not None:

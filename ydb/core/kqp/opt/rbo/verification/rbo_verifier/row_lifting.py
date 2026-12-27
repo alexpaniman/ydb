@@ -4,7 +4,10 @@ The body is an independent map/filter on each occurrence. A common outer
 DISTINCT on exactly the visible tuple, followed by a common unordered TAKE,
 preserves equality of the complete bags. A common visible sort and positive
 prefix also preserve equality, including every choice of tie order.
-On a singleton these suffixes are identities.
+On a singleton these suffixes are identities. A scan opening error is
+independent of rows. A failed initialization on a nonempty read is the
+disjunction of the same error on each singleton. The empty case is
+checked separately by allowing the singleton's presence bit to be false.
 """
 from dataclasses import dataclass
 

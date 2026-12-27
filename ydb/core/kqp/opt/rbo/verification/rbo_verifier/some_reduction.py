@@ -120,7 +120,7 @@ def selection(snapshot: Snapshot) -> Selection | None:
         arguments = {k: aliases[v] if v is not None else None for k, v in arguments.items()}
         node = nodes[node.input]
     scan, filters = filtered_scan(node, nodes)
-    if scan is None or scan.pushed_limit is not None or scan.open_error is not None:
+    if scan is None or scan.pushed_limit is not None or scan.can_fail:
         return None
     table = snapshot.table_map()[scan.table]
     if table.derived_from is not None:

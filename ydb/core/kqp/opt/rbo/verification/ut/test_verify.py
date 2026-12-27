@@ -9096,6 +9096,27 @@ class StageGraphRestrictedModelTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, "run through ya or set RBO_Z3 for solver tests")
 class VerificationTest(unittest.TestCase):
+    def test_filter_initializes_on_input_even_if_no_rows_would_pass(self):
+        def snapshot(fails, staged):
+            scan = dict(copy.deepcopy(SCAN_A), storage="column", error_on_nonempty=fails)
+            drop = {"op": "filter", "id": "drop", "input": "a",
+                    "predicate": {"kind": "literal", "type": "Bool", "value": False}}
+            stages = [_stage("source", ["a", "drop"], [], ["drop"], "column")] if staged else None
+            return parse_snapshot(_snapshot_with_stage_graph(
+                _stage_schema("A"), [scan, drop], "drop", ["a.x"], stages, []))
+
+        for failing_side in ("before", "after"):
+            before = snapshot(failing_side == "before", False)
+            after = snapshot(failing_side == "after", True)
+            for bound in (0, 1, 2, 10**18):
+                with self.subTest(failing_side=failing_side, bound=bound):
+                    problem = build_problem(before, after, bound, 5000, use_physical_congruence=True)
+                    result = solve(problem, SOLVER, bound, 5000)
+                    self.assertEqual(result.status, "COUNTEREXAMPLE" if bound else "VERIFIED_BOUNDED")
+                    self.assertEqual(result.witness_error_side, failing_side if bound else None)
+                    if bound:
+                        self.assertTrue(result.witness["A"])
+
     def test_column_range_error_is_observed_even_on_an_empty_table(self):
         def snapshot(operand=None):
             scan = dict(copy.deepcopy(SCAN_A), storage="column")

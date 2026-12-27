@@ -239,7 +239,7 @@ Logical windows are projects with window expressions. Column order and output na
 | IR class | Source | Fields | Interpretation |
 | --- | --- | --- | --- |
 | `EmptySource` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id | Emit one row with no columns. This lets a scalar query run without a table. |
-| `Scan` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, table, columns, predicate, pushed_limit, predicate_columns, storage, open_error | Check for range errors even on empty input. Filter shared rows and expose the requested columns. |
+| `Scan` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, table, columns, predicate, pushed_limit, predicate_columns, storage, open_error, error_on_nonempty | Check range errors on open and filter initialization on the first input row. Filter shared rows and expose the requested columns. |
 | `PointLookup` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, input, table, keys, columns | Match each probe on the complete physical key. Two NULL key parts match. |
 | `Project` | [rbo_verifier/project_evaluation.py](../rbo_verifier/project_evaluation.py) | id, input, columns, ordered, logical_window | Evaluate output columns and errors per row. Windows may require the whole input. |
 | `Filter` | [rbo_verifier/relation.py](../rbo_verifier/relation.py) | id, input, predicate | Keep each occurrence whose predicate is TRUE. Both FALSE and NULL discard it. |

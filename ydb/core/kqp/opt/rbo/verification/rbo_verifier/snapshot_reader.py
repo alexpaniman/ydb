@@ -609,7 +609,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             obj,
             {"id", "op", "table", "columns"},
             path,
-            {"predicate", "pushed_limit", "predicate_columns", "storage", "open_error"},
+            {"predicate", "pushed_limit", "predicate_columns", "storage", "open_error", "error_on_nonempty"},
         )
         columns: list[ScanColumn] = []
         for index, raw_column in enumerate(_array(obj["columns"], f"{path}.columns")):
@@ -642,6 +642,7 @@ def _parse_node(value: Any, path: str) -> PlanNode:
             predicate_columns=tuple(predicate_columns),
             storage=storage,
             open_error=parse_expression(obj["open_error"], f"{path}.open_error") if "open_error" in obj else None,
+            error_on_nonempty=_bool(obj.get("error_on_nonempty", False), f"{path}.error_on_nonempty"),
             predicate=(
                 None
                 if obj.get("predicate") is None

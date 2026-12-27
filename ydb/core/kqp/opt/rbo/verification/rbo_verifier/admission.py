@@ -227,7 +227,7 @@ def _partial_filter(snapshot: Snapshot):
         reject()
     scan = nodes[node.input]
     if (not isinstance(scan, Scan) or scan.storage != "row" or scan.pushed_limit is not None
-            or scan.predicate is not None or scan.open_error is not None or snapshot.table_map()[scan.table].derived_from):
+            or scan.predicate is not None or scan.can_fail or snapshot.table_map()[scan.table].derived_from):
         reject()
 
     pending = [node.predicate]

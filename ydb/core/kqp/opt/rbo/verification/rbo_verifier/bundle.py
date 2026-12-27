@@ -77,7 +77,7 @@ def _common_error_kind(snapshot: Snapshot) -> str | None:
     # then needs replay because the common error may mask it.
     if any(e.kind == "text_call" and e.fingerprint in {"Concat", *UNICODE_CASE} for e in snapshot_expressions(snapshot)):
         return "text_size"
-    if snapshot.plan.subplans:
+    if snapshot.has_scan_error or snapshot.plan.subplans:
         return "modeled"
     for node in snapshot.plan.nodes:
         if isinstance(node, Project):

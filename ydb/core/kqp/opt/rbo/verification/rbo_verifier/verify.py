@@ -291,8 +291,8 @@ class _Inputs:
 
 
 def _select_inputs(request: _Request) -> _Inputs:
-    # Algebraic rewrites assume total reads. A row-independent opening
-    # error is safe for singleton SMT, which still checks the empty input.
+    # Algebraic rewrites assume total reads. Singleton SMT checks both
+    # the empty and nonempty cases, covering open and first-batch errors.
     if request.can_reduce and not any(s.has_scan_error for s in request.originals):
         if request.transformation:
             logical = LogicalComparison(request.roots, request.bound, request.ordered)

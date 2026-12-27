@@ -1935,6 +1935,26 @@ class SnapshotTest(unittest.TestCase):
                 with self.assertRaises(SnapshotError):
                     parse_snapshot(changed)
 
+    def test_filter_initialization_requires_an_unconditional_full_column_read(self):
+        raw = minimal_snapshot()
+        scan = raw["plan"]["nodes"][0]
+        scan.update(storage="column", error_on_nonempty=True)
+        self.assertTrue(parse_snapshot(raw).has_scan_error)
+        truth = {"kind": "literal", "type": "Bool", "value": True}
+        cap = {"kind": "literal", "type": "Uint64", "value": 1}
+        for changes in ({"storage": "row"}, {"predicate": truth}, {"open_error": truth},
+                        {"pushed_limit": cap}, {"error_on_nonempty": 1}):
+            with self.subTest(changes=changes):
+                changed = copy.deepcopy(raw)
+                changed["plan"]["nodes"][0].update(changes)
+                with self.assertRaises(SnapshotError):
+                    parse_snapshot(changed)
+        raw["plan"]["nodes"].append({"op": "limit", "id": "cap", "input": "filter",
+                                     "count": cap, "offset": None, "phase": "undefined"})
+        raw["plan"]["root"] = "cap"
+        with self.assertRaisesRegex(SnapshotError, "unconditional read"):
+            parse_snapshot(raw)
+
     def test_decimal_key_order_is_separate_from_sql_comparison(self):
         raw = minimal_snapshot()
         dtype = "Decimal(10,0)"

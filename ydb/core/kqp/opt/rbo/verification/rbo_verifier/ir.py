@@ -242,6 +242,12 @@ class Scan:
     storage: str | None = None
     # Evaluated once, independently of the table contents and row predicate.
     open_error: Expr | None = None
+    # A failing filter initializer runs only when a full read delivers data.
+    error_on_nonempty: bool = False
+
+    @property
+    def can_fail(self) -> bool:
+        return self.open_error is not None or self.error_on_nonempty
 
     @property
     def task_items_limit(self) -> Expr | None:
@@ -708,7 +714,7 @@ class Snapshot:
 
     @property
     def has_scan_error(self) -> bool:
-        return any(isinstance(n, Scan) and n.open_error is not None for n in self.plan.nodes)
+        return any(isinstance(n, Scan) and n.can_fail for n in self.plan.nodes)
 
     def output_schema(self) -> tuple[Column, ...]:
         schemas = validate_snapshot(self)
