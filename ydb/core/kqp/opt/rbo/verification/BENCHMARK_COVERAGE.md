@@ -38,6 +38,74 @@ and Q17 (integral AVG rounding). All four stay in the formula and preparation
 checks. The floor includes Q49 and Q51. Their proofs track non-null inputs
 through inner joins and preserve independent Window tie choices.
 
+## Fresh main replay
+
+The verifier at `34d6f453718` checks the optimizer from YDB main
+`32979253d20`. All 403 SQL inputs produced native plans, entered
+verification and emitted two-row SMT formulas. The inputs comprise
+22 TPC-H, 99 TPC-DS, 43 ClickBench, 113 JOB, 113 IMDB and 13 SSB queries.
+TPC-DS Q14, Q39, Q44, Q47, Q57 and Q70 used `generic-spilling`.
+Q24 prepared in both modes and counts once. The capture records bind
+the input SQL and the native plan by digest.
+
+| Comparison | Rows per table | Proved | Counterexample | Unknown | Total |
+|---|---:|---:|---:|---:|---:|
+| Logical rewrites | 2 | 889 | 3 | 5 | 897 |
+| Logical rewrites | 10¹⁸ | 883 | 3 | 11 | 897 |
+| Whole logical results | 2 | 403 | 0 | 3 | 406 |
+| Whole logical results | 10¹⁸ | 384 | 0 | 22 | 406 |
+| Initial to physical Final | 2 | 399 | 3 | 1 | 403 |
+| Initial to physical Final | 10¹⁸ | 367 | 3 | 33 | 403 |
+
+The rewrite checks cover 117 TPC-H, 648 TPC-DS and 132 ClickBench
+comparisons. Whole logical checks count each result slot separately.
+Physical checks compare each query's buffered results together at a
+two-task bound. The replay used Z3 4.16.0 with 60 seconds each for
+formula construction and solving. Logical checks enabled
+`--search-scalar-witness`. Large bounds use structural proofs when
+possible. An unknown leaves an obligation open.
+
+* The [three physical counterexamples](FINDINGS.md#main-32979253d20)
+  are TPC-DS Q6, Q14 and Q54. The same queries yield the three local
+  counterexamples in filter pushdown before inlining. The earlier
+  side of that local pair raises the error. In the complete query
+  the physical Final raises it.
+* At two rows the five open rewrites involve scalar cardinality in
+  those queries. At 10¹⁸ there are six more, involving AVG rounding
+  in ClickBench Q10 and TPC-DS Q22, Q27 and Q35, Decimal SUM in
+  TPC-DS Q77 and concatenation length in Q84.
+* TPC-DS Q17 is the only undecided two-row physical query. Its
+  integral average can depend on rounding order. At 10¹⁸ the 33
+  physical gaps comprise 17 rounding checks, 15 Decimal SUM checks
+  and one concatenation length check.
+
+The frozen run below uses older plan boundaries and a smaller input
+set. A main update can add or remove stages. Use the same frozen
+inputs to measure a verifier change.
+
+### Additional SQL checks on main
+
+The [regression inputs](tools/regression_inputs.py) produced 5,272 cases
+in 75 suites. Main prepared 5,255, including twelve Decimal AVG cases
+on retry with spilling. All 5,255 enter the two-row physical check.
+At 10¹⁸ the explicit-row expansion limit can still exclude plans without
+a structural proof. The 17 preparation failures are listed separately.
+
+| Suite | Cases | Preparation failure |
+|---|---|---|
+| Grouping | 03 | HAVING filter count |
+| SetOperations | 01, 02, 09, 10, 12, 13, 15, 17, 19 | Missing members or mismatched schemas before capture |
+| SetOperations | 14 | UNION extends streams of optional Int64 and Int32 |
+| Window | 66, 67 | Duplicate sort index when partition and order keys coincide |
+| Window | 69, 70 | Null child while building an unordered ranking window |
+| GeneratedWindow | 10, 11 | Null child while building an unordered ranking window |
+
+Separately, [generated rule cases](tools/generate_rules.py) gave 2,406
+logical inputs. Main rejected 64 at physical preparation with duplicate
+sort indices. Of the 2,342 prepared queries, 2,097 proved at two rows,
+126 gave witnesses, 64 had an output schema mismatch and 55 were
+inconclusive. These counts include variations of the same rewrite.
+
 ## Current offline results
 
 All 160 frozen queries enter verification. The verifier decides 882 of

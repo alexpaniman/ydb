@@ -6,6 +6,50 @@ are different evidence. The [archived finding inventory](history/pre-audit-refac
 retains the original observations and fix commits; do not read its milestone
 statuses as fresh results.
 
+## Main 32979253d20
+
+The [fresh replay](BENCHMARK_COVERAGE.md#fresh-main-replay) uses the
+optimizer on main, with fallback disabled. The older repair commits in
+the [inventory](FIX_INVENTORY.csv) describe historical work. The
+following cases were checked directly on this revision. Several queries
+can expose one cause. These rows do not give a new defect count.
+
+| Input | Observed outcome | Control |
+|---|---|---|
+| [TPC-DS Q6, Q14 and Q54](#tpc-ds-q6-q14-and-q54-can-raise-a-scalar-error-with-empty-sales-tables), two competing date keys and empty sales tables | New RBO raises a scalar cardinality error. | Legacy returns empty results for Q6 and Q54. Q14 returns six NULLs in one row followed by an empty result. |
+| Scalar subquery in a projection, empty outer relation | New RBO errors when the scalar has two distinct values. | Legacy returns no rows. |
+| [Date parser](runtime_ut/replay_kernel_versions.py) using `%z` in a column filter | New RBO reports that the format requires YQL 2025.05, even on a NULL date. | Legacy and pushdown off return the expected IDs. All modes succeed on an empty table. |
+| [Interval SUM](runtime_ut/replay_interval_sum.py) over three copies of 30,000 days | Scalar and window SUM return 30,000 days in new RBO. | The widened sum overflows on conversion to Interval. Legacy returns NULL. Both return NULL for two rows. |
+| [Decimal primary key ranges](runtime_ut/replay_decimal_ranges.py) | 21 of 40 queries have replayed witnesses. The new plan can change rows or return `BAD_REQUEST`. | With finite and NaN parameter bindings, 24 of 52 runs differ from the expected set. |
+| [Equal exclusive row bounds](runtime_ut/replay_exclusive_ranges.py) | New RBO reads the key for `k > 42 AND k < 42`. Six of 32 cases differ. | Different parameter names bound to the same value and strict bounds on a shorter prefix still give the empty result. |
+| `UNWRAP(S) ORDER BY Id LIMIT 1` with a later NULL | New RBO can raise on the discarded row with two column shards and one scan task per shard. | Legacy and a single shard return the retained string. The unrestricted verifier result stays unknown. |
+| [LEFT JOIN nullability](#outer-join-output-nullability) | New RBO changes an optional output to required. | The returned values match. The client types differ. |
+| Empty correlated `COALESCE(SUM(i.Payload), 0)` | Both optimizers return NULL on an unmatched key. | A grouped left join with the default applied outside the join returns zero. |
+| [Malformed REGEXP](#regexp-pushdown-can-hide-a-compilation-error) | Both optimizers discard the compilation error on pushdown. | With YQL 2026.03 and pushdown off, the first input row triggers the error. |
+
+The [kernel version controls](TRUSTED_CORE.md#filter-initialization-and-yql-versions)
+include both one-row solver witnesses. For the date test, the original
+[optimizer regression](../../../ut/rbo/basic/kqp_rbo_yql_basic_ut.cpp)
+checks an empty table. No input batch reaches its parser. The populated
+case exposed a false equivalence proof in the earlier verifier.
+
+To reproduce the engine checks, start in this directory with a built
+`ydb/tests/tools/kqprun/kqprun`. Each driver saves its SQL and logs in
+a new directory. Offline proof replay needs only Python, Z3 and the
+captured plans.
+
+```bash
+export PYTHONPATH="$PWD"
+work=$(mktemp -d)
+for case in q6 q14 q54 projected outer_join_schema; do
+    python3 runtime_ut/replay_scalar_demand.py "$case" --work "$work/$case"
+done
+python3 runtime_ut/replay_kernel_versions.py --work "$work/filters"
+python3 runtime_ut/replay_interval_sum.py --work "$work/interval"
+python3 runtime_ut/replay_decimal_ranges.py --all --work "$work/decimal"
+python3 runtime_ut/replay_exclusive_ranges.py --work "$work/exclusive"
+```
+
 ## Counting confirmed optimizer findings
 
 We have confirmed **at least 18 distinct new-RBO issues** through native

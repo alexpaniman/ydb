@@ -85,8 +85,11 @@ the three plans it used. It rejects missing or inconsistent evidence.
 
 To find what changed between two optimizer builds, use the
 [revision comparison workflow](offline/README.md#compare-optimizer-revisions).
-It also runs on saved captures. See the [latest offline results](BENCHMARK_COVERAGE.md#current-offline-results)
-for the two-row coverage, remaining gaps and generated SQL cases.
+It also runs on saved captures. The [fresh main replay](BENCHMARK_COVERAGE.md#fresh-main-replay)
+reports results for 403 queries. The [frozen corpus](BENCHMARK_COVERAGE.md#current-offline-results)
+keeps the original 886 comparisons stable across optimizer revisions.
+See the [confirmed examples and replay commands](FINDINGS.md#main-32979253d20)
+for cases where the plans diverge.
 
 For logical plans reading [`AS_TABLE($rows)`](native_adapter/README.md#row-list-parameters),
 `--rows` also bounds the length of each row list. To set a smaller
