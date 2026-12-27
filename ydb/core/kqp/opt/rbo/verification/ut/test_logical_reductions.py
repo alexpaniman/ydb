@@ -141,7 +141,54 @@ def split_some(*, nullable=True, repeat=False, swap=False, parallel=False, kind=
     return parse_snapshot(a), parse_snapshot(b)
 
 
+def grouped_some(*, threshold=0, companion="count", shuffle="a.x", argument="a.k", kind="Double"):
+    def source(staged):
+        raw = _snapshot(staged=staged, type_name=kind)
+        if kind == "Double":
+            raw["semantic_mode"] = BINARY64_SEMANTIC_MODE
+        nodes = raw["plan"]["nodes"]
+        raw["plan"]["output"] = ["a.x", "v", "n"]
+        predicate = dict(kind="gt", left=dict(kind="column", column="a.x"),
+                         right=dict(kind="literal", type="Int64" if staged else "Int32", value=threshold if staged else 0))
+        some = dict(input="a.k", output="v", function="some", type=kind, nullable=True, distinct=False, unwrap=False)
+        extra = dict(input=argument if staged else "a.k", output="n", function=companion,
+                     type="Uint64" if companion == "count" else "Int64", nullable=companion != "count",
+                     distinct=False, unwrap=False)
+        if staged:
+            scan, partial, final = nodes
+            scan["predicate"] = predicate
+            partial.update(keys=["a.x"], aggregates=[dict(some, output="p"), dict(extra, output="q")])
+            final.update(keys=["a.x"], aggregates=[dict(some, input="p"),
+                                                   dict(extra, input="q", function="sum" if companion == "count" else companion)])
+            raw["stage_graph"]["edges"][0].update(keys=[shuffle], hash_function="HashV2")
+        else:
+            nodes[-1].update(input="filtered", keys=["a.x"], aggregates=[some, extra])
+            nodes.insert(1, dict(id="filtered", op="filter", input="a", predicate=predicate))
+        return parse_snapshot(raw)
+
+    return source(False), source(True)
+
+
 class PhysicalSomeTest(unittest.TestCase):
+    def test_grouped_some_requires_a_hash_of_group_keys(self):
+        with self.assertRaisesRegex(SnapshotError, "single routed scan"):
+            grouped_some(shuffle="p")
+        for options in ({}, {"kind": "Int64", "companion": "min"}):
+            before, after = grouped_some(**options)
+            check = verify.build_problem(before, after, 10**18, 5000, use_physical_congruence=True)
+            self.assertEqual(check.proof_method, "physical_plan_congruence")
+
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_grouped_some_checks_both_filter_membership_and_companions(self):
+        for options in ({}, {"argument": "a.x"}, {"threshold": 1}):
+            with self.subTest(options=options):
+                before, after = grouped_some(**options)
+                # Cross-check the positive case against explicit task rows.
+                check = verify.build_problem(before, after, 1, 5000, use_physical_congruence=bool(options))
+                self.assertIsNone(check.proof_method)
+                expected = "COUNTEREXAMPLE" if options else "VERIFIED_BOUNDED"
+                self.assertEqual(verify.solve(check, SOLVER, 1, 5000).status, expected)
+
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_shared_order_across_scalar_types_still_needs_two_row_audit(self):
         for kind in ("Utf8", "Bool", "Decimal(7,2)", "Timestamp"):

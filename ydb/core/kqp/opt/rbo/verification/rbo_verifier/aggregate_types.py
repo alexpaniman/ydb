@@ -55,9 +55,10 @@ def infer_aggregate_schema(
     # of representative among zeros or NaNs.
     logical_group = snapshot.stage_graph is None and node.phase == "undefined"
     count_op = {"intermediate": "count", "final": "sum"}.get(node.phase)
-    staged_keys = (snapshot.stage_graph is not None and count_op is not None and not node.distinct_all
-                   and all(t.function == count_op and t.output_type == "Uint64" and not t.distinct
-                           and not t.unwrap and t.state is None for t in node.aggregates))
+    counts = all(t.function == count_op and t.output_type == "Uint64" and not t.distinct
+                 and not t.unwrap and t.state is None for t in node.aggregates)
+    # DistinctAll returns aliases of the chosen tuple, validated below.
+    staged_keys = snapshot.stage_graph is not None and count_op is not None and (node.distinct_all or counts)
     double_keys = binary64_mode and (logical_group or staged_keys)
     for key in node.keys:
         if key not in input_schema:
@@ -87,15 +88,15 @@ def infer_aggregate_schema(
 
     if any(t.function == "some" for t in node.aggregates):
         # All SOME arguments share one visit order. These companions
-        # give the same result under every such order. Keep the staged
-        # path restricted to its separately checked serial gather.
+        # give the same result under every such order. The staged case
+        # also checks each partial against its actual final consumer.
         for t in node.aggregates:
             if t.function == "some":
                 continue
             stable = (t.function == "count"
                       or t.function in {"min", "max"} and is_exact_group_type(t.output_type)
                       or t.function == "sum" and t.output_type in INTEGER_TYPES)
-            if snapshot.stage_graph is not None or t.distinct or t.unwrap or not stable:
+            if t.distinct or t.unwrap or not stable:
                 _fail(f"node {node.id!r}.aggregates", "unsupported reduction alongside some")
 
     output_names = (() if node.distinct_all else node.keys) + tuple(
@@ -143,7 +144,8 @@ def _result_column(
                     and not trait.unwrap and trait.state is None and node.phase != "final")
     # SOME copies the chosen bits, even for NaNs and signed zeros.
     # It uses the group's shared visit order without any arithmetic.
-    double_some = logical_double and trait.function == "some" and input_column.type == DOUBLE
+    double_some = (trait.function == "some" and input_column.type == DOUBLE and binary64_mode
+                   and (logical_double or staged and node.phase in {"intermediate", "final"}))
     if input_column.type == DOUBLE and not (
         (integral_average and node.phase == "final") or double_reduction or variance or double_count
         or double_some or node.distinct_all and trait.function == "distinct"

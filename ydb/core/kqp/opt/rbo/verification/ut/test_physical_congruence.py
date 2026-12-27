@@ -314,6 +314,19 @@ class EndpointCongruenceTest(unittest.TestCase):
                 problem = verify.build_problem(before, after, 1, 5000, use_physical_congruence=True)
                 self.assertEqual(verify.solve(problem, SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
 
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_double_distinct_returns_the_selected_peer_through_both_aliases(self):
+        before, after = phased_double("keys")
+        scan, partial, final = after.plan.nodes
+        alias = AggregateTrait("v", "distinct", "p", "Double", True, False, False)
+        local = replace(partial, aggregates=(alias,), distinct_all=True)
+        end = replace(final, keys=("p",), aggregates=(replace(alias, input="p", output="v"),), distinct_all=True)
+        edge = replace(after.stage_graph.edges[0], keys=("p",))
+        routed = replace(after, plan=replace(after.plan, nodes=(scan, local, end)),
+                         stage_graph=replace(after.stage_graph, edges=(edge,)))
+        check = verify.build_problem(before, routed, 1, 5000, explicit_rows=True)
+        self.assertEqual(verify.solve(check, SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
+
     def test_double_grouping_requires_a_checked_router_and_stable_lanes(self):
         _, after = phased_double("keys")
         graph = after.stage_graph

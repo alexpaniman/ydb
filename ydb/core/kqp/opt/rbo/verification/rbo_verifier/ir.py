@@ -1507,5 +1507,5 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     if snapshot.stage_graph is not None:
         from .some_reduction import selection, staged_some
         if staged_some(snapshot) and selection(snapshot) is None:
-            _fail("snapshot.stage_graph", "staged SOME requires a global reduction over a scan with one serial gather")
+            _fail("snapshot.stage_graph", "staged SOME requires matching local and final groups over a single routed scan")
     return schemas
