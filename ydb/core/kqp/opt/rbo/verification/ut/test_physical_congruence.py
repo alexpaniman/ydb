@@ -351,6 +351,36 @@ class EndpointCongruenceTest(unittest.TestCase):
                 if expected == "COUNTEREXAMPLE":
                     self.assertEqual(len(result.witness["T"]), 3)
 
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_interval_search_can_only_lift_a_witness(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
+
+        def check(days, *options, slots=1):
+            pair = phased_interval(days * 86_400_000_000)
+            hashes = {"native_capture_sha256": "fixed", "native_structure_sha256": [{"before": "a", "after": "b"}] * slots}
+            return cli.run(["--capture", "report", "--rows", str(10**18), "--solver", str(SOLVER), *options],
+                           native_capture_loader=lambda path: ((pair,) * slots, hashes))
+
+        for days, slots in ((30_000, 1), (-30_000, 2)):
+            with self.subTest(days=days, slots=slots):
+                code, result = check(days, slots=slots)
+                self.assertEqual((code, result["status"]), (1, "COUNTEREXAMPLE"))
+                self.assertEqual((result["row_bound"], result["witness_row_bound"]), (10**18, 3))
+                self.assertEqual(len(result["witness"]["T"]), 3)
+
+        code, result = check(30_000, "--table-rows", "T=2")
+        self.assertEqual((code, result["status"]), (0, "VERIFIED_BOUNDED"))
+        self.assertEqual(result["table_row_bounds"], {"T": 2})
+
+        # With a 20,000-day increment the first overflow is on the last
+        # row of the sample. This smaller proof must never be promoted.
+        for code, result in (check(20_000), check(30_000, "--explicit-rows")):
+            self.assertEqual((code, result["status"]), (2, "UNSUPPORTED"))
+            self.assertEqual(result["row_bound"], 10**18)
+            self.assertIn("row construction audit bound", result["reason"])
+            self.assertNotIn("proof_method", result)
+            self.assertNotIn("witness", result)
+
     def test_order_dependent_interval_overflow_requires_more_than_a_logical_sum(self):
         for increment in (None, 20_000 * 86_400_000_000):
             before, after = phased_interval(increment)

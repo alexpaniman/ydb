@@ -9,13 +9,22 @@ from .ir import (
 
 
 def witness_bound(pairs, bound: RowBound) -> RowBound | None:
-    """Two rows can violate a count guard. Keep all stricter input restrictions."""
+    """Suggest a small input for a full endpoint comparison after a row limit."""
     if default_rows(bound) <= 2:
         return None
     for _, after in pairs:
         nodes = after.plan.node_map()
         if broadcast_guard(after, nodes) is not None or returned_join_guards(after, nodes):
             return at_most_rows(bound, 2)
+    # A partial Interval SUM can overflow to NULL on row two and restart
+    # on row three. The wide logical accumulator still holds the full sum.
+    # This is a witness search only. A matching sample proves nothing here.
+    if default_rows(bound) > 3 and any(
+        isinstance(node, Aggregate) and node.phase == "intermediate"
+        and any(trait.interval_sum for trait in node.aggregates)
+        for _, after in pairs for node in after.plan.nodes
+    ):
+        return at_most_rows(bound, 3)
     return None
 
 

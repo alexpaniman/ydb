@@ -2324,6 +2324,15 @@ infinities, NaNs, conversion directions and both overflow boundaries.
 The [engine replays](runtime_ut/replay_decimal_joins.py) include
 TPC-H Q2 and Q15 and a correlated IN.
 
+These are comparisons of captured plans. The SQL importer can already
+have changed the comparison before Initial. For example, on main
+`32979253d20`, [SetOperations-08](tools/fixtures/sets.sql) intersects
+two required Decimal NaNs. The [set operation converter](../kqp_plan_conversion_utils.cpp)
+emits a LeftSemi with ordinary keys for required columns. Its logical
+key rejects a NaN match and the staged key accepts it. The verifier
+reports that difference. Both engines returned a count of 1 on the
+two-row witness, so this is not evidence of different SQL results.
+
 ### Integer promotion, division and remainder
 
 The [native adapter](native_adapter/scalars.py) follows MiniKQL's
@@ -4499,6 +4508,13 @@ Combining two odd states overflows, and combining an odd and an even state
 returns the literal. This is independent of task assignment and flushing.
 Three copies of `Interval("P30000D")` therefore expose a different result.
 See the [scalar and window replay](runtime_ut/replay_interval_sum.py).
+
+When a full physical comparison exceeds the row construction limit,
+an intermediate Interval SUM can trigger a [three-row search](rbo_verifier/physical_scalar.py).
+The [driver](rbo_verifier/driver.py) checks every output slot with all
+stricter input restrictions intact. A concrete witness is valid at the
+requested larger bound. Agreement only at three rows leaves the original
+comparison open. Explicit formula generation still requires the full bound.
 
 For integer AVG, [evaluation.py](rbo_verifier/evaluation.py) checks each output's
 rounding certificate at its producer, before any join or filter can
