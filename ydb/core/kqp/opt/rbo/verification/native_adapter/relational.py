@@ -238,13 +238,14 @@ def grouping_sets(node, template, input_schema, template_schema, output_schema, 
             "GroupingSets needs an ordinary logical Aggregate template")
     mappings, indicators = bindings(fields["columns"]), bindings(fields["indicators"])
     outputs = [*mappings, *indicators]
-    require(outputs and mappings.keys().isdisjoint(indicators) and set(outputs) == output_schema.keys()
+    # COUNT(*) can discard every output while observing every group.
+    require(mappings.keys().isdisjoint(indicators) and set(outputs) == output_schema.keys()
             and set(outputs).isdisjoint(template_schema), "GroupingSets requires fresh output IUs")
     template_keys = set(template["keys"])
     require(set(mappings.values()) <= template_schema.keys() and set(indicators.values()) <= template_keys,
             "GroupingSets references an unknown template column")
     sets = array(fields["sets"])
-    require(sets and len(sets) * (len(outputs) + len(template_schema)) <= MAX_REFERENCES,
+    require(sets and len(sets) * max(1, len(outputs) + len(template_schema)) <= MAX_REFERENCES,
             "empty or oversized GroupingSets expansion")
     groups = []
     for members in sets:

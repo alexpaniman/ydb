@@ -3461,10 +3461,42 @@ class SolverTest(unittest.TestCase):
         f.raw["operators"] = f.raw["operators"][:1]
         f.raw["operators"][0]["children"] = []
         f.raw["operators"][0]["fields"]["columns"] = []
-        f.wrap("EmptySource", {}, {}, [{"role": "input", "root": None}])
-        f.wrap("GroupingSets", {}, {"sets": [[], []], "columns": [], "indicators": []})
-        with self.assertRaisesRegex(AdapterError, "GroupingSets requires an Aggregate template"):
-            lower(f.raw)
+        source = f.wrap("EmptySource", {}, {}, [{"role": "input", "root": None}])
+        group = f.wrap("GroupingSets", {}, {"sets": [[], []], "columns": [], "indicators": []})
+        for typed in (True, False):
+            if not typed:
+                # Main can lose both the template and all type annotations
+                # at the same early pruning boundary.
+                source["type"] = group["type"] = None
+            with self.assertRaisesRegex(AdapterError, "GroupingSets requires an Aggregate template"):
+                lower(f.raw)
+
+    def test_grouping_sets_keep_occurrences_after_pruning_every_output(self):
+        def capture(sets):
+            f = Fixture()
+            f.wrap("Aggregate", {"0": ("Int32", False)}, {
+                "phase": "Undefined", "keys": ["0"], "pushed_to_olap": False, "distinct_all": False, "traits": []})
+            f.wrap("GroupingSets", {}, {"sets": sets, "columns": [], "indicators": []})
+            f.scope = {}
+            unit = f.lambda_(lambda _: f.call("Void", [], data_type("Void")), data_type("Void"))
+            f.wrap("Map", {"2": ("Void", False)}, {
+                "definitions": [{"output": "2", "expression": unit}], "need_to_push": False})
+            f.raw["registry"].append({"id": "3", "alias_hex": "", "column_hex": hx("count")})
+            f.wrap("Aggregate", {"3": ("Uint64", False)}, {
+                "phase": "Undefined", "keys": [], "pushed_to_olap": False, "distinct_all": False,
+                "traits": [{"input": "2", "output": "3", "function": "count", "distinct": False, "unwrap": False}]})
+            f.raw["operators"][0]["fields"]["columns"] = [{"id": "3", "label_hex": hx("count")}]
+            return parse_snapshot(lower(f.raw))
+
+        for key in ([], ["0"]):
+            before = capture([key, [], key])
+            for other, expected in (([[], key, key], "VERIFIED_BOUNDED"), ([key, []], "COUNTEREXAMPLE")):
+                after = capture(other)
+                for explicit in (False, True):
+                    with self.subTest(key=key, other=other, explicit=explicit):
+                        problem = build_transformation_pair_problem(
+                            before, after, 2, 4000, observation_snapshot=before, explicit_rows=explicit)
+                        self.assertEqual(solve(problem, SOLVER, 2, 4000).status, expected)
 
     def test_grouping_sets_keep_duplicate_empty_sets_without_measures(self):
         f = Fixture()

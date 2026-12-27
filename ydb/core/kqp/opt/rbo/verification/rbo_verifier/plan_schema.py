@@ -102,7 +102,18 @@ def infer_plan_schemas(
         elif isinstance(node, PointLookup):
             result = _lookup(node, schema_for(node.input), tables, snapshot)
         elif isinstance(node, Project):
-            result = _project(node, schema_for(node.input), virtual_columns, binary64_mode)
+            source = schema_for(node.input)
+            if not node.columns:
+                # Packed joins can forward empty structs through an identity.
+                # A pruned grouping set can discard all fields after computing
+                # the groups. Both projections keep every occurrence.
+                producer = nodes[node.input]
+                identity = node.ordered and not source
+                groups = (not node.ordered and snapshot.stage_graph is None
+                          and isinstance(producer, Aggregate) and producer.phase == "undefined")
+                if node.logical_window or not (identity or groups):
+                    _fail(f"node {node.id!r}", "empty projection requires an empty identity or logical groups")
+            result = _project(node, source, virtual_columns, binary64_mode)
         elif isinstance(node, Filter):
             result = dict(schema_for(node.input))
             scope = _binding_scope(node, result, virtual_columns)
@@ -283,10 +294,6 @@ def _project(
     virtual_columns: Mapping[str, Mapping[str, Column]],
     binary64_mode: bool,
 ) -> dict[str, Column]:
-    # A packed join can return one empty struct per match. Its
-    # ordered identity projection must keep every row occurrence.
-    if not node.columns and (input_schema or not node.ordered or node.logical_window):
-        _fail(f"node {node.id!r}", "empty projection requires an ordered identity on empty structs")
     expression_schema = _binding_scope(node, input_schema, virtual_columns)
     _unique([column.output for column in node.columns], f"node {node.id!r} output")
     result = {}

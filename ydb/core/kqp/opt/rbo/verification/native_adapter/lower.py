@@ -900,7 +900,6 @@ class Lowerer:
         if kind == "GroupingSets":
             self.roles(node, set())
             template = self.nodes[children[0]]
-            require(template["op"] == "aggregate", "GroupingSets requires an Aggregate template")
             self.templates.add(children[0])
             return relational.grouping_sets(node, template, self.schemas[template["input"]], sources[0],
                                             schema, self.internal_node)
@@ -1149,6 +1148,11 @@ class Lowerer:
         elif kind != "CBOTree":
             arity = {"Read": 0, "EmptySource": 0, "Join": 2, "DependentJoin": 2}.get(kind, 1)
             require(len(children) == arity, f"invalid {kind} child count")
+        if kind == "GroupingSets":
+            # A broken template can leave the entire subtree untyped.
+            # Diagnose the lost definition before trying to infer its inputs.
+            require(self.archive.operators[children[0]]["kind"] == "Aggregate",
+                    "GroupingSets requires an Aggregate template")
         sources = [self.operator(child) for child in children]
         source = sources[0] if sources else None
         fields = node["fields"]

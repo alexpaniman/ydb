@@ -11955,12 +11955,14 @@ private:
         const auto& indicators = grouping.GetGroupingIndicators();
         const auto aggregateOutputs = aggregate.GetOutputIUs();
         const auto outputNames = OutputNames(grouping);
-        if (outputNames.empty() || mappings.Keys().HasAny(aggregateOutputs) ||
+        // Pruning under COUNT(*) can leave no live columns. Each branch
+        // still contributes one empty struct per group, including repeats.
+        if (mappings.Keys().HasAny(aggregateOutputs) ||
             indicators.Keys().HasAny(aggregateOutputs) || indicators.Keys().HasAny(mappings.Keys()) ||
             outputNames.size() != mappings.Keys().Size() + indicators.Keys().Size() ||
             OutputStructType(grouping)->GetItems().size() != outputNames.size())
         {
-            Unsupported("GroupingSets must define distinct fresh nonempty output bindings");
+            Unsupported("GroupingSets must define distinct fresh output bindings");
         }
 
         auto commonKeys = templateKeys.Unordered();
@@ -13530,10 +13532,11 @@ private:
                 const auto outputNames = OutputNames(aggregate);
                 auto traits = SnapshotAggregationTraits(aggregate);
                 const auto& keyColumns = SnapshotKeyColumns(aggregate);
-                // Main represents grouping-only DISTINCT as nonempty keys
-                // without traits. The physical builder rejects the keyless form.
-                if (traits.empty() && (keyColumns.empty() || aggregate.IsDistinctAll())) {
-                    Unsupported("Aggregate without traits requires nonempty grouping keys and no DistinctAll aliases");
+                // Expanding a pruned () can produce one logical row without
+                // keys or measures. Physical aggregates require a carrier.
+                if (traits.empty() && (aggregate.IsDistinctAll() ||
+                    (keyColumns.empty() && (StageGraphPresent || aggregate.GetAggregationPhase() != EOpPhase::Undefined)))) {
+                    Unsupported("Aggregate without traits requires grouping keys or an ordinary logical scalar group");
                 }
                 const size_t ordinaryDistinctTraits = std::count_if(
                     traits.begin(),
