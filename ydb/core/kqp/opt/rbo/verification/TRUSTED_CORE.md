@@ -1956,13 +1956,18 @@ bags contains each row with its original multiplicity. Matching pairs meet
 on the probe task in a broadcast join or at a common destination of equivalent
 hash keys. A Map from a final group retains the input shuffle's task indices
 when the group exposes every routing key. The join compares those keys in
-shuffle order and checks both hash versions. For a ColumnShardHashV1 shuffle into a join with a
-direct Map from a column scan, the capture checks the scheme-cache version,
-uniform consistency hash, tablet order and active layout. The Map carries that
-scan's shard-to-task placement to the consumer. The verifier applies the same
-symbolic placement to the ordered integer storage keys and to the opposite
-shuffle's keys. It discharges join locality only when each corresponding pair
-is a join equality. Other scans have independent placements. A gather makes all partial groups
+shuffle order and checks both hash versions. For a ColumnShardHashV1 shuffle
+into a join, the capture checks the scheme-cache version, uniform consistency
+hash, tablet order and active layout. Like the [task graph](../../../executer_actor/kqp_tasks_graph.cpp),
+the [verifier](rbo_verifier/ir.py) traces shard placement through a chain
+of Map edges. A broadcast input does not determine the receiving task.
+An explicit shuffle establishes a new placement.
+
+The [join proof](rbo_verifier/physical_congruence.py) separately traces the
+values of the ordered integer storage keys. It requires direct copies or
+preserved group keys on the path from the scan and join equalities matching
+the opposite shuffle in order. A computed column with the same name cannot
+establish locality. Other scans have independent placements. A gather makes all partial groups
 available to one task. A shuffle
 on grouping keys also puts all partials of a group together. A map preserves
 task ownership. Group keys can identify the owning task through a complete
@@ -2403,9 +2408,10 @@ The [adapter](native_adapter/lower.py) preserves a stored or computed
 Double argument. The `binary64_average_v1` descriptor requires Double
 input and sum, Uint64 count and the input's exact nullability. It applies
 to complete logical AVG, including [DISTINCT](#logical-double-grouping-and-distinct),
-and to intermediate and final AVG in unstaged plans.
-Physical state transport requires a separate rule. Integer range bounds
-never apply to these payloads.
+and to matching intermediate and final AVG. In a staged plan the
+evaluator carries the sum and count across the exchange. Each task
+uses the schedule of its own group. Integer range bounds never apply
+to these payloads.
 
 The [row evaluator](rbo_verifier/aggregate_evaluation.py) uses one visitation for
 the ordinary reductions in a group operation. Each [average](rbo_verifier/aggregate.py)
@@ -2442,9 +2448,11 @@ NULL mask through five slots with direct tree evaluation.
 These [reductions](rbo_verifier/aggregate.py) consume ordinary Double
 arguments in binary64 mode. NULLs and nonmembers are skipped. A global
 empty input or an all-NULL group gives NULL. Required input remains
-required in a nonempty keyed group. An unstaged intermediate reduction
+required in a nonempty keyed group. An intermediate reduction
 returns a scalar partial. The final reduction applies the same operation
-to the non-NULL partials.
+to the non-NULL partials. The [physical checker](rbo_verifier/physical_congruence.py)
+excludes these phases from the rule for exact, merge-order-independent
+reductions. A change to a merge tree can affect the result.
 
 SUM uses the same tree as [AVG](#logical-avg-of-double) without a
 division. [YQL](../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
@@ -2486,6 +2494,12 @@ the magnitude order and maps either zero to zero. A payload past infinity
 within its own sign half is NaN. A [solver check](ut/test_schedule_proofs.py)
 compares both tests against extracting the magnitude with a remainder
 for all 64-bit patterns.
+
+A staged shuffle of Double keys requires HashV2. The symbolic router
+receives a [class identifier](rbo_verifier/floating.py) that merges both
+zeros and puts all NaNs in one class, following `GetFloatHash` in row and
+block execution. Different classes can still collide. The payload passed
+to the consumer keeps the original bits.
 
 The [row evaluator](rbo_verifier/aggregate_evaluation.py) emits one row per group.
 NULLs form one class. The first matching slot establishes group presence.
@@ -2937,16 +2951,22 @@ These use every qualifying
 occurrence and give the same result under each shared order. In
 particular, adding a count cannot give two SOME calls independent choices.
 
-The [split SOME proof](rbo_verifier/some_reduction.py) covers a global
-reduction over exact grouping types on an unfiltered scan, one intermediate stage and a
-serial gather into a final reduction. The [native update](../physical_conversion/kqp_rbo_physical_aggregation_builder.cpp)
+The [split SOME proof](rbo_verifier/some_reduction.py) covers a global or
+grouped reduction over one scan. It checks the input columns, grouping keys
+and total filters, including predicates pushed into the scan. A serial
+gather or a hash shuffle on a subset of the grouping keys brings all partial
+states of each group to one final task. The [native update](../physical_conversion/kqp_rbo_physical_aggregation_builder.cpp)
 keeps the previous state for a required input and uses Coalesce on
 optional values. The proof traces direct copies through both phases to
-the source column of every returned value. Mixed aggregates are excluded.
+the source column of every returned value. Each order-independent companion
+must have the matching partial and final operation, including a final SUM
+for partial COUNT. Each group can choose its own order. Concatenating the
+orders for disjoint groups gives a visit order for the full input.
 
 * With only required arguments the result is one whole input tuple.
   Any row can be visited first. With one distinct argument, any present
-  non-NULL value can be first. An empty input gives one all-NULL result.
+  non-NULL value can be first. On empty input global SOME returns NULL and
+  grouping produces no rows.
 * With two input occurrences, either they meet locally or their two
   singleton states meet at the gather. In either case both orders are
   possible and the fields share the same order.
@@ -4383,9 +4403,22 @@ The [explicit evaluator](rbo_verifier/window.py) selects the frame of
 each present input occurrence using NULL-safe partition equality. On the
 expanded side it independently evaluates the grouped relation and the
 join. The two paths share the [typed aggregate kernels](rbo_verifier/aggregate.py).
-Integer SUM wraps at the result width. Interval SUM adds microseconds
+Integer SUM wraps at the result width. Logical Interval SUM adds microseconds
 with checked Decimal(35,0) headroom and casts once at the end. A total
 outside the Interval domain gives NULL even if all inputs are required.
+
+The [physical reduction](../physical_conversion/kqp_rbo_physical_aggregation_builder.cpp)
+adds nullable Interval values directly. An intermediate overflow yields
+NULL, which acts as the identity on the next addition. The verifier checks
+the [private partial and final stages](rbo_verifier/stage_validation.py)
+and every possible proper subtotal before using the single final cast.
+Two inputs always meet that condition. For a repeated literal whose double
+overflows, each partial represents the parity of the number of copies.
+Combining two odd states overflows, and combining an odd and an even state
+returns the literal. This is independent of task assignment and flushing.
+Three copies of `Interval("P30000D")` therefore expose a different result.
+See the [scalar and window replay](runtime_ut/replay_interval_sum.py).
+
 For integer AVG, [evaluation.py](rbo_verifier/evaluation.py) checks each output's
 rounding certificate at its producer, before any join or filter can
 discard it. An inexact group of more than two contributors can leave
@@ -5332,7 +5365,9 @@ when both endpoints are exclusive. Thus `k > 42 AND k < 42` can read
 the row at 42. A shorter prefix, bounds with different inclusive flags,
 or two distinct parameters bound to the same value still use interval
 semantics. Recapture older inline predicates for identical exclusive
-endpoints before checking them on this compiler.
+endpoints before checking them on this compiler. The [runtime replay](runtime_ut/replay_exclusive_ranges.py)
+includes complete keys, partial keys, repeated parameters, distinct
+parameters with equal values and mixed inclusive flags.
 
 On column storage a composite primary-key read uses the computed range
 expression. For required integral and date/time keys the exporter follows
