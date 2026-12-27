@@ -105,7 +105,6 @@ class Evaluator:
     ) -> None:
         if snapshot.stage_graph is None:
             raise StageError("snapshot has no StageGraph")
-        self.snapshot = snapshot
         self.graph = snapshot.stage_graph
         self.database = database
         self.scalar = scalar
@@ -121,15 +120,16 @@ class Evaluator:
                 raise StageError(str(error)) from error
         elif _context.snapshot is not snapshot:
             raise StageError("an evaluator context may only be shared by one snapshot")
+        self.snapshot = _context.snapshot
         self._context = _context
         self.schemas = _context.schemas
-        routes = column_shard_routes(snapshot, self.schemas)
+        routes = column_shard_routes(self.snapshot, self.schemas)
         # Each scan has its own shard-to-task placement. Only the matching
         # shuffle inherits its mapping through the executor's Map input.
         self.shard_routers = {source: Router(router.script) for source, _ in routes.values()}
         self.shard_keys = {source: keys for source, keys in routes.values()}
         self.shuffle_routers = {edge: self.shard_routers[source] for edge, (source, _) in routes.items()}
-        self.task_counts = stage_task_counts(snapshot)
+        self.task_counts = stage_task_counts(self.snapshot)
         self.stages = self.graph.stage_map()
         self.nodes = _context.nodes
         self.incoming = {

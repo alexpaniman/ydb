@@ -464,7 +464,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
             # Group equality selects eligible rows. A NULL comparison in
             # the mark tuple can make IN unknown, so keep the two lists
             # separate, including each key's null mode and input port.
-            spec = tuple(tuple((left[k.left], right[k.right], k.equal_nulls) for k in keys)
+            spec = tuple(tuple((left[k.left], right[k.right], replace(k, left="", right="")) for k in keys)
                          for keys in (node.keys, node.mark_keys))
             checked = any(a in partial or b in partial for keys in spec for a, b, _ in keys)
             columns = left | {node.output: field(("mark", site), checked)}
@@ -479,7 +479,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
                  for name, value in source.items()}
                 for side, source in enumerate((left, right))
             ]
-            keys = tuple((left[k.left], right[k.right], k.equal_nulls) for k in node.keys)
+            keys = tuple((left[k.left], right[k.right], replace(k, left="", right="")) for k in node.keys)
             combined = sides[0] | sides[1]
             spec = (node.kind, keys, scalar(node.predicate, combined))
             if node.kind == "inner" and len(keys) > 1:

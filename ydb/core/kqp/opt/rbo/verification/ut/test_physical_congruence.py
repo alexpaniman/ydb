@@ -4,7 +4,7 @@ from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, guard_probe, physical_congruence, smt, stages, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, decimal, guard_probe, physical_congruence, smt, stages, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition
@@ -148,6 +148,17 @@ def joined(kind, routes, hash_functions=("HashV1", "HashV1")):
                             use_spilling=False if route == "hash_shuffle" else None)
                   for i, (source, field, route) in enumerate(zip(("a", "b"), ("L.k", "R.k"), routes)))
     return logical, replace(logical, stage_graph=StageGraph("root", stages, edges))
+
+
+def decimal_join(kind, types, routes=("map", "broadcast"), *, nullable=True):
+    before, after = joined("inner" if kind == "mark" else kind, routes, ("HashV2", "HashV2"))
+    tables = tuple(replace(t, columns=(Column("k", dtype, nullable),)) for t, dtype in zip(before.tables, types))
+    plan = before.plan
+    if kind == "mark":
+        left, right, join = plan.nodes
+        mark = MarkJoin(join.id, left.id, right.id, (), join.keys, "hit")
+        plan = replace(plan, nodes=(left, right, mark), output=("L.k", "hit"))
+    return replace(before, tables=tables, plan=plan), replace(after, tables=tables, plan=plan)
 
 
 def reduced_probe(kind, *, numbered=False, partition=("R.k",), count=1):
@@ -1272,22 +1283,106 @@ class EndpointCongruenceTest(unittest.TestCase):
         self.compare(joined("inner", ("hash_shuffle", "hash_shuffle"), ("HashV1", "HashV2")),
                      "COUNTEREXAMPLE", proved=False)
 
+    def test_packed_decimal_nan_is_distinct_from_sql_equality_and_null_matching(self):
+        types = ("Decimal(10,0)",) * 2
+        for kind in ("inner", "left", "left_semi", "left_anti", "mark"):
+            with self.subTest(kind=kind):
+                pair = decimal_join(kind, types)
+                self.compare(pair, "COUNTEREXAMPLE", proved=False)
+                for x, y in ((decimal.NAN, decimal.NAN), (None, None), (None, decimal.NAN),
+                             (decimal.NAN, None), (decimal.INF, decimal.INF), (1, 1), (2, 1)):
+                    problem = verify.build_problem(*pair, 1, explicit_rows=True)
+                    result = verify.replay_input(problem, SOLVER, {"L": [{"k": x}], "R": [{"k": y}]}, timeout_ms=4000)
+                    self.assertEqual(result.status, "COUNTEREXAMPLE" if x == y == decimal.NAN
+                                     else "WITNESS_NOT_REPRODUCED", (kind, x, y, result.reason))
+
+    def test_packed_decimal_comparison_survives_removing_stages(self):
+        before, staged = decimal_join("inner", ("Decimal(10,0)",) * 2)
+        resolved = ValidatedPlan(staged).snapshot
+        folded = replace(resolved, stage_graph=None)
+        self.assertIs(ValidatedPlan(resolved).snapshot, resolved)
+        self.assertFalse(before.plan.nodes[-1].keys[0].equal_nan)
+        self.assertTrue(folded.plan.nodes[-1].keys[0].equal_nan)
+        problem = verify.build_logical_kernel_problem_for_tests(before, folded, 1)
+        self.assertEqual(verify.solve(problem, SOLVER, 1, 4000).status, "COUNTEREXAMPLE")
+        self.assertIsNone(proven_observation(before, folded, before_evaluation=True, row_bound=10**18,
+                                             schemas=(ValidatedPlan(before).schemas, ValidatedPlan(folded).schemas)))
+        for invalid, equal_nulls in ((_snapshot(), False), (before, True)):
+            left, right, join = invalid.plan.nodes
+            bad = replace(join.keys[0], equal_nan=True, equal_nulls=equal_nulls)
+            plan = replace(invalid.plan, nodes=(left, right, replace(join, keys=(bad,))))
+            with self.assertRaisesRegex(SnapshotError, "stored Decimal equality"):
+                ValidatedPlan(replace(invalid, plan=plan))
+
+    def test_packed_comparisons_reject_unmodeled_decimal_conversions(self):
+        for kind, types, message in (
+            ("mark", ("Decimal(10,0)", "Decimal(12,1)"), "lossy Decimal mark"),
+            ("inner", ("Decimal(35,0)", "Decimal(35,1)"), "alignment would exceed"),
+        ):
+            with self.subTest(kind=kind):
+                _, staged = decimal_join(kind, types)
+                with self.assertRaisesRegex(SnapshotError, message):
+                    ValidatedPlan(staged)
+
+    def test_packed_key_needs_finite_intermediates_as_well_as_finite_inputs(self):
+        # A small version of the revenue expression in TPC-H Q15.
+        dtype = "Decimal(4,2)"
+        before, staged = decimal_join("inner", (dtype, dtype), nullable=False)
+        left, right, join = before.plan.nodes
+        columns = tuple(Column(k, dtype, False) for k in ("price", "discount"))
+        tables = (replace(before.tables[0], columns=columns), before.tables[1])
+        one = Expr("literal", result_type=dtype, nullable=False, value=decimal.Literal(decimal.FINITE, 100))
+        factor = Expr("sub", (one, Expr("column", column="discount")), result_type=dtype, nullable=False)
+        amount = Expr("mul", (Expr("column", column="price"), factor), result_type=dtype, nullable=False)
+        scan = replace(left, id="items", columns=tuple(ScanColumn(k.name, k.name) for k in columns))
+        project = Project(left.id, scan.id, (Projection("L.k", amount),), False)
+        plan = replace(before.plan, nodes=(scan, project, right, join))
+        first, *others = staged.stage_graph.stages
+        graph = replace(staged.stage_graph, stages=(replace(first, nodes=(scan.id, project.id)), *others))
+        pair = replace(before, tables=tables, plan=plan), replace(staged, tables=tables, plan=plan, stage_graph=graph)
+
+        def limits(price, discount):
+            return TableRowBounds(2, {}, decimal_abs_sums={("L", "price"): price, ("L", "discount"): discount})
+
+        # Even two inputs strictly inside their storage range can
+        # overflow the subtraction. Multiplication by zero then gives NaN.
+        bound = limits(0, 9900)
+        problem = verify.build_problem(*pair, bound, 5000, use_physical_congruence=True)
+        rows = {"L": [{"price": 0, "discount": -9900}], "R": [{"k": decimal.NAN}]}
+        self.assertEqual(verify.replay_input(problem, SOLVER, rows, timeout_ms=5000).status, "COUNTEREXAMPLE")
+        # Check both arithmetic boundaries. A failure to certify finiteness
+        # does not by itself establish the existence of a counterexample.
+        for price, discount, fits in ((0, 9899, True), (0, 9900, False),
+                                      (4999, 100, True), (5000, 100, False)):
+            with self.subTest(price=price, discount=discount):
+                proof = verify.build_problem(*pair, limits(price, discount), 5000,
+                                             use_physical_congruence=True, structural_only=True)
+                self.assertEqual(proof is not None, fits)
+
     def test_decimal_shuffle_precedes_join_conversion(self):
         low, high = "Decimal(10,0)", "Decimal(12,1)"
 
         def pair(kind, types, routes=("hash_shuffle", "hash_shuffle")):
-            before, after = joined(kind, routes, ("HashV2", "HashV2"))
-            tables = tuple(replace(t, columns=(Column("k", dtype, False),))
-                           for t, dtype in zip(before.tables, types))
-            return replace(before, tables=tables), replace(after, tables=tables)
+            return decimal_join(kind, types, routes, nullable=False)
 
-        self.compare(pair("full", (low, "Decimal(12,0)")), "VERIFIED_BOUNDED", proved=True)
+        # The same-scale hash agrees on routing. The two comparisons
+        # still disagree when the packed Decimal on each side is NaN.
+        same_scale = pair("full", (low, "Decimal(12,0)"))
+        self.compare(same_scale, "COUNTEREXAMPLE", proved=False)
+        finite = TableRowBounds(2, {}, decimal_abs_sums={("L", "k"): 2 * (10**10 - 1)})
+        problem = verify.build_problem(*same_scale, finite, 4000, use_physical_congruence=True)
+        self.assertEqual(verify.solve(problem, SOLVER, finite, 4000).status, "VERIFIED_BOUNDED")
+        self.assertEqual(problem.mismatch_branches[0].name, "physical_plan_congruence")
         for kind in ("left_semi", "left_anti"):
             for types in ((low, high), (high, low)):
                 with self.subTest(kind=kind, types=types):
                     shuffled = pair(kind, types)
                     self.compare(shuffled, "COUNTEREXAMPLE", proved=False)
-                    self.compare(pair(kind, types, ("map", "broadcast")), "VERIFIED_BOUNDED", proved=True)
+                    # Broadcast avoids the routing error. A strict cast
+                    # from high to low drops NaN while widening retains it.
+                    self.compare(pair(kind, types, ("map", "broadcast")),
+                                 "VERIFIED_BOUNDED" if types[0] == low else "COUNTEREXAMPLE",
+                                 proved=types[0] == low)
 
                     # Restrict the symbolic routing to the two outputs observed
                     # by routing_ut for these concrete stored coefficients.

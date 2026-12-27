@@ -813,8 +813,6 @@ class Lowerer:
                 keys(key, {"left", "right", "equal_nulls"})
             if self.execution is not None:
                 require(fields.get("use_block_hash_join") is True, "mark join requires captured BlockHashJoin selection")
-                require(all(not is_decimal_type(left[string(k["left"])][0]) for k in mark_keys),
-                        "physical Decimal mark keys require NaN-aware packing")
             return {"op": "mark_join", "left": node["children"][0], "right": node["children"][1],
                     "keys": key_pairs, "mark_keys": mark_keys, "output": string(fields["mark_output"])}
         if self.execution is not None and (predicates or any(key["equal_nulls"] for key in key_pairs)):

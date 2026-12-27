@@ -3909,6 +3909,24 @@ class SolverTest(unittest.TestCase):
         with self.assertRaisesRegex((AdapterError, ValueError), "ordinary SQL equality"):
             lower(f.raw)
 
+    def test_physical_decimal_mark_needs_a_block_join_and_keeps_the_wire_key_ordinary(self):
+        f = Fixture(nullable=True)
+        scope = {"0": ("Int32", False), "1": ("Decimal(10,0)", True)}
+        key = {"left": "1", "right": "1", "equal_nulls": False}
+        fields = {"join_kind": "LeftMark", "preserve_input_order": False, "predicates": [], "mark_output": "2",
+                  "keys": [], "mark_keys": [key], "use_block_hash_join": True}
+        join = f.wrap("Join", {**scope, "2": ("Bool", True)}, fields, extra_inputs=["o2"])
+        reader = Lowerer(f.raw)
+        reader.execution = {}
+        self.assertEqual(reader.join(join, scope, scope)["mark_keys"], [key])
+        fields["use_block_hash_join"] = False
+        with self.assertRaisesRegex(AdapterError, "captured BlockHashJoin"):
+            reader.join(join, scope, scope)
+        fields["use_block_hash_join"] = True
+        fields["mark_keys"] = [dict(key, equal_nan=True)]
+        with self.assertRaises(AdapterError):
+            reader.join(join, scope, scope)
+
     def test_unstaged_cbo_join_checks_routing_and_visible_order(self):
         f = Fixture(nullable=True)
         join = f.wrap("Join", f.scope, {"join_kind": "LeftSemi", "preserve_input_order": False, "predicates": [],

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Callable
 
 from .admission import union_catalog
 from .bound_reports import sampled_witness
-from .bounds import RowBound, bound_json
+from .bounds import RowBound, at_most_rows, bound_json, default_rows
 from .bundle import build_bundle_problem, load_bundle
 from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from .diagnostics import NonemptyOutputObserver, diagnose_nonempty_outputs
@@ -250,6 +250,12 @@ def _lookup_problem(request: _Comparison, solver_ms: int) -> Problem | None:
     from .physical_scalar import lookup_source_bound
 
     sample = lookup_source_bound(request.pairs, request.bound)
+    if sample is None and default_rows(request.bound) > 1:
+        # A single matching pair can distinguish a packed NaN key from
+        # scalar equality. Solve the complete comparison on that subset
+        # before expanding large products. Only a decoded mismatch lifts.
+        if any(isinstance(after, Snapshot) and after.has_packed_decimal_key for _, after in request.pairs):
+            sample = at_most_rows(request.bound, 1)
     if sample is None:
         return None
     try:

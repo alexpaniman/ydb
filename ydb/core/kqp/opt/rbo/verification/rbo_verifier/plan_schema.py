@@ -424,8 +424,11 @@ def _validate_join_keys(
                 f"{key_path}.right",
                 f"column {key.right!r} is not available from the right input",
             )
-        if type(key.equal_nulls) is not bool:
-            _fail(key_path, "equal_nulls must be Boolean")
+        _bool(key.equal_nulls, f"{key_path}.equal_nulls")
+        _bool(key.equal_nan, f"{key_path}.equal_nan")
+        if key.equal_nan and (key.equal_nulls or not decimal.is_type(left_column.type)
+                              or not decimal.is_type(right_column.type)):
+            _fail(key_path, "stored Decimal equality requires two Decimal keys and rejects NULLs")
         if key.equal_nulls and (
             left_column.type != right_column.type
             or not supports_null_equal_join(left_column.type)
@@ -442,6 +445,53 @@ def _validate_join_keys(
                 "join key equality type mismatch: "
                 f"{left_column.type!r} and {right_column.type!r}",
             )
+
+
+def _packed_key(key, left, right, kind, *, mark=False):
+    """Model GetJoinKeyTypes and StrictCast before physical hash comparison.
+
+    A packed Decimal compares stored coefficients, including the NaN code.
+    Null-equal keys already do this. On an oriented join the other side is
+    cast to the retained side's type. A lossy StrictCast checks ordinary
+    equality, so it drops NaNs and all inexact candidates before matching.
+    """
+    a = decimal.parse_type(left[key.left].type)
+    b = decimal.parse_type(right[key.right].type)
+    if key.equal_nulls or a is None or b is None:
+        return key
+    if max(a.integral_digits, b.integral_digits) + max(a.scale, b.scale) > decimal.MAX_PRECISION:
+        _fail("join key", "physical Decimal alignment would exceed maximum precision")
+    # Inner, full and exclusion joins widen both inputs to a common type.
+    lossless = True
+    if kind.startswith(("left", "right")):
+        source, target = (b, a) if kind.startswith("left") else (a, b)
+        lossless = source.scale <= target.scale and source.integral_digits <= target.integral_digits
+    if mark and not lossless:
+        # A failed conversion contributes UNKNOWN to IN, unlike an
+        # ordinary key where a failed conversion just prevents a match.
+        _fail("mark key", "lossy Decimal mark comparison needs a nullable conversion")
+    return key if key.equal_nan == lossless else replace(key, equal_nan=lossless)
+
+
+def resolve_physical_keys(snapshot, schemas):
+    """Only matching behavior changes. Column types and routing stay intact."""
+    changed = {}
+    for node in snapshot.plan.nodes:
+        if not isinstance(node, (Join, MarkJoin)):
+            continue
+        left, right = schemas[node.left], schemas[node.right]
+        kind = "left" if isinstance(node, MarkJoin) else node.kind
+        keys = tuple(_packed_key(k, left, right, kind) for k in node.keys)
+        if isinstance(node, MarkJoin):
+            marks = tuple(_packed_key(k, left, right, kind, mark=True) for k in node.mark_keys)
+            if keys != node.keys or marks != node.mark_keys:
+                changed[node.id] = replace(node, keys=keys, mark_keys=marks)
+        elif keys != node.keys:
+            changed[node.id] = replace(node, keys=keys)
+    if not changed:
+        return snapshot
+    nodes = tuple(changed.get(node.id, node) for node in snapshot.plan.nodes)
+    return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes))
 
 
 def _join(

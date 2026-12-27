@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from .analysis import ValidatedPlan
 from .dependent_domain import _domain_keys, proves_domain_elimination
 from .ir import (
-    Aggregate, AggregateTrait, Expr, Filter, Join, Limit, OuterBind, Project, ScalarSubplan, Scan, Sort,
+    Aggregate, AggregateTrait, Expr, Filter, Join, JoinKey, Limit, OuterBind, Project, ScalarSubplan, Scan, Sort,
     SnapshotError, _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
@@ -27,7 +27,7 @@ from .outcomes import GuardKind, ScalarGuard, Side
 from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .scalar_decision import ReadConditions, ScalarDecision
 from .subquery_rules import bag_consumer, copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
-from .types import is_exact_group_type, key_matches_itself
+from .types import is_exact_group_type
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -139,9 +139,7 @@ def _all_groups_probed(validated, site: GroupedProbe):
         origin = probe[key.left]
         if origins.get(key.right) != origin:
             return False
-        # Presence rules out NULL but says nothing about Decimal NaN.
-        if not key_matches_itself(field.type, field.nullable and origin not in present,
-                                  equal_nulls=key.equal_nulls):
+        if not key.matches_copy(field, present=origin in present):
             return False
     # Domain membership can establish presence on this very probe.
     # Other conjuncts require the guarded row proof.
@@ -307,7 +305,7 @@ def _lookup(validated, checked, column, bound, timing, raw_guard):
         # A nullable probe may use ordinary equality only when every
         # produced key matches itself. Use the invocation's NULL-safe key
         # in that case, for both the successful bag and the attached counts.
-        keys = tuple(replace(k, equal_nulls=True) if form.schemas[join.left][k.left].nullable else k
+        keys = tuple(JoinKey(k.left, k.right, equal_nulls=True) if form.schemas[join.left][k.left].nullable else k
                      for k in join.keys)
         if keys != join.keys:
             join = replace(join, keys=keys)

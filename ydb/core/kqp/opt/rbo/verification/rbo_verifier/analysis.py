@@ -19,7 +19,7 @@ from .physical_scalar import broadcast_guard, drained_join_guards, returned_join
 from .ir import (
     Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, MarkJoin, OuterBind, PlanNode, Project,
     PointLookup, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_PARTITION_KINDS, WINDOW_ORDERED_KINDS, WINDOW_ROWS_KINDS,
-    _plan_descendants, has_bound_body, plan_node_inputs, stage_input_slots, stage_task_counts, validate_snapshot,
+    _plan_descendants, has_bound_body, plan_node_inputs, prepare_snapshot, stage_input_slots, stage_task_counts,
 )
 
 
@@ -46,7 +46,8 @@ class ValidatedPlan:
     schemas: Mapping[str, Mapping[str, Column]] = field(init=False)
 
     def __post_init__(self) -> None:
-        schemas = validate_snapshot(self.snapshot)
+        snapshot, schemas = prepare_snapshot(self.snapshot)
+        object.__setattr__(self, "snapshot", snapshot)
         object.__setattr__(self, "schemas", MappingProxyType({
             key: MappingProxyType(value) for key, value in schemas.items()
         }))

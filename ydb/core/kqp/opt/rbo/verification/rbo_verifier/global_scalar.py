@@ -66,7 +66,7 @@ def _checked_use(nodes, schemas, site, visible, checked, column):
         join = site
         predicate = join.predicate
         if join.keys:
-            if len(join.keys) != 1 or join.keys[0].equal_nulls or predicate != _TRUE:
+            if len(join.keys) != 1 or not join.keys[0].sql_equality or predicate != _TRUE:
                 return None
             key, = join.keys
             predicate = Expr("eq", (Expr("column", column=key.left), Expr("column", column=key.right)))

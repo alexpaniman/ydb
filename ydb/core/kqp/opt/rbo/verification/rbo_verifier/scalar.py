@@ -981,9 +981,13 @@ class Encoder:
         assert value.type == BOOL
         return smt.and_(smt.not_(value.is_null), value.value)
 
-    def equal(self, left: Value, right: Value) -> Value:
-        """Return ordinary SQL equality for two validated-compatible values."""
+    def equal(self, left: Value, right: Value, *, equal_nan: bool = False) -> Value:
+        """SQL equality, or the packed Decimal comparison used by a join."""
 
+        if equal_nan:
+            assert decimal.is_type(left.type) and decimal.is_type(right.type)
+            a, b = decimal.align(left.value, left.type, right.value, right.type)
+            return Value(BOOL, smt.or_(left.is_null, right.is_null), smt.eq(a, b))
         return self._comparison("eq", left, right, null_safe=False)
 
     @staticmethod

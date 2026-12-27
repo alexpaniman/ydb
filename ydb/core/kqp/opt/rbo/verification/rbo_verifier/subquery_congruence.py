@@ -700,8 +700,7 @@ def scalar_domain_lookups(before, after, row_bound):
         if (not isinstance(domain, Aggregate) or set(keys) != set(sub.dependencies)
                 or len(join.keys) != len(keys) or len(domain.keys) != len(keys)
                 or set(keys.values()) != set(domain.keys) or not set(keys.values()).isdisjoint(before.schemas[sub.root])
-                or any(not key_matches_itself(outer[k.left].type, outer[k.left].nullable, equal_nulls=k.equal_nulls)
-                       for k in join.keys)
+                or any(not k.matches_copy(outer[k.left]) for k in join.keys)
                 or (join.keys, domain.keys) in tried):
             continue
         tried.add((join.keys, domain.keys))
@@ -716,7 +715,7 @@ def scalar_domain_lookups(before, after, row_bound):
         # target that happens to use an outer name for a parameter.
         names = {k: fresh("key") for k in domain.keys}
         right_fields = Project(fresh("result"), lateral.id, (value, *(copy_column(v, k) for k, v in names.items())), False)
-        match = tuple(JoinKey(k.left, names[k.right], k.equal_nulls) for k in join.keys)
+        match = tuple(replace(k, right=names[k.right]) for k in join.keys)
         attach = Join(fresh("attach"), consumer.input, right_fields.id, "left", match, _TRUE)
         use = replace(consumer, input=attach.id)
         steps = [params, distinct, lateral, right_fields, attach]
@@ -766,7 +765,7 @@ def folded_boolean_probes(before, after, row_bound):
             if key.right not in domain.keys or outer[key.left] != inner[key.right]:
                 continue
             column = after.schemas[probe.left][key.left]
-            if key_matches_itself(column.type, column.nullable, equal_nulls=key.equal_nulls):
+            if key.matches_copy(column):
                 captures[key.right] = key.left
         if (captures.keys() != set(domain.keys) or set(captures.values()) != set(sub.dependencies)
                 or len(captures) != len(sub.dependencies) or set(dict(apply.bindings).values()) != captures.keys()):
@@ -779,7 +778,7 @@ def folded_boolean_probes(before, after, row_bound):
             continue
         descriptor = replace(sub, root=apply.right, consumers=(probe.id,))
         if isinstance(sub, InSubplan):
-            if len(other) != 1 or other[0].equal_nulls:
+            if len(other) != 1 or not other[0].sql_equality:
                 continue
             key, = other
             field = after.schemas[apply.right][key.right]
@@ -841,7 +840,7 @@ def _direct_lateral_group(attach, apply, nodes, schemas, grouped, parameters, pr
     for key in attach.keys:
         slot = schemas[attach.left][key.left]
         if (fields[key.right] != probes[key.left]
-                or not key_matches_itself(slot.type, slot.nullable, equal_nulls=key.equal_nulls)):
+                or not key.matches_copy(slot)):
             return None
         bindings[key.right] = key.left
 
@@ -978,7 +977,7 @@ def _grouped_lateral_lookups(validated, row_bound, *, direct=False):
 
 def _distinct_lateral_probe(join, nodes, schemas, fresh):
     """Derive the hit set for an EXISTS probe of its own DISTINCT domain."""
-    if not join.keys or any(k.equal_nulls for k in join.keys):
+    if not join.keys or any(not k.sql_equality for k in join.keys):
         return ()
     marked = nodes[join.right]
     if isinstance(join, MarkJoin):
@@ -1591,7 +1590,7 @@ def _inner_key_filter(validated, nodes, apply, attach, selected, fresh):
     steps = _filtered_parameter_rows(where, (), schema, inner.id, captures, keys, fresh)
     carry = tuple(copy_column(k, k) for k in keys)
     carry_lateral_fields(steps, body, carry, fresh)
-    match = tuple(replace(k, equal_nulls=False) for k in attach.keys)
+    match = tuple(JoinKey(k.left, k.right) for k in attach.keys)
     fields = tuple(copy_column(name, name) for name in params)
     result = Project(apply.id, steps[-1].id, fields, False)
     return expand_parameter_lookup(validated.snapshot, nodes, (*steps, result, replace(attach, keys=match), selected))

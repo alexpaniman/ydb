@@ -17,7 +17,7 @@ from .json_input import JsonInputError, decode_json
 from .list_parameters import LIST_TYPES
 from .types import (
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TEXT_CONVERSIONS,
-    TOTAL_TEXT_PREDICATES, UNICODE_TEXT, UTC_TYPES, integer_bounds, is_scalar_type, partition_reduction_type,
+    TOTAL_TEXT_PREDICATES, UNICODE_TEXT, UTC_TYPES, integer_bounds, is_scalar_type, key_matches_itself, partition_reduction_type,
     scalar_kind, supports_parameter,
 )
 from .floating import SEMANTIC_MODE as BINARY64_SEMANTIC_MODE
@@ -471,6 +471,21 @@ class JoinKey:
     left: str
     right: str
     equal_nulls: bool = False
+    # Derived from the staged join and the checked input types. Keep it
+    # when a proof erases routing or reverses the two inputs. The wire
+    # format cannot assert that a logical equality matches Decimal NaN.
+    equal_nan: bool = False
+
+    @property
+    def sql_equality(self) -> bool:
+        return not self.equal_nulls and not self.equal_nan
+
+    def matches_copy(self, column: Column, *, present: bool = False) -> bool:
+        """Can this comparison reattach a value to an exact copy of itself?"""
+        nullable = column.nullable and not present
+        if self.equal_nan:
+            return not nullable and decimal.is_type(column.type)
+        return key_matches_itself(column.type, nullable, equal_nulls=self.equal_nulls)
 
 
 @dataclass(frozen=True, slots=True)
@@ -716,6 +731,15 @@ class Snapshot:
     def has_scan_error(self) -> bool:
         return any(isinstance(n, Scan) and n.can_fail for n in self.plan.nodes)
 
+    @property
+    def has_packed_decimal_key(self) -> bool:
+        for node in self.plan.nodes:
+            if isinstance(node, (Join, MarkJoin)) and any(k.equal_nan for k in node.keys):
+                return True
+            if isinstance(node, MarkJoin) and any(k.equal_nan for k in node.mark_keys):
+                return True
+        return False
+
     def output_schema(self) -> tuple[Column, ...]:
         schemas = validate_snapshot(self)
         root_schema = schemas[self.plan.root]
@@ -870,8 +894,17 @@ def parse_snapshot_with_schemas(value: Any) -> tuple[Snapshot, dict[str, dict[st
     """The native adapter must compare its annotations with these very schemas."""
     from .snapshot_reader import _decode_snapshot
 
-    snapshot = _decode_snapshot(value)
-    return snapshot, validate_snapshot(snapshot)
+    return prepare_snapshot(_decode_snapshot(value))
+
+
+def prepare_snapshot(snapshot: Snapshot) -> tuple[Snapshot, dict[str, dict[str, Column]]]:
+    """Resolve physical key comparisons once their input types are known."""
+    from .plan_schema import resolve_physical_keys
+
+    schemas = validate_snapshot(snapshot)
+    if snapshot.stage_graph is not None:
+        snapshot = resolve_physical_keys(snapshot, schemas)
+    return snapshot, schemas
 
 
 def parse_snapshot_bytes(source: bytes, origin: str | Path = "snapshot") -> Snapshot:

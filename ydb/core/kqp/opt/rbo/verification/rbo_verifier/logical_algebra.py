@@ -36,7 +36,7 @@ from .logical_terms import (
 from .row_cardinality import grouping_subset
 from .types import (
     DOUBLE, INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_exact_group_type,
-    key_matches_itself, partition_reduction_type,
+    partition_reduction_type,
 )
 
 
@@ -213,7 +213,7 @@ def _partition_window_join(join, group, row_input, aliases, schemas):
     for (field, key), link in zip(links, join.keys):
         column = schemas[group.input][key]
         if (rows[field] != grouped[key] or not is_exact_group_type(column.type)
-                or not key_matches_itself(column.type, column.nullable, equal_nulls=link.equal_nulls)):
+                or not link.matches_copy(column)):
             return None
     partition = tuple(grouped[key] for key in group.keys)
     columns = {name: VOID_LITERAL if value is None else Expr("column", column=value) for name, value in rows.items()}
@@ -893,7 +893,16 @@ class _Algebra:
 
         def join_key(k):
             pair = (left.columns[k.left], right.columns[k.right])
-            if k.equal_nulls:
+            if k.equal_nan:
+                # Packed equality includes NaN but rejects NULL. It agrees
+                # with SQL equality if even one operand excludes NaN, and
+                # with NOT DISTINCT if both cannot be NULL together.
+                if any(value in self.terms.finite_decimals for value in pair):
+                    return self.terms.call(Expr("eq"), pair)
+                if self.schemas is None or (
+                        self.schemas[node.left][k.left].nullable and self.schemas[node.right][k.right].nullable):
+                    return self.intern(("packed decimal equality", *sorted(pair)))
+            if k.equal_nulls or k.equal_nan:
                 # For exact scalar keys the two comparisons differ only
                 # when both values are NULL. Facts are local to the
                 # inputs of this join, before either side is padded.

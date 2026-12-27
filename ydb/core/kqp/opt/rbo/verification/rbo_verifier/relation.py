@@ -154,7 +154,6 @@ class Evaluator:
         project_input_observer: NodeObserver | None = None,
         result_concats: Mapping[str, frozenset[str]] | None = None,
     ) -> None:
-        self.snapshot = snapshot
         self.database = database
         self.scalar = scalar
         self.result_concats = result_concats or {}
@@ -167,6 +166,7 @@ class Evaluator:
             raise RelationError(
                 "an evaluator context may only be shared by one snapshot"
             )
+        self.snapshot = _context.snapshot
         self._context = _context
         self.nodes = _context.nodes
         self.schemas = _context.schemas
@@ -1048,7 +1048,7 @@ class Evaluator:
                 reversed_node = replace(
                     node, left=node.right, right=node.left,
                     kind="inner" if node.kind == "inner" else "left",
-                    keys=tuple(JoinKey(k.right, k.left, k.equal_nulls) for k in node.keys))
+                    keys=tuple(replace(k, left=k.right, right=k.left) for k in node.keys))
                 return self._compact_direct_unique_rhs_join(
                     self._admit_direct_unique_rhs(reversed_node, left) or _DirectUniqueRhs(reversed_node, left),
                     right, self._join_conditions(reversed_node, right, left),
@@ -1124,7 +1124,7 @@ class Evaluator:
         lhs, rhs = left.values[key.left], right.values[key.right]
         if key.equal_nulls:
             return self.scalar.not_distinct(lhs, rhs)
-        return self.scalar.is_true(self.scalar.equal(lhs, rhs))
+        return self.scalar.is_true(self.scalar.equal(lhs, rhs, equal_nan=key.equal_nan))
 
     def _mark_join(self, node: MarkJoin, left: Relation, right: Relation) -> Relation:
         """Evaluate IN within the matched group, without emitting right rows.
@@ -1142,7 +1142,8 @@ class Evaluator:
             for item in right.rows:
                 group = smt.and_(item.present, *(self._key_matches(k, probe, item) for k in node.keys))
                 # With zero mark keys only the group test remains (EXISTS).
-                comparisons = (self.scalar.equal(probe.values[k.left], item.values[k.right]) for k in node.mark_keys)
+                comparisons = (self.scalar.equal(probe.values[k.left], item.values[k.right], equal_nan=k.equal_nan)
+                               for k in node.mark_keys)
                 candidates.append(self.scalar.conjunction((Value(BOOL, smt.FALSE, group), *comparisons)))
             mark = self.scalar.disjunction(tuple(candidates))
             rows.append(Row(probe.present, {**probe.values, node.output: mark},

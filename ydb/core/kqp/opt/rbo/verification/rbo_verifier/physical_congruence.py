@@ -1137,7 +1137,7 @@ def _guard_probe(checked, value, nodes, schemas, parent, sets):
         return None
     if join.kind == "inner" and len(join.keys) == 1 and join.id in sets:
         key, = join.keys
-        if not key.equal_nulls and (key.left if on_left else key.right) in names:
+        if key.sql_equality and (key.left if on_left else key.right) in names:
             return probe
     if join.kind == "cross" and not join.keys:
         # Prior to join extraction this is a scalar cross product and a
@@ -1256,7 +1256,7 @@ def _membership_scalars(before, after, candidate, schemas, row_bound):
                 or physical_nodes.get(checked.id) != checked or uses[checked.id] != 1
                 or not isinstance(parent, Join) or physical_nodes.get(parent.id) != parent
                 or parent.kind != "inner" or len(parent.keys) != 1
-                or parent.keys[0].equal_nulls or parent.predicate != Expr("literal", result_type="Bool", nullable=False, value=True)):
+                or not parent.keys[0].sql_equality or parent.predicate != Expr("literal", result_type="Bool", nullable=False, value=True)):
             return False
         key, = parent.keys
         other, field = (parent.right, key.left) if parent.left == checked.id else (parent.left, key.right)

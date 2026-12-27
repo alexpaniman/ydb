@@ -312,8 +312,12 @@ class LogicalTerms:
                 self.finite_decimals.add(key)
             elif expr.kind in {"add", "sub"} and all(a in self.finite_bounds for a in args):
                 self.sum_bound_terms[key] = args
-                self.finite_bounds[key] = decimal_additive_finite_abs_bound(
-                    self.finite_bounds[args[0]], self.finite_bounds[args[1]], expr.result_type)
+                left, right = (self.finite_bounds[a] for a in args)
+                self.finite_bounds[key] = decimal_additive_finite_abs_bound(left, right, expr.result_type)
+                # The clipped bound above applies only to finite results.
+                # Use the unclipped sum to exclude overflow to infinity.
+                if left + right < 10**kind.precision and all(a in self.finite_decimals for a in args):
+                    self.finite_decimals.add(key)
             elif expr.kind == "rem":
                 divisor = self.conditions.literals.get(args[1])
                 literal = divisor.value if divisor is not None and divisor.result_type in INTEGER_TYPES else None
@@ -324,6 +328,16 @@ class LogicalTerms:
             elif expr.kind in {"mul", "div"}:
                 right = expr.args[1]
                 right_type = input_schema[right.column].type if input_schema is not None and right.kind == "column" else right.result_type
+                if (expr.kind == "mul" and right_type == expr.result_type
+                        and all(a in self.finite_decimals and a in self.finite_bounds for a in args)):
+                    # DecimalMul rounds to nearest, ties to even. Rounding
+                    # the absolute product up is a conservative upper bound.
+                    scale = 10**kind.scale
+                    product = self.finite_bounds[args[0]] * self.finite_bounds[args[1]]
+                    maximum = (product + scale - 1) // scale
+                    if maximum < 10**kind.precision:
+                        self.finite_bounds[key] = maximum
+                        self.finite_decimals.add(key)
                 bound = decimal_integral_arithmetic_finite_abs_bound(
                     expr.kind, self.finite_bounds.get(args[0]), right_type, expr.result_type)
                 if bound is not None:
