@@ -5,6 +5,35 @@ bounded semantic verifier. Run one diagnostic by test name; running the whole
 manual target still fails deliberately on the unresolved Decimal witness
 described below.
 
+## Decimal joins
+
+Using an existing `kqprun`, run from the verifier directory.
+
+```bash
+PYTHONPATH=. python3 runtime_ut/replay_decimal_joins.py --work "$(mktemp -d)"
+```
+
+The [replay](replay_decimal_joins.py) stores schema, input, query, plan
+and raw results for each optimizer. It prints the selected part ID for
+TPC-H Q2 and supplier ID for Q15. These are small legal inputs chosen
+to exercise Decimal arithmetic outside the benchmark distribution.
+
+| Input on main `32979253d20` | Legacy | New RBO | Expected |
+|---|---|---|---|
+| Q2, one matching part with NaN supply cost | `[]` | `[1]` | `[]` |
+| Q15, NaN extended price and zero discount | `[]` | `[1]` | `[]` |
+| Q15, zero price and discount −9999999999 | `[]` | `[1]` | `[]` |
+| Q2 or Q15, NULL amount | `[]` | `[]` | `[]` |
+| Q2 or Q15, amount 5 or positive infinity | `[1]` | `[1]` | `[1]` |
+| Scalar `x = x` on NaN | false | false | false |
+| Inner join of two NaNs | `[1]` | `[1]` | `[]` |
+| Correlated IN with the same keys | false | true | false |
+
+In the finite Q15 example, `1.00 - l_discount` overflows Decimal(12,2)
+to positive infinity. Zero times infinity gives NaN. Scalar comparison
+with the maximum rejects that value. A staged join can match its
+[packed coefficient](../TRUSTED_CORE.md#physical-decimal-keys).
+
 ## Interval SUM overflow
 
 The [two queries](../tools/fixtures/interval-overflow.sql) add 30,000 days

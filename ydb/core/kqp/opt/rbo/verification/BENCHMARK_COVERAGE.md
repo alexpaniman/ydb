@@ -41,7 +41,7 @@ through inner joins and preserve independent Window tie choices.
 
 ## Fresh main replay
 
-The verifier at `34d6f453718` checks the optimizer from YDB main
+The verifier at `dd7e8ecab1d` checks the optimizer from YDB main
 `32979253d20`. All 403 SQL inputs produced native plans, entered
 verification and emitted two-row SMT formulas. The inputs comprise
 22 TPC-H, 99 TPC-DS, 43 ClickBench, 113 JOB, 113 IMDB and 13 SSB queries.
@@ -55,8 +55,8 @@ the input SQL and the native plan by digest.
 | Logical rewrites | 10¹⁸ | 883 | 3 | 11 | 897 |
 | Whole logical results | 2 | 403 | 0 | 3 | 406 |
 | Whole logical results | 10¹⁸ | 384 | 0 | 22 | 406 |
-| Initial to physical Final | 2 | 399 | 3 | 1 | 403 |
-| Initial to physical Final | 10¹⁸ | 367 | 3 | 33 | 403 |
+| Initial to physical Final | 2 | 397 | 5 | 1 | 403 |
+| Initial to physical Final | 10¹⁸ | 365 | 5 | 33 | 403 |
 
 The rewrite checks cover 117 TPC-H, 648 TPC-DS and 132 ClickBench
 comparisons. Whole logical checks count each result slot separately.
@@ -66,13 +66,18 @@ formula construction and solving. Logical checks enabled
 `--search-scalar-witness`. Large bounds use structural proofs when
 possible. An unknown leaves an obligation open.
 
-* The [three physical counterexamples](FINDINGS.md#main-32979253d20)
+* Three of the [five physical counterexamples](FINDINGS.md#main-32979253d20)
   are TPC-DS Q6, Q14 and Q54. The same queries yield the three local
   counterexamples in filter pushdown before inlining. The earlier
   side of that local pair raises the error. In the complete query
   the physical Final raises it.
+* TPC-H Q2 and Q15 return an extra row when a staged join matches two
+  Decimal NaNs. Both were incorrectly certified by earlier verifier
+  revisions. The [runtime checks](runtime_ut/README.md#decimal-joins)
+  reproduce the mismatch with at most one row per table. Q15 can also
+  reach NaN by overflowing an expression on finite values.
 * At two rows the five open rewrites involve scalar cardinality in
-  those queries. At 10¹⁸ there are six more, involving AVG rounding
+  Q6, Q14 and Q54. At 10¹⁸ there are six more, involving AVG rounding
   in ClickBench Q10 and TPC-DS Q22, Q27 and Q35, Decimal SUM in
   TPC-DS Q77 and concatenation length in Q84.
 * TPC-DS Q17 is the only undecided two-row physical query. Its
@@ -4367,23 +4372,25 @@ with spilling, Q18 and Q20, TPC-H Q1 and ClickBench Q1.
 ### Physical endpoint results
 
 The [ordinary endpoint command](native_adapter/README.md#checking-a-large-physical-plan)
-checked 386 Initial-to-Final captures at three bounds. Three TPC-DS
-queries have success-versus-error witnesses at every bound.
+checked 386 frozen Initial-to-Final captures at three bounds under
+the current model of main. At every bound, TPC-DS Q6, Q14 and Q54
+have success-versus-error witnesses and TPC-H Q2 and Q15 have row
+differences. Earlier measurements used a different Decimal key model.
 The [diagnostic](TRUSTED_CORE.md#checked-restrictions-on-a-large-physical-endpoint)
 supplies checked restrictions for the remaining open comparisons.
 
 | Rows per base table | Proved as requested | Counterexamples | UNKNOWN with a verified condition | Unsupported |
 |---|---:|---:|---:|---:|
-| 2 | 382 | 3 | 1 | 0 |
-| 1,000,000 | 372 | 3 | 11 | 0 |
-| 10¹⁸ | 364 | 3 | 19 | 0 |
+| 2 | 380 | 5 | 1 | 0 |
+| 1,000,000 | 370 | 5 | 11 | 0 |
+| 10¹⁸ | 362 | 5 | 19 | 0 |
 
 The 386 captures include 113 IMDB and 113 JOB cases, all proved at all three
 bounds. Restricting this table to the 160 frozen TPC-H, TPC-DS and
-ClickBench queries gives 156 proofs, three counterexamples and one
+ClickBench queries gives 154 proofs, five counterexamples and one
 open result at two rows per table. At one million the counts are
-146, three and 11. At 10¹⁸ the counts are
-138, three and 19 respectively. The TPC-DS counts include the seven
+144, five and 11. At 10¹⁸ the counts are
+136, five and 19 respectively. The TPC-DS counts include the seven
 queries captured with spilling enabled.
 
 For a single result, `schedule_independent_projection` can prove some

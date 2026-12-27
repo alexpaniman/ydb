@@ -17,6 +17,8 @@ can expose one cause. These rows do not give a new defect count.
 | Input | Observed outcome | Control |
 |---|---|---|
 | [TPC-DS Q6, Q14 and Q54](#tpc-ds-q6-q14-and-q54-can-raise-a-scalar-error-with-empty-sales-tables), two competing date keys and empty sales tables | New RBO raises a scalar cardinality error. | Legacy returns empty results for Q6 and Q54. Q14 returns six NULLs in one row followed by an empty result. |
+| [TPC-H Q2 and Q15](runtime_ut/README.md#decimal-joins), one eligible part or supplier | New RBO returns one row when the cost or revenue is NaN. Q15 can reach that value even with finite inputs. | Legacy returns the expected empty result. Both modes agree on the NULL, finite and infinity controls. |
+| [Decimal joins](runtime_ut/replay_decimal_joins.py), two NaN keys | A correlated IN yields true in new RBO. A direct inner join returns a row in both modes. | Legacy returns false for IN. Scalar equality of a NaN with itself returns false in both modes. |
 | Scalar subquery in a projection, empty outer relation | New RBO errors when the scalar has two distinct values. | Legacy returns no rows. |
 | [Date parser](runtime_ut/replay_kernel_versions.py) using `%z` in a column filter | New RBO reports that the format requires YQL 2025.05, even on a NULL date. | Legacy and pushdown off return the expected IDs. All modes succeed on an empty table. |
 | [Interval SUM](runtime_ut/replay_interval_sum.py) over three copies of 30,000 days | Scalar and window SUM return 30,000 days in new RBO. | The widened sum overflows on conversion to Interval. Legacy returns NULL. Both return NULL for two rows. |
@@ -26,6 +28,13 @@ can expose one cause. These rows do not give a new defect count.
 | [LEFT JOIN nullability](#outer-join-output-nullability) | New RBO changes an optional output to required. | The returned values match. The client types differ. |
 | Empty correlated `COALESCE(SUM(i.Payload), 0)` | Both optimizers return NULL on an unmatched key. | A grouped left join with the default applied outside the join returns zero. |
 | [Malformed REGEXP](#regexp-pushdown-can-hide-a-compilation-error) | Both optimizers discard the compilation error on pushdown. | With YQL 2026.03 and pushdown off, the first input row triggers the error. |
+
+The TPC-H inputs exercise the [packed Decimal comparison](TRUSTED_CORE.md#null-equal-join-keys)
+on main. Earlier physical proofs for Q2 and Q15 incorrectly used scalar
+equality. These are new examples of the Decimal matching issue, already
+represented by R4 and R5 below. Each benchmark returned exactly one extra
+row on replay of its solver witness. The small test databases use legal
+column values outside the usual TPC-H data distribution.
 
 The [kernel version controls](TRUSTED_CORE.md#filter-initialization-and-yql-versions)
 include both one-row solver witnesses. For the date test, the original
@@ -44,6 +53,7 @@ work=$(mktemp -d)
 for case in q6 q14 q54 projected outer_join_schema; do
     python3 runtime_ut/replay_scalar_demand.py "$case" --work "$work/$case"
 done
+python3 runtime_ut/replay_decimal_joins.py --work "$work/joins"
 python3 runtime_ut/replay_kernel_versions.py --work "$work/filters"
 python3 runtime_ut/replay_interval_sum.py --work "$work/interval"
 python3 runtime_ut/replay_decimal_ranges.py --all --work "$work/decimal"
@@ -76,7 +86,7 @@ parentheses. The [legacy optimizer's empty-aggregate bug](#production-findings)
 (R25) still reproduced after fixing R7. Its separate `BuildGroup` path
 needed its own repair.
 
-Separately, the frozen corpus has [three reproduced counterexamples](#tpc-ds-q6-q14-and-q54-can-raise-a-scalar-error-with-empty-sales-tables).
+Separately, the frozen logical rewrite corpus has [three reproduced counterexamples](#tpc-ds-q6-q14-and-q54-can-raise-a-scalar-error-with-empty-sales-tables).
 Q6, Q14 and Q54 all expose scalar error timing. The historical records
 already include early scalar errors, so the lower bound does not count
 these three queries as independent new causes. Beyond the original eleven,

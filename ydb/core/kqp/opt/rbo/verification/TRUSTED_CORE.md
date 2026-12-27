@@ -2257,24 +2257,63 @@ on this condition only if it holds on its producer's input.
 
 ### Null-equal join keys
 
-A side-explicit join key may carry `equal_nulls: true`; absence retains ordinary
-SQL equality. The exporter preserves `TJoinKey::EqualNulls` from the new RBO
-representation. Matching is exact non-NULL equality or two NULLs, and still
-requires both rows and the residual predicate. This follows the per-key
-`EqualNulls` setting in `kqp_rbo_physical_join_builder.cpp` and the decorrelator's
-`MakeNullSafeJoinKeys` choice between native null matching and StablePickle.
+The exporter preserves `TJoinKey::EqualNulls` for each pair of input
+columns. A match also requires both rows and a true residual predicate.
+The flag controls NULL matching. Decimal NaN needs a separate check.
 
-Admission requires identical fixed-width integer, Bool, String, Utf8, Date,
-Datetime, Timestamp or Decimal types, with at most one Optional layer.
-For Decimal this includes identical precision and scale. The block join builder
-turns NaN into a nonmatching NULL key only for ordinary equality. With
-`EqualNulls`, the DQ layout converters retain the stored coefficient and match
-equal NaN codes. Ordinary equality cannot reattach a copied Decimal key even
-when required. See `key_matches_itself` and the correlated EXISTS controls.
-Floating point and cross-type null-equal comparisons remain unsupported. Existing compact
-join admission still requires a nonnullable complete catalog key on the RHS.
-The concrete oracle covers all ten join kinds over 256 two-slot bag pairs each;
-native mutation checks remove the flag and must expose lost NULL matches.
+| Key comparison | NULL against NULL | Decimal NaN against Decimal NaN |
+|---|---|---|
+| Ordinary logical equality | No match | No match |
+| Staged key with a lossless conversion | No match | Match |
+| Staged key with a lossy strict conversion | No match | No match |
+| Explicit `equal_nulls: true` | Match | Match |
+
+Null-equal keys require identical fixed-width integer, Bool, String, Utf8,
+Date, Datetime, Timestamp or Decimal types with at most one Optional
+layer. Identical Decimal types have the same precision and scale.
+The decorrelator can use native null matching or StablePickle.
+The compact join still requires a complete nonnullable catalog key on
+the right. The concrete oracle covers ten join kinds over 256 two-slot
+bag pairs each. A native mutation removes the flag and must lose NULL
+matches.
+
+#### Physical Decimal keys
+
+The [join builder](../physical_conversion/kqp_rbo_physical_join_builder.cpp)
+on main `32979253d20` prepares both keys before hashing. Equal stored
+coefficients match, including two NaN codes. For an inner, full or
+exclusion join the common type widens both inputs. A left or right join
+uses the retained side's type. A narrowing StrictCast checks equality
+with the source. It rejects NaN and inexact candidates. On the other
+values equality after a successful conversion is exact equality of the
+aligned coefficients. Routing still uses the original types and values.
+
+[Schema validation](rbo_verifier/plan_schema.py) derives `JoinKey.equal_nan`
+from a staged plan and the two column types. The wire format cannot set
+it. A proof that removes routing, reorders keys or reverses a join must
+carry the comparison along. The [row evaluator](rbo_verifier/relation.py)
+uses the same comparison on join and mark keys. In a mark comparison a
+NULL operand gives UNKNOWN, which matters when there is no true match.
+Lossy mark conversions and Decimal alignments beyond precision 35 are
+rejected.
+
+The [bag proof](rbo_verifier/logical_algebra.py) can replace packed
+equality with ordinary equality when at least one operand cannot be
+NaN. It can use null-safe equality when the operands cannot both be
+NULL. Bounds on the magnitude of finite values alone do not rule out
+nonfinite results. The [term analysis](rbo_verifier/logical_terms.py)
+checks the untruncated sum of magnitudes for addition and subtraction.
+For same-type Decimal multiplication it rounds the absolute scaled
+product up. These checks propagate finiteness only when both inputs
+are finite and the result fits the declared precision.
+
+The [driver](rbo_verifier/driver.py) may first try one row per table
+on the complete result bundle with all the requested input restrictions.
+Only a decoded mismatch establishes a result for the larger domain.
+The [tests](ut/test_physical_congruence.py) cover missing operands,
+infinities, NaNs, conversion directions and both overflow boundaries.
+The [engine replays](runtime_ut/replay_decimal_joins.py) include
+TPC-H Q2 and Q15 and a correlated IN.
 
 ### Integer promotion, division and remainder
 
@@ -3419,8 +3458,10 @@ this evidence. The same probe occurrence must supply every attachment
 key and the operand. A nullable integer, text, Boolean or temporal key
 can use ordinary equality if the corresponding produced field is always
 present. A Decimal key additionally requires identity equality. Even
-a required field can contain NaN, which ordinary equality cannot match
-to its own copy. Keep the comparison in the original body unchanged.
+a required field can contain NaN, which ordinary scalar equality cannot
+match to its own copy. A packed key can reattach a present NaN. Only a
+null-equal key can reattach NULL. Keep the comparison in the original
+body unchanged.
 
 The [type check](rbo_verifier/types.py) admits keys with exact grouping
 and payloads whose singleton MIN preserves the stored value. A complete

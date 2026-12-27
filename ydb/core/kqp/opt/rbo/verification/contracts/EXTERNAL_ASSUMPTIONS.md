@@ -1,5 +1,15 @@
 # External runtime assumptions
 
+For staged Decimal joins the model targets the
+[physical join builder](../../physical_conversion/kqp_rbo_physical_join_builder.cpp)
+on main `32979253d20`. A packed key compares stored coefficients after
+the selected conversion. A lossless conversion preserves NaN, while a
+lossy StrictCast rejects it. Scalar `=` rejects NaN even against itself.
+See the [comparison table](../TRUSTED_CORE.md#null-equal-join-keys) and
+[native checks](../runtime_ut/README.md#decimal-joins). A capture names
+the join and its keys, but does not embed the runtime implementation.
+Recheck these assumptions if that implementation changes.
+
 In the row model, `semantic_mode: "binary64_uf_universal_v1"` selects
 a sufficient proof across independent schedules. Every Double is an
 unsigned IEEE-754 payload. Sign operations, classification, ordinary and

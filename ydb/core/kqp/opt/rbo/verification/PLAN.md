@@ -67,9 +67,14 @@ For input slots `i,j`, define:
 
 ```text
 match(i,j) = left_present(i) and right_present(j)
-             and SQL_TRUE(all side-explicit key equalities)
+             and all key comparisons accept their pair
              and SQL_TRUE(residual predicate)
 ```
+
+The [key comparison](TRUSTED_CORE.md#null-equal-join-keys) depends on the
+operator and both input types. Logical Decimal equality rejects NaN.
+The physical join can match equal NaN codes, even when it rejects NULLs.
+The typed plan retains that distinction when a proof removes routing.
 
 Inner/Cross emits matching pairs. Semi emits each retained-side row once when
 any match exists; anti emits it once when none exists. Left/Right/Full adds
