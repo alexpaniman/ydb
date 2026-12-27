@@ -66,6 +66,38 @@ python3 runtime_ut/replay_decimal_ranges.py --all --work "$work/decimal"
 python3 runtime_ut/replay_exclusive_ranges.py --work "$work/exclusive"
 ```
 
+### TPC-DS Q95 can fail during distributed execution
+
+The [column-store comparison](../../../ut/rbo/statistics/correctness/kqp_analyzed_correctness_ut.cpp)
+ran [Q95](../../../ut/rbo/data/yql-tpcds/q95.yql) alone twice on unmodified
+main `32979253d20` at scale factor 0.1. Legacy completed both times.
+New RBO failed before the test could compare rows.
+
+| Run | New RBO error |
+|---|---|
+| 1 | Stage 11 lost its channel to stage 12 after three unanswered discovery requests (2005). |
+| 2 | The `date_dim` scan requested a snapshot 2.86 seconds older than the shard's minimum (2017). |
+
+Both errors also occurred on the verifier branch. The worker load varied
+and the fixture collects full execution statistics only for new RBO.
+The cause remains open.
+
+The separate offline Q95 capture proves at both row bounds. It uses
+different preparation settings, and the semantic model excludes peer
+timeouts and snapshot expiry. This execution failure is separate from
+the five benchmark counterexamples.
+
+Run the focused comparison from the repository root.
+
+```bash
+set -o pipefail
+balance ./ya make --build relwithdebinfo --auto-clean=no \
+  -DRBO_LOW_MEMORY_LINK=yes --keep-going -tA -P --show-slowest-tests=2 \
+  -F 'KqpCorrectnessAnalyzedStatistics::TPCDS+ColumnStore' \
+  --test-param=CORRECTNESS_QUERIES=95 \
+  ydb/core/kqp/ut/rbo/statistics/correctness 2>&1 | tail -160
+```
+
 ## Counting confirmed optimizer findings
 
 We have confirmed **at least 18 distinct new-RBO issues** through native
