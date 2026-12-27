@@ -404,15 +404,19 @@ void CreateSqlInColumnTable(TKikimrRunner& kikimr) {
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 }
 
-void CreateRuntimeStringTable(TKikimrRunner& kikimr) {
+void CreateRuntimeStringTable(TKikimrRunner& kikimr, ui32 shards = 0) {
     auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
-    const auto result = session.ExecuteSchemeQuery(R"(
+    std::string schema = R"(
         CREATE TABLE `/Root/RboRuntimeString` (
             Id Int64 NOT NULL,
             S String,
             PRIMARY KEY (Id)
-        ) WITH (STORE = COLUMN);
-    )").GetValueSync();
+        ) WITH (STORE = COLUMN)";
+    if (shards) {
+        schema += ", AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = " + std::to_string(shards);
+    }
+    schema += ");";
+    const auto result = session.ExecuteSchemeQuery(schema).GetValueSync();
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 }
 
@@ -480,7 +484,7 @@ void CreateStringInColumnTables(TKikimrRunner& kikimr) {
     UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
 }
 
-TKikimrRunner MakeTpcdsRunner(bool enableNewRbo = true) {
+TKikimrRunner MakeTpcdsRunner(bool enableNewRbo = true, ui32 fixedScanTasks = 0) {
     NKikimrConfig::TAppConfig appConfig;
     auto* service = appConfig.MutableTableServiceConfig();
     service->SetEnableNewRBO(enableNewRbo);
@@ -490,7 +494,14 @@ TKikimrRunner MakeTpcdsRunner(bool enableNewRbo = true) {
     service->SetDefaultLangVer(NYql::GetMaxLangVersion());
     service->SetBackportMode(
         NKikimrConfig::TTableServiceConfig_EBackportMode_All);
-    return TKikimrRunner(TKikimrSettings(appConfig).SetWithSampleTables(false));
+    TKikimrSettings settings(appConfig);
+    if (fixedScanTasks) {
+        // Keep the shard assignment stable for tests of local TopSort demand.
+        settings.FeatureFlags.SetEnableSeparationComputeActorsFromRead(false);
+        auto* aggregation = settings.AppConfig.MutableTableServiceConfig()->MutableAggregationConfig();
+        aggregation->SetCSScanThreadsPerNode(fixedScanTasks);
+    }
+    return TKikimrRunner(settings.SetWithSampleTables(false));
 }
 
 void CreateTpcdsColumnTables(TKikimrRunner& kikimr) {
@@ -677,7 +688,7 @@ TRuntimeStringDemandObservation ObserveRuntimeStringDemand(
             .EndStruct()
         .AddListItem()
             .BeginStruct()
-                .AddMember("Id").Int64(2)
+                .AddMember("Id").Int64(4)
                 .AddMember("S").OptionalString(secondValue)
             .EndStruct()
         .EndList();
@@ -2809,16 +2820,27 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
             LIMIT 1;
         )";
 
+        // Ids 1 and 4 map to opposite halves of the ColumnShard hash space.
+        // With separate read actors the two shards can feed the same task.
+        // Bind one scan per shard so the test exercises both layouts.
         {
-            auto legacy = MakeTpcdsRunner(false);
-            CreateRuntimeStringTable(legacy);
+            auto legacy = MakeTpcdsRunner(false, 2);
+            CreateRuntimeStringTable(legacy, 2);
             const auto result = ObserveRuntimeStringDemand(legacy, query, std::nullopt);
             UNIT_ASSERT_C(result.Success, result.Issues);
             UNIT_ASSERT_VALUES_EQUAL(result.Rows, TVector<TString>({"present"}));
         }
 
-        auto kikimr = MakeTpcdsRunner(true);
-        CreateRuntimeStringTable(kikimr);
+        {
+            auto local = MakeTpcdsRunner(true, 1);
+            CreateRuntimeStringTable(local, 1);
+            const auto result = ObserveRuntimeStringDemand(local, query, std::nullopt);
+            UNIT_ASSERT_C(result.Success, result.Issues);
+            UNIT_ASSERT_VALUES_EQUAL(result.Rows, TVector<TString>({"present"}));
+        }
+
+        auto kikimr = MakeTpcdsRunner(true, 2);
+        CreateRuntimeStringTable(kikimr, 2);
         const auto plans = CaptureBoundaries(kikimr, query, true);
         const auto verdict = BuildVerificationProblem(plans.front(), plans.back(), 10'000, false, query, true);
         UNIT_ASSERT_VALUES_EQUAL_C(verdict["status"].GetStringSafe(), "UNKNOWN", NJson::WriteJson(verdict, false));
@@ -2829,8 +2851,8 @@ Y_UNIT_TEST_SUITE(TRBOSemanticSnapshotIntegration) {
         UNIT_ASSERT_VALUES_EQUAL(columns.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(columns[0]["column"].GetStringSafe(), "S");
 
-        // The second row is discarded by LIMIT. With a NULL there, the
-        // optimizer can demand the checked value earlier than the SQL does.
+        // Each task projects its own TopSort winner before the global LIMIT.
+        // The second task must evaluate UNWRAP(NULL) on this layout.
         const auto failing = ObserveRuntimeStringDemand(kikimr, query, std::nullopt);
         UNIT_ASSERT_C(!failing.Success, "Revisit the NULL witness if projection pushdown has changed");
         UNIT_ASSERT_STRING_CONTAINS(failing.Issues, "Failed to unwrap empty optional");
