@@ -26,7 +26,7 @@ from .storage import (
     storage_predicate, storage_range,
 )
 from .subplans import Subplans
-from .udfs import UdfCalls
+from .udfs import FILTER_INIT_ERROR, UdfCalls
 
 
 SCOPE = "OPTIMIZER_TRANSFORMATION_PAIR"
@@ -104,6 +104,14 @@ def struct_type(raw, carriers=None, repeated=()):
                 "interpreted row annotation contains duplicate columns")
         columns[name] = signature
     return columns
+
+
+def _failing_filter(scan):
+    """An unguarded filter directly on a scan initializes at its first batch."""
+    require(scan["op"] == "scan" and scan.get("storage") == "column"
+            and all(scan.get(key) is None for key in ("predicate", "open_error", "pushed_limit", "native_range")),
+            "failing initializer requires an unfiltered full column read")
+    scan["error_on_nonempty"] = True
 
 
 class Lowerer:
@@ -1113,6 +1121,9 @@ class Lowerer:
                     "storage JSON projection requires a full or ordered read")
             return self.json_read(node["id"], semantic, source, projection)
         predicate = olap_filter(self, node, schema)
+        if predicate["kind"] == FILTER_INIT_ERROR:
+            _failing_filter(semantic)
+            return semantic, schema
         residual = semantic.get("predicate")
         semantic["predicate"] = predicate if residual is None else {"kind": "and", "args": [residual, predicate]}
         return semantic, schema
@@ -1278,7 +1289,12 @@ class Lowerer:
                 if projection is not None:
                     semantic, schema = self.json_read(node_id, semantic, schema, projection)
                 elif root is not None:
-                    predicates.append(olap_filter(self, node, schema))
+                    predicate = olap_filter(self, node, schema)
+                    if predicate["kind"] == FILTER_INIT_ERROR:
+                        require(not predicates, "failing initializer cannot follow a range")
+                        _failing_filter(semantic)
+                    else:
+                        predicates.append(predicate)
                 if predicates:
                     semantic["predicate"] = predicates[0] if len(predicates) == 1 else {"kind": "and", "args": predicates}
             if len(first) != len(columns):
@@ -1295,7 +1311,13 @@ class Lowerer:
             predicate = self.expression(roles["predicate"], source, node_id)
             require(predicate.type == "Bool", "filter predicate must be Bool")
             schema = dict(source)
-            semantic = {"id": node_id, "op": "filter", "input": children[0], "predicate": predicate.expression}
+            test = predicate.expression
+            if test["kind"] == FILTER_INIT_ERROR:
+                # The read now has only two possible outcomes, empty or
+                # error. Keep the original Filter in the execution graph.
+                _failing_filter(self.nodes[children[0]])
+                test = {"kind": "literal", "type": "Bool", "value": False}
+            semantic = {"id": node_id, "op": "filter", "input": children[0], "predicate": test}
         elif kind == "Map":
             keys(fields, {"definitions", "need_to_push"})
             boolean(fields["need_to_push"])

@@ -2124,8 +2124,9 @@ two matching modes. These checks are outside the frozen benchmark totals.
 All 80 valid cases proved in both directions through `Physical rewrites I`.
 Each initial plan also proved against its final execution plan. The bounds
 were 1, 2, 10 and 10¹⁸ rows per table. Explicit SMT agreed at one and two
-rows. The [invalid pattern](FINDINGS.md#regexp-pushdown-can-hide-a-compilation-error)
-returned `UNSUPPORTED` throughout.
+rows. The original run left the [invalid pattern](FINDINGS.md#regexp-pushdown-can-hide-a-compilation-error)
+unsupported. On main `32979253d20` it proves on the empty table and gives
+a counterexample from one row with the [default kernel settings](TRUSTED_CORE.md#filter-initialization-and-yql-versions).
 
 Capture once, then run the verifier offline. For the endpoint check,
 replace `--rbo-stop-after-stage 'Physical rewrites I'` with `--rbo-final`,

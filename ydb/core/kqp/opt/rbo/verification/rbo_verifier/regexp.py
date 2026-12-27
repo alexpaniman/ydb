@@ -14,6 +14,21 @@ LIKE_PATTERN = r"[a-zA-Z0-9%_ ():-]{1,4096}"
 _META = r"\.^$*+?()[]{}|"
 
 
+def unbalanced_groups(pattern: str) -> bool:
+    """Prove a syntax error only where every parenthesis is a group boundary."""
+    if not re.fullmatch(r"[a-zA-Z0-9 _()]{1,256}", pattern):
+        return False
+    depth = 0
+    for token in pattern:
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth < 0:
+                return True
+    return depth != 0
+
+
 @dataclass(frozen=True)
 class _Atom:
     characters: str

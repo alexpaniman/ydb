@@ -22,9 +22,15 @@ from .scalars import Scalar, DEFAULT_SCALAR_HANDLERS
 TM = "Resource<'DateTime2.TM'>"
 EPOCH = date(1970, 1, 1)
 PARSED_DATE = NATIVE_UDF_FINGERPRINT_PREFIX + "DateTime2.Parse.MakeDate"
+# TKernelsRegistry::Parse calls LoadKernels without a version. Its
+# default is MinLangVersion, independent of the SQL compilation context.
+COLUMN_KERNEL_LANGUAGE_VERSION = 202501
+# Private to lowering. Only a mandatory filter can turn this into a scan
+# effect. It has no scalar interpretation in the verifier IR.
+FILTER_INIT_ERROR = "filter_init_error"
 
 
-def _parsed_date(pattern, text, language_version):
+def _parsed_date(pattern, text, language_version, *, kernel=False):
     require(pattern.expression["kind"] == "literal", "DateTime2.Parse needs a constant format")
     fmt = pattern.expression["value"]
     parts = re.findall(r"%[\s\S]?|[^%]+", fmt)
@@ -39,6 +45,10 @@ def _parsed_date(pattern, text, language_version):
         directives.remove("%z")
         scans["%z"] = "(?P<offset>[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)"
     require(directives == ["%Y", "%d", "%m"], "DateTime2.Parse needs one numeric year, month and day")
+    # TParse checks DateTimeFormatZ while constructing its scanners.
+    # Even a NULL input to the comparison cannot skip kernel setup.
+    if kernel and "%z" in scans and COLUMN_KERNEL_LANGUAGE_VERSION < 202505:
+        return Scalar({"kind": FILTER_INIT_ERROR}, "Date", True)
     if text.expression["kind"] == "literal":
         regex = "".join(scans.get(token, re.escape("%" if token == "%%" else token)) for token in parts)
         match = re.fullmatch(regex, text.expression["value"])
@@ -224,7 +234,7 @@ class UdfCalls:
             self.tree(actual, expected)
         return config, config_type
 
-    def re2_predicate(self, node_id, operand, name):
+    def re2_predicate(self, node_id, operand, name, *, kernel=False):
         """Check the UDF signature and both copies of the RE2 configuration."""
         fn, data = self.children(node_id, "Callable", 2, "Apply")
         signature = "Callable<(String?)->Bool>"
@@ -253,6 +263,16 @@ class UdfCalls:
             require(re.fullmatch(regexp.LIKE_PATTERN, text), "unsupported compiled LIKE pattern")
         else:
             parsed = regexp.parse(text)
+            if parsed is None and regexp.unbalanced_groups(text):
+                version = self.lowerer.raw.get("language_version")
+                value = operand(data)
+                require(version and value.signature == ("String", True) and value.expression["kind"] == "column",
+                        "unsupported RE2 pattern without a language version and a direct String column")
+                # ShouldFailOnInvalidRegexp with the default pre-2025.03
+                # failure probability (zero). A failed RE2 matches nothing.
+                if (COLUMN_KERNEL_LANGUAGE_VERSION if kernel else version) < 202503:
+                    return Scalar({"kind": "literal", "type": "Bool", "value": False}, "Bool", False)
+                return Scalar({"kind": FILTER_INIT_ERROR}, "Bool", False)
             require(parsed is not None,
                     "unsupported RE2 pattern: invalid expressions can fail differently after OLAP pushdown")
             # With no alternation or mode flags, ^ and $ anchor the
@@ -487,7 +507,7 @@ class UdfCalls:
             return self.re2_predicate(node_id, operand, "Like")
         name = self.name(node_id)
         if name in regexp.OPERATIONS:
-            return self.re2_predicate(node_id, operand, name)
+            return self.re2_predicate(node_id, operand, name, kernel=kernel)
         if name == "Math.Round":
             return self.round_call(node_id, operand)
         contract = REVIEWED.get(name) or self.lowerer.assumed_udfs.get(name)
@@ -634,7 +654,7 @@ class UdfCalls:
         if name == "DateTime2.Parse":
             pattern, text = operand(first), operand(second)
             require(pattern.signature == text.signature == ("String", False), "calendar parser expects two Strings")
-            return _parsed_date(pattern, text, self.lowerer.raw.get("language_version", 0))
+            return _parsed_date(pattern, text, self.lowerer.raw.get("language_version", 0), kernel=kernel)
         day, amount = operand(first).expression, operand(second).expression
         require(day["kind"] == amount["kind"] == "literal", "calendar shifts require literal dates and offsets")
         original = EPOCH + timedelta(days=day["value"])

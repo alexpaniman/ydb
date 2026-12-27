@@ -414,8 +414,12 @@ checks the actual filter program. See the [NULL and rounding rules](../TRUSTED_C
 For [regular expressions](../BENCHMARK_COVERAGE.md#regular-expressions),
 the adapter checks the same [literal pattern and default options](../TRUSTED_CORE.md#regular-expressions)
 on logical calls and pushed filters. `REGEXP` searches for a substring.
-`Re2::Match` requires the entire input. Both return false on NULL.
-The adapter rejects unsupported syntax even when the pattern is unchanged.
+`Re2::Match` requires the entire input. Once initialized, both return
+false on NULL. The [filter initialization rules](../TRUSTED_CORE.md#filter-initialization-and-yql-versions)
+cover a literal with unbalanced groups and a date comparison using
+`DateTime::Parse` with `%z`. They distinguish the query language version
+from the one used by ColumnShard and require the default invalid-pattern
+failure probability of zero on older versions.
 
 For [simple ILIKE](../BENCHMARK_COVERAGE.md#simple-ascii-ilike), the
 adapter accepts whole-string, prefix, suffix and substring matches on

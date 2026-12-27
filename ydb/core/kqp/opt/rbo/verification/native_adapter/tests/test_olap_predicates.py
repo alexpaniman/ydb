@@ -152,6 +152,25 @@ class PredicateTest(unittest.TestCase):
         test = u.list(u.atom("eq"), value, f.literal(0), f.descriptor("Bool", True))
         self.assertEqual(_storage_filter(f, test)["left"]["right"], {"kind": "literal", "type": "Int64", "value": 2})
 
+    def test_date_offset_initializer_is_only_mandatory_in_a_direct_kernel(self):
+        f = Fixture(nullable=True)
+        f.raw["language_version"] = 202603
+        f.scope["1"] = "Date", True
+        u = Calls(f)
+        members = [u.list(u.atom(name), f.descriptor(*slot)) for name, slot in f.scope.items()]
+        struct = f.call("StructType", members, {"kind": 9, "text": "Type<Struct>", "flags": 0})
+        source = f.call("KqpOlapApplyColumnArg", [struct, u.atom("1")], None)
+        left = f.expr("Argument", "ts")
+        right = u.parsed_date(u.literal("String", "%Y-%m-%d %z"),
+                              u.literal("String", "2023-10-20 +0000"), if_present=True)
+        comparison = f.call("==", [left, right], None)
+        body = f.call("Coalesce", [comparison, u.literal("Bool", "false")], None)
+        handler = f.expr("Lambda", children=[f.expr("Arguments", children=[left]), body])
+        kernel = f.call("KqpOlapApply", [handler, u.list(source), u.atom("")], None)
+        self.assertEqual(_storage_filter(f, kernel), {"kind": "filter_init_error"})
+        with self.assertRaisesRegex(AdapterError, "single unconditional"):
+            _storage_filter(f, f.call("KqpOlapNot", [kernel], None))
+
     def test_optional_kernel_boolean_is_consumed_by_coalesce(self):
         f = Fixture(nullable=True)
         u = Calls(f)

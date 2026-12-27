@@ -94,11 +94,8 @@ class Calls:
         return f.call("Map", [resource, lam], self.annotation("Date?"))
 
 
-@unittest.skipUnless(fixtures.SOLVER, "set RBO_Z3")
-class UdfTest(unittest.TestCase):
-    def test_default_regexp_checks_configuration_and_options(self):
-        f = fixtures.Fixture()
-        calls = Calls(f)
+    def regexp(self, value, pattern_text):
+        f = self.f
         fields = ("CaseSensitive DotNl Literal LogErrors LongestMatch MaxMem NeverCapture NeverNl "
                   "OneLine PerlClasses PosixSyntax Utf8 WordBoundary").split()
         types = {name: "Uint64" if name == "MaxMem" else "Bool" for name in fields}
@@ -108,21 +105,32 @@ class UdfTest(unittest.TestCase):
         def descriptor(name, text, args):
             return f.call(name, args, {"kind": 9, "text": f"Type<{text}>", "flags": 0})
 
-        members = [calls.list(calls.atom(k), calls.desc(v)) for k, v in types.items()]
+        members = [self.list(self.atom(k), self.desc(v)) for k, v in types.items()]
         struct = descriptor("StructType", printed, members)
         optional = descriptor("OptionalType", printed + "?", [struct])
-        config_type = descriptor("TupleType", signature, [calls.desc("String"), optional])
+        config_type = descriptor("TupleType", signature, [self.desc("String"), optional])
         item = fixtures.struct_type({k: (v, False) for k, v in types.items()})
         item["text"] = printed
         settings = f.call("Nothing", [optional], {"kind": 8, "text": f"Optional<{printed}>", "flags": 0, "item": item})
-        pattern = calls.literal("String", "^a")
+        pattern = self.literal("String", pattern_text)
         config = f.expr("List", children=[pattern, settings], annotation={"kind": 2, "text": signature, "flags": 0})
-        value = f.call("Nothing", [calls.desc("String?")], calls.annotation("String?"))
-        test = calls.apply("Re2.Grep", ("String?",), "Bool", [value], automap=False)
+        test = self.apply("Re2.Grep", ("String?",), "Bool", [value], automap=False)
         nodes = {e["id"]: e for e in f.expressions}
         fn = nodes[test]["children"][0]
         args = nodes[fn]["children"]
-        args[1], args[5], args[7] = config, config_type, calls.list()
+        args[1], args[5], args[7] = config, config_type, self.list()
+        return test, pattern, settings, config
+
+
+@unittest.skipUnless(fixtures.SOLVER, "set RBO_Z3")
+class UdfTest(unittest.TestCase):
+    def test_default_regexp_checks_configuration_and_options(self):
+        f = fixtures.Fixture()
+        calls = Calls(f)
+        value = f.call("Nothing", [calls.desc("String?")], calls.annotation("String?"))
+        test, pattern, settings, config = calls.regexp(value, "^a")
+        nodes = {e["id"]: e for e in f.expressions}
+        item = nodes[settings]["type"]["item"]
         atom = nodes[pattern]["children"][0]
         for text, expected in (("^a", "Re2.Grep"), (r"^a\$", "Re2.Grep"), ("^a$", "Re2.Match")):
             nodes[atom]["content_hex"] = fixtures.hx(text)
@@ -149,6 +157,38 @@ class UdfTest(unittest.TestCase):
         nodes[settings]["content_hex"] = fixtures.hx("Just")
         with self.assertRaisesRegex(AdapterError, "expected Nothing"):
             Lowerer(f.raw).scalar(test, None, {})
+
+    def test_unbalanced_regexp_groups_depend_on_the_executor_version(self):
+        from native_adapter.scalars import Scalar
+        from rbo_verifier.regexp import unbalanced_groups
+
+        for pattern in ("(", "a(b", ")(", "x)"):
+            self.assertTrue(unbalanced_groups(pattern))
+        for pattern in ("(a)", r"\(", "[(]", "(?#", "(?i)", "a|b", "", "a" * 256 + "("):
+            self.assertFalse(unbalanced_groups(pattern))
+
+        f = fixtures.Fixture(nullable=True)
+        f.scope["1"] = "String", True
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "String"
+        _, node, read = f.raw["operators"]
+        read["fields"]["storage_type"] = 2
+        for op in (node, read):
+            op["type"] = fixtures.row_type(f.scope)
+        calls = Calls(f)
+        node["expressions"][0]["root"] = f.lambda_(
+            lambda row: calls.regexp(f.member(row, "1"), "a(b")[0], calls.annotation("Bool"))
+        argument = f.expr("Argument", "str")
+        test, *_ = calls.regexp(argument, "a(b")
+        bindings = {argument: Scalar({"kind": "column", "column": "1"}, "String", True)}
+        for version in (202502, 202503, 202603):
+            f.raw["language_version"] = version
+            scan = next(n for n in lower(f.raw)["plan"]["nodes"] if n["op"] == "scan")
+            self.assertEqual(scan.get("error_on_nonempty", False), version >= 202503)
+            pushed = Lowerer(f.raw).scalar(test, None, {}, column_arguments=bindings)
+            self.assertEqual(pushed.expression, {"kind": "literal", "type": "Bool", "value": False})
+        read["fields"]["storage_type"] = 1
+        with self.assertRaisesRegex(AdapterError, "full column read"):
+            lower(f.raw)
 
     def assert_filter(self, f, expression, expected):
         before = fixtures.Fixture().raw

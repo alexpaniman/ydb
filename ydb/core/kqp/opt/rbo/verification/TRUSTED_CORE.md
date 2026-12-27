@@ -425,6 +425,37 @@ Float. The [tests](native_adapter/tests/test_contracts.py) also change
 the source column and check that an ambiguous mismatch yields
 `UNKNOWN` without a fabricated witness.
 
+### Filter initialization and YQL versions
+
+The [program registry](../../../../tx/program/registry.cpp) calls
+[LoadKernels](../../../../../../yql/essentials/core/arrow_kernels/registry/registry.h)
+with its default [minimum language version](../../../../../../yql/essentials/public/langver/yql_langver.h).
+On main `32979253d20` that is 2025.01. Ordinary expressions use the
+language version in the capture. Recheck both the caller and the default
+when updating the [adapter](native_adapter/udfs.py).
+
+* [DateTime2.Parse](../../../../../../yql/essentials/udfs/common/datetime2/datetime_udf.cpp)
+  accepts the terminal numeric `%z` format from 2025.05. Its ColumnShard
+  counterpart fails during initialization. The adapter checks the
+  `MakeDate` wrapper and the full comparison with a Date column.
+* [Re2.Grep and Re2.Match](../../../../../../yql/essentials/udfs/common/re2/re2_udf.cpp)
+  reject invalid patterns from 2025.03. Earlier versions match nothing
+  under the default `YQL_RE2_REGEXP_PROBABILITY_FAIL=0`. Results for
+  invalid patterns require that default on the earlier executor.
+  The syntax check proves unbalanced parentheses only in short patterns
+  made of ASCII letters, digits, spaces, underscores and parentheses.
+  An unrecognized pattern alone never establishes a compilation error.
+
+The adapter records `error_on_nonempty` only for a mandatory filter
+on one unconditional, unfiltered column read. Compound predicates,
+ranges and limits can change demand and stay outside that rule.
+The [scan evaluator](rbo_verifier/relation.py) uses the disjunction
+of input row presence bits. An empty table never starts the filter.
+A NULL value or a later rejected row still starts it. An opening
+error such as a reversed Decimal range also applies to the empty table.
+The [runtime controls](runtime_ut/replay_kernel_versions.py) exercise
+both optimizers with pushdown enabled and disabled.
+
 ### Regular expressions
 
 The [adapter](native_adapter/udfs.py) checks the callable signature, run

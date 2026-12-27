@@ -12,7 +12,7 @@ from rbo_verifier.types import (
 from .archive import require, unhex
 from .contracts import ASCII_STRING_PREDICATES, REVIEWED
 from .scalars import DEFAULT_SCALAR_HANDLERS, Scalar, ascii_predicate
-from .udfs import PARSED_DATE
+from .udfs import FILTER_INIT_ERROR, PARSED_DATE
 
 
 _ASCII_KERNELS = {
@@ -82,6 +82,18 @@ def _total(expr):
         return False
     return all(_total(value) for value in expr.values() if isinstance(value, dict)) and all(
         _total(arg) for arg in expr.get("args", []))
+
+
+def _fails_on_input(expr):
+    """Recognize only a mandatory comparison, possibly with NULL mapped to false."""
+    if expr["kind"] == "if_present":
+        if (expr["present"] != {"kind": "bound", "depth": 0}
+                or expr["missing"] != {"kind": "literal", "type": "Bool", "value": False}):
+            return False
+        expr = expr["optional"]
+    if expr["kind"] != "eq" or expr.get("null_safe"):
+        return False
+    return {expr["left"]["kind"], expr["right"]["kind"]} == {"column", FILTER_INIT_ERROR}
 
 
 def olap_predicates(reader, node, schema, row, body, flow_type):
@@ -209,12 +221,12 @@ def olap_predicates(reader, node, schema, row, body, flow_type):
             require(2 <= len(args) <= 64, "invalid OLAP connective arity")
             return _call(name.removeprefix("KqpOlap"), *(value(child, depth + 1) for child in args))
         require(name == "KqpOlapApply", "unsupported OLAP kernel")
-        return apply(root)
+        return apply(root, depth)
 
-    def apply(root):
-        body, args, kernel_name = children(root, "Callable", "KqpOlapApply", 3)
+    def apply(root, depth):
+        program, args, kernel_name = children(root, "Callable", "KqpOlapApply", 3)
         require(reader.atom(kernel_name) == "", "named OLAP kernels require their own contract")
-        formals, result = children(body, "Lambda", arity=2)
+        formals, result = children(program, "Lambda", arity=2)
         params, operands = children(formals, "Arguments"), children(args, "List")
         require(0 < len(params) == len(operands) <= 64 and len(set(params)) == len(params)
                 and row["id"] not in params, "invalid OLAP kernel parameters")
@@ -227,6 +239,10 @@ def olap_predicates(reader, node, schema, row, body, flow_type):
         # CompileYqlKernelScalarApply preserves the lambda's return type.
         # An enclosing ?? consumes NULL and checks the result descriptor.
         require(predicate.type == "Bool", "OLAP kernel must return a Boolean")
+        if _fails_on_input(predicate.expression):
+            require(depth == 0 and not predicates and body == row["id"] and flow_type is None,
+                    "failing initializer requires a single unconditional OLAP filter")
+            return Scalar({"kind": FILTER_INIT_ERROR}, "Bool", False)
         require(_total(predicate.expression), "unsupported scalar in OLAP filter kernel")
         return predicate
 

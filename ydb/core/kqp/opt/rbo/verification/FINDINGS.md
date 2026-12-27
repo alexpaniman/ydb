@@ -55,8 +55,9 @@ also calls [LoadKernels](../../../../../../yql/essentials/core/arrow_kernels/reg
 without a version. Both default to `MinLangVersion`, 2025.01 on that revision.
 The [RE2 factory](../../../../../../yql/essentials/udfs/common/re2/re2_udf.cpp)
 uses its own builder's language version for invalid-pattern validation.
-The native runs establish the discrepancy. The version defaults are a
-likely cause. The offline verifier declines to treat this pattern as total.
+On main `32979253d20` the [offline model](TRUSTED_CORE.md#filter-initialization-and-yql-versions)
+finds a one-row witness. The same [runtime controls](runtime_ut/replay_kernel_versions.py)
+cover empty input, NULL and the concrete solver witness.
 
 To reproduce, build the runtime in the checkout to test and run the
 [driver](runtime_ut/check_regex.py) from the verifier directory. It saves
