@@ -125,6 +125,45 @@ the result is empty. With two it contains `(1, 2)`. Compare the type of
 `b` in both runs. The [finding](../FINDINGS.md#outer-join-output-nullability)
 explains why this matters even if every returned value agrees.
 
+## Repeated empty grouping sets
+
+Each `()` contributes one group even with no input rows. The expected
+result is 2. The inner count can be pruned while the number of groups
+remains observable.
+
+```sql
+CREATE TABLE `/Root/RboEmptyGrouping` (Id Int64 NOT NULL, PRIMARY KEY (Id));
+PRAGMA YqlSelect = 'force';
+SELECT COUNT(*) AS Groups FROM (
+    SELECT COUNT(*) AS n FROM `/Root/RboEmptyGrouping`
+    GROUP BY GROUPING SETS ((), ())
+) AS g;
+```
+
+On main `32979253d20` Early pruning replaces the aggregate template with
+an empty source. Expansion can abort the process. Use the isolated
+[replay driver](replay_grouping_sets.py) with a built `kqprun`. From the
+verification directory, run the following command.
+
+```bash
+PYTHONPATH=. python3 runtime_ut/replay_grouping_sets.py --work "$(mktemp -d)"
+```
+
+| Input | Query | Legacy | New RBO | Expected |
+|---|---|---|---|---|
+| Empty | Count groups | 2 | SIGABRT | 2 |
+| IDs 1 and 2 | Count groups | 2 | SIGABRT | 2 |
+| Empty | Also return SUM(n) | (2, 0) | (2, 0) | (2, 0) |
+| IDs 1 and 2 | Also return SUM(n) | (2, 4) | (2, 4) | (2, 4) |
+
+Another run on the populated input returned `INTERNAL_ERROR`.
+The [host test](../integration_ut/optimizer_snapshot_pair_ut.cpp) stops
+the failing preparation at Early pruning. Both capture readers must
+reject a missing template. The test also checks the initial plan against
+two scalar aggregates combined with UNION ALL and requires a
+counterexample if one arm is removed. The crash itself was observed in
+the engine. See R12 in the [historical inventory](../FIX_INVENTORY.csv).
+
 ## Scalar subquery demand
 
 The replay executes the original `q6`, `q14`, `q54` or `q58`, or a generated

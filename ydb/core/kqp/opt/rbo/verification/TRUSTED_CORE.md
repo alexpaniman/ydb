@@ -2074,6 +2074,15 @@ by the unit bag when the producer passes the closed, total input check.
 Otherwise the producer's errors still matter. The [row tests](ut/test_key_only_aggregate.py)
 exercise an input that fails on the second row.
 
+An outer COUNT can make all grouping-set output columns dead. An
+unordered zero-column projection is allowed only directly over an
+unstaged logical aggregate. It discards the fields but keeps every
+occurrence. A keyed branch still produces one row per distinct key.
+The [schema checker](rbo_verifier/plan_schema.py) separately permits an
+ordered identity on an already empty schema. A missing aggregate
+template is invalid even when no fields survive. The [host checks](runtime_ut/README.md#repeated-empty-grouping-sets)
+exercise a valid pruned template and a damaged one from main.
+
 For COUNT over a [deduplicated input](rbo_verifier/aggregate_inputs.py),
 the inner keys normally equal the outer keys plus the argument. If the
 inner group has extra keys, the retained tuple must itself cover a

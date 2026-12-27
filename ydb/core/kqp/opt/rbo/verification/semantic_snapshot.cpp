@@ -12013,9 +12013,6 @@ private:
                 Unsupported("GroupingSets template aggregate has inconsistent result nullability");
             }
         }
-        if (hasEmptySet && templateNode["aggregates"].GetArraySafe().empty()) {
-            Unsupported("GroupingSets with an empty set currently requires aggregate traits");
-        }
 
         TStoredStringColumns strings;
         TIntegralAverageOrderingColumns averages;
@@ -12056,6 +12053,8 @@ private:
         auto unionInputs = JsonArray();
         TString resultId;
         for (const auto& keys : grouping.GetGroupingSets()) {
+            // Even with no traits, () emits one row and a keyed grouping
+            // emits one per distinct key. Keep every branch and its input.
             auto branch = templateNode;
             branch["id"] = nextId();
             branch["keys"] = JsonArray();
