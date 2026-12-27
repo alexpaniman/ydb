@@ -33,17 +33,21 @@ def saved_inputs(path):
     return schema.strip(), queries
 
 
+def decimal_range_predicates():
+    tests = [("=", value) for value in ("0", "inf", "-inf", "nan")]
+    tests.extend((op, value) for value in ("0", "nan") for op in (">", ">=", "<", "<=", "!="))
+    return tests + [(op, None) for op in dict.fromkeys(op for op, _ in tests)]
+
+
 def decimal_range_examples(*, column_store):
     """Exercise exceptional Decimal keys with literal and parameter probes."""
     table = ("CREATE TABLE `/Root/DecimalRanges` (\n"
              "                K Decimal(10,0) NOT NULL, Id Int32 NOT NULL, PRIMARY KEY (K));")
-    tests = [("=", value) for value in ("0", "inf", "-inf", "nan")]
-    tests.extend((op, value) for value in ("0", "nan") for op in (">", ">=", "<", "<=", "!="))
     prefix = "PRAGMA YqlSelect = 'force';\n"
     select = "SELECT Id FROM `/Root/DecimalRanges` WHERE K "
-    queries = [prefix + select + f'{op} Decimal("{value}", 10, 0);' for op, value in tests]
-    operators = dict.fromkeys(op for op, _ in tests)
-    queries.extend(prefix + "DECLARE $p AS Decimal(10,0);\n" + select + op + " $p;" for op in operators)
+    queries = [prefix + select + f'{op} Decimal("{value}", 10, 0);' if value is not None
+               else prefix + "DECLARE $p AS Decimal(10,0);\n" + select + op + " $p;"
+               for op, value in decimal_range_predicates()]
     if column_store:
         table = table[:-1] + " WITH (Store = Column);"
     return table, queries

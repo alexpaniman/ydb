@@ -25,6 +25,22 @@ PYTHONPATH=. python3 runtime_ut/replay_interval_sum.py --work "$(mktemp -d)"
 The [replay](replay_interval_sum.py) saves each plan, request and response.
 Non-NULL intervals in the response are in microseconds.
 
+## Decimal key ranges
+
+The replay uses the same queries as `decimal-ranges-row` and
+`decimal-ranges-column`. The table has six keys in Id order, from negative
+infinity through −1, 0, 1 and positive infinity to NaN. Expected rows
+come from comparing the six values directly, with NaN unordered.
+Run from the verifier directory with a built `kqprun`.
+
+```bash
+PYTHONPATH=. python3 runtime_ut/replay_decimal_ranges.py --work "$(mktemp -d)"
+```
+
+Add `--all` for all 40 cases. A parameterized read binds `$p` to −1.
+Each run saves the schema, seed, query, configuration, physical plan and
+result or error log. A rejected range is reported separately from zero rows.
+
 ## Scalar cast boundaries
 
 With the local `kqprun` binary available, run this from the verifier
