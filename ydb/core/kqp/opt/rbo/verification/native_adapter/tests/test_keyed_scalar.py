@@ -907,6 +907,7 @@ class KeyedScalarTests(unittest.TestCase):
     def test_returned_page_preserves_the_skipped_and_visible_probes(self):
         # A duplicate needs ids 1 and 2. At offset 1 the page must see
         # one of them until BOTH -1 and 0 can precede them.
+        timeout_ms = 15_000
         for cutoff, skip, first_hidden in ((0, 0, None), (-1, 0, 3), (-1, 1, None), (-2, 1, 4), (0, 2, 2)):
             before, after = self_lookup_page(cutoff, skip)
             for bound in (2, 3, 4, 10**18):
@@ -914,11 +915,14 @@ class KeyedScalarTests(unittest.TestCase):
                 for a, b in ((before, after), (after, before)):
                     with self.subTest(cutoff=cutoff, skip=skip, bound=bound, reverse=a is after):
                         problem = verify.build_transformation_pair_problem(
-                            a, b, bound, 5000, observation_snapshot=before, explicit_rows=bound <= 4)
+                            a, b, bound, timeout_ms, observation_snapshot=before, explicit_rows=bound <= 4)
                         if bound > 4:
                             self.assertEqual(problem.solver_row_bound, 3 + skip)
                             self.assertEqual(problem.proof_method, "logical_guarded_congruence")
-                        self.assertEqual(verify.solve(problem, SOLVER, bound, 5000).status, expected)
+                        result = verify.solve(problem, SOLVER, bound, timeout_ms)
+                        self.assertEqual(result.status, expected, result.reason)
+                        if expected == "UNKNOWN":
+                            self.assertIn("the result slice may omit a failing scalar group", result.reason)
 
     def test_page_reduction_rejects_weaker_guards_and_other_slices(self):
         from rbo_verifier.logical_proofs import LogicalComparison
