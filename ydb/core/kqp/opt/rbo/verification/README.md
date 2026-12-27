@@ -400,6 +400,8 @@ link dependencies even when the test itself is small.
 For the full verifier suite on a busy Linux worker, use the following
 command. The Flake8 estimate schedules the larger Python test files in
 smaller batches. All checks still run with the usual one-minute lint limit.
+The optimizer test target `ydb/core/kqp/ut/rbo` also includes the
+verifier's Python unit tests, so use the same estimate there.
 
 ```bash
 set -o pipefail
