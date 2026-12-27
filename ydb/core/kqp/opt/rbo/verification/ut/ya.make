@@ -2,6 +2,10 @@ PY3TEST()
 
 SIZE(MEDIUM)
 
+# The larger SMT test modules can take several seconds each to lint.
+# Use smaller batches within the standard one-minute Flake8 limit.
+SET(FLAKE8_FILE_PROCESSING_TIME 5)
+
 # Keep the solver-backed tests within the medium suite's ten-minute limit.
 FORK_SUBTESTS()
 SPLIT_FACTOR(4)
