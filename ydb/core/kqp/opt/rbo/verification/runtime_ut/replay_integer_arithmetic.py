@@ -54,10 +54,10 @@ def prepare(work):
     return rows
 
 
-def run_kqprun(work, *, udfs=()):
+def run_kqprun(work, *, udfs=(), binary=None):
     with (work / "run.log").open("w") as log:
         subprocess.run([
-            KQPRUN / "kqprun", "--app-config", "config.conf", "--scheme-query", "schema.yql",
+            binary or KQPRUN / "kqprun", "--app-config", "config.conf", "--scheme-query", "schema.yql",
             *(arg for udf in udfs for arg in ("--udf", udf)),
             "--script-query", "seed.yql", "--script-query", "query.yql", "-C", "query", "-C", "query",
             "--node-count", "1", "--stats-mode", "none", "--stats-mode", "profile", "--plan-format", "json",

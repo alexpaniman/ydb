@@ -5,6 +5,26 @@ bounded semantic verifier. Run one diagnostic by test name; running the whole
 manual target still fails deliberately on the unresolved Decimal witness
 described below.
 
+## Interval SUM overflow
+
+The [two queries](../tools/fixtures/interval-overflow.sql) add 30,000 days
+per input row. Both two and three rows exceed the Interval range. The
+expected total is NULL. On main `32979253d20e` the new optimizer returns
+30,000 days on three rows, including on every row of the window result.
+Legacy returns NULL. Both return NULL on the two-row control.
+
+The offline capture suite is `interval-overflow`. Compare its initial and
+final plans with `--row-bounds 2 3` to see the proof and the first witness.
+To replay the SQL separately from the verifier, use an existing local
+`kqprun` and start in the verifier directory.
+
+```bash
+PYTHONPATH=. python3 runtime_ut/replay_interval_sum.py --work "$(mktemp -d)"
+```
+
+The [replay](replay_interval_sum.py) saves each plan, request and response.
+Non-NULL intervals in the response are in microseconds.
+
 ## Scalar cast boundaries
 
 With the local `kqprun` binary available, run this from the verifier
