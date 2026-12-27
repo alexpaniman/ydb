@@ -261,7 +261,7 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
         code, verdict = driver.check(
             options, native_loader, native_capture_loader, comparison_scope,
             native_observation_loader, native_context_prover, native_function_example=native_function_example)
-        if native_loader is not None and verdict["status"] in {"UNSUPPORTED", "SOLVER_ERROR"}:
+        if (native_loader is not None or options.capture is not None) and verdict["status"] in {"UNSUPPORTED", "SOLVER_ERROR"}:
             # As in a sweep, retain the requested bound even if loading or
             # solving failed before a bounded result could be constructed.
             verdict["row_bound"] = options.rows

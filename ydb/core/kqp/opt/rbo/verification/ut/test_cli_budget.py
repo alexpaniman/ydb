@@ -73,7 +73,7 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
                     build.assert_not_called()
 
     def test_capture_metadata_cannot_change_a_verdict(self):
-        args = ["--capture", "report", "--solver", "unused"]
+        args = ["--capture", "report", "--solver", "unused", "--rows", "7"]
         identity = {"native_capture_sha256": "report", "native_structure_sha256": [{"before": "a", "after": "b"}]}
         for extra in ({"row_bound": 10**18}, {"status": "VERIFIED_BOUNDED"}, {"proof_method": "smt"},
                       {"witness": {}}, {"native_structure_sha256": []}, {"native_structure_sha256": [{"after": "b"}]}):
@@ -82,7 +82,8 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
                 code, verdict = cli.run(args, native_capture_loader=loader)
                 self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
                 self.assertIn("capture", verdict["reason"])
-                self.assertTrue(extra.keys().isdisjoint(verdict.keys() - {"status"}))
+                self.assertEqual(verdict["row_bound"], 7)
+                self.assertTrue(extra.keys().isdisjoint(verdict.keys() - {"status", "row_bound"}))
                 build.assert_not_called()
 
     @unittest.skipUnless(SOLVER, "requires Z3")
