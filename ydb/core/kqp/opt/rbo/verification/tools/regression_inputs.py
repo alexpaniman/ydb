@@ -1516,7 +1516,7 @@ def prepare(directory, suite="subqueries"):
         add("DecimalJoin", None, decimal_join_examples())
         return finish([(FIXTURES / "decimal-joins.sql").read_text().strip()])
 
-    if suite in {"sets", "grouped-distinct", "grouping", "interval-overflow"}:
+    if suite in {"sets", "grouped-distinct", "grouping", "interval-overflow", "optimizer-history"}:
         path = FIXTURES / f"{suite}.sql"
         schema, saved = saved_inputs(path)
         for name, sql in saved.items():
@@ -1651,7 +1651,7 @@ if __name__ == "__main__":
     parser.add_argument("--suite", choices=("subqueries", "aggregation", "grouping", "windows", "filtered-windows",
                                             "filtered-aggregates", "window-ranges", "interval-overflow", "remainders",
                                             "numeric-remainders", "decimal-reductions", "table-parameters",
-                                            "joins", "functions",
+                                            "joins", "functions", "optimizer-history",
                                             "grouped-distinct", "sets", "decimal-joins", "decimal-sums", "decimal-ranges-row",
                                             "decimal-ranges-column", "exclusive-ranges", "json-reads", "global-scalars",
                                             "filtered-scalars", "distinct-scalars", "joined-scalars", "keyed-self-scalars", "keyed-pages",

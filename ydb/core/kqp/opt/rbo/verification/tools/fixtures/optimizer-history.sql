@@ -1,0 +1,157 @@
+CREATE TABLE `/Root/A` (id Int32 NOT NULL, b Int32, c Int32, s String, PRIMARY KEY (id)) WITH (STORE=COLUMN);
+CREATE TABLE `/Root/B` (id Int32 NOT NULL, b Int32, c Int32, PRIMARY KEY (id)) WITH (STORE=COLUMN);
+CREATE TABLE `/Root/C` (id Int32 NOT NULL, b Int32, PRIMARY KEY (id)) WITH (STORE=COLUMN);
+CREATE TABLE `/Root/D` (id Int32 NOT NULL, b Decimal(10,0), PRIMARY KEY (id)) WITH (STORE=COLUMN);
+CREATE TABLE `/Root/E` (id Int32 NOT NULL, b Decimal(12,1), PRIMARY KEY (id)) WITH (STORE=COLUMN);
+
+CREATE TABLE `/Root/Nums` (k Int64 NOT NULL, PRIMARY KEY (k))
+PARTITION BY HASH(k) WITH (STORE=COLUMN, PARTITION_COUNT=4);
+CREATE TABLE `/Root/Decs` (id Int64 NOT NULL, k Decimal(22,2) NOT NULL, PRIMARY KEY (id))
+PARTITION BY HASH(id) WITH (STORE=COLUMN, PARTITION_COUNT=4);
+
+CREATE TABLE `/Root/Mod` (a Int32 NOT NULL, PRIMARY KEY (a))
+PARTITION BY HASH(a) WITH (STORE=COLUMN, PARTITION_COUNT=2, PARTITION_BY_HASH_FUNCTION='modulo_n');
+CREATE TABLE `/Root/Uni` (a Int32 NOT NULL, PRIMARY KEY (a))
+PARTITION BY HASH(a) WITH (STORE=COLUMN, PARTITION_COUNT=2);
+CREATE TABLE `/Root/Matches` (a Int32 NOT NULL, b Int32 NOT NULL, PRIMARY KEY (a))
+PARTITION BY HASH(a) WITH (STORE=COLUMN, PARTITION_COUNT=2);
+
+-- Hyperedge-01
+PRAGMA YqlSelect='force';
+SELECT x.id AS a, y.id AS b, z.id AS c
+FROM `/Root/A` AS x LEFT JOIN `/Root/B` AS y ON x.b=y.id
+JOIN `/Root/C` AS z ON x.c=z.id AND y.c=z.b
+ORDER BY a, b, c;
+
+-- OuterNull-01
+PRAGMA YqlSelect='force';
+SELECT x.id AS a, z.id AS c
+FROM `/Root/A` AS x LEFT JOIN `/Root/B` AS y ON x.b=y.b
+JOIN `/Root/C` AS z ON x.c=z.id AND y.c IS NOT DISTINCT FROM z.b
+ORDER BY a, c;
+
+-- Pair-01
+PRAGMA YqlSelect='force';
+SELECT x.id AS a, y.id AS b
+FROM `/Root/A` AS x JOIN `/Root/B` AS y ON x.c=y.c AND x.b=y.b
+ORDER BY a, b;
+
+-- Opposite-01
+PRAGMA YqlSelect='force';
+SELECT id FROM (SELECT id FROM `/Root/A` ORDER BY id ASC LIMIT 1) AS lo
+UNION ALL SELECT id FROM (SELECT id FROM `/Root/A` ORDER BY id DESC LIMIT 1) AS hi
+ORDER BY id;
+
+-- Distinct-01
+PRAGMA YqlSelect='force';
+SELECT COUNT(*) AS n FROM (
+    SELECT DISTINCT a.b + SUM(a.c) AS expr FROM `/Root/A` AS a
+    WHERE EXISTS (SELECT 1 FROM `/Root/B` AS b WHERE a.b=b.b)
+    GROUP BY a.b
+) AS g WHERE g.expr=1;
+
+-- Semi-01
+PRAGMA YqlSelect='force';
+SELECT COUNT(*) AS n FROM `/Root/A` AS a
+WHERE EXISTS (SELECT 1 FROM `/Root/B` AS b WHERE a.c=b.c);
+
+-- FullGroup-01
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.OptShuffleElimination='true';
+PRAGMA ydb.OptimizerHints='JoinType(x y Shuffle) JoinOrder(x y)';
+SELECT x.c AS k, COUNT(y.c) AS n
+FROM `/Root/A` AS x FULL JOIN `/Root/B` AS y ON x.c=y.c
+GROUP BY x.c;
+
+-- Shuffle-01
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.OptimizerHints='JoinType(x y Shuffle) JoinOrder(x y)';
+SELECT x.id AS a, y.id AS b
+FROM `/Root/A` AS x JOIN `/Root/B` AS y ON x.c=y.c AND x.b=y.b
+ORDER BY a, b;
+
+-- LateCast-01
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.UseBlockHashJoin='false';
+PRAGMA ydb.OptShuffleElimination='false';
+PRAGMA ydb.OptimizerHints='JoinType(x y Shuffle) JoinOrder(x y)';
+SELECT COUNT(*) AS n FROM `/Root/Nums` AS x JOIN `/Root/Decs` AS y ON x.k=y.k;
+
+-- LateCast-02
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.UseBlockHashJoin='false';
+PRAGMA ydb.OptShuffleElimination='true';
+PRAGMA ydb.OptimizerHints='JoinType(x y Shuffle) JoinOrder(x y)';
+SELECT COUNT(*) AS n
+FROM (SELECT CAST(k AS Decimal(22,2)) AS k FROM `/Root/Nums` AS src) AS x
+JOIN `/Root/Decs` AS y ON x.k=y.k;
+
+-- Scalar-01
+PRAGMA YqlSelect='force';
+SELECT id, (SELECT DISTINCT c FROM `/Root/B`) AS scalar FROM `/Root/A`;
+
+-- Rollup-01
+PRAGMA YqlSelect='force';
+SELECT b, COUNT(DISTINCT c) AS n FROM `/Root/A` GROUP BY ROLLUP(b);
+
+-- Scale-01
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='0';
+PRAGMA ydb.HashJoinMode='grace';
+SELECT x.id AS a FROM `/Root/D` AS x
+WHERE EXISTS (SELECT 1 FROM `/Root/E` AS y WHERE x.b=y.b);
+
+-- Required-01
+PRAGMA YqlSelect='force';
+SELECT x.id AS a, y.id AS b FROM `/Root/A` AS x LEFT JOIN `/Root/B` AS y ON x.id=y.b
+WHERE y.id>0 ORDER BY a;
+
+-- DecimalNan-01
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='0';
+PRAGMA ydb.HashJoinMode='grace';
+SELECT x.id AS a FROM `/Root/D` AS x
+WHERE EXISTS (SELECT 1 FROM `/Root/D` AS y WHERE x.b=y.b)
+ORDER BY a;
+
+-- EmptySum-01
+PRAGMA YqlSelect='force';
+SELECT x.id AS a, (SELECT COALESCE(SUM(y.c),0) FROM `/Root/B` AS y WHERE x.b=y.b) AS n
+FROM `/Root/A` AS x;
+
+-- Width-01
+PRAGMA YqlSelect='force';
+SELECT id FROM `/Root/A` ORDER BY id LIMIT 4294967297ul;
+
+-- Width-02
+PRAGMA YqlSelect='force';
+SELECT id FROM `/Root/A` ORDER BY id LIMIT 4294967296ul;
+
+-- Width-03
+PRAGMA YqlSelect='force';
+SELECT id FROM `/Root/A` ORDER BY id LIMIT 4294967298ul;
+
+-- Sharding-01
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.OptShuffleElimination='true';
+PRAGMA ydb.OptimizerHints='JoinType(x y Shuffle) JoinOrder(x y)';
+SELECT x.a AS k, y.a AS v FROM `/Root/Mod` AS x JOIN `/Root/Matches` AS y ON x.a=y.b ORDER BY k;
+
+-- Sharding-02
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.OptShuffleElimination='false';
+PRAGMA ydb.OptimizerHints='JoinType(x y Shuffle) JoinOrder(x y)';
+SELECT x.a AS k, y.a AS v FROM `/Root/Mod` AS x JOIN `/Root/Matches` AS y ON x.a=y.b ORDER BY k;
+
+-- Sharding-03
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.OptShuffleElimination='true';
+PRAGMA ydb.OptimizerHints='JoinType(x y Shuffle) JoinOrder(x y)';
+SELECT x.a AS k, y.a AS v FROM `/Root/Uni` AS x JOIN `/Root/Matches` AS y ON x.a=y.b ORDER BY k;

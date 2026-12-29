@@ -5,6 +5,45 @@ bounded semantic verifier. Run one diagnostic by test name; running the whole
 manual target still fails deliberately on the unresolved Decimal witness
 described below.
 
+## Historical optimizer queries
+
+Use an existing `kqprun` and start in the verifier directory. Omit the
+`--case` options to run all 23 inputs for the 22 queries. Two inputs
+exercise different equalities of the same three-table query.
+
+```bash
+work=$(mktemp -d)
+PYTHONPATH=. python3 runtime_ut/replay_history.py --work "$work" \
+  --case storage-shuffle --case two-shuffles --case uniform
+```
+
+The [script](replay_history.py) executes the [original SQL](../tools/fixtures/optimizer-history.sql)
+without mutations. Each optimizer gets a fresh database and the same input.
+Fallback is disabled. See `results.json` for the expected answer and both
+observations, plus hashes of the executable and SQL. The per-mode directories
+keep each seed, config, query, plan and response or error log. A completed
+run records differences without requiring a bug to remain unfixed.
+
+The table gives the differences observed on the main `32979253d20` build.
+
+| Input | Legacy | New RBO | Expected |
+| --- | --- | --- | --- |
+| `storage-shuffle` | `(2,1) (4,2)` | `(2,1)` | `(2,1) (4,2)` |
+| `empty-consumer` | No rows | Scalar cardinality error | No rows |
+| `rollup-grand-total`, NULL key | 1 | 2 | 1 |
+| `required-right-output`, type of b | Nullable | Required | Nullable |
+| `nan-packed` | `(1)` | `(1)` | No rows |
+| `empty-sum` | `(1,NULL)` | `(1,NULL)` | `(1,0)` |
+
+For [#64058](https://github.com/ydb-platform/ydb/issues/64058), `Mod` stores
+keys 2 and 4 across two MODULO_N shards. The other table stores `(1,2)` and
+`(2,4)`. With one exchange eliminated, the join loses key 4. Both controls
+return both rows. One keeps the exchange and the other uses uniform shards.
+This is a runtime reproduction. The [offline experiment](../HISTORICAL_MUTATIONS.md#inject-before-native-lowering)
+reports the missing co-partitioning evidence. The two cases where both
+engines agree on the wrong answer illustrate why the verifier compares the
+original logical semantics to the optimized plan.
+
 ## Decimal joins
 
 Using an existing `kqprun`, run from the verifier directory.

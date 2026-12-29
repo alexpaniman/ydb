@@ -1,5 +1,16 @@
 # Which historical optimizer faults can this verifier find?
 
+Of [29 named report items](#public-issue-sample), 14 have a matching
+semantic counterexample and one has a schema difference. There are three
+separate ways to check the evidence.
+
+* [Typed plan mutations](#run-it) isolate a particular error offline.
+* [Native archive mutations](#inject-before-native-lowering) also exercise
+  the interpreter on real optimizer output.
+* [Database runs](runtime_ut/README.md#historical-optimizer-queries) execute
+  the unchanged SQL with each optimizer. These can expose execution failures
+  for which the verifier lacks a complete model.
+
 The unit of testing is a **change to a pair of typed plans**. A case starts
 with a reference plan and changes a specific join, predicate, evaluation site,
 grouping, ordering or stage connection. It runs offline. No production C++
@@ -23,7 +34,7 @@ verifier digests, controls, both statuses, the discovered input and
 [hand-written inputs](offline/history/inputs.py). Tests also check the
 applicable [conditional entry points](offline/tests/test_history.py).
 
-## Measured results
+## Typed plan results
 
 On 2026-12-29 with Z3 4.16.0, one or two rows per table and up to two
 tasks, 53 cases had these outcomes. All 53 controls passed in both modes.
@@ -45,6 +56,109 @@ tables and allows a routing consistent with the model. For an actual hash
 implementation one also needs routing evidence. For example, the
 [Decimal routing test](routing_ut/decimal_shuffle_ut.cpp) checks that the
 coefficients of `1` and `1.0` reach different tasks with two outputs.
+
+## Inject before native lowering
+
+The [22 SQL queries](tools/fixtures/optimizer-history.sql) include alternatives
+for sharding, key conversion and large limits. Use an existing capture binary
+to prepare them once. Run these commands from the verification directory.
+The capture process writes temporary files, so run it in the new directory.
+
+```bash
+work=$(mktemp -d)
+capture="$PWD/prefix_capture/bin/kqp_rbo_prefix_capture"
+python3 tools/regression_inputs.py "$work" --suite optimizer-history
+capture_history_stage() (
+  cd "$work" || exit 1
+  output=$1
+  shift
+  "$capture" --schema "$work/schema.sql" --query-dir "$work/queries" \
+    --query-mode generic --native-structure \
+    --rbo-transformation-prefix-output "$work/$output" "$@"
+)
+capture_history_stage logical --rbo-stop-after-stage 'Inline duplicated definitions'
+capture_history_stage cbo --rbo-stop-after-stage 'Invoke CBO'
+capture_history_stage final --rbo-final
+```
+
+All further checks use only the saved inputs and Z3.
+
+```bash
+python3 -m offline history --native-captures "$work" --solver "$RBO_Z3" \
+  --output "$work/native-results.json"
+python3 -m offline history --native-captures "$work" --solver "$RBO_Z3" \
+  --case drop-yz --output "$work/one.json"
+```
+
+The [runner](offline/history/native.py) checks the selected stage, root,
+result slot and file identities. Initial must be identical across the
+compared stages. Each [edit](offline/history/native_edits.py) runs on a
+copy of the candidate. Both native lowering modes must agree on every
+admitted plan. Each injected case compares Initial with the unchanged
+candidate first. Both evaluation modes must prove that control. A detection
+then needs the same two independent input checks as the typed cases.
+
+On the main `32979253d20` fixture, all **24 edits and 24 controls** passed.
+This tests twelve faults at up to three stages. Repeated stage checks of
+one fault do not count as additional bugs.
+
+| Injected change | Logical | CBO | Final |
+| --- | ---: | ---: | ---: |
+| Omit either of two equalities above LEFT | 2 | 2 | 2 |
+| Turn a NULL-preserving LEFT into INNER | 1 | 1 | 1 |
+| Cross two key pairs | 1 | 1 | 1 |
+| Use the same Top direction in both arms | 1 | 1 | |
+| Drop a DISTINCT grouping | 1 | 1 | |
+| Swap semi and anti join | 1 | 1 | 1 |
+| Remove regrouping after FULL JOIN | | | 1 |
+| Reverse the keys of one exchange | | | 1 |
+| Shuffle before converting an implicit or explicit integer key | | | 2 |
+| Shuffle before aligning Decimal scales | | | 1 |
+| Total | 7 | 7 | 10 |
+
+The [experiment definitions](offline/history/native_cases.py) give the row
+bounds and restrict the cast tests to finite values. The late-cast mutations
+move a projection to the receiving side. They keep the SQL equality and
+change which representation determines task placement. The verifier
+models possible routing. It does not execute this fabricated plan in YDB.
+
+There are **eleven more comparisons with no edits**. Four found semantic
+differences on the original endpoints (scalar demand, ROLLUP, Decimal NaN
+and empty correlated SUM). One found changed right-key nullability.
+The three wide-limit cases and two safe distribution controls proved
+equivalent at two rows. The remaining case, `storage-shuffle`, fails
+export of execution evidence with a specific co-partitioning error. The
+database lost a matching row on this input. The missing evidence prevents
+claiming a verifier detection.
+
+## Applying generic changes to benchmark plans
+
+For comparison, the general mutation command samples distinct queries
+per change kind from an imported native pair corpus. It edits **lowered**
+plans and keeps the original query observation. For the 897 adjacent
+comparisons on the same main revision, I used the following settings.
+
+```bash
+python3 -m offline mutate --solver "$RBO_Z3" --corpus "$stages" \
+  --rows 2 --per-kind 9 --timeout-ms 30000 --output /tmp/sampled.json
+```
+
+| Change | Found and replayed | Equivalent at two rows | Inconclusive |
+| --- | ---: | ---: | ---: |
+| Remove a filter | 8 | 0 | 1 |
+| Change a comparison | 4 | 4 | 1 |
+| Remove DISTINCT | 9 | 0 | 0 |
+| Drop a group key | 2 | 7 | 0 |
+| Change the join kind | 5 | 1 | 3 |
+| Replace NULL-safe equality with ordinary equality | 3 | 5 | 1 |
+| Total | 31 | 17 | 6 |
+
+A generic edit can be unobservable. Both modes must prove equivalence
+to count it in the middle column. A detection in this command requires
+a normal counterexample and fresh explicit replay. The full explicit
+search may still time out. The six remaining edits involve abstract text
+functions (ClickBench Q21 and TPC-DS Q24), solver budgets (TPC-DS Q11 and
+Q14), integral AVG rounding (Q17) and scalar cardinality (Q6).
 
 ## Public issue sample
 
@@ -104,7 +218,7 @@ ROLLUP arms are identical. The archived full queries were also checked.
 | [#60166](https://github.com/ydb-platform/ydb/issues/60166) | `missing-hyperedge` | A CBO reorder omits an equality above LEFT. The repaired residual passes. |
 | [#60176](https://github.com/ydb-platform/ydb/issues/60176) | `null-safe-outer-reorder` | Null extension can match a NULL. Uses the regression shape from [#59855](https://github.com/ydb-platform/ydb/pull/59855). |
 | [#63075](https://github.com/ydb-platform/ydb/issues/63075) | `late-key-cast` | Int64 and Decimal are shuffled before conversion. Conversion on the sender passes. |
-| [#64058](https://github.com/ydb-platform/ydb/issues/64058) | `storage-shuffle` | Outside. The predicted loss depends on MODULO_N placement. The checker refuses to assume uniform shard keys. |
+| [#64058](https://github.com/ydb-platform/ydb/issues/64058) | `storage-shuffle` | Outside. Reproduced on YDB with MODULO_N placement. The checker refuses to assume uniform shard keys. |
 | [#26611](https://github.com/ydb-platform/ydb/issues/26611) | `missing-join-key` | An unresolved key is rejected. A separate well-typed `wrong-key-pair` produces a difference, but the original failure was key arity. Counted once as invalid. |
 | [#45700](https://github.com/ydb-platform/ydb/issues/45700) | `stale-correlated-name` | Reject a stale outer variable after renaming. |
 | [#46623](https://github.com/ydb-platform/ydb/issues/46623) | `dead-shuffle-key` | Reject a column pruned while still referenced by an edge. |

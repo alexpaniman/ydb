@@ -364,6 +364,9 @@ The [historical mutation study](HISTORICAL_MUTATIONS.md) maps public
 optimizer reports and the older repair inventory to executable test cases.
 Run `python3 -m offline history --solver "$RBO_Z3" --output /tmp/history.json`
 to check the deliberately broken plans, their controls and the fixed inputs.
+Use [the SQL fixture](HISTORICAL_MUTATIONS.md#inject-before-native-lowering)
+and `--native-captures` to change copies of actual optimizer exports before
+lowering. The same SQL has a separate paired engine replay.
 
 The normal development loop uses saved exports and source Python. It does not
 build native code or start YDB. Use the [offline corpus workflow](offline/README.md)

@@ -4,11 +4,12 @@ from collections import Counter
 from pathlib import Path
 
 from ..corpus import OfflineError, atomic_json, digest
-from ..mutations import Mutation, check, _outcome
+from ..mutations import Mutation, check
 from ..runner import source_identity
 from . import joins, legacy_cases, relational, stages
 from .examples import Case
 from .inputs import INPUTS
+from .outcome import comparison_outcome, with_control
 
 
 def cases():
@@ -30,25 +31,13 @@ def cases():
 
 
 def classify(case: Case, result: dict) -> str:
-    """A detected fault needs two verdicts, a decoded witness and two fresh replays."""
     primary, raw = result["verdict"], result["explicit"]
-    if primary["status"] == raw["status"] == "SCHEMA_MISMATCH":
-        return "SCHEMA_MISMATCH"
     if primary["status"] == raw["status"] == "UNSUPPORTED" and case.rejection:
         if all(case.rejection in r.get("reason", "") for r in (primary, raw)):
             # An anticipated admission refusal is useful only for an invalid
             # plan. A valid plan outside the semantics remains a coverage gap.
             return "REJECTED" if case.expected == "REJECTED" else "OUTSIDE"
-    outcome = _outcome(result)
-    if outcome != "DETECTED":
-        return outcome
-    fixed = result.get("fixed_replay", {})
-    if (result.get("replay_source") != "verdict" or raw["status"] != "COUNTEREXAMPLE"
-            or fixed.get("status") != "COUNTEREXAMPLE"):
-        return "UNCONFIRMED"
-    if case.error_side and any(r.get("witness_error_side") != case.error_side for r in (primary, raw, fixed)):
-        return "WRONG_ERROR_SIDE"
-    return "DETECTED"
+    return comparison_outcome(result, case.error_side)
 
 
 def run_case(case: Case, solver: Path, timeout_ms: int):
@@ -61,31 +50,44 @@ def run_case(case: Case, solver: Path, timeout_ms: int):
     # the unmodified snapshot with itself, including explicit evaluation.
     control = compare(case.control or case.before, "control")
     result = compare(case.after, case.change, INPUTS.get(case.name))
-    outcome = classify(case, result)
-    ok = outcome == case.expected and _outcome(control) == "EQUIVALENT"
+    outcome = with_control(classify(case, result), control)
+    ok = outcome == case.expected
     return dict(result, source=case.source, endpoint=case.after.stage_graph is not None,
                 expected=case.expected, outcome=outcome, ok=ok, fixed_input=INPUTS.get(case.name),
                 control_kind="repaired" if case.control else "identity", control=control)
 
 
-def run_history(output, solver, *, selected=None, timeout_ms=10000):
-    if timeout_ms <= 0 or output.exists():
-        raise OfflineError("use a positive timeout and a new historical report file")
+def _typed_runs(solver, selected, timeout_ms):
     tests = tuple(cases())
     names = {c.name for c in tests}
     if not tests or len(names) != len(tests) or INPUTS.keys() != {c.name for c in tests if c.expected == "DETECTED"}:
         raise OfflineError("inconsistent historical case names or replay inputs")
     if selected and (missing := set(selected) - names):
         raise OfflineError("unknown historical case " + ", ".join(sorted(missing)))
+    return [run_case(c, solver, timeout_ms) for c in tests if not selected or c.name in selected]
+
+
+def run_history(output, solver, *, selected=None, timeout_ms=10000, native_captures=None):
+    if timeout_ms <= 0 or output.exists():
+        raise OfflineError("use a positive timeout and a new historical report file")
     root = Path(__file__).resolve().parents[2]
     source, binary = source_identity(root)["sha256"], digest(solver)
-    results = [run_case(c, solver, timeout_ms) for c in tests if not selected or c.name in selected]
+    if native_captures is None:
+        results = _typed_runs(solver, selected, timeout_ms)
+        name = "ydb-rbo-historical-mutations-v1"
+    else:
+        from .native import native_runs
+        results = native_runs(native_captures, solver, selected, timeout_ms)
+        name = "ydb-rbo-native-historical-mutations-v1"
     if source_identity(root)["sha256"] != source or digest(solver) != binary:
         raise OfflineError("verifier or solver changed during historical mutation testing")
     counts = Counter(r["outcome"] for r in results)
-    failures = [r["kind"] for r in results if not r["ok"]]
-    report = {"format": "ydb-rbo-historical-mutations-v1", "timeout_ms": timeout_ms,
-              "verifier_sha256": source, "solver_sha256": binary, "results": results, "counts": counts,
-              "passed": not failures, "failed_cases": failures}
+    failures = [r.get("id", r["kind"]) for r in results if not r["ok"]]
+    summary = {"counts": counts, "passed": not failures, "failed_cases": failures}
+    if native_captures is not None:
+        for kind in ("injected", "unmodified"):
+            summary[kind] = Counter(r["outcome"] for r in results if r["origin"] == kind)
+    report = {"format": name, "timeout_ms": timeout_ms, **summary,
+              "verifier_sha256": source, "solver_sha256": binary, "results": results}
     atomic_json(output, report)
-    return {"passed": not failures, "counts": counts, "failed_cases": failures, "report": str(output)}
+    return {**summary, "report": str(output)}

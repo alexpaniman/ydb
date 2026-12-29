@@ -67,7 +67,8 @@ def parser():
     mutate.add_argument("--rows", type=int, default=2)
     mutate.add_argument("--per-kind", type=int, default=4, help="maximum captured mutations per category")
     mutate.add_argument("--timeout-ms", type=int, default=10000)
-    history = commands.add_parser("history", help="inject historical optimizer faults into small typed plans")
+    history = commands.add_parser("history", help="inject historical optimizer faults into typed or captured plans")
+    history.add_argument("--native-captures", type=Path, help="directory of optimizer-history SQL and native captures")
     history.add_argument("--output", type=Path, required=True, help="new JSON report file")
     history.add_argument("--solver", type=Path, required=True)
     history.add_argument("--timeout-ms", type=int, default=10000)
@@ -116,7 +117,8 @@ def main(arguments=None):
                            limits, options.workers, options.minimum_proof_percent)
         elif options.command == "history":
             from .history.runner import run_history
-            result = run_history(options.output, options.solver, selected=options.selected, timeout_ms=options.timeout_ms)
+            result = run_history(options.output, options.solver, selected=options.selected,
+                                 timeout_ms=options.timeout_ms, native_captures=options.native_captures)
         elif options.command == "mutate":
             from .mutations import run_mutations
             result = run_mutations(options.output, options.solver, root=options.corpus, rule=options.rule,

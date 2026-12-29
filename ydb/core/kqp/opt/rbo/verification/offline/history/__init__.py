@@ -1,1 +1,1 @@
-"""Small, auditable reproductions of optimizer faults on the semantic IR."""
+"""Small, auditable reproductions of optimizer faults on typed plans and native captures."""
