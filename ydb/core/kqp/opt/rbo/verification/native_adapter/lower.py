@@ -15,24 +15,19 @@ from rbo_verifier.types import (
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
-from . import cbo, decimal_states, lookup, relational, table_parameters
+from . import cbo, decimal_states, lookup, reads, relational, table_parameters
+from .annotations import SCALARS, column_type, row_type, scalar_type, struct_type
 from .contracts import abstract_cast, dynumber_equal, json_member, total_call
 from .scalars import (
     COMPARISON_CALLS, DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, decimal_literal, double_literal,
     float_literal, numeric_cast, tuple_comparison,
 )
-from .storage import (
-    check_inline_row_range, check_ordered_reads, olap_filter, olap_json_projection, ordered_column_prefix, ordered_row_read,
-    storage_predicate, storage_range,
-)
+from .storage import check_ordered_reads
 from .subplans import Subplans
 from .udfs import FILTER_INIT_ERROR, UdfCalls
 
 
 SCOPE = "OPTIMIZER_TRANSFORMATION_PAIR"
-# TzTimestamp is derived from a checked UTC boundary. Float has its own
-# explicitly audited descriptor paths and is opaque in the row model.
-SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool", "Double", "JsonDocument", "DyNumber"}
 # Schema-v1 producer's EOperator IDs. Enum changes need an explicit adapter
 # review; a contradictory display name must not reinterpret another operator.
 NATIVE_KINDS = {
@@ -48,35 +43,6 @@ JOIN_KINDS = {
 }
 
 
-def supported_type(name):
-    return name in SCALARS or is_decimal_type(name)
-
-
-def scalar_type(raw, *, allow_float=False):
-    require(raw is not None, "missing scalar annotation")
-    if raw["kind"] == 11 and raw["text"] == "Void":
-        return "Void", False
-    nullable = raw["kind"] == 8
-    item = raw["item"] if nullable else raw
-    require(item["kind"] == 6 and (supported_type(item["text"]) or item["text"] == TZ_TIMESTAMP
-                                   or allow_float and item["text"] == "Float"),
-            "unreviewed scalar type")
-    if nullable:
-        require(raw["text"] in {f"Optional<{item['text']}>", f"{item['text']}?"},
-                "Optional type text/structure disagree")
-    return item["text"], nullable
-
-
-def column_type(raw, name, carriers):
-    if carriers and name in carriers and decimal_states.tuple_item(raw):
-        logical = carriers[name]
-        item = f"Tuple<{decimal_states.sum_type(logical)},Uint64>"
-        require(decimal_states.tuple_item(raw) == item and raw["text"] in {f"Optional<{item}>", f"{item}?"},
-                "AVG tuple annotation differs from its producer")
-        return logical, True
-    return scalar_type(raw, allow_float=True)
-
-
 def _key_only_group(fields):
     """The same column ID can be selected under several result aliases.
 
@@ -86,32 +52,6 @@ def _key_only_group(fields):
     the grouping tuple is normalized. Result slots and routes are kept.
     """
     return fields.get("traits") == [] and fields.get("distinct_all") is False
-
-
-def row_type(raw, carriers=None, repeated=()):
-    require(raw is not None and raw["kind"] == 5 and raw["item"]["kind"] == 3,
-            "operator must carry List<Struct> annotation")
-    return struct_type(raw["item"], carriers, repeated)
-
-
-def struct_type(raw, carriers=None, repeated=()):
-    require(raw is not None and raw["kind"] == 3, "row argument must be Struct annotated")
-    columns = {}
-    for item in raw["items"]:
-        name = unhex(item["name_hex"])
-        signature = column_type(item["type"], name, carriers)
-        require(name not in columns or name in repeated and columns[name] == signature,
-                "interpreted row annotation contains duplicate columns")
-        columns[name] = signature
-    return columns
-
-
-def _failing_filter(scan):
-    """An unguarded filter directly on a scan initializes at its first batch."""
-    require(scan["op"] == "scan" and scan.get("storage") == "column"
-            and all(scan.get(key) is None for key in ("predicate", "open_error", "pushed_limit", "native_range")),
-            "failing initializer requires an unfiltered full column read")
-    scan["error_on_nonempty"] = True
 
 
 class Lowerer:
@@ -1081,92 +1021,9 @@ class Lowerer:
         self.schemas[node_id] = schema
         return node_id
 
-    def json_read(self, node_id, semantic, schema, projection):
-        """Only stored fields enter the scan. The program supplies the remaining outputs."""
-        values, predicate = projection
-        if predicate is None and semantic.get("predicate_columns"):
-            # Retain reserved bindings so scan validation checks their catalog identities.
-            predicate = {"kind": "literal", "type": "Bool", "value": True}
-        columns = [c for c in semantic["columns"] if c["output"] in schema]
-        scan = self.internal_node({**semantic, "columns": columns, "predicate": predicate}, schema)
-        if self.execution is not None:
-            self.stage_expansions[node_id] = [scan]
-            if node_id in self.read_directions:
-                self.read_directions[scan] = self.read_directions.pop(node_id)
-        project = {"id": node_id, "op": "project", "input": scan, "ordered": True,
-                   "columns": [{"output": name, "expression": value.expression} for name, value in values.items()]}
-        return project, {name: value.signature for name, value in values.items()}
-
-    def routed_olap(self, node, semantic, schema, direction):
-        """An OLAP program can filter input rows or project a storage value."""
-        roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
-        projection = None
-        if roles["olap_filter"] is not None:
-            # The physical Read annotation is the output. The input
-            # signature must come from the captured storage catalog.
-            table = self.tables.get(semantic["table"])
-            require(table is not None, "read table absent from catalog")
-            catalog = {c["name"]: (c["type"], c["nullable"]) for c in table["columns"]}
-            source = {c["output"]: catalog[c["source"]] for c in semantic["columns"] if c["source"] in catalog}
-            outputs = [c["output"] for c in semantic["columns"]]
-            projection = olap_json_projection(self, node, roles["olap_filter"], source, outputs)
-            require(projection is not None or len(source) == len(outputs), "unbound storage read output")
-        if projection is not None:
-            require(not node["fields"]["has_range_info"] and "native_range" not in semantic
-                    and semantic.get("predicate") is None and roles["ranges"] is None and roles["literal_range"] is None
-                    and (direction or (roles["limit"] is None and semantic["pushed_limit"] is None)),
-                    "storage JSON projection requires a full or ordered read")
-            return self.json_read(node["id"], semantic, source, projection)
-        predicate = olap_filter(self, node, schema)
-        if predicate["kind"] == FILTER_INIT_ERROR:
-            _failing_filter(semantic)
-            return semantic, schema
-        residual = semantic.get("predicate")
-        semantic["predicate"] = predicate if residual is None else {"kind": "and", "args": [residual, predicate]}
-        return semantic, schema
-
-    def _checked_storage_read(self, node):
-        """Check the execution record against ExportStorageRead before interpreting it.
-
-        ExportReadPredicate emits one inline test per non-deferred range or
-        OLAP program, in that order. The two markers delegate only the named
-        work to this reader. Scan errors arise here from checked expressions.
-        """
-        fields = node["fields"]
-        wire = self.execution["reads"][node["id"]]
-        keys(wire, {"id", "op", "table", "storage", "columns", "pushed_limit"},
-             {"predicate", "predicate_columns", "native_range", "native_olap_filter", "native_sort_direction"})
-        storage = uint(fields["storage_type"])
-        require(wire["id"] == node["id"] and wire["op"] == "scan" and wire["table"] == fields["table_identity"]
-                and storage in (1, 2) and wire["storage"] == ("row" if storage == 1 else "column"),
-                "physical read disagrees with captured storage")
-        require(wire["columns"] == [{"source": unhex(c["column_hex"]), "output": c["id"]}
-                                    for c in fields["columns"]], "physical read columns disagree")
-        roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
-        ranged = boolean(fields["has_range_info"])
-        olap = roles["olap_filter"] is not None
-        require(ranged or (roles["ranges"] is None and roles["literal_range"] is None),
-                "range predicate without range information")
-        require(not olap or storage == 2, "OLAP predicate requires a column read")
-        deferred_range = "native_range" in wire
-        deferred_olap = "native_olap_filter" in wire
-        require(not deferred_range or ranged and wire["native_range"] is True, "invalid native range reference")
-        require(not deferred_olap or olap and wire["native_olap_filter"] is True, "invalid native OLAP filter reference")
-        inline = (ranged and not deferred_range) + (olap and not deferred_olap)
-        predicate = wire.get("predicate")
-        require((predicate is not None) == bool(inline), "inconsistent physical read predicate coverage")
-        if inline == 2:
-            require(isinstance(predicate, dict) and predicate.get("kind") == "and"
-                    and len(array(predicate.get("args"))) == 2, "expected both physical read predicates")
-        # A later Filter can add error_on_nonempty. Never change the native
-        # bytes' in-memory representation or a second lowering of those bytes.
-        return dict(wire), roles
-
-    def operator(self, node_id):
-        if node_id in self.schemas:
-            return self.schemas[node_id]
-        node = self.archive.operators[node_id]
-        self.reachable.add(node_id)
+    def _check_operator(self, node):
+        """Check the native tag, stage and arity before visiting any inputs."""
+        node_id = node["id"]
         kind = node["kind"]
         if self.execution is None:
             logical = node["complete"] or node_id in self.unstaged_filtered_reads or node_id in self.external_sources
@@ -1190,7 +1047,10 @@ class Lowerer:
             # Diagnose the lost definition before trying to infer its inputs.
             require(self.archive.operators[children[0]]["kind"] == "Aggregate",
                     "GroupingSets requires an Aggregate template")
-        sources = [self.operator(child) for child in children]
+
+    def _inherit_inputs(self, node, sources):
+        """Collect carrier types and outstanding Map bindings from checked inputs."""
+        node_id, kind, children = node["id"], node["kind"], node["children"]
         source = sources[0] if sources else None
         fields = node["fields"]
         self.carriers = {name: logical for child in children for name, logical in self.tuple_outputs[child].items()}
@@ -1215,203 +1075,128 @@ class Lowerer:
         if kind == "Aggregate" and _key_only_group(fields):
             counts = Counter(array(fields["keys"]))
             self.repeated_keys.update(k for k, n in counts.items() if n > 1 and k in source)
+        return pending
+
+    def _filter(self, node, source):
+        node_id, fields = node["id"], node["fields"]
+        child, = node["children"]
+        keys(fields, {"partially_pushed_down"})
+        if boolean(fields["partially_pushed_down"]):
+            require(self.execution is not None or child in self.unstaged_filtered_reads,
+                    "partially pushed filters require the captured storage predicate")
+        roles = self.roles(node, {"predicate"})
+        predicate = self.expression(roles["predicate"], source, node_id)
+        require(predicate.type == "Bool", "filter predicate must be Bool")
+        schema = dict(source)
+        test = predicate.expression
+        if test["kind"] == FILTER_INIT_ERROR:
+            # The read now has only two possible outcomes, empty or
+            # error. Keep the original Filter in the execution graph.
+            reads.mark_failing_filter(self.nodes[child])
+            test = {"kind": "literal", "type": "Bool", "value": False}
+        semantic = {"id": node_id, "op": "filter", "input": child, "predicate": test}
+        return semantic, schema
+
+    def _map(self, node, source):
+        node_id, fields = node["id"], node["fields"]
+        child, = node["children"]
+        keys(fields, {"definitions", "need_to_push"})
+        boolean(fields["need_to_push"])
+        self.roles(node, set())
+        schema = dict(source)
+        columns = [{"output": name, "expression": {"kind": "column", "column": name}} for name in source]
+        for definition in array(fields["definitions"]):
+            keys(definition, {"output", "expression"})
+            output = string(definition["output"])
+            require(output in self.archive.registry and output not in schema
+                    and output not in self.omitted_copies.get(node_id, {}), "Map definition requires a fresh IU")
+            require(definition["expression"] in self.archive.expressions, "dangling Map definition")
+            projection = {"output": output}
+            value = self.expression(definition["expression"], source, node_id, projection)
+            if value is None:
+                continue
+            projection["expression"] = value.expression
+            columns.append(projection)
+            schema[output] = value.signature
+        if node_id in self.omitted_copies:
+            require(node["type"] and node_id not in self.subplans.roots and all(
+                self.omitted_copies[node_id].keys().isdisjoint([s["binding"], s["result"], *s["tuple"], *s["dependencies"]])
+                for s in self.raw["subplans"]), "discarded Map field crosses a subplan boundary")
+        require(columns, "empty Map projection is outside this adapter")
+        child = self._checked_inputs(node_id, child, columns, source, schema)
+        semantic = {"id": node_id, "op": "project", "input": child, "columns": columns, "ordered": self.endpoint}
+        return semantic, schema
+
+    def _root(self, node, source):
+        node_id, fields = node["id"], node["fields"]
+        child, = node["children"]
+        require(node_id == self.raw["root"], "nested Root is unsupported")
+        keys(fields, {"columns", "query_columns_hex"})
+        roles = self.roles(node, {"source_root"})
+        require(node["type"] is None, "unexpected Root annotation requires review")
+        # QueryColumns are original-label hints; the native ordered Columns
+        # map is the actual output projection. Preserve both in the archive.
+        for hint in array(fields["query_columns_hex"]):
+            unhex(hint)
+        columns = []
+        schema = {}
+        for index, item in enumerate(array(fields["columns"])):
+            keys(item, {"id", "label_hex"})
+            require(item["id"] in source, "root output IU is absent")
+            label = unhex(item["label_hex"])
+            output = f"result[{index}]:{label}"
+            schema[output] = source[item["id"]]
+            columns.append({"output": output, "expression": {"kind": "column", "column": item["id"]}})
+        if not columns:
+            self._check_empty_result(roles["source_root"], fields["query_columns_hex"])
+            # Every occurrence of () becomes one occurrence of (true).
+            # The private name cannot collide with any result[index]:label.
+            schema["unit[]"] = ("Bool", False)
+            columns.append({"output": "unit[]", "expression": {"kind": "literal", "type": "Bool", "value": True}})
+        semantic = {"id": node_id, "op": "project", "input": child, "columns": columns, "ordered": True}
+        return semantic, schema
+
+    def _packed_tree(self, node):
+        """Use the packed root's checked bindings in place of its boundary inputs."""
+        node_id = node["id"]
+        self.roles(node, set())
+        packed = relational.packed_root(node, self.archive.operators)
+        schema = self.operator(packed)
+        pending = self.pending_map_outputs.get(packed, set()).copy()
+        self.carriers = dict(self.tuple_outputs[packed])
+        semantic = {"id": node_id, "op": "project", "input": packed, "ordered": True,
+                    "columns": [relational.column(name, name) for name in schema]}
+        return semantic, schema, pending
+
+    def _interpret(self, node, sources):
+        kind = node["kind"]
+        source = sources[0] if sources else None
+        if kind == "Read":
+            return reads.logical(self, node) if self.execution is None else reads.staged(self, node)
+        if kind == "Filter":
+            return self._filter(node, source)
+        if kind == "Map":
+            return self._map(node, source)
+        if kind == "Root":
+            return self._root(node, source)
         if kind == "TableLookupJoin":
-            semantic, schema = lookup.target_scan(self, node, source)
-        elif kind == "IndexLookupJoin":
-            semantic = lookup.join(self, node)
-            schema = row_type(node["type"])
-        elif kind == "Read" and self.execution is not None:
-            semantic, roles = self._checked_storage_read(node)
-            schema = row_type(node["type"])
-            direction = uint(fields["sort_direction"])
-            require(direction in (0, 1, 2) and uint(semantic.get("native_sort_direction", 0)) == direction
-                    and ("native_sort_direction" in semantic) == bool(direction),
-                    "physical read sort direction differs from native operator")
-            if "require_sorted_read" in fields:
-                require(fields["require_sorted_read"] is True and direction, "invalid sorted-read requirement")
-            if direction:
-                semantic.pop("native_sort_direction")
-                if semantic["storage"] == "column":
-                    self.read_directions[node_id] = direction
-            limit = self.scalar(roles["limit"], None, {}).expression if roles["limit"] is not None else None
-            require(limit == semantic["pushed_limit"], "physical read limit differs from native expression")
-            if semantic.get("predicate") is not None:
-                if semantic.get("storage") == "row" and roles["literal_range"] is not None and "native_range" not in semantic:
-                    check_inline_row_range(semantic["predicate"])
-                semantic = {**semantic, "predicate": storage_predicate(semantic["predicate"], schema)}
-            if "native_olap_filter" in semantic:
-                del semantic["native_olap_filter"]
-                semantic, schema = self.routed_olap(node, semantic, schema, direction)
-            if "native_range" in semantic:
-                require(semantic["table"] in self.tables, "invalid native range reference")
-                del semantic["native_range"]
-                ranges = storage_range(self, node, semantic, self.tables[semantic["table"]]).bind(semantic)
-                residual = semantic.get("predicate")
-                semantic["predicate"] = ranges if residual is None else {"kind": "and", "args": [ranges, residual]}
-            if direction and semantic.get("storage") == "row":
-                semantic = ordered_row_read(self, semantic, schema, direction)
-            elif node_id in self.read_directions:
-                prefix = ordered_column_prefix(self, semantic, schema, direction)
-                if prefix is not None:
-                    del self.read_directions[node_id]
-                    semantic = prefix
-        elif kind == "Read":
-            filtered = node_id in self.unstaged_filtered_reads
-            ranged = boolean(fields["has_range_info"])
-            if not (filtered and ranged):
-                keys(fields, {"storage_type", "sort_direction", "table_identity", "columns", "has_range_info"})
-            require(type(fields["storage_type"]) is int and fields["storage_type"] in {1, 2}, "unreviewed storage type")
-            require(type(fields["sort_direction"]) is int and fields["sort_direction"] == 0,
-                    "ordered native reads need a separate contract")
-            roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
-            if filtered:
-                # OriginalPredicate is diagnostic. storage_range checks which
-                # source actually consumes GetRanges(), including overrides.
-                require((fields["storage_type"] == 2 or ranged) and roles["limit"] is None and "require_sorted_read" not in fields
-                        and ranged == (roles["ranges"] is not None) and (ranged or roles["literal_range"] is None)
-                        and (ranged or roles["olap_filter"] is not None), "unsupported unstaged storage read")
-            else:
-                require(not ranged and all(roles[key] is None for key in roles if key != "table"),
-                        "unexpected pushdown on a complete base read")
-            table = self.tables.get(fields["table_identity"])
-            require(table is not None, "read table absent from catalog")
-            catalog_columns = {column["name"]: column for column in table["columns"]}
-            columns = []
-            schema = {}
-            unbound = set()
-            for item in array(fields["columns"]):
-                keys(item, {"id", "column_hex"})
-                name = unhex(item["column_hex"])
-                require(item["id"] in self.archive.registry and item["id"] not in schema
-                        and item["id"] not in unbound, "invalid read IU")
-                require(self.archive.registry[item["id"]]["column_hex"] == item["column_hex"], "read registry column differs")
-                columns.append({"source": name, "output": item["id"]})
-                if name not in catalog_columns:
-                    require(filtered and not ranged, "read column absent from catalog")
-                    unbound.add(item["id"])
-                    continue
-                column = catalog_columns[name]
-                require(supported_type(column["type"]) and type(column["nullable"]) is bool, "unreviewed read column type")
-                schema[item["id"]] = column["type"], column["nullable"]
-            first = {}
-            for item in columns:
-                first.setdefault(item["source"], item["output"])
-            semantic = {"id": node_id, "op": "scan", "table": table["name"], "columns": columns, "pushed_limit": None,
-                        "storage": "row" if fields["storage_type"] == 1 else "column"}
-            if filtered:
-                require(len(first) == len(columns), "filtered read needs distinct storage column bindings")
-                predicates = []
-                if ranged:
-                    hidden = [{"source": key, "output": f"$rbo_scan_predicate_{i}"} for i, key in
-                              enumerate(table.get("primary_key", [])[:uint(fields["range_used_prefix_len"])]) if key not in first]
-                    if hidden:
-                        semantic["predicate_columns"] = hidden
-                    predicates.append(storage_range(self, node, semantic, table).bind(semantic))
-                root = roles["olap_filter"]
-                projection = None
-                if root is not None and not ranged:
-                    projection = olap_json_projection(self, node, root, schema, [c["output"] for c in columns])
-                require(projection is not None or not unbound, "unbound storage read output")
-                if projection is not None:
-                    semantic, schema = self.json_read(node_id, semantic, schema, projection)
-                elif root is not None:
-                    predicate = olap_filter(self, node, schema)
-                    if predicate["kind"] == FILTER_INIT_ERROR:
-                        require(not predicates, "failing initializer cannot follow a range")
-                        _failing_filter(semantic)
-                    else:
-                        predicates.append(predicate)
-                if predicates:
-                    semantic["predicate"] = predicates[0] if len(predicates) == 1 else {"kind": "and", "args": predicates}
-            if len(first) != len(columns):
-                unique = [{"source": name, "output": iu} for name, iu in first.items()]
-                scan = self.internal_node({**semantic, "columns": unique}, {iu: schema[iu] for iu in first.values()})
-                semantic = {"id": node_id, "op": "project", "input": scan, "ordered": True,
-                            "columns": [relational.column(item["output"], first[item["source"]]) for item in columns]}
-        elif kind == "Filter":
-            keys(fields, {"partially_pushed_down"})
-            if boolean(fields["partially_pushed_down"]):
-                require(self.execution is not None or children[0] in self.unstaged_filtered_reads,
-                        "partially pushed filters require the captured storage predicate")
-            roles = self.roles(node, {"predicate"})
-            predicate = self.expression(roles["predicate"], source, node_id)
-            require(predicate.type == "Bool", "filter predicate must be Bool")
+            return lookup.target_scan(self, node, source)
+        if kind == "IndexLookupJoin":
+            return lookup.join(self, node), row_type(node["type"])
+
+        if kind in {"Limit", "Sort", "TopSort"}:
             schema = dict(source)
-            test = predicate.expression
-            if test["kind"] == FILTER_INIT_ERROR:
-                # The read now has only two possible outcomes, empty or
-                # error. Keep the original Filter in the execution graph.
-                _failing_filter(self.nodes[children[0]])
-                test = {"kind": "literal", "type": "Bool", "value": False}
-            semantic = {"id": node_id, "op": "filter", "input": children[0], "predicate": test}
-        elif kind == "Map":
-            keys(fields, {"definitions", "need_to_push"})
-            boolean(fields["need_to_push"])
-            self.roles(node, set())
-            schema = dict(source)
-            columns = [{"output": name, "expression": {"kind": "column", "column": name}} for name in source]
-            for definition in array(fields["definitions"]):
-                keys(definition, {"output", "expression"})
-                output = string(definition["output"])
-                require(output in self.archive.registry and output not in schema
-                        and output not in self.omitted_copies.get(node_id, {}), "Map definition requires a fresh IU")
-                require(definition["expression"] in self.archive.expressions, "dangling Map definition")
-                projection = {"output": output}
-                value = self.expression(definition["expression"], source, node_id, projection)
-                if value is None:
-                    continue
-                projection["expression"] = value.expression
-                columns.append(projection)
-                schema[output] = value.signature
-            if node_id in self.omitted_copies:
-                require(node["type"] and node_id not in self.subplans.roots and all(
-                    self.omitted_copies[node_id].keys().isdisjoint([s["binding"], s["result"], *s["tuple"], *s["dependencies"]])
-                    for s in self.raw["subplans"]), "discarded Map field crosses a subplan boundary")
-            require(columns, "empty Map projection is outside this adapter")
-            child = self._checked_inputs(node_id, children[0], columns, source, schema)
-            semantic = {"id": node_id, "op": "project", "input": child, "columns": columns, "ordered": self.endpoint}
-        elif kind == "Root":
-            require(node_id == self.raw["root"], "nested Root is unsupported")
-            keys(fields, {"columns", "query_columns_hex"})
-            roles = self.roles(node, {"source_root"})
-            require(node["type"] is None, "unexpected Root annotation requires review")
-            # QueryColumns are original-label hints; the native ordered Columns
-            # map is the actual output projection. Preserve both in the archive.
-            for hint in array(fields["query_columns_hex"]):
-                unhex(hint)
-            columns = []
-            schema = {}
-            for index, item in enumerate(array(fields["columns"])):
-                keys(item, {"id", "label_hex"})
-                require(item["id"] in source, "root output IU is absent")
-                label = unhex(item["label_hex"])
-                output = f"result[{index}]:{label}"
-                schema[output] = source[item["id"]]
-                columns.append({"output": output, "expression": {"kind": "column", "column": item["id"]}})
-            if not columns:
-                self._check_empty_result(roles["source_root"], fields["query_columns_hex"])
-                # Every occurrence of () becomes one occurrence of (true).
-                # The private name cannot collide with any result[index]:label.
-                schema["unit[]"] = ("Bool", False)
-                columns.append({"output": "unit[]", "expression": {"kind": "literal", "type": "Bool", "value": True}})
-            semantic = {"id": node_id, "op": "project", "input": children[0], "columns": columns, "ordered": True}
-        elif kind == "CBOTree":
-            self.roles(node, set())
-            packed = relational.packed_root(node, self.archive.operators)
-            schema = self.operator(packed)
-            pending = self.pending_map_outputs.get(packed, set()).copy()
-            self.carriers = dict(self.tuple_outputs[packed])
-            semantic = {"id": node_id, "op": "project", "input": packed, "ordered": True,
-                        "columns": [relational.column(name, name) for name in schema]}
+        elif node["type"] is None:
+            schema = relational.infer_row(node, sources, self.archive.registry)
         else:
-            if kind in {"Limit", "Sort", "TopSort"}:
-                schema = dict(source)
-            elif node["type"] is None:
-                schema = relational.infer_row(node, sources, self.archive.registry)
-            else:
-                schema = row_type(node["type"], self.carriers, self.repeated_keys)
-            require(schema.keys() <= self.archive.registry.keys(), f"{kind} has an unregistered output IU")
-            semantic = {"id": node_id, **self.analytical(node, sources, schema)}
+            schema = row_type(node["type"], self.carriers, self.repeated_keys)
+        require(schema.keys() <= self.archive.registry.keys(), f"{kind} has an unregistered output IU")
+        semantic = {"id": node["id"], **self.analytical(node, sources, schema)}
+        return semantic, schema
+
+    def _checked_output(self, node, sources, schema, pending):
+        """Reconcile the derived row with its annotation and record deferred checks."""
+        node_id, kind, fields = node["id"], node["kind"], node["fields"]
         if kind not in {"Root", "TableLookupJoin"} and node["type"] is not None:
             recorded = row_type(node["type"], self.carriers, self.repeated_keys)
             if node_id in self.omitted_copies:
@@ -1433,10 +1218,27 @@ class Lowerer:
             elif kind in {"Map", "Filter", "Limit", "Sort", "TopSort"}:
                 # A pre-ComputeTypes parent can retain a narrower input row
                 # after subplan inlining. These operators transport all input IUs.
-                require(recorded.items() <= schema.items() and schema.keys() - recorded.keys() <= source.keys(),
+                require(recorded.items() <= schema.items() and schema.keys() - recorded.keys() <= sources[0].keys(),
                         f"{kind} native output annotation differs from derived schema")
             else:
                 require(recorded == schema, f"{kind} native output annotation differs from derived schema")
+        return schema
+
+    def operator(self, node_id):
+        if node_id in self.schemas:
+            return self.schemas[node_id]
+        node = self.archive.operators[node_id]
+        self.reachable.add(node_id)
+        self._check_operator(node)
+        sources = [self.operator(child) for child in node["children"]]
+        pending = self._inherit_inputs(node, sources)
+        if node["kind"] == "CBOTree":
+            semantic, schema, pending = self._packed_tree(node)
+        else:
+            semantic, schema = self._interpret(node, sources)
+        schema = self._checked_output(node, sources, schema, pending)
+
+        # The schema cache publishes only a checked operator and all of its facts.
         require(len(self.nodes) < MAX_NODES, "expanded operator budget exceeded")
         self.nodes[node_id] = semantic
         self.tuple_outputs[node_id] = {name: self.carriers[name] for name in schema if name in self.carriers}

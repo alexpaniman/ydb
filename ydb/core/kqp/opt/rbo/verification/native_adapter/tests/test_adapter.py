@@ -1125,7 +1125,7 @@ class AdapterTest(unittest.TestCase):
             lower(f.raw)
 
     def test_storage_and_yql_string_predicates_have_the_same_interpretation(self):
-        from native_adapter.lower import storage_predicate
+        from native_adapter.storage import storage_predicate
         args = [{"kind": "column", "column": "a"}, {"kind": "literal", "type": "String", "value": "xy"}]
         for name, native in (("string_contains", "StringContains"), ("ends_with", "EndsWith")):
             for nullable in (False, True):
@@ -1946,7 +1946,7 @@ class AdapterTest(unittest.TestCase):
                 read(boundaries[:-1])
 
     def test_storage_like_checks_pattern_identity_and_null_handling(self):
-        from native_adapter.lower import storage_predicate
+        from native_adapter.storage import storage_predicate
         col = {"kind": "column", "column": "x"}
         identity = "format:34:yql-re2-pattern-from-like-match-v1;pattern:4:a%b_;escape:4:none;case_sensitive:4:true;"
         body = {"kind": "opaque", "fingerprint": identity, "type": "Bool", "nullable": False,

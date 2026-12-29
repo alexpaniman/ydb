@@ -13,6 +13,7 @@ PY_SRCS(
     TOP_LEVEL
     ${RBO_VERIFIER_PY_SOURCES}
     native_adapter/__init__.py
+    native_adapter/annotations.py
     native_adapter/archive.py
     native_adapter/cbo.py
     native_adapter/cli.py
@@ -28,6 +29,7 @@ PY_SRCS(
     native_adapter/lower.py
     native_adapter/moment_csv.py
     native_adapter/olap_predicates.py
+    native_adapter/reads.py
     native_adapter/reannotation.py
     native_adapter/relational.py
     native_adapter/scalar_csv.py

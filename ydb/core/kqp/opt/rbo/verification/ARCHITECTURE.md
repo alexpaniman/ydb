@@ -161,6 +161,15 @@ comparison. [Native retries](rbo_verifier/native_pair.py) check archive
 identity before trying another decoding. [Explanations](rbo_verifier/explanations.py)
 can describe a weaker or conditional result inside an inconclusive verdict.
 
+For native inputs, [Lowerer.operator](native_adapter/lower.py) checks the
+operator tag and arity before visiting the children. It inherits the
+children's aggregate state types and pending bindings, interprets the
+operator, then checks its result against the [native annotations](native_adapter/annotations.py).
+Only then does it cache the output. A packed CBO tree must pass on the
+checked bindings of its internal root. For [reads](native_adapter/reads.py),
+logical inputs resolve columns against the catalog and staged inputs also
+check the execution record, pushed limits, order and predicate coverage.
+
 `driver._prepare` makes the strength of each attempt explicit. Only a
 `Problem` for the requested domain reaches `_finish` and can prove the
 direct comparison. A `_WitnessSearch` uses fewer rows and can supply only

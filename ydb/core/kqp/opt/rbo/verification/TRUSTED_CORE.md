@@ -469,7 +469,7 @@ when updating the [adapter](native_adapter/udfs.py).
   made of ASCII letters, digits, spaces, underscores and parentheses.
   An unrecognized pattern alone never establishes a compilation error.
 
-For staged reads the adapter checks storage, columns and predicate
+For staged reads the [adapter](native_adapter/reads.py) checks storage, columns and predicate
 coverage against the operator. Every range and OLAP program must have
 an inline predicate or an explicit reference to the native expression.
 The exporter remains responsible for the meaning of an inline predicate.
@@ -2098,7 +2098,7 @@ through column copies. A reviewed pure UDF in a different column can move
 across the local prefix if all arguments are total. The result comparison
 still checks the fingerprint, argument values and types.
 
-The [native reader](native_adapter/lower.py) splits an unrestricted
+The [native reader](native_adapter/reads.py) splits an unrestricted
 ColumnShard JSON projection into a scan of the stored JsonDocument and
 a projection in the same stage. The catalog determines the input type,
 and the captured flow and Read annotations must agree on the Utf8
