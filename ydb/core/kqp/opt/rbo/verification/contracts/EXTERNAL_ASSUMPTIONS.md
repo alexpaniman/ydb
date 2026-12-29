@@ -80,7 +80,9 @@ and remainder, MiniKQL [floating division](../../../../../../../yql/essentials/m
 and [fmod](../../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_mod.cpp).
 The [sample deviation finish](../../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
 applies `Math.Sqrt` to the quotient. A square root of the NaN from
-`+0 / +0` remains NaN. All finite results in the sample are exact.
+`+0 / +0` remains NaN. For the five Int64 and Uint64 cast inputs starting
+at 2⁵³, halfway cases round to the even significand. All other finite
+sample results are exact.
 No NaN payload is fixed. For the [Math UDFs](../../../../../../../yql/essentials/udfs/common/math/math_udf.cpp)
 replay uses floor toward negative infinity, ceiling toward positive
 infinity and truncation toward zero, preserving the sign of a zero result.

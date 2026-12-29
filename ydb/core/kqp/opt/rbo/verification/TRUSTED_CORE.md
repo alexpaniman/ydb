@@ -702,7 +702,10 @@ now satisfy `2.0 / 2.0 = 1.0` and `2.0 % 2.0 = +0.0`. That suffices to
 distinguish two filters that compare these results with zero.
 
 * The table covers +0, 1, 2 and 4 for integer conversion and also 0.5
-  for arithmetic on Double inputs. Every sampled conversion, addition,
+  for arithmetic on Double inputs. It also checks conversion of the five
+  Int64 and Uint64 values starting at 2⁵³. The representable values there
+  have spacing two. At offsets 1 and 3 ties round to even, giving offsets
+  0 and 4 respectively. Every other sampled conversion, addition,
   subtraction, product, quotient and remainder with a finite result is
   exact. Nonzero divisors are powers of two. Finite square root inputs
   are +0, 1 and 4. Cancellation gives +0 under round-to-nearest.

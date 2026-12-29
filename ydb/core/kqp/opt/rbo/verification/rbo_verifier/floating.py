@@ -127,7 +127,8 @@ def to_integer(value: Binary64, target: str) -> tuple[smt.Term, smt.Term]:
 def replay_facts(primitives: Primitives) -> smt.Term:
     """Only for disjointness replay. Never assume these facts in a proof.
 
-    Use exactly representable operands and results, with positive zero for
+    The integer conversion boundary uses ties to even. Arithmetic samples
+    have exactly representable finite results, with positive zero for
     cancellation and fmod. Floor, ceil and trunc retain signed zero. The one
     composed call preserves the NaN classification without fixing its bits.
     """
@@ -136,6 +137,13 @@ def replay_facts(primitives: Primitives) -> smt.Term:
         if name.startswith("from_"):
             for x in REPLAY_INTEGERS:
                 facts.append(smt.eq(function(smt.int_value(x)), exact_bits(x)))
+            if name in {"from_Int64", "from_Uint64"}:
+                # The first binade with spacing two. Consecutive integers
+                # can join to the same Double without being equal to each
+                # other. Both halfway cases round to the even significand.
+                base = 1 << 53
+                for delta, rounded in enumerate((0, 0, 2, 4, 4)):
+                    facts.append(smt.eq(function(smt.int_value(base + delta)), exact_bits(base + rounded)))
         elif name == "sqrt":
             for x in (0, 1, 2):
                 facts.append(smt.eq(function(exact_bits(x * x)), exact_bits(x)))
