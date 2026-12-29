@@ -176,7 +176,7 @@ def _restrictions(pairs, bound):
         }
 
     initial = [left for left, _ in pairs]
-    from .some_reduction import selection, staged_some
+    from .some_selection import selection, staged_some
     caps = dict(limits.caps)
     for _, after in pairs:
         if staged_some(after) and (result := selection(after)) and result.needs_schedule(limits):

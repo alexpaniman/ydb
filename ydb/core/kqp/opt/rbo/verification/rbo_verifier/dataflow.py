@@ -6,15 +6,18 @@ is used only by the matching consumer. Trace its lineage to every use.
 
 from __future__ import annotations
 
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 from . import decimal
-from .ir import (
+from .model import (
     Aggregate, AggregateTrait, Column, EmptySource, Filter, Join, LateralApply, Limit, MarkJoin, OuterBind, PlanNode,
-    PointLookup, Project, Scan, Snapshot, Sort, UnionAll, _fail, expression_columns, plan_node_inputs,
+    PointLookup, Project, Scan, Sort, UnionAll, _fail, expression_columns, plan_node_inputs,
 )
 from .join import Payload, shape
 from .types import BOOL, VOID
+
+if TYPE_CHECKING:
+    from .snapshot import Snapshot
 
 
 def _void_columns(columns: Mapping[str, Column]) -> set[str]:

@@ -2,6 +2,8 @@
 
 import ast
 import io
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -23,6 +25,21 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ReferenceTest(unittest.TestCase):
+    def test_ir_admission_loads_without_the_adapter_or_proof_engine(self):
+        # A fresh interpreter keeps the assertion independent of test order.
+        check = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "import sys, rbo_verifier.ir\nprint(*sorted(sys.modules), sep='\\n')"],
+            cwd=ROOT, text=True, capture_output=True, check=True,
+        )
+        modules = set(check.stdout.splitlines())
+        self.assertIn("rbo_verifier.model", modules)
+        self.assertIn("rbo_verifier.snapshot", modules)
+        forbidden = {"native_adapter", "rbo_verifier.verify", "rbo_verifier.logical_proofs",
+                     "rbo_verifier.logical_congruence", "rbo_verifier.physical_congruence",
+                     "rbo_verifier.some_reduction", "rbo_verifier.solver"}
+        self.assertEqual(forbidden & modules, set())
+
     def test_conditional_commands_explain_their_actual_premises(self):
         self.assertEqual(len(INPUT_CHECKS), len(Condition))
         guide = " ".join(reference.describe("conditions").split())

@@ -7,17 +7,20 @@ state observed by a final reduction has the required producer.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 from . import decimal
 from .types import (
     DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, VOID, integer_bounds, is_exact_group_type, sum_result_type,
 )
-from .ir import (
+from .model import (
     AGGREGATE_FUNCTIONS, AGGREGATE_STATES,
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, INTEGRAL_DOUBLE_AVERAGE_STATE,
-    PlanNode, Snapshot, UnionAll, VarianceStateType, _bool, _fail, _string, _unique, binary64_average_state,
+    PlanNode, UnionAll, VarianceStateType, _bool, _fail, _string, _unique, binary64_average_state,
 )
+
+if TYPE_CHECKING:
+    from .snapshot import Snapshot
 
 
 def validate_aggregate_options(node: Aggregate, path: str) -> None:

@@ -57,7 +57,7 @@ class AggregateEvaluator:
             return self.floating_family(node, source)
         if any(trait.function == "some" for trait in node.aggregates):
             if node.phase == "intermediate":
-                from .some_reduction import selection
+                from .some_selection import selection
                 selected = selection(self.context.snapshot)
                 assert selected is not None  # Checked by stage admission.
                 size = len(self.database.relations[selected.table.name].rows)

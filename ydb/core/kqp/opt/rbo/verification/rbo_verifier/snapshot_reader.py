@@ -13,14 +13,15 @@ from . import decimal
 from .list_parameters import LIST_TYPES
 from .types import BOOL, DOUBLE, VOID, integer_bounds, is_scalar_type, supports_parameter, supports_stable_pickle
 from .operations import COMPARISONS, OPAQUE_CALLS, SOURCE_TYPED, TYPED_BINARY, TYPED_UNARY, check_shape, check_text_call
-from .ir import (
+from .snapshot import Snapshot
+from .model import (
     AGGREGATE_STATES,
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column,
     DECIMAL_KEY_ORDERS, EmptySource, ExistsSubplan, Expr, FORMAT, Filter, INTEGRAL_AVG_RANK_COMPARISON,
     INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, LateralApply, Limit, LookupKey, MarkJoin, MAX_BOUND_DEPTH,
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS, OPAQUE_DOUBLE_FINGERPRINT_PREFIX, OuterBind, Plan,
     PlanNode, PointLookup, Project, Projection, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, STAGE_CONNECTION_FIELDS,
-    ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput,
+    ScalarSubplan, Scan, ScanColumn, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput,
     Subplan, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey, VERSION, VarianceStateType,
     WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS,
     WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS, WindowFrame, _bool, _fail, _index, _string, _unique,

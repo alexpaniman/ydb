@@ -6,16 +6,19 @@ the inferred results, dependencies and consumers of every binding.
 
 from __future__ import annotations
 
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 from .types import BOOL, DOUBLE, equality_comparison_compatible, string_comparison_compatible
 from .expression_types import infer_expression
-from .ir import (
+from .model import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, InSubplan, LateralApply, Limit,
-    OuterBind, PlanNode, Project, ScalarSubplan, Scan, Snapshot, Sort, ValueType, _closed_probe_input,
+    OuterBind, PlanNode, Project, ScalarSubplan, Scan, Sort, ValueType, _closed_probe_input,
     _conjuncts, _fail, _node_expressions, _plan_descendants, _total_probe_expression, _unique,
     expression_columns, has_bound_body, plan_node_inputs,
 )
+
+if TYPE_CHECKING:
+    from .snapshot import Snapshot
 
 
 def _validate_positive_nullable_in_binding(

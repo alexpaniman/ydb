@@ -298,7 +298,7 @@ def endpoint_reduction_projection(pairs, row_bound):
     """Reprove one projected result on the original domain, including physical routing."""
     from .physical_congruence import _logical_endpoint
     from .reduction_projection import has_reduction
-    from .some_reduction import staged_some
+    from .some_selection import staged_some
 
     # A different result can turn the whole buffered query into an error.
     if len(pairs) != 1:

@@ -7,19 +7,22 @@ the schemas of its own inputs and its visible subplan bindings.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Mapping, Sequence
+from typing import TYPE_CHECKING, Mapping, Sequence
 
 from . import decimal
 from .types import BOOL, DOUBLE, INTEGER_TYPES, VOID, equality_comparison_compatible, supports_null_equal_join
 from .expression_types import infer_expression, validate_order_column
 from .operations import check_shape
 from .join import Payload, shape
-from .ir import (
+from .model import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, EmptySource, Filter, JOIN_KINDS, Join, JoinKey, LateralApply, Limit, MarkJoin,
-    OPERATOR_PHASES, OuterBind, PlanNode, PointLookup, Project, Scan, Snapshot, Sort, Table, UnionAll, ValueType,
+    OPERATOR_PHASES, OuterBind, PlanNode, PointLookup, Project, Scan, Sort, Table, UnionAll, ValueType,
     _bool, _fail, _string, _total_probe_expression, _unique, _validate_limit_literal,
 )
 from .aggregate_types import infer_aggregate_schema, validate_aggregate_options
+
+if TYPE_CHECKING:
+    from .snapshot import Snapshot
 
 
 def validate_node_options(node: PlanNode, path: str) -> None:

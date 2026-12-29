@@ -5,11 +5,17 @@ the complete signatures with the proposed labels. The fallback below
 rebuilds the signatures with exact interning and returns their common value.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from collections import Counter, defaultdict
 from dataclasses import replace
 
-from .ir import Expr, Filter, Scan, _total_probe_expression
-from .logical_terms import ResultSignature
+from .model import Expr, Filter, Scan, _total_probe_expression
+
+if TYPE_CHECKING:
+    from .logical_terms import ResultSignature
 
 
 def rename_predicate(expr: Expr, aliases: dict[str, str]) -> Expr:

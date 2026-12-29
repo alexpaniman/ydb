@@ -8,17 +8,20 @@ from __future__ import annotations
 
 from dataclasses import replace
 import re
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 from . import decimal
 from .types import BOOL, DOUBLE, INTEGER_TYPES, VOID
 from .expression_types import validate_order_column
-from .ir import (
+from .model import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, HASH_FUNCTIONS, Join, MarkJoin, Plan, PointLookup,
     Project, STAGE_CONNECTION_FIELDS,
-    Scan, Snapshot, SortOrder, Stage, StageEdge, StageGraph, StageOutput, UnionAll, _bool, _fail, _index, _string,
+    Scan, SnapshotError, SortOrder, Stage, StageEdge, StageGraph, StageOutput, UnionAll, _bool, _fail, _index, _string,
     _unique, column_shard_routes, plan_node_inputs, stage_input_slots,
 )
+
+if TYPE_CHECKING:
+    from .snapshot import Snapshot
 
 
 def _names(names: tuple[str, ...], path: str) -> None:
@@ -652,3 +655,11 @@ def infer_stage_task_counts(graph: StageGraph, path: str) -> dict[str, int]:
 
     task_count(graph.root_stage)
     return counts
+
+
+def stage_task_counts(snapshot: Snapshot) -> dict[str, int]:
+    """Return validated bounded task counts for a snapshot StageGraph."""
+
+    if snapshot.stage_graph is None:
+        raise SnapshotError("snapshot.stage_graph: expected a StageGraph")
+    return infer_stage_task_counts(snapshot.stage_graph, "snapshot.stage_graph")

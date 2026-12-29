@@ -21,7 +21,7 @@ from .types import (
     static_in_comparison_compatible, supports_scalar_extrema, supports_stable_pickle, temporal_arithmetic,
     temporal_int_fits, temporal_result,
 )
-from .ir import (
+from .model import (
     BINARY64_ORDER_COMPARISON, Column, DECIMAL_KEY_ORDERS, DOUBLE_TESTS, Expr, INTEGRAL_AVG_RANK_COMPARISON,
     OPAQUE_DOUBLE_FINGERPRINT_PREFIX, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, SortOrder, ValueType,
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS, WINDOW_PARTITION_KINDS,

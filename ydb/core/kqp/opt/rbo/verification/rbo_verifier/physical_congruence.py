@@ -1763,7 +1763,8 @@ def _checked_text_endpoint(plan):
 
 def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact_avg_inputs=False, exact_moment_inputs=False):
     """Both inputs are validated. Row-locality, totality and headroom are checked again on the folded plan."""
-    from .some_reduction import equivalent, staged_some
+    from .some_reduction import equivalent
+    from .some_selection import staged_some
     if before.snapshot.has_scan_error or after.snapshot.has_scan_error:
         return False  # Evaluate failures on the shared input, including every buffered result.
     # A regrouping can change both rounding and which signed zero or NaN

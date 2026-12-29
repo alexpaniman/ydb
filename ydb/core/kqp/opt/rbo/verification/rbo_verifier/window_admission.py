@@ -1,16 +1,16 @@
 """Admission for the three deliberately restricted window capabilities.
 
-Expression typing lives in ir.py. These checks establish whole-plan premises
+Expression typing lives in expression_types.py. These checks establish whole-plan premises
 (private lineage, supported topology and isolated ordered-ROWS families). They are
 mandatory before evaluation and do not imply support for arbitrary SQL windows.
 """
 
 from __future__ import annotations
 
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
-from .ir import (
-    Aggregate, Column, ExistsSubplan, Filter, InSubplan, Expr, Join, Limit, PlanNode, Project, Snapshot, Sort, ValueType,
+from .model import (
+    Aggregate, Column, ExistsSubplan, Filter, InSubplan, Expr, Join, Limit, PlanNode, Project, Sort, ValueType,
     MAX_WINDOW_RANKS_PER_PROJECT, MAX_WINDOW_RANKS_PER_SNAPSHOT,
     MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT,
     MAX_WINDOW_ROWS_PER_PROJECT, MAX_WINDOW_ROWS_PER_SNAPSHOT,
@@ -18,9 +18,13 @@ from .ir import (
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
     WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS, WINDOW_ROWS_ORDER_TYPE, WINDOW_ROWS_PARTITION_TYPE,
     _expression_kind_count, _fail, _node_expressions, _plan_descendants,
-    plan_node_inputs, snapshot_expressions, stage_task_counts,
+    plan_node_inputs, snapshot_expressions,
 )
+from .stage_validation import stage_task_counts
 from .types import INTEGER_TYPES
+
+if TYPE_CHECKING:
+    from .snapshot import Snapshot
 
 
 def validate_window_dataflow(snapshot: Snapshot, schemas: Mapping[str, Mapping[str, Column]]) -> None:

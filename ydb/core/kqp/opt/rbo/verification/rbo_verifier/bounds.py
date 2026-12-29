@@ -7,7 +7,7 @@ from typing import Mapping
 
 from . import decimal
 from .errors import VerificationError
-from .ir import Table, decode_table_identity
+from .model import Table, decode_table_identity
 from .types import STRING_TYPES, integer_bounds
 
 

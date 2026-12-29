@@ -66,6 +66,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/lookup_reduction.py
     rbo_verifier/method_examples.py
     rbo_verifier/methods.py
+    rbo_verifier/model.py
     rbo_verifier/moment_examples.py
     rbo_verifier/native_context.py
     rbo_verifier/native_pair.py
@@ -103,9 +104,11 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/smt.py
     rbo_verifier/smt_process.py
     rbo_verifier/smt_render.py
+    rbo_verifier/snapshot.py
     rbo_verifier/snapshot_reader.py
     rbo_verifier/solver.py
     rbo_verifier/some_reduction.py
+    rbo_verifier/some_selection.py
     rbo_verifier/sort_network.py
     rbo_verifier/sort_network_rows.py
     rbo_verifier/sort_strategy.py
