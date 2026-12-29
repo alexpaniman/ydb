@@ -6,7 +6,7 @@ admission is in snapshot.py. The public entry points are re-exported by ir.py.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence, TypeAlias
 
@@ -219,9 +219,10 @@ class Expr:
 
 
 def column_scan_limit(requested: int) -> int | None:
-    """ColumnShard narrows ItemsLimit to Uint32 and interprets zero as no limit."""
-    # TEvKqpScan -> TScannerConstructorContext -> TReadMetadataBase::SetRequestedLimit.
-    return (requested % (1 << 32)) or None
+    """SetRequestedLimit applies only positive values that fit the reader counter."""
+    # TScannerConstructorContext carries all 64 bits. Since #63627 the
+    # reader leaves larger requests to the downstream Take.
+    return requested if 0 < requested < 1 << 32 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,8 +268,7 @@ class Scan:
             return self.pushed_limit
         if self.pushed_limit is None:
             return None
-        count = column_scan_limit(self.pushed_limit.value)
-        return replace(self.pushed_limit, value=count) if count is not None else None
+        return self.pushed_limit if column_scan_limit(self.pushed_limit.value) is not None else None
 
 
 @dataclass(frozen=True, slots=True)

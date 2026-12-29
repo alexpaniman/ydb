@@ -307,18 +307,15 @@ An ordered ColumnShard read records its direction and item limit in the
 execution archive. If its only consumer sorts the complete required integer
 primary key in the same direction, each shard can discard everything after
 its first J qualifying rows when the task requests at most J. Every discarded
-row already has J better rows in that task. The interpreter checks the actual
-32-bit storage limit, the read predicate's totality, the key bindings, and
-the stage boundary before applying this rule.
+row already has J better rows in that task. The interpreter checks the
+effective storage limit, the read predicate's totality, the key bindings
+and the stage boundary before applying this rule.
 
-When a private, unfiltered ColumnShard read and its local TopSort both
-request the same 64-bit count, storage can still narrow it. If the low
-word is positive and smaller than the request, the adapter preserves
-two selections on each modeled source partition. The storage sort uses
-the low word and the local TopSort keeps its full count. For example,
-`ORDER BY id LIMIT 4294967297ul` can lose the second row on one shard.
-A zero low word disables the storage limit. Independently inconsistent
-read limits still have to pass the prefix check above.
+The reader receives a 64-bit request. Only counts from 1 through
+4,294,967,295 activate its local limit. Zero and larger values leave
+the selection to the remaining operators. In particular,
+`ORDER BY id LIMIT 4294967297ul` keeps the full count in TopSort.
+See [the storage semantics](../TRUSTED_CORE.md#columnshard-read-limits).
 
 If a private local TopSort uses only a leading part of the key, the adapter
 keeps the complete storage order and its effective cap on each modeled

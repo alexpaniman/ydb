@@ -1792,7 +1792,7 @@ class EndpointCongruenceTest(unittest.TestCase):
                   stage("root", [total.id], [values.id]))
         edges = (StageEdge("gather", "read", "prefix", 0, 0, 0, "union_all", parallel=False),
                  StageEdge("finish", "prefix", "root", 0, 0, 0, "union_all", parallel=False))
-        for cap, field, safe in ((2, "unit", True), (2**32 + 1, "unit", False), (2, "k", False)):
+        for cap, field, safe in ((2, "unit", True), (2**32 + 1, "unit", True), (1, "unit", False), (2, "k", False)):
             read = replace(scan, pushed_limit=replace(two, value=cap))
             final = replace(total, phase="final", aggregates=(replace(count, input=field),))
             plan = replace(before.plan, nodes=(read, replace(limit, phase="final"), values, final))
@@ -1831,8 +1831,7 @@ class EndpointCongruenceTest(unittest.TestCase):
     def test_task_items_limit_uses_the_shard_reader_width(self):
         base = _snapshot(unique=False)
         scan = base.plan.nodes[0]
-        for cap, effective, expected in ((2**32 - 1, 2**32 - 1, "VERIFIED_BOUNDED"),
-                                         (2**32, None, "VERIFIED_BOUNDED"), (2**32 + 1, 1, "COUNTEREXAMPLE")):
+        for cap, effective in ((2**32 - 1, 2**32 - 1), (2**32, None), (2**32 + 1, None), (2**64 - 1, None)):
             k = Expr("literal", result_type="Uint64", nullable=False, value=cap)
             top = Limit("global", scan.id, k, None, "undefined")
             before = replace(base, plan=Plan((scan, top), top.id, ("L.k",), ()))
@@ -1842,10 +1841,15 @@ class EndpointCongruenceTest(unittest.TestCase):
             after = replace(before, plan=replace(before.plan, nodes=(read, replace(top, phase="final"))), stage_graph=graph)
             with self.subTest(cap=cap):
                 self.assertEqual(read.task_items_limit.value if read.task_items_limit else None, effective)
-                self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
+                self.compare((before, after), "VERIFIED_BOUNDED", proved=True)
             if cap == 2**32 + 1:
                 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 
+                # Inject the pre-63627 bug explicitly. A reader taking one
+                # row is safe only when this table itself has at most one.
+                truncated = replace(read, pushed_limit=replace(k, value=1))
+                after = replace(after, plan=replace(after.plan, nodes=(truncated, replace(top, phase="final"))))
+                self.compare((before, after), "COUNTEREXAMPLE", proved=False)
                 limited = TableRowBounds(10**18, {scan.table: 1})
                 self.assertTrue(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), limited))
                 unrelated = TableRowBounds(10**18, {base.tables[1].name: 1})
@@ -1855,9 +1859,9 @@ class EndpointCongruenceTest(unittest.TestCase):
         base = _snapshot(unique=False)
         scan = base.plan.nodes[0]
         two = Expr("literal", result_type="Uint64", nullable=False, value=2)
-        for low, intermediate, skip, equal in ((0, 2, None, True), (2, 2, None, True), (1, 2, None, False),
+        big = replace(two, value=2**32 + 1)
+        for cap, intermediate, skip, equal in ((2**32, 2, None, True), (2**32 + 1, 2, None, True), (1, 2, None, False),
                                                (2, 1, None, False), (2, 2, 1, False)):
-            big = replace(two, value=2**32 + low)
             sql = Limit("sql", scan.id, big, None, "undefined")
             client = Limit("client", sql.id, two, None, "undefined")
             before = replace(base, plan=Plan((scan, sql, client), client.id, ("L.k",), ()))
@@ -1867,10 +1871,10 @@ class EndpointCongruenceTest(unittest.TestCase):
                       stage("out", [client.id], [local.id]))
             edges = (StageEdge("first", "read", "mid", 0, 0, 0, "union_all", parallel=False),
                      StageEdge("second", "mid", "out", 0, 0, 0, "union_all", parallel=False))
-            nodes = (replace(scan, pushed_limit=big), replace(sql, phase="final"), local,
+            nodes = (replace(scan, pushed_limit=replace(two, value=cap)), replace(sql, phase="final"), local,
                      replace(client, input=local.id, phase="final"))
             after = replace(before, plan=replace(before.plan, nodes=nodes), stage_graph=StageGraph("out", stages, edges))
-            with self.subTest(low=low, intermediate=intermediate, skip=skip):
+            with self.subTest(cap=cap, intermediate=intermediate, skip=skip):
                 self.compare((before, after), "VERIFIED_BOUNDED" if equal else "COUNTEREXAMPLE", proved=equal)
                 self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18), equal)
 

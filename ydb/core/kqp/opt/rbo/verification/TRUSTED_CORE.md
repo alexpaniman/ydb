@@ -1665,17 +1665,6 @@ arithmetic. The global Take must cover the same local prefix. A preceding
 global Take can then be removed when its prefix covers the following OFFSET
 and LIMIT. Unordered per-shard read caps use the effective storage width.
 
-For an [ordered ColumnShard read](native_adapter/storage.py), a full
-integer primary key determines the storage order without ties. A matching
-task-local TopSort can absorb the read cap only if every discarded row has
-enough better rows in its own shard. When the same literal count narrows
-to a smaller positive 32-bit value at the reader, keep the storage prefix
-as a separate ordered selection below the original TopSort. This case
-requires an unfiltered private scan and a direct local consumer. Like the
-shorter-order case, it models one ordered stream per source partition.
-It can exhibit a loss on one shard. It does not predict the number of
-lost rows for arbitrary physical shard layouts.
-
 The bounded evaluator factors the successful tuple into independent result
 slots for each fixed input. A complete execution requires an enabled outcome
 in every slot. A successful tuple exists when every slot can succeed. An
@@ -2093,11 +2082,17 @@ MIN returns the selected value, including NULL. One choice is shared
 by all reads of that scalar. The checker rejects an offset, ordering,
 a second independent choice or a different selection domain.
 
-The scan request carries a 64-bit ItemsLimit. ColumnShard converts it to a
-32-bit unsigned integer when it constructs the reader, and a stored zero
-disables the limit. The bounded stage evaluator applies that effective limit
-independently to each modeled source partition. The original 64-bit cap
-remains on the read in the archive and on a separate final SQL LIMIT.
+### ColumnShard read limits
+
+[TScannerConstructorContext](../../../../tx/columnshard/engines/reader/abstract/constructor.h)
+carries the full 64-bit ItemsLimit. Since [#63627](https://github.com/ydb-platform/ydb/pull/63627),
+[SetRequestedLimit](../../../../tx/columnshard/engines/reader/abstract/read_metadata.h)
+ignores zero and values above the maximum unsigned 32-bit counter.
+The [shared check](rbo_verifier/model.py) gives both the ordered adapter and
+the stage evaluator the same effective storage limit. Each modeled source
+partition applies that limit independently. SQL LIMIT and local TopSort
+retain their own 64-bit counts. For captures from older readers, see
+the [explicit historical injection](offline/history/stages.py).
 
 An [ordered read](native_adapter/storage.py) can lose this cap in the
 model when a direct local sort uses the complete required integer primary

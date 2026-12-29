@@ -1063,7 +1063,7 @@ class AdapterTest(unittest.TestCase):
 
     def test_ordered_shard_prefix_and_local_top_must_agree(self):
         f, _, read, scan, order, prefix = self._ordered_shard_top()
-        for n in (3, 5, 2**32, 2**32 + 3):
+        for n in (3, 5, 2**32, 2**32 + 1, 2**32 + 2, 2**64 - 1):
             prefix(n)
             lowered = parse_snapshot(lower(f.raw)).plan.node_map()
             self.assertIsNone(lowered["o2"].pushed_limit)
@@ -1084,7 +1084,7 @@ class AdapterTest(unittest.TestCase):
         check_default(Expr("literal", result_type="Bool", value=False))
         with self.assertRaisesRegex(AdapterError, "ordered read predicate may fail"):
             check_default(Expr("opaque", result_type="Bool", nullable=False, fingerprint="unaudited"))
-        for n in (2, 2**32 + 2):
+        for n in (1, 2):
             prefix(n)
             with self.assertRaisesRegex(AdapterError, "smaller than"):
                 lower(f.raw)
@@ -1099,10 +1099,8 @@ class AdapterTest(unittest.TestCase):
             field.update(ascending=False, nulls_first=False)
         self.assertIsNone(parse_snapshot(lower(f.raw)).plan.node_map()["o2"].pushed_limit)
 
-    def test_matching_ordered_limits_keep_a_narrowed_storage_prefix(self):
+    def test_large_ordered_limits_disable_only_the_storage_cap(self):
         f, sort, _, scan, _, prefix = self._ordered_shard_top()
-        # When both operators request the same K, the storage kernel alone
-        # can narrow K. The resulting prefix is part of the modeled plan.
         for request in (2**32, 2**32 + 1, 2**32 + 3, 2**64 - 2):
             prefix(request)
             sort["expressions"][0]["root"] = f.lambda_(
@@ -1110,16 +1108,8 @@ class AdapterTest(unittest.TestCase):
                 data_type("Uint64"))
             nodes = parse_snapshot(lower(f.raw)).plan.node_map()
             self.assertEqual(nodes["o1"].limit.value, request)
-            if request == 2**32:
-                self.assertIsNone(nodes["o2"].pushed_limit)
-            else:
-                self.assertIsNone(nodes[nodes["o2"].input].pushed_limit)
-                self.assertEqual(nodes["o2"].order, nodes["o1"].order)
-                self.assertEqual(nodes["o2"].limit.value, request % (2**32))
+            self.assertIsNone(nodes["o2"].pushed_limit)
             self.assertEqual(scan["pushed_limit"]["value"], request)
-        sort["fields"]["phase"] = "Final"
-        with self.assertRaisesRegex(AdapterError, "private task-local TopSort"):
-            lower(f.raw)
 
     def test_storage_full_key_breaks_ties_before_local_prefix(self):
         f, sort, read, scan, order, prefix = self._ordered_shard_top()
@@ -1128,7 +1118,7 @@ class AdapterTest(unittest.TestCase):
         for field in order:
             field.update(ascending=False, nulls_first=False)
         order.pop()
-        for request, effective in ((2, 2), (3, 3), (2**32, None), (2**32 + 3, 3)):
+        for request, effective in ((2, 2), (3, 3), (2**32, None), (2**32 + 3, None)):
             # Storage can break ties before the local TopSort observes a
             # shorter order. Even an insufficient storage cap is observable.
             prefix(request)

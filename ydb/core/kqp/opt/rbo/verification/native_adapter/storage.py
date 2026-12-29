@@ -35,8 +35,8 @@ def _ordered_scan(reader, scan, schema, direction, order):
     if limit is not None and scan["storage"] == "column":
         require(limit.get("kind") == "literal" and limit.get("type") == "Uint64" and
                 uint(limit["value"]) < 1 << 64, "expected a Uint64 storage cap")
-        count = column_scan_limit(limit["value"])
-        limit = {**limit, "value": count} if count is not None else None
+        if column_scan_limit(limit["value"]) is None:
+            limit = None
     source = reader.internal_node({**scan, "pushed_limit": None}, schema)
     reader.stage_expansions[scan["id"]] = [source]
     return {"id": scan["id"], "op": "sort", "phase": "intermediate", "input": source, "order": full, "limit": limit}
@@ -65,23 +65,10 @@ def ordered_row_read(reader, scan, schema, direction):
     return _ordered_scan(reader, scan, schema, direction, order)
 
 
-def _narrowed_top(reader, scan, schema, top):
-    """The same requested Uint64 K can mean different limits at the two sites."""
-    limit = scan["pushed_limit"]
-    if limit is None or limit.get("kind") != "literal" or limit.get("type") != "Uint64":
-        return False
-    requested = uint(limit["value"])
-    effective = column_scan_limit(requested)
-    if effective is None or effective == requested:
-        return False
-    root = reader.roles(top, {"limit"})["limit"]
-    return root is not None and reader.count(root, schema) == limit
-
-
 def ordered_column_prefix(reader, scan, schema, direction):
-    """Retain storage selection when it breaks ties or truncates the local TopSort."""
+    """Retain the storage selection if a local TopSort observes a proper prefix of the key."""
     key = reader.tables[scan["table"]].get("primary_key")
-    if not key or scan["op"] != "scan" or scan.get("predicate") is not None:
+    if not key or len(key) < 2 or scan["op"] != "scan" or scan.get("predicate") is not None:
         return None
     node_id = scan["id"]
     consumers = [op for op in reader.archive.operators.values() if node_id in op["children"]]
@@ -89,7 +76,7 @@ def ordered_column_prefix(reader, scan, schema, direction):
         return None
     top = consumers[0]
     order = top["fields"]["order"]
-    if len(order) > len(key) or len(order) == len(key) and not _narrowed_top(reader, scan, schema, top):
+    if len(order) >= len(key):
         return None
     owners = [s for s in reader.execution["graph"]["stages"] if node_id in s["nodes"]]
     require(len(owners) == 1 and owners[0]["source_storage"] == "column" and top["id"] in owners[0]["nodes"]

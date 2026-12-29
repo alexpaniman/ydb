@@ -144,9 +144,13 @@ def limits():
     before = plan((t,), ("id",), read, order, limit)
     graph = StageGraph("result", (stage("source", read), stage("result", order, limit, inputs=(read,))),
                        (connect("source", "result", 0, "union_all"),))
-    after = plan((t,), ("id",), replace(read, pushed_limit=n), order, limit, stage_graph=graph)
-    yield Case("column-limit-width", "issue/62957/13", "Push a Uint64 limit into a narrowing ColumnShard reader",
-               before, after, control=replace(before, stage_graph=graph))
+    # Before #63627 the constructor truncated the request to its low
+    # word. Model that historical reader explicitly in the mutant.
+    broken = replace(read, pushed_limit=replace(n, value=n.value % (1 << 32)))
+    after = plan((t,), ("id",), broken, order, limit, stage_graph=graph)
+    control = plan((t,), ("id",), replace(read, pushed_limit=n), order, limit, stage_graph=graph)
+    yield Case("column-limit-width", "issue/62957/13", "Truncate the pushed storage cap to one",
+               before, after, control=control)
 
 
 def inheritance():

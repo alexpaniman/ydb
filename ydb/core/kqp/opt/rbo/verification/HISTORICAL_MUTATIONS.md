@@ -98,7 +98,7 @@ ROLLUP arms are identical. The archived full queries were also checked.
 | 10. LIMIT 0 | No encoded fault | Wide-flow runtime failure, even on empty input. |
 | 11. Decimal NaN | `nan-packed` | Stored key equality incorrectly admits NaN against NaN. |
 | 12. Empty correlated SUM | `empty-sum` | An unmatched group returns NULL instead of the COALESCE default. |
-| 13. LIMIT 4294967297 | `column-limit-width` | The pushed count narrows to one. |
+| 13. LIMIT 4294967297 | `column-limit-width` | Inject the old 32-bit truncation. [#63627](https://github.com/ydb-platform/ydb/pull/63627) fixed the reader. |
 | 14. Signed zero | Legacy-only symptom | The report says New RBO returned the expected single group. |
 | 15. Nonzero deviation | Numeric quality | Comparing two plans cannot establish a mathematical reference answer they both miss. |
 | [#60166](https://github.com/ydb-platform/ydb/issues/60166) | `missing-hyperedge` | A CBO reorder omits an equality above LEFT. The repaired residual passes. |

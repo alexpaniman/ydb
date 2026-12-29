@@ -501,6 +501,12 @@ independently. [Run the four-row boundary case](runtime_ut/README.md#standard-de
 
 ## A ColumnShard LIMIT of 4,294,967,297 can return just one row
 
+**Historical, fixed by [#63627](https://github.com/ydb-platform/ydb/pull/63627).**
+On main `32979253d20` both optimizers returned both rows for the
+ordered query, including with a single shard. The [current reader](TRUSTED_CORE.md#columnshard-read-limits)
+ignores oversized storage requests. The [fault injection](offline/history/stages.py)
+deliberately restores the one-row cap in a separate plan.
+
 On December 3, a one-shard column table held three distinct IDs. Both
 optimizer modes returned one row for LIMIT 4,294,967,297, two for LIMIT
 4,294,967,298, and all three for LIMIT 4,294,967,296. LIMIT 4,294,967,296
@@ -513,9 +519,9 @@ passes ItemsLimit to a constructor taking ui32. A low word of one therefore
 stops that reader after one row. A zero low word disables the storage limit.
 The final Take still uses the original 64-bit count.
 
-The offline verifier previously proved the unordered pair at two rows because
-it modeled the pushed count at full width. With the storage conversion in
-the interpreter, Z3 finds two input rows, `(id, v) = (1, 0), (0, 0)`.
+The offline verifier originally proved the unordered pair at two rows because
+it modeled the pushed count at full width. With the historical storage
+conversion, Z3 found two input rows, `(id, v) = (1, 0), (0, 0)`.
 The SQL admits both IDs. Replaying these exact inputs returned one ID in
 both optimizer modes. Replaying only the first row returned that ID in both.
 [Run the width and zero-low-word controls](runtime_ut/README.md#columnshard-scan-limit-width)
