@@ -28,7 +28,7 @@ from offline.runner import Limits, guarded_process  # noqa: E402
 CORE_MODULES = (
     "test_ir", "test_parameters", "test_list_parameters", "test_stable_pickle",
     "test_join", "test_point_lookup", "test_unique_constraints", "test_type_catalog",
-    "test_operations", "test_proof_contract",
+    "test_operations", "test_proof_contract", "test_scan_effects",
 )
 TOOL_SUITES = ("bisect_ut", "confirmation_ut", "inspect_ut", "replay_ut")
 WALL_SECONDS = {"workflow": 600, "core": 120, "tools": 120, "all": 1200}

@@ -456,6 +456,14 @@ error such as a reversed Decimal range also applies to the empty table.
 The [runtime controls](runtime_ut/replay_kernel_versions.py) exercise
 both optimizers with pushdown enabled and disabled.
 
+The bag and projection signatures require `Scan.can_summarize_as_bag`
+at the scan itself. Neither signature represents a read error or a
+storage cutoff. Even a proved condition on all aggregate or Concat
+inputs cannot establish that the reader will deliver them. The
+[regressions](ut/test_scan_effects.py) exercise both failure times,
+both sides and multiple result slots. The single-row SMT check retains
+the actual scan and includes the possibility of an empty table.
+
 ### Regular expressions
 
 The [adapter](native_adapter/udfs.py) checks the callable signature, run

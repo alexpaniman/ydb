@@ -250,6 +250,16 @@ class Scan:
         return self.open_error is not None or self.error_on_nonempty
 
     @property
+    def can_summarize_as_bag(self) -> bool:
+        """A scan signature describes fields and a predicate only.
+
+        A cutoff selects particular occurrences. Opening the scan or
+        receiving its first batch can fail even if no rows pass a filter.
+        Both observations need the row evaluator.
+        """
+        return self.pushed_limit is None and not self.can_fail
+
+    @property
     def task_items_limit(self) -> Expr | None:
         # The row source passes the full Uint64 limit and sets SequentialInFlight
         # to one, so the task consumes one prefix across its assigned shards.

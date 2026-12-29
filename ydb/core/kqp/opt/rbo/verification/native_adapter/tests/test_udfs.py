@@ -1,9 +1,15 @@
 """Normalized applications seen in TPC-H Q4/Q7 and TPC-DS Q5/Q17."""
 
+from contextlib import redirect_stdout
 from datetime import date
+import io
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 from native_adapter import AdapterError
+from native_adapter.cli import main
 from native_adapter.lower import Lowerer, lower
 from native_adapter.constant_context import proves_constant_context
 from . import test_adapter as fixtures
@@ -167,16 +173,9 @@ class UdfTest(unittest.TestCase):
         for pattern in ("(a)", r"\(", "[(]", "(?#", "(?i)", "a|b", "", "a" * 256 + "("):
             self.assertFalse(unbalanced_groups(pattern))
 
-        f = fixtures.Fixture(nullable=True)
-        f.scope["1"] = "String", True
-        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "String"
-        _, node, read = f.raw["operators"]
-        read["fields"]["storage_type"] = 2
-        for op in (node, read):
-            op["type"] = fixtures.row_type(f.scope)
+        f = self.regexp_filter()
+        read = f.raw["operators"][-1]
         calls = Calls(f)
-        node["expressions"][0]["root"] = f.lambda_(
-            lambda row: calls.regexp(f.member(row, "1"), "a(b")[0], calls.annotation("Bool"))
         argument = f.expr("Argument", "str")
         test, *_ = calls.regexp(argument, "a(b")
         bindings = {argument: Scalar({"kind": "column", "column": "1"}, "String", True)}
@@ -189,6 +188,48 @@ class UdfTest(unittest.TestCase):
         read["fields"]["storage_type"] = 1
         with self.assertRaisesRegex(AdapterError, "full column read"):
             lower(f.raw)
+
+    @staticmethod
+    def regexp_filter():
+        f = fixtures.Fixture(nullable=True)
+        f.scope["1"] = "String", True
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "String"
+        _, node, read = f.raw["operators"]
+        read["fields"]["storage_type"] = 2
+        for op in (node, read):
+            op["type"] = fixtures.row_type(f.scope)
+        calls = Calls(f)
+        node["expressions"][0]["root"] = f.lambda_(
+            lambda row: calls.regexp(f.member(row, "1"), "a(b")[0], calls.annotation("Bool"))
+        return f
+
+    def test_conditional_commands_never_certify_a_failing_filter_as_false(self):
+        from rbo_verifier.conditions import Condition
+
+        f = self.regexp_filter()
+        f.raw["language_version"] = 202603
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = (Path(tmp) / s for s in ("before", "after"))
+            left.write_text(json.dumps(f.raw))
+            calls = Calls(f)
+            f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(
+                lambda _: calls.literal("Bool", "false"), calls.annotation("Bool"))
+            right.write_text(json.dumps(f.raw))
+            args = [str(left), str(right), "--observation", str(left), "--rows", "2"]
+            for condition in Condition:
+                if not condition.accepts_pair:
+                    continue
+                flags = ["--max-group-rows", "2"] if condition is Condition.GROUP else []
+                with self.subTest(condition=condition), redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(main([condition.command, *args, *flags]), 2)
+                    self.assertEqual(json.loads(output.getvalue())["status"], "UNKNOWN")
+            if fixtures.SOLVER:
+                for flags in ([], ["--explicit-rows"]):
+                    with self.subTest(flags=flags), redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(main(["verify", *args, "--solver", fixtures.SOLVER, *flags]), 1)
+                        result = json.loads(output.getvalue())
+                        self.assertEqual(result["status"], "COUNTEREXAMPLE")
+                        self.assertEqual(result["witness_error_side"], "before")
 
     def assert_filter(self, f, expression, expected):
         before = fixtures.Fixture().raw

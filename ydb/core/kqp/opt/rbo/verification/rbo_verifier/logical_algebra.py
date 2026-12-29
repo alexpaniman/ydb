@@ -502,7 +502,7 @@ class _Algebra:
                 # capacity and the complete input bag at the current bound.
                 node = window
                 partition_join = True
-        if isinstance(node, Scan) and node.pushed_limit is None:
+        if isinstance(node, Scan):
             return self.scan_rows(node)
         if isinstance(node, OuterBind) and self.formal_bindings is not None:
             return self.bound_rows(node)
@@ -547,6 +547,8 @@ class _Algebra:
             })
 
     def scan_rows(self, node: Scan) -> LogicalRows:
+        if not node.can_summarize_as_bag:
+            raise OutsideAlgebra
         label = self.rules.scan_labels.get(node.id) if self.rules.scan_labels else None
         occurrence = node.table, label
         number = label, self.instances[occurrence]

@@ -27,6 +27,7 @@ TEST_SRCS(
     test_lookup_reduction.py
     test_row_cardinality.py
     test_row_lifting.py
+    test_scan_effects.py
     test_physical_congruence.py
     test_proof_contract.py
     test_product_reduction.py

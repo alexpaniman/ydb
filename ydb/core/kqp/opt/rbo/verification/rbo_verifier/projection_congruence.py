@@ -372,7 +372,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
         if isinstance(node, EmptySource):
             spec, columns = (), {}
         elif isinstance(node, Scan):
-            if node.pushed_limit is not None:
+            if not node.can_summarize_as_bag:
                 raise _OutsideProjectionProof
             columns = {c.output: field(("field", site, c.source)) for c in node.columns}
             private = {c.output: field(("field", site, c.source)) for c in node.predicate_columns}
