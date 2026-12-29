@@ -207,6 +207,7 @@ def concat_limit_diagnostic(before, after, observation, row_bound):
         "reason": "cannot prove every Concat input fits the byte limit or is evaluated before rows are discarded",
         "conditional_proof": {
             "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": check.method.code,
+            "assumptions": check.condition.assumptions(pair=True),
             **check.condition.input_metadata(), check.condition.pair_field: check.inputs,
         },
     }
@@ -257,6 +258,7 @@ class ReductionCheck:
             "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.REDUCTION_SCHEDULES.code,
             "observation_kind": self.observation,
         }
+        proof["assumptions"] = Condition.SCHEDULE.assumptions(pair=True, schedule=proof["schedule_condition"])
         if mode is not None:
             proof["input_semantic_mode"] = mode
         return proof

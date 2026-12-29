@@ -27,7 +27,27 @@ SCOPES = {
     "bundle": "BUFFERED_RESULT_BUNDLE",
 }
 EXITS = {"VERIFIED_BOUNDED": 0, "COUNTEREXAMPLE": 1, "SCHEMA_MISMATCH": 1,
+         "VERIFIED_BOUNDED_CONDITIONAL": 0, "COUNTEREXAMPLE_CONDITIONAL": 1,
          "UNKNOWN": 2, "UNSUPPORTED": 2, "SOLVER_ERROR": 2}
+
+
+def _checked_claim(verdict: dict, expected_contract: dict | None) -> dict:
+    """Validate opt-in before applying the ordinary proof and witness checks.
+
+    Only the local view returned here may use the base status. Keep the
+    conditional status on the stored receipt, summary and rule report.
+    """
+    status = verdict["status"]
+    expected = [] if expected_contract is None else [{"kind": "total_deterministic_udfs", **expected_contract}]
+    if (fingerprint(verdict.get("assumptions", [])) != fingerprint(expected)
+            or fingerprint(verdict.get("assumed_total_udfs")) != fingerprint(expected_contract)):
+        raise OfflineError("verdict UDF assumptions differ from the run configuration")
+    base = status.removesuffix("_CONDITIONAL")
+    if base in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE"}:
+        if (base != status) != bool(expected):
+            raise OfflineError("conditional verdict and acknowledged UDF assumptions disagree")
+        return {**verdict, "status": base}
+    return verdict
 
 
 @dataclass(frozen=True)
@@ -255,7 +275,7 @@ def _check_witness_rows(verdict, scope, rows, *, search_scalar_witness, explicit
 
 
 def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, *,
-                    search_scalar_witness=False, explicit_rows=False) -> dict:
+                    search_scalar_witness=False, explicit_rows=False, expected_contract=None) -> dict:
     if process["stop_reason"]:
         return {"status": "UNKNOWN", "phase": "offline_guard", "reason": process["stop_reason"],
                 "row_bound": limits.rows, "task_bound": 2}
@@ -267,6 +287,9 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
     status = verdict.get("status")
     if not isinstance(status, str) or status not in EXITS or process["exit_code"] != EXITS[status]:
         raise OfflineError("verifier status and exit code disagree")
+    reported = verdict
+    verdict = _checked_claim(reported, expected_contract)
+    status = verdict["status"]
     _check_row_mode(verdict, explicit_rows)
     bounded = status in {"VERIFIED_BOUNDED", "COUNTEREXAMPLE", "SCHEMA_MISMATCH", "UNKNOWN"}
     if "witness_error_side" in verdict and (
@@ -338,7 +361,7 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
             raise OfflineError("pair proof does not establish its observation kind")
     _check_witness_rows(verdict, case["scope"], limits.rows, search_scalar_witness=search_scalar_witness,
                         explicit_rows=explicit_rows)
-    return verdict
+    return reported
 
 
 def _case_command(root: Path, case: dict, directory: Path, solver: Path, limits: Limits, *,
@@ -473,10 +496,7 @@ def run_corpus(root: Path, output: Path, solver: Path, *, verifier_root: Path, l
                 process = guarded_process(arguments, directory, limits, environment)
                 recheck(case)
                 verdict = _decode_verdict(directory, process, case, limits, search_scalar_witness=search_scalar_witness,
-                                          explicit_rows=explicit_rows)
-                if (not process["stop_reason"]
-                        and verdict.get("assumed_total_udfs") != identity.get("assumed_total_udfs")):
-                    raise OfflineError("verdict UDF assumptions differ from the run configuration")
+                                          explicit_rows=explicit_rows, expected_contract=identity.get("assumed_total_udfs"))
             except (OSError, UnicodeError, OfflineError) as error:
                 verdict = {"status": "INFRA_ERROR", "reason": str(error)}
             receipt = {"case_id": case["id"], "case_sha256": case["sha256"], "scope": case["scope"],
@@ -527,7 +547,8 @@ def _load_run(root: Path):
         # A guard stop or infrastructure failure has no child verdict.
         stopped = result["status"] == "UNKNOWN" and receipt["verdict"].get("phase") == "offline_guard"
         if result["status"] != "INFRA_ERROR" and not stopped:
-            _check_row_mode(receipt["verdict"], comparison.get("explicit_rows", False))
+            claim = _checked_claim(receipt["verdict"], comparison.get("assumed_total_udfs"))
+            _check_row_mode(claim, comparison.get("explicit_rows", False))
         receipts[case_id] = receipt
     if set(receipts) != set(comparison["cases"]):
         raise OfflineError("run is incomplete or contains unexpected cases")

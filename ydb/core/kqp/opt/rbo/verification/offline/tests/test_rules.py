@@ -14,7 +14,7 @@ from native_adapter.tests.test_adapter import Fixture
 from native_adapter.tests.test_contracts import filtered
 from offline.corpus import OfflineError, atomic_json, digest, load_corpus, read_json
 from offline.rules import import_rules, report, select
-from offline.runner import Limits, run_corpus
+from offline.runner import Limits, _checked_claim, run_corpus
 
 
 SOLVER = os.environ.get("RBO_Z3")
@@ -58,6 +58,24 @@ class DecimalSumInputTest(unittest.TestCase):
 
 
 class RegressionInputTest(unittest.TestCase):
+    def test_receipt_requires_exact_acknowledgement_for_both_conditional_directions(self):
+        contract = dict(sha256="a" * 64, functions=[{"name": "Example.Score", "blocks": False}])
+        report = {"assumed_total_udfs": contract, "assumptions": [{"kind": "total_deterministic_udfs", **contract}]}
+        for base in ("VERIFIED_BOUNDED", "COUNTEREXAMPLE"):
+            verdict = {**report, "status": base + "_CONDITIONAL"}
+            self.assertEqual(_checked_claim(verdict, contract)["status"], base)
+            self.assertEqual(verdict["status"], base + "_CONDITIONAL")
+            for corrupted, expected in (
+                (verdict, None),
+                (dict(verdict, status=base), contract),
+                (dict(verdict, assumptions=[]), contract),
+                (dict(verdict, assumed_total_udfs=None), contract),
+                ({"status": base + "_CONDITIONAL"}, None),
+                (verdict, dict(contract, functions=[{"name": "Example.Score", "blocks": 0}])),
+            ):
+                with self.assertRaises(OfflineError):
+                    _checked_claim(corrupted, expected)
+
     def test_verifier_cases_are_independent_of_optimizer_test_files(self):
         from tools import regression_inputs as inputs
 
@@ -457,7 +475,7 @@ class RuleTest(unittest.TestCase):
             dict(name="Example.Score", args=["Int32"], result="Int32?", automap=True, blocks=False)]})
         second = run("assumed", assume_total_udfs=assumptions)
         summary = report(self.corpus, [second])
-        self.assertEqual(summary["changed"], {"VERIFIED_BOUNDED": 1}, summary)
+        self.assertEqual(summary["changed"], {"VERIFIED_BOUNDED_CONDITIONAL": 1}, summary)
         self.assertIn("assumed_total_udfs", summary["settings"])
         with self.assertRaisesRegex(OfflineError, "different"):
             report(self.corpus, [first, second])

@@ -209,6 +209,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
     """A verdict under an explicit timing contract never changes the ordinary verdict."""
     bound = as_table_bounds(bound)
     report = {"scope": "logical_pair_with_scalar_timing", "timing": timing, "assumption": _ASSUMPTIONS[timing],
+              "assumptions": [{"kind": "scalar_timing", "timing": timing, "premise": _ASSUMPTIONS[timing]}],
               "comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR", **bound_json(bound), "task_bound": TASKS}
     with construction_deadline(construction_ms):
         if any(s.stage_graph is not None or s.semantic_mode is not None for s in (before, after, observation)):

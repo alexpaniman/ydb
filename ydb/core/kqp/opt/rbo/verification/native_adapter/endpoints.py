@@ -294,6 +294,8 @@ def check_input_condition(arguments, load_endpoint, command: Condition, load_log
         verdict = _verify(command, options, load_endpoint, load_logical, metadata)
     except (ValueError, OSError, RecursionError, ConstructionTimeout, DeadlineUnavailable) as error:
         verdict = {"status": "UNKNOWN", "reason": str(error) or type(error).__name__}
+    if verdict["status"] == "VERIFIED_BOUNDED_CONDITIONAL" and command is not Condition.SCHEDULE:
+        verdict["assumptions"] = command.assumptions(pair=options.capture is None, group_limit=options.max_group_rows)
     print(json.dumps({**metadata, **verdict}, sort_keys=True))
     return 0 if verdict["status"] in {
         "VERIFIED_BOUNDED", "VERIFIED_BOUNDED_CONDITIONAL",

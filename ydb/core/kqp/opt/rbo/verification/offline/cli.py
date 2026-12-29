@@ -141,7 +141,8 @@ def main(arguments=None):
             result = compare_runs(options.before, options.after)
         print(json.dumps(result, sort_keys=True, indent=2))
         if options.command == "run":
-            return 0 if set(result["counts"]) <= {"VERIFIED_BOUNDED"} else 1
+            accepted = "VERIFIED_BOUNDED_CONDITIONAL" if options.assume_total_udfs else "VERIFIED_BOUNDED"
+            return 0 if set(result["counts"]) <= {accepted} else 1
         if options.command in {"history", "mutate", "sweep"}:
             return 0 if result["passed"] else 1
         if options.command in {"import-stage", "import-rules"} and result["capture_gaps"]:

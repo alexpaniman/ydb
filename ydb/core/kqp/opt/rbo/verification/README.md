@@ -111,7 +111,11 @@ and a report by cause, use the [offline rule workflow](offline/README.md#check-a
 The same captures can be used to
 [test the verifier with deliberate mistakes](offline/README.md#test-the-verifier-with-deliberate-mistakes).
 See the [UDF contract](native_adapter/README.md#check-a-new-pure-udf)
-when a rewrite transports an unfamiliar scalar function.
+when a rewrite transports an unfamiliar scalar function. Using
+`--assume-total-udfs` makes every proof or counterexample in that run
+conditional. The status has a `_CONDITIONAL` suffix and `assumptions`
+contains the exact contract. For an unconditional gate require
+`status == "VERIFIED_BOUNDED"` on the intended domain.
 
 For a manual comparison, supply the two native structures for the same
 result slot and its original Initial archive. The Initial plan determines

@@ -37,6 +37,13 @@ counts a rejected typed scalar signature once per comparison and separates
 operators blocked by an operand. For a manually reviewed overload see
 [new pure UDFs](../native_adapter/README.md#check-a-new-pure-udf).
 
+Supplying `--assume-total-udfs FILE` acknowledges the contract for that
+run only. Receipts and summaries distinguish `VERIFIED_BOUNDED_CONDITIONAL`
+and `COUNTEREXAMPLE_CONDITIONAL` from unconditional results. On import
+the runner checks the status against the recorded contract, its digest and
+the `assumptions` list. A receipt that drops the conditional marker fails
+validation. An ordinary batch gate still requires `VERIFIED_BOUNDED`.
+
 Use `--shard 0/2` and `--shard 1/2` in separate runs to split the selected
 IDs. Give both output directories to `report`. Shards must be disjoint and
 agree on verifier, solver, Python, assumptions and budgets. Check `not_run`

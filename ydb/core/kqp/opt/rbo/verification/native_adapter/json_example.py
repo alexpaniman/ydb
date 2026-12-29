@@ -103,10 +103,12 @@ def subcolumn_example(before, condition, bound):
             outcomes[side] = list(dict.fromkeys(strings)) if shape.distinct else strings
         if sorted(outcomes["before"]) == sorted(outcomes["after"]):
             return None
+        premise = {"storage_function": storage, "accessor": "ColumnShard.SubColumns.VisitValues",
+                   "value_types": ["BinaryJson", "Double"]}
         return {
             "status": "COUNTEREXAMPLE_CONDITIONAL",
-            "condition": {"storage_function": storage, "accessor": "ColumnShard.SubColumns.VisitValues",
-                          "value_types": ["BinaryJson", "Double"]},
+            "condition": premise,
+            "assumptions": [{"kind": "subcolumn_storage", **premise}],
             "witness": {table.name: rows},
             "output_bags": outcomes,
             "replay": ["kqp_rbo_json_replay", "--example-rows", str(count), path],

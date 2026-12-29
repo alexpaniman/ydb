@@ -98,6 +98,19 @@ class Condition(Enum):
         elif group_limit is not None:
             raise VerificationError("only a group check can assume a group row limit")
 
+    def assumptions(self, *, pair: bool, group_limit: int | None = None, schedule: str | None = None) -> list[dict]:
+        """Locate the exact sites for this conditional claim without duplicating them."""
+        self.validate_limit(group_limit)
+        sites = self.pair_field if pair else "results[]." + self.initial_field
+        fields = {"kind": self.command, "premise": self.premise, "sites": sites}
+        if self is Condition.GROUP:
+            return [{**fields, "max_group_rows": group_limit}]
+        if self is Condition.SCHEDULE:
+            if schedule not in self.contracts:
+                raise VerificationError("a schedule claim needs its exact matching contract")
+            return [{**fields, "schedule_condition": schedule}]
+        return [{**fields, **self.input_metadata()}]
+
     def input_metadata(self) -> dict:
         """Fixed premises that both the standalone and nested checks can report."""
         if self is Condition.SCALAR:

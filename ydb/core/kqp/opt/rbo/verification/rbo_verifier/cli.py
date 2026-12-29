@@ -19,6 +19,7 @@ from .ir import (
 )
 from .methods import ReportMethod
 from .native_pair import load_native_pair
+from .reporting import reported_verdict
 from .verify import SolverError, outcome_equality_metadata
 
 
@@ -34,7 +35,7 @@ def parser(*, native=False, native_endpoints=False, contracts=False, rewrites=Fa
         result.add_argument("--previous", type=Path, help="capture at the immediately preceding ordinal, required after event one")
     if contracts:
         result.add_argument("--assume-total-udfs", type=Path, metavar="FILE",
-                            help="assume listed UDF signatures are total deterministic functions of their arguments")
+                            help="accept conditional results assuming the listed UDFs are total deterministic functions")
     result.add_argument("--bundle", type=Path, help="strict v1 buffered result-bundle manifest (instead of two snapshots)")
     if native_endpoints:
         result.add_argument("--capture", type=Path, help="verify all buffered results from a native Final capture report")
@@ -254,7 +255,7 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
         if options.row_bounds is not None:
             return max(codes.values()), {
                 "comparison_scope": comparison_scope,
-                "results": [{**results[n], **verdict_metadata} for n in dict.fromkeys(requested)],
+                "results": [reported_verdict(results[n], verdict_metadata) for n in dict.fromkeys(requested)],
             }
         code, verdict = codes[options.rows], results[options.rows]
     else:
@@ -265,7 +266,7 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
             # As in a sweep, retain the requested bound even if loading or
             # solving failed before a bounded result could be constructed.
             verdict["row_bound"] = options.rows
-    return code, {**verdict, **verdict_metadata}
+    return code, reported_verdict(verdict, verdict_metadata)
 
 
 def _chain_proof(options, original, load, direct):

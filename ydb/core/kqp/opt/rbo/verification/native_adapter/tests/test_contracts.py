@@ -17,7 +17,7 @@ from . import test_adapter as fixtures
 from .test_udfs import Calls
 
 
-def filtered(name="Example.Score", different=False):
+def filtered(name="Example.Score", different=False, threshold=10):
     f = fixtures.Fixture()
     calls = Calls(f)
 
@@ -25,7 +25,7 @@ def filtered(name="Example.Score", different=False):
         def score(key):
             return calls.apply(name, ("Int32",), "Int32?", [f.member(row, key)])
         same = f.call("IsNotDistinctFrom", [score("1"), score("0" if different else "1")], calls.annotation("Bool"))
-        test = f.call(">", [f.member(row, "1"), f.literal(10)], calls.annotation("Bool"))
+        test = f.call(">", [f.member(row, "1"), f.literal(threshold)], calls.annotation("Bool"))
         return f.call("And", [test, same], calls.annotation("Bool"))
 
     f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(predicate, calls.annotation("Bool"))
@@ -334,11 +334,20 @@ class ContractTest(unittest.TestCase):
         flags = ("--assume-total-udfs", str(self.path))
         status = self.verify(original, filtered(), *flags, "--row-bounds", "1", "2")
         for r in status["results"]:
-            self.assertEqual(r["status"], "VERIFIED_BOUNDED", r)
+            self.assertEqual(r["status"], "VERIFIED_BOUNDED_CONDITIONAL", r)
+            self.assertEqual(r["assumptions"], [{"kind": "total_deterministic_udfs", **r["assumed_total_udfs"]}])
             self.assertEqual(r["assumed_total_udfs"]["functions"], [self.signature])
             self.assertEqual(r["assumed_total_udfs"]["sha256"], hashlib.sha256(self.path.read_bytes()).hexdigest())
         mismatch = self.verify(original, filtered(different=True), *flags)
         self.assertEqual(mismatch["status"], "UNKNOWN", mismatch)
+        self.assertEqual(mismatch["assumptions"], status["results"][0]["assumptions"])
+        self.assertEqual(self.verify(original, original, *flags)["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+        self.assertEqual(self.verify(original, original)["status"], "VERIFIED_BOUNDED")
+        for mode in ((), ("--explicit-rows",)):
+            changed = self.verify(original, filtered(threshold=11), *flags, *mode)
+            self.assertEqual(changed["status"], "COUNTEREXAMPLE_CONDITIONAL", changed)
+            self.assertEqual(changed["assumptions"], mismatch["assumptions"])
+            self.assertTrue(changed["witness"])
         self.assertNotIn("witness", mismatch)
         self.assertEqual(self.verify(original, filtered())["status"], "UNSUPPORTED")
         for patch in (dict(result="Int32"), dict(args=["Uint32"]), dict(blocks=True), dict(automap=False)):

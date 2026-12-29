@@ -1092,9 +1092,16 @@ user types must be Void. Both copies of the signature, the settings,
 argument expressions and result must match. A descriptor cannot replace
 an existing reviewed overload. The archive cannot declare assumptions.
 
-Every verdict records the supplied entries and file SHA-256 in
-`assumed_total_udfs`. The proof is conditional on **all** of them. A shared
-uninterpreted function gives equal results on equal typed arguments, including
+Every comparison using this option records the supplied entries and file
+SHA-256 in `assumptions` under `kind=total_deterministic_udfs`. The
+`assumed_total_udfs` field retains the same contract for older readers.
+The result depends on **all** entries, even if a proof never visits a
+particular call. A proof reports `VERIFIED_BOUNDED_CONDITIONAL` and a
+witness reports `COUNTEREXAMPLE_CONDITIONAL`. This applies to every row
+bound, including implied bounds. Exit codes remain 0 and 1 respectively
+when the caller supplies the file. An inconclusive check stays `UNKNOWN`.
+
+A shared uninterpreted function gives equal results on equal typed arguments, including
 input presence. Neither injectivity nor a particular distribution follows.
 If a mismatch could depend on an abstract value the result is `UNKNOWN`.
 The verifier can recover a witness when it proves the same input forces

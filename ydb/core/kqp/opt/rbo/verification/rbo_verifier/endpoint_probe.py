@@ -171,6 +171,7 @@ def _restrictions(pairs, bound):
             "conditional_proof": {
                 **Result("VERIFIED_BOUNDED_CONDITIONAL", bound, input_semantic_mode=mode).to_json(),
                 "proof_method": Method.PHYSICAL.code, "command": check.command,
+                "assumptions": check.assumptions(pair=False),
                 "results": slots, **check.input_metadata(),
             },
         }

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from rbo_verifier import bounds, cli, construction, decimal, input_options, ir, operations, reference, types
 from rbo_verifier.conditions import INPUT_CHECKS, Condition
+from rbo_verifier.errors import VerificationError
 from rbo_verifier.expression_types import TYPE_HANDLERS
 from rbo_verifier.list_parameters import LIST_TYPES
 from rbo_verifier.method_examples import EXAMPLES
@@ -57,6 +58,33 @@ class ReferenceTest(unittest.TestCase):
                     self.assertIn(name, reference.describe(key))
         self.assertFalse(Condition.SCALAR.accepts_pair)
         self.assertFalse(Condition.SCHEDULE.accepts_capture)
+
+    def test_assumptions_point_to_the_sites_and_pin_the_contract(self):
+        for check in Condition:
+            for pair in (True, False):
+                settings = {}
+                if check is Condition.GROUP:
+                    settings["group_limit"] = 7
+                    contract = {"max_group_rows": 7}
+                elif check is Condition.SCHEDULE:
+                    settings["schedule"] = check.contracts[-1]
+                    contract = {"schedule_condition": settings["schedule"]}
+                else:
+                    contract = check.input_metadata()
+                with self.subTest(condition=check.name, pair=pair):
+                    if not (check.accepts_pair if pair else check.accepts_capture):
+                        with self.assertRaises(ValueError):
+                            check.assumptions(pair=pair, **settings)
+                        continue
+                    sites = check.pair_field if pair else "results[]." + check.initial_field
+                    self.assertEqual(check.assumptions(pair=pair, **settings), [
+                        dict(kind=check.command, premise=check.premise, sites=sites, **contract)
+                    ])
+        for schedule in (None, "unrecognized"):
+            with self.assertRaises(VerificationError):
+                Condition.SCHEDULE.assumptions(pair=True, schedule=schedule)
+        with self.assertRaises(VerificationError):
+            Condition.GROUP.assumptions(pair=True, group_limit=True)
 
     def test_input_restrictions_reach_both_the_checker_and_the_report(self):
         table = ir.Table("T", (ir.Column("k", "Int32", False), ir.Column("x", "Int64", True),
