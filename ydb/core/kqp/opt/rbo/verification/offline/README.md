@@ -513,6 +513,15 @@ python3 -m tools.compare_revisions --input "$work/inputs" \
 
 ## Test the verifier with deliberate mistakes
 
+For named historical regressions, use the [issue and fix crosswalk](../HISTORICAL_MUTATIONS.md).
+Check an individual failure or omit `--case` for the whole suite.
+
+```bash
+python3 -m offline history --solver "$solver" --output history.json --case missing-hyperedge
+```
+
+For generated changes, use the mutation sampler.
+
 ```bash
 python3 -m offline mutate --solver "$solver" --output mutation-check.json \
   --corpus "$corpora/subqueries" --per-kind 5

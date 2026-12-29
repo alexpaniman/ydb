@@ -8,6 +8,7 @@ from native_adapter.cli import load_for_verification
 from rbo_verifier import verify
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
+from rbo_verifier.errors import SchemaMismatch
 from rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, Table,
@@ -107,10 +108,13 @@ def controls():
                     yield label, seed, mutant
 
 
-def check(before, mutant, observation, rows, solver, timeout_ms):
+def check(before, mutant, observation, rows, solver, timeout_ms, *, endpoint=False, fixed_input=None):
     """Check normally, then compare against a fresh explicit row model."""
     def build(explicit):
         with construction_deadline(timeout_ms):
+            if endpoint:
+                return verify.build_problem(before, mutant.after, rows, timeout_ms,
+                                            use_physical_congruence=True, explicit_rows=explicit)
             return verify.build_transformation_pair_problem(
                 before, mutant.after, rows, timeout_ms, observation_snapshot=observation,
                 explicit_rows=explicit)
@@ -131,6 +135,8 @@ def check(before, mutant, observation, rows, solver, timeout_ms):
             return result
         except ConstructionTimeout:
             return {"status": "UNKNOWN", "reason": "construction timeout"}
+        except SchemaMismatch as error:
+            return {"status": "SCHEMA_MISMATCH", "reason": str(error)}
         except (ValueError, OfflineError) as error:
             return {"status": "UNSUPPORTED", "reason": str(error)}
 
@@ -148,6 +154,8 @@ def check(before, mutant, observation, rows, solver, timeout_ms):
         replay = evaluate(True, candidate)
         response["replay"] = replay["status"]
         break
+    if fixed_input is not None:
+        response["fixed_replay"] = evaluate(True, {"witness": fixed_input})
     return response
 
 

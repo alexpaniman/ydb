@@ -67,6 +67,11 @@ def parser():
     mutate.add_argument("--rows", type=int, default=2)
     mutate.add_argument("--per-kind", type=int, default=4, help="maximum captured mutations per category")
     mutate.add_argument("--timeout-ms", type=int, default=10000)
+    history = commands.add_parser("history", help="inject historical optimizer faults into small typed plans")
+    history.add_argument("--output", type=Path, required=True, help="new JSON report file")
+    history.add_argument("--solver", type=Path, required=True)
+    history.add_argument("--timeout-ms", type=int, default=10000)
+    history.add_argument("--case", action="append", dest="selected", help="repeat to select named cases")
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--emit-smt", action="store_true", help="optional canonical formulas; counts against output and wall budgets")
     mode.add_argument("--search-scalar-witness", action="store_true", help="try a smaller scalar counterexample search on inconclusive native pairs")
@@ -109,6 +114,9 @@ def main(arguments=None):
             limits = Limits(rows=options.rows, solver_ms=options.solver_ms, construction_ms=60000, wall_seconds=240)
             result = sweep(options.corpora, options.output, options.solver,
                            limits, options.workers, options.minimum_proof_percent)
+        elif options.command == "history":
+            from .history.runner import run_history
+            result = run_history(options.output, options.solver, selected=options.selected, timeout_ms=options.timeout_ms)
         elif options.command == "mutate":
             from .mutations import run_mutations
             result = run_mutations(options.output, options.solver, root=options.corpus, rule=options.rule,
@@ -134,7 +142,7 @@ def main(arguments=None):
         print(json.dumps(result, sort_keys=True, indent=2))
         if options.command == "run":
             return 0 if set(result["counts"]) <= {"VERIFIED_BOUNDED"} else 1
-        if options.command in {"mutate", "sweep"}:
+        if options.command in {"history", "mutate", "sweep"}:
             return 0 if result["passed"] else 1
         if options.command in {"import-stage", "import-rules"} and result["capture_gaps"]:
             return 1

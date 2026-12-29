@@ -337,6 +337,11 @@ has no complete row interpretation and returns `UNSUPPORTED`.
 
 ## Develop from exports
 
+The [historical mutation study](HISTORICAL_MUTATIONS.md) maps public
+optimizer reports and the older repair inventory to executable test cases.
+Run `python3 -m offline history --solver "$RBO_Z3" --output /tmp/history.json`
+to check the deliberately broken plans, their controls and the fixed inputs.
+
 The normal development loop uses saved exports and source Python. It does not
 build native code or start YDB. Use the [offline corpus workflow](offline/README.md)
 to import immutable initial/final snapshots, replay selected cases, and compare
