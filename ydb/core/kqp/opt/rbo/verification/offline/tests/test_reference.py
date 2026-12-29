@@ -13,6 +13,7 @@ from unittest.mock import patch
 from rbo_verifier import bounds, cli, construction, decimal, input_options, ir, operations, reference, types
 from rbo_verifier.conditions import INPUT_CHECKS, Condition
 from rbo_verifier.errors import VerificationError
+from rbo_verifier.evidence import Origin
 from rbo_verifier.expression_types import TYPE_HANDLERS
 from rbo_verifier.list_parameters import LIST_TYPES
 from rbo_verifier.method_examples import EXAMPLES
@@ -85,6 +86,21 @@ class ReferenceTest(unittest.TestCase):
                 Condition.SCHEDULE.assumptions(pair=True, schedule=schedule)
         with self.assertRaises(VerificationError):
             Condition.GROUP.assumptions(pair=True, group_limit=True)
+
+    def test_origins_are_explained_and_cannot_relabel_explicit_checks(self):
+        from offline.runner import OfflineError, _check_row_mode
+
+        guide = reference.describe("proof_origin")
+        for origin in Origin:
+            self.assertIn(origin.code, guide)
+            self.assertIn(origin.value[1], reference.describe(origin.code))
+        proof = dict(status="VERIFIED_BOUNDED", proof_origin="symbolic_rows", explicit_rows=True, proof_method="smt")
+        _check_row_mode(proof, True)
+        for changes in (dict(status="UNKNOWN"), dict(proof_origin="structural"), dict(proof_origin="chain"),
+                        dict(proof_origin="inherited"), dict(proof_origin="reduction_and_smt"),
+                        dict(proof_method="native_archive_identity"), dict(proof_origin="unknown-method")):
+            with self.assertRaises(OfflineError):
+                _check_row_mode({**proof, **changes}, True)
 
     def test_input_restrictions_reach_both_the_checker_and_the_report(self):
         table = ir.Table("T", (ir.Column("k", "Int32", False), ir.Column("x", "Int64", True),

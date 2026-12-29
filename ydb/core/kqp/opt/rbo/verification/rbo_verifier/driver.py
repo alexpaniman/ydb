@@ -133,6 +133,12 @@ class _Comparison:
     def build(self, solver_ms: int, *, bound: RowBound | None = None, structural_only=False) -> Problem | None:
         """Use the same observation on every attempt, including smaller witness searches."""
         bound = self.bound if bound is None else bound
+        problem = self._build_at(bound, solver_ms, structural_only)
+        if problem is not None and problem.evidence is not None:
+            problem.evidence.require(self.pairs, bound, self.observation)
+        return problem
+
+    def _build_at(self, bound: RowBound, solver_ms: int, structural_only: bool) -> Problem | None:
         kwargs: dict[str, object] = {} if self.observer is None else {"boundary_observer": self.observer}
         if self.physical:
             kwargs["use_physical_congruence"] = True
@@ -491,6 +497,9 @@ def _finish(
         details["proof_method"] = problem.proof_method
     if problem.solver_row_bound is not None:
         details["solver_row_bound"] = problem.solver_row_bound
+    if options.explain_proof and problem.evidence is not None:
+        with construction_deadline(_remaining(started, options.construction_timeout_ms)):
+            details["proof_evidence"] = problem.evidence.to_json()
     if options.solver is None:
         return 0, {**details, "status": "FORMULA_EMITTED", "row_bound": options.rows, "task_bound": TASKS,
                    **problem.formula_metadata()}
@@ -516,6 +525,8 @@ def _finish(
         _explain_unknown(request, problem, solver_ms, started, verdict)
     elif result.status == "VERIFIED_BOUNDED" and problem.method is None and (request.native or options.explicit_rows):
         details["proof_method"] = ReportMethod.SMT.code
+    if result.status == "VERIFIED_BOUNDED" and problem.evidence is not None:
+        details["proof_origin"] = problem.evidence.origin
     if request.observer is not None:
         try:
             verdict["nonempty_output_diagnostic"] = diagnose_nonempty_outputs(

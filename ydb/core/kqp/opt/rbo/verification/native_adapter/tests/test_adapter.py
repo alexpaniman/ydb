@@ -1974,7 +1974,8 @@ class AdapterTest(unittest.TestCase):
         from rbo_verifier import cli, driver
         hashes = {"native_capture_sha256": "capture", "native_structure_sha256": [{"before": "a", "after": "b"}]}
         loader = mock.Mock(return_value=(((object(), object()),), hashes))
-        problem = mock.Mock(observation_kind=None, method=None, proof_method=None, solver_row_bound=None, soundness_exclusions=())
+        problem = mock.Mock(observation_kind=None, method=None, proof_method=None, solver_row_bound=None,
+                            soundness_exclusions=(), evidence=None)
         def build(before, after, bound, timeout, **kwargs):
             if bound == 5:
                 raise VerificationError("model too large")
@@ -2005,7 +2006,7 @@ class AdapterTest(unittest.TestCase):
                 "--solver", "z3", "--rows", "10", "--construction-timeout-ms", "60000"]
         loader = mock.Mock(side_effect=lambda path: (object(), str(path)))
         from rbo_verifier.methods import Method
-        problem = mock.Mock(observation_kind="bag", method=Method.SINGLE_ROW_BAG,
+        problem = mock.Mock(observation_kind="bag", method=Method.SINGLE_ROW_BAG, evidence=None,
                             proof_method="single_row_bag_smt", solver_row_bound=1)
         for stage in ("build", "solve"):
             with (self.subTest(stage=stage),
@@ -2033,7 +2034,7 @@ class AdapterTest(unittest.TestCase):
         loader = mock.Mock(side_effect=lambda path: (object(), str(path)))
         anchor = mock.Mock(return_value=(object(), "original"))
         prover = mock.Mock(return_value=None)
-        problem = mock.Mock(observation_kind="bag", method=None, proof_method=None, solver_row_bound=None)
+        problem = mock.Mock(observation_kind="bag", method=None, proof_method=None, solver_row_bound=None, evidence=None)
         def build(before, after, bound, timeout, **kwargs):
             self.assertIsNone(kwargs["native_context_prover"]())
             if bound == 100:
@@ -3018,8 +3019,18 @@ class SolverTest(unittest.TestCase):
                 if status == "COUNTEREXAMPLE":
                     self.assertEqual(result["witness"]["T"][0]["x"], None if nullable else 10)
 
+    @staticmethod
+    def _single_read_endpoint(logical):
+        """Supply the endpoint builder with the fixture's actual staged counterpart."""
+        from dataclasses import replace
+        from rbo_verifier.ir import Stage, StageGraph, StageOutput
+
+        stage = Stage("root", tuple(n.id for n in logical.plan.nodes), (),
+                      (StageOutput(0, logical.plan.root),), logical.plan.nodes[0].storage)
+        return replace(logical, stage_graph=StageGraph(stage.id, (stage,), ()))
+
     def test_capped_witness_and_implied_sweep_report_their_domain(self):
-        from rbo_verifier import cli, driver
+        from rbo_verifier import cli
         from rbo_verifier.bounds import resolve_table_bounds
         from rbo_verifier.verify import build_transformation_pair_problem
 
@@ -3032,17 +3043,16 @@ class SolverTest(unittest.TestCase):
             self.assertEqual((result["status"], result["table_row_bounds"]), (status, {"T": cap}))
             if cap:
                 self.assertEqual(len(result["witness"]["T"]), 1)
-        hashes = {"native_capture_sha256": "capture", "native_structure_sha256": [{"before": "a", "after": "a"}]}
-        loader = mock.Mock(return_value=(((before, before),), hashes))
-        def build(left, right, bound, timeout, **kwargs):
-            return build_transformation_pair_problem(left, right, bound, timeout, observation_snapshot=left)
-        with mock.patch.object(driver, "build_problem", side_effect=build), redirect_stdout(io.StringIO()) as output:
+        hashes = {"native_capture_sha256": "capture", "native_structure_sha256": [{"before": "a", "after": "b"}]}
+        loader = mock.Mock(return_value=(((before, self._single_read_endpoint(before)),), hashes))
+        with redirect_stdout(io.StringIO()) as output:
             rc = cli.main(["--capture", "report", "--solver", SOLVER, "--row-bounds", "0", "9", "2",
                            "--table-rows", "T=4"], native_capture_loader=loader)
         self.assertEqual(rc, 0)
         rows = json.loads(output.getvalue())["results"]
         self.assertEqual([(r["row_bound"], r["table_row_bounds"]["T"], r.get("implied_by_row_bound")) for r in rows],
                          [(0, 0, 9), (9, 4, None), (2, 2, 9)])
+        self.assertEqual([r["proof_origin"] for r in rows], ["inherited", "structural", "inherited"])
 
     def test_endpoint_pair_sweep_retains_witness_and_both_archive_digests(self):
         f = Fixture()
@@ -3089,12 +3099,12 @@ class SolverTest(unittest.TestCase):
         f = Fixture()
         before, after = [parse_snapshot(lower(raw)) for raw in (f.raw, f.drop_filter())]
         hashes = {"native_capture_sha256": "capture", "native_structure_sha256": [{"before": "a", "after": "b"}]}
-        loader = mock.Mock(return_value=(((before, after),), hashes))
+        loader = mock.Mock(return_value=(((before, self._single_read_endpoint(after)),), hashes))
 
         def build(left, right, bound, timeout, **kwargs):
             if bound.default > 100:
                 raise VerificationError("model too large")
-            return build_transformation_pair_problem(left, right, bound, timeout, observation_snapshot=left)
+            return build_problem(left, right, bound, timeout, **kwargs)
 
         with mock.patch.object(driver, "build_problem", side_effect=build), redirect_stdout(io.StringIO()) as output:
             rc = cli.main(["--capture", "report", "--solver", SOLVER, "--row-bounds", "0", "1000", "1",

@@ -7,13 +7,14 @@ the mismatch is already false. A lifted check retains its SMT mismatch.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 
 from . import smt, smt_render
 from .bounds import RowBound, as_table_bounds, bound_json, default_rows
 from .errors import RelationError, VerificationError
+from .evidence import Evidence, Step
 from .ir import BINARY64_SEMANTIC_MODE
 from .list_parameters import ListParameter, prepare_witnesses
 from .methods import Method, ReportMethod, WitnessMethod
@@ -137,6 +138,15 @@ class Problem:
     _scope: _ProofScope = field(repr=False)
     observation_kind: str | None = None
     equivalence_condition: Mapping[str, Any] | None = None
+    evidence: Evidence | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        if self.evidence is not None:
+            self.evidence.require_scope(self)
+
+    def record(self, pairs, conclusion: Step, *, anchor=None, reduced_inputs=False) -> Problem:
+        """Seal the proof trace after the builder has chosen its actual inputs."""
+        return replace(self, evidence=Evidence(self, pairs, anchor, conclusion, reduced_inputs=reduced_inputs))
 
     @property
     def compared_terminal_inputs(self) -> bool:

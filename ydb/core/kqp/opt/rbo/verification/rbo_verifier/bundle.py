@@ -20,6 +20,7 @@ from .conditions import Condition
 from .database import Database
 from .errors import RelationError, VerificationError
 from .evaluation import BoundaryObserver, Evaluation, shared_encoder
+from .evidence import step
 from .family_comparison import bundle_mismatch, check_bundle_choices, successful_family_reachable
 from .ir import (
     Aggregate, EmptySource, Filter, Join, Limit, Project, Scan, Snapshot, Sort, UnionAll, load_snapshot,
@@ -169,18 +170,33 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
         script = smt.Script(timeout_ms)
         scalar = shared_encoder(script, admitted.snapshots)
         remaining = list(range(len(validated)))
-        certified = set()
+        certified = {}
         input_bound = row_bound
         scalar_tables = frozenset()
         omitted_text_error = False
+
+        def record(problem, evaluated=()):
+            checked = tuple(certified[i] for i in sorted(certified))
+            proof = step("buffered_results", checked, results=len(validated),
+                         symbolic_slots=tuple(str(i) for i in evaluated),
+                         scalar_cap_tables=tuple(sorted(scalar_tables)),
+                         omitted_text_error=omitted_text_error)
+            return problem.record(pairs, proof, reduced_inputs=bool(checked))
+
         if use_physical_congruence and boundary_observer is None:
-            from .physical_congruence import proves_endpoint, returned_scalar_table
+            from .physical_congruence import endpoint_proof, returned_scalar_table
+
+            def certify(domain, *, capped):
+                for i, (left, right) in enumerate(validated):
+                    if i not in certified and (proof := endpoint_proof(left, right, domain)) is not None:
+                        certified[i] = step("result_slot", (proof,), ordinal=i, under_scalar_cap=capped)
+
             # Each certificate is universal for fixed shared rows, parameters,
             # scalar functions and routing. Root-local choices are independent
             # in v1, so equality in every slot preserves the buffered tuple.
-            certified = {i for i, (left, right) in enumerate(validated) if proves_endpoint(left, right, row_bound)}
+            certify(row_bound, capped=False)
             if len(certified) == len(validated):
-                return certified_problem(admitted, row_bound, scalar, Method.PHYSICAL)
+                return record(certified_problem(admitted, row_bound, scalar, Method.PHYSICAL))
             # Outside these caps at least one certified result necessarily
             # fails on both sides. Under buffered tuple-or-error semantics
             # such a database cannot distinguish the remaining results.
@@ -190,10 +206,9 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
                 and table_rows(row_bound, tables[table]) > 1)
             if scalar_tables:
                 input_bound = cap_scalar_tables(row_bound, scalar_tables)
-                certified.update(i for i, (left, right) in enumerate(validated)
-                                 if i not in certified and proves_endpoint(left, right, input_bound))
+                certify(input_bound, capped=True)
                 if len(certified) == len(validated):
-                    return certified_problem(admitted, row_bound, scalar, Method.BUFFERED_SCALAR)
+                    return record(certified_problem(admitted, row_bound, scalar, Method.BUFFERED_SCALAR))
             common_errors = {i: _common_error_kind(validated[i][1].snapshot) for i in certified}
             omitted_text_error = "text_size" in common_errors.values()
             remaining = [i for i in remaining if i not in certified or common_errors[i] == "modeled"]
@@ -233,7 +248,8 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
             for pair in families:
                 for side, family in zip(("before", "after"), pair):
                     boundary_observer(side, family)
-        return evaluation.finish(mismatch, row_bound, returned_scalar_tables=scalar_tables,
-                                 omitted_text_error=omitted_text_error)
+        problem = evaluation.finish(mismatch, row_bound, returned_scalar_tables=scalar_tables,
+                                    omitted_text_error=omitted_text_error)
+        return record(problem, remaining)
     except (AnalysisError, RelationError, StageError, smt.SmtError) as error:
         raise VerificationError(str(error)) from error

@@ -229,6 +229,18 @@ def guarded_process(arguments: list[str], directory: Path, limits: Limits, envir
 def _check_row_mode(verdict: dict, explicit_rows: bool) -> None:
     if verdict.get("explicit_rows", False) is not explicit_rows:
         raise OfflineError("verifier row mode does not match this run")
+    # Older verifier revisions omit the origin. A run here compares a
+    # single bound directly, so it can never inherit a larger proof.
+    if "proof_origin" in verdict:
+        origin = verdict["proof_origin"]
+        method = verdict.get("proof_method")
+        if (verdict["status"] != "VERIFIED_BOUNDED"
+                or origin not in ("structural", "symbolic_rows", "reduction_and_smt", "chain")
+                or (origin == "chain") != (method == "native_pair_chain")
+                or origin == "structural" and method in (None, "smt")
+                or origin == "symbolic_rows" and method not in (None, "smt")
+                or explicit_rows and origin != "symbolic_rows"):
+            raise OfflineError("proof origin disagrees with the verified scope")
     if explicit_rows and verdict["status"] == "VERIFIED_BOUNDED" and verdict.get("proof_method") != "smt":
         raise OfflineError("explicit rows require an SMT proof of the direct comparison")
 

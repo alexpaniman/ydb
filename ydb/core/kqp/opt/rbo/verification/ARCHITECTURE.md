@@ -60,6 +60,8 @@ problem = verify.build_problem(before, after, row_bound=2, use_physical_congruen
 result = verify.solve(problem, os.environ["RBO_Z3"], timeout_ms=10000)
 print(result.to_json())
 print(problem.proof_method)
+problem.evidence.require(((before, after),), 2)
+print(problem.evidence.to_json())
 ```
 
 This example reports `VERIFIED_BOUNDED` and `physical_plan_congruence`.
@@ -78,6 +80,38 @@ Build a new problem whenever the plans, bounds or restrictions change.
 The builders own the proof fields of `Problem`. A `structural_only=True`
 request can return `None` if no structural rule applies. That outcome makes
 no claim about equality.
+
+## Read a derivation
+
+Read the outer `status`, bounds and `assumptions` first. The comparison
+commands add `proof_origin` when they prove the claim. With
+`--explain-proof`, `proof_evidence` describes the obligation as built.
+A counterexample or an inconclusive solver response can also have a
+derivation. Its presence says nothing about whether the solver discharged
+the residual obligations.
+
+| Origin | Where the result comes from |
+| --- | --- |
+| `structural` | Checked rules discharged the mismatch and no domain exclusions remain. |
+| `symbolic_rows` | The solver checked the complete plans on the requested input domain. |
+| `reduction_and_smt` | A checked reduction left solver work. Inspect `solver_row_bound`, the reduced inputs and any domain exclusions. |
+| `chain` | Follow each entry in `proof_chain` in order. The links keep their own origins and optional evidence. |
+| `inherited` | The proof ran at `implied_by_row_bound`. Its evidence retains that bound. The smaller input set is included in it. |
+
+The [comparison builders](rbo_verifier/verify.py) retain the original
+inputs before normalization. The [evidence](rbo_verifier/evidence.py)
+binds the ordered pair or entire buffered tuple, the separate observation
+when supplied, all input restrictions and the immutable solver scope.
+For a logical rewrite, pass the original observation as the third
+argument to `require`. A rebuilt plan with identical fields still needs
+a fresh check. Diagnostic probes drop the record. Lowered IR fingerprints
+help compare reports, while the native archive hashes identify the source
+bytes. The solver has no path for importing a JSON derivation as a proof.
+
+In a [buffered result](rbo_verifier/bundle.py) some slots can be checked
+structurally while others need rows. A certified slot that can fail may
+still appear in `symbolic_slots` because its error hides the other results.
+A common scalar error can also justify a smaller cap on named tables.
 
 The verifier, inspector and replay tools read [strict JSON](rbo_verifier/json_input.py).
 For example, two conflicting `root` fields would let different readers

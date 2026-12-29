@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Mapping
 
 from .bounds import RowBound, bound_json
 from .errors import VerificationError
+from .evidence import Origin
 from .input_options import COLUMN_RESTRICTIONS
 
 if TYPE_CHECKING:
@@ -25,6 +26,11 @@ def implied_proof(proof: dict, rows: int) -> dict:
     if proof["row_bound"] == rows:
         return proof
     report = {**proof, "row_bound": rows, "implied_by_row_bound": proof.get("implied_by_row_bound", proof["row_bound"])}
+    if "proof_origin" in proof:
+        # Keep the actual evidence at its checked bound. The only new step
+        # is inclusion of the smaller set of admissible input databases.
+        report["proof_origin"] = Origin.INHERITED.code
+        report["inherited_origin"] = proof.get("inherited_origin", proof["proof_origin"])
     if "table_row_bounds" in proof:
         report["table_row_bounds"] = {name: min(rows, cap) for name, cap in proof["table_row_bounds"].items()}
     return report

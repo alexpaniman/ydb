@@ -29,6 +29,18 @@ A row bound caps each base table. Read all table and value restrictions, assumpt
 | `VERIFIED_BOUNDED_FOR_CSV_SIZE_LIMITS` | The proof uses the reported size limits derived from the CSV inputs. |
 | `VERIFIED_BOUNDED_FOR_CSV_SIZE_AND_ROW_LIMITS` | The proof uses both CSV size limits and smaller row limits. |
 
+## Proof origin
+
+Use --explain-proof to see the checked inputs, reductions and residual solver obligations. The enclosing status decides whether those obligations were discharged. See [rbo_verifier/evidence.py](../rbo_verifier/evidence.py) and [rbo_verifier/bound_reports.py](../rbo_verifier/bound_reports.py).
+
+| proof_origin | Interpretation |
+| --- | --- |
+| `structural` | A checked reduction discharges the comparison with no remaining exclusions. |
+| `symbolic_rows` | Compare the complete plans on the requested symbolic input domain. |
+| `reduction_and_smt` | SMT checks remaining mismatch or domain obligations after a reduction. |
+| `chain` | Compose adjacent proofs with matching archives, observations, bounds and premises. |
+| `inherited` | Restrict a proof at implied_by_row_bound to a smaller input domain. |
+
 ## Checked reductions
 
 A reduction may leave SMT or domain obligations. Only the enclosing verdict establishes its scope.

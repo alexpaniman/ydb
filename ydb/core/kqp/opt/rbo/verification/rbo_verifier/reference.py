@@ -17,6 +17,7 @@ from .expression_types import TYPE_HANDLERS
 from .input_options import RESTRICTIONS
 from .list_parameters import LIST_TYPES
 from .method_examples import EXAMPLES
+from .evidence import Origin
 from .methods import Method, ReportMethod, WitnessMethod
 from .scalar import VALUE_HANDLERS
 from .stages import TASKS
@@ -424,6 +425,12 @@ def _tables(topic: str):
             "A row bound caps each base table. Read all table and value restrictions, assumptions and the observation.",
             ("Status", "Interpretation"), tuple(VERDICTS.items()),
         )
+        yield Table(
+            "Proof origin",
+            "Use --explain-proof to see the checked inputs, reductions and residual solver obligations. "
+            "The enclosing status decides whether those obligations were discharged.",
+            ("proof_origin", "Interpretation"), tuple(o.value for o in Origin), ("evidence", "bound_reports"),
+        )
     else:
         tables = {"methods": _methods, "conditions": _conditions, "witnesses": _witnesses, "types": _types,
                   "expressions": _expressions, "nodes": _nodes, "limits": _limits}
@@ -495,6 +502,11 @@ def describe(topic: str | None) -> str:
         return "\n\n".join(table.render(False) for table in _tables(topic))
     if topic in VERDICTS:
         return f"{topic}\n{VERDICTS[topic]}"
+    if topic == "proof_origin" or topic == "proof_evidence":
+        return tuple(_tables("verdicts"))[1].render(False)
+    for origin in Origin:
+        if topic == origin.code:
+            return f"{topic}\n{origin.value[1]}\nUse --explain-proof for the derivation."
     if checks := tuple(_condition_details(topic)):
         return "\n\n".join(checks)
     if topic in WitnessCheck.__members__:

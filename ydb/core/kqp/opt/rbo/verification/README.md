@@ -15,6 +15,7 @@ The lookups need only Python.
 ```bash
 v=ydb/core/kqp/opt/rbo/verification
 PYTHONPATH="$v" python3 -m rbo_verifier --explain
+PYTHONPATH="$v" python3 -m rbo_verifier --explain proof_origin
 PYTHONPATH="$v" python3 -m rbo_verifier --explain logical_keyed_scalar_congruence
 PYTHONPATH="$v" python3 -m rbo_verifier --explain witnesses
 PYTHONPATH="$v" python3 -m rbo_verifier --explain conditions
@@ -34,6 +35,24 @@ which aggregates require a state descriptor, and how stage connections
 route rows. Look up one operator with `--explain Project`, `--explain avg`
 or `--explain hash_shuffle`. The construction budgets in `--explain limits`
 apply to individual encodings. A structural proof can cover a larger database.
+
+Add `--explain-proof` to a comparison for a record of the checks that
+actually ran. This example uses the two included TPC-H Q12 snapshots.
+
+```bash
+v=ydb/core/kqp/opt/rbo/verification
+demo="$v/../verification_explorer/demo"
+PYTHONPATH="$v" python3 -m rbo_verifier "$demo/tpch12.before.json" "$demo/tpch12.after.json" \
+  --rows 1000000000000000000 --explain-proof --solver "$RBO_Z3"
+```
+
+In `proof_evidence.derivation`, the stage checks include the two partial
+sums and their final merge by `l_shipmode`. The logical check then proves
+sequence equality. The empty `residual_obligations` list means this
+derivation discharged the whole comparison. To test the same plans using
+symbolic rows, change the bound to `--rows 2` and add `--explicit-rows`.
+See [how to read the proof](ARCHITECTURE.md#read-a-derivation) for the other
+origins and the meaning of residual obligations.
 
 The default checks equality of the sets of possible outcomes. For binary64
 arithmetic, look at the fields in a successful verdict.

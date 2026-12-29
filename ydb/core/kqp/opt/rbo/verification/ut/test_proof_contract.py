@@ -47,7 +47,8 @@ def fewer_strategies(problem, *, canonical=False, proofs=None):
     reduced = replace(family,
                       preferred_branches=None if canonical else family.preferred_branches,
                       sufficient_proofs=family.sufficient_proofs[:proofs])
-    return replace(problem, _scope=replace(problem._scope, target=reduced))
+    # A test-only alternate portfolio cannot inherit the original derivation.
+    return replace(problem, _scope=replace(problem._scope, target=reduced), evidence=None)
 
 
 def assert_abstract_candidate(test, problem):
@@ -371,7 +372,9 @@ class ProofDomainTest(unittest.TestCase):
         for bound in (0, TableRowBounds(2, {"A": 0})):
             for problem in (verify.build_problem(before, after, bound),
                             bundle.build_bundle_problem(((before, after),), bound)):
-                annotated = replace(problem, observation_kind="bag")
+                with self.assertRaisesRegex(verify.VerificationError, "observation"):
+                    replace(problem, observation_kind="bag")
+                annotated = replace(problem)
                 self.assertEqual(annotated.row_bound, bound)
                 with self.assertRaisesRegex(TypeError, "row_bound"):
                     replace(problem, row_bound=2)
@@ -411,8 +414,11 @@ class ProofDomainTest(unittest.TestCase):
             ):
                 with self.subTest(field=name), self.assertRaisesRegex(TypeError, name):
                     replace(problem, **{name: value})
-            # Adding report fields leaves exactly the same obligations.
-            copy = replace(problem, observation_kind="bag")
+            # Observation is part of the proof. Other report fields cannot
+            # change any of the solver's obligations.
+            with self.assertRaisesRegex(verify.VerificationError, "observation"):
+                replace(problem, observation_kind="bag")
+            copy = replace(problem, equivalence_condition={"test": True})
             self.assertIs(copy.comparison, problem.comparison)
             self.assertEqual(list(copy.obligations()), list(problem.obligations()))
 
@@ -652,6 +658,64 @@ class ScalarGuardTest(unittest.TestCase):
 
 
 class ProofEvidenceTest(unittest.TestCase):
+    def test_derivation_is_bound_to_the_actual_pair_anchor_and_domain(self):
+        before, after, anchor = _snapshot(), _snapshot(), _snapshot()
+        limit = TableRowBounds(8, {"A": 3}, {("A", "k"): (1, 4)})
+        problem = verify.build_transformation_pair_problem(before, after, limit, observation_snapshot=anchor)
+        evidence = problem.evidence
+        self.assertEqual(evidence.origin, "structural")
+        pair = ((before, after),)
+        evidence.require(pair, limit, anchor)
+        for peers in ((), pair * 2, ((after, before),), ((replace(before), after),),
+                      ((before, replace(after)),), ((before, replace(after, unordered_result=True)),)):
+            with self.assertRaisesRegex(verify.VerificationError, "ordered inputs"):
+                evidence.require(peers, limit, anchor)
+        for other in (None, before, replace(anchor), replace(anchor, unordered_result=True)):
+            with self.assertRaisesRegex(verify.VerificationError, "observation"):
+                evidence.require(pair, limit, other)
+        for bound in (8, 2, True, replace(limit, caps={}), replace(limit, integer_ranges={})):
+            with self.assertRaises(verify.VerificationError):
+                evidence.require(pair, bound, anchor)
+        with self.assertRaisesRegex(verify.VerificationError, "observation"):
+            replace(problem, observation_kind="sequence")
+        other = verify.build_transformation_pair_problem(before, after, limit, observation_snapshot=anchor)
+        with self.assertRaisesRegex(verify.VerificationError, "different obligation"):
+            replace(other, evidence=evidence)
+        with self.assertRaisesRegex(verify.VerificationError, "different obligation"):
+            replace(problem, _scope=replace(problem._scope, row_bound=8))
+        with self.assertRaises(verify.VerificationError):
+            problem.record(pair, evidence.conclusion)
+        self.assertIsNone(problem.probe(problem.semantic_mismatch).evidence)
+        report = evidence.to_json()
+        self.assertEqual(report["bounds"]["table_row_bounds"], {"A": 3})
+        self.assertEqual(report["residual_obligations"], [])
+        self.assertEqual(report["observation_ir_sha256"], report["inputs"][0]["before_ir_sha256"])
+        report["bounds"].clear()
+        self.assertEqual(evidence.to_json(), other.evidence.to_json())
+
+    def test_inheritance_does_not_change_the_evidence_or_report_a_second_check(self):
+        before, after = _snapshot(), _snapshot()
+        problem = verify.build_transformation_pair_problem(before, after, 20, observation_snapshot=before)
+        proof = dict(row_bound=20, status="VERIFIED_BOUNDED", proof_origin=problem.evidence.origin,
+                     proof_evidence=problem.evidence.to_json())
+        smaller = implied_proof(implied_proof(proof, 10), 2)
+        self.assertEqual(smaller["proof_origin"], "inherited")
+        self.assertEqual(smaller["inherited_origin"], "structural")
+        self.assertEqual(smaller["implied_by_row_bound"], 20)
+        self.assertEqual(smaller["proof_evidence"]["bounds"]["row_bound"], 20)
+        self.assertEqual(smaller, implied_proof(proof, 2))
+        self.assertEqual(proof["proof_origin"], "structural")
+
+    def test_derived_proof_keeps_exclusions_and_names_the_remaining_solver_goal(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evidence import step
+        exclusion = MismatchBranch("guard", smt.TRUE, "unproved cardinality")
+        mismatch = discharged_mismatch(Method.GUARDED)
+        problem = assemble_problem(smt.Script(), {}, mismatch, [exclusion], row_bound=2, method=Method.GUARDED)
+        proof = problem.record(((_snapshot(), _snapshot()),), step(Method.GUARDED.code))
+        self.assertEqual(proof.evidence.origin, "reduction_and_smt")
+        self.assertEqual(proof.evidence.to_json()["residual_obligations"],
+                         [{"name": "guard", "reason": "unproved cardinality"}])
+
     def test_exact_mismatch_has_one_immutable_source(self):
         gate = smt.symbol("gate", smt.BOOL)
         first = MismatchBranch("one", smt.symbol("a", smt.BOOL))

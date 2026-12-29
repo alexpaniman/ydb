@@ -12,7 +12,7 @@ from .analysis import AnalysisError, analyze_validated
 from .bounds import RowBound, at_most_rows, default_rows, validate_domain
 from .errors import ObservationSchemaMismatch, RelationError, SchemaMismatch, SolverError, VerificationError
 from .evaluation import BoundaryObserver, INTEGRAL_AVG_EXCLUSION
-from .evidence import Step
+from .evidence import Step, step
 from .ir import (
     NativeContextBoundary, NativeWindowProgram, ResultObservation, Snapshot, plan_node_inputs,
 )
@@ -94,6 +94,7 @@ class _Observers:
 class _Request:
     """The admitted roots and original theorem stay fixed throughout a check."""
 
+    sources: tuple[Snapshot, Snapshot]  # Before normalization or terminal stripping.
     roots: ValidatedPair
     bound: RowBound
     timeout_ms: int | None
@@ -103,6 +104,10 @@ class _Request:
     ordered: bool | None = None  # None defers to the Initial observation.
     physical: bool = False
     native_prover: NativeContextCheck | None = None
+    anchor: Snapshot | ResultObservation | None = None
+
+    def record(self, problem: Problem, check: Step, *, reduced_inputs=False) -> Problem:
+        return problem.record((self.sources,), check, anchor=self.anchor, reduced_inputs=reduced_inputs)
 
     @property
     def originals(self) -> tuple[Snapshot, Snapshot]:
@@ -139,7 +144,8 @@ def build_problem(
     observers = _Observers(before_node_observer, after_node_observer, after_edge_observer,
                            boundary_observer, comparison_observer)
     return _build_problem(_Request(
-        admission.admit_pair(before, after, row_bound), row_bound, timeout_ms, _Scope.ENDPOINT, strategy, observers,
+        (before, after), admission.admit_pair(before, after, row_bound),
+        row_bound, timeout_ms, _Scope.ENDPOINT, strategy, observers,
         ordered=False if before.unordered_result else None, physical=use_physical_congruence,
     ))
 
@@ -156,7 +162,8 @@ def build_logical_kernel_problem_for_tests(
             "logical-kernel test comparisons require stage_graph:null on both snapshots"
         )
     return _build_problem(_Request(
-        admission.admit_pair(before, after, row_bound), row_bound, timeout_ms, _Scope.DIRECT, _Strategy.EXPLICIT,
+        (before, after), admission.admit_pair(before, after, row_bound),
+        row_bound, timeout_ms, _Scope.DIRECT, _Strategy.EXPLICIT,
         ordered=False if before.unordered_result else None,
     ))
 
@@ -176,7 +183,8 @@ def build_transformation_prefix_problem(
             "transformation-prefix comparison requires a logical initial snapshot"
         )
     return _build_problem(_Request(
-        admission.admit_pair(before, after, row_bound), row_bound, timeout_ms, _Scope.DIRECT, _Strategy.EXPLICIT,
+        (before, after), admission.admit_pair(before, after, row_bound),
+        row_bound, timeout_ms, _Scope.DIRECT, _Strategy.EXPLICIT,
         _Observers(boundary=boundary_observer), ordered=False if before.unordered_result else None,
     ))
 
@@ -225,7 +233,8 @@ def build_transformation_pair_problem(
         # Replay proves equality on the requested domain. There is no
         # row interpreter or decoded witness for this IR.
         problem = discharged_problem(smt.Script(timeout_ms), {}, method, before.observation.semantic_mode, row_bound)
-        return replace(problem, observation_kind="sequence")
+        problem = replace(problem, observation_kind="sequence")
+        return problem.record(((before, after),), step(method.code), anchor=observation_snapshot)
     strategy = _Strategy.select(structural_only, explicit_rows)
     if explicit_rows or boundary_observer is not None:
         native_context_prover = None
@@ -260,7 +269,7 @@ def build_transformation_pair_problem(
         problem = _native_context_problem(roots[0].snapshot, roots[1].snapshot, row_bound, timeout_ms,
                                           native_context_prover, kind, native_boundaries)
         if problem is not None:
-            return problem
+            return problem.record(((before, after),), step(problem.method.code), anchor=observation_snapshot)
         if required_native_context is not None:
             if structural_only:
                 return None
@@ -272,8 +281,9 @@ def build_transformation_pair_problem(
         except AnalysisError as error:
             raise VerificationError(str(error)) from error
     return _build_problem(_Request(
-        roots, row_bound, timeout_ms, _Scope.TRANSFORMATION, strategy, _Observers(boundary=boundary_observer),
-        ordered=ordered, native_prover=native_context_prover,
+        (before, after), roots, row_bound, timeout_ms, _Scope.TRANSFORMATION, strategy,
+        _Observers(boundary=boundary_observer), ordered=ordered, native_prover=native_context_prover,
+        anchor=observation_snapshot,
     ))
 
 
@@ -309,12 +319,14 @@ def _try_certificate(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) 
     """Only self-contained proofs may return before evaluating the plans."""
     left, right = inputs.plans
     if request.physical:
-        from .physical_congruence import proves_endpoint
-        if proves_endpoint(left, right, request.bound):
-            return certified_problem(left.snapshot, request.bound, scalar, Method.PHYSICAL)
+        from .physical_congruence import endpoint_proof
+        if (checked := endpoint_proof(left, right, request.bound)) is not None:
+            if inputs.endpoint_terminal:
+                checked = step("common_terminal_order", (checked,))
+            return request.record(certified_problem(left.snapshot, request.bound, scalar, Method.PHYSICAL), checked)
     if inputs.logical is not None and (proof := inputs.logical.prove_algebra()) is not None:
         problem = certified_problem(left.snapshot, request.bound, scalar, proof.method)
-        return replace(problem, observation_kind=proof.observation)
+        return request.record(replace(problem, observation_kind=proof.observation), proof.check)
     if request.native_prover is not None:
         observation = "bag" if request.ordered is False else "sequence"
         if request.ordered is None and inputs.terminals is None:
@@ -322,10 +334,10 @@ def _try_certificate(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) 
         problem = _native_context_problem(*request.originals, request.bound, request.timeout_ms,
                                           request.native_prover, observation)
         if problem is not None:
-            return problem
+            return request.record(problem, step(problem.method.code))
     if inputs.logical is not None and (proof := inputs.logical.prove_layout()) is not None:
         problem = certified_problem(request.originals[0], request.bound, scalar, proof.method)
-        return replace(problem, observation_kind=proof.observation)
+        return request.record(replace(problem, observation_kind=proof.observation), proof.check)
     return None
 
 
@@ -459,11 +471,19 @@ def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) -> P
                            solver_row_bound=reduction.rows if reduction is not None else None)
     if request.transformation:
         sequence = ordered or (inputs.terminals is not None and request.ordered is not False)
-        return replace(problem, observation_kind="sequence" if sequence else "bag")
-    if isinstance(reduction, _Singleton) and reduction.folded is not None:
+        problem = replace(problem, observation_kind="sequence" if sequence else "bag")
+    elif isinstance(reduction, _Singleton) and reduction.folded is not None:
         from .row_lifting import function_condition
-        return replace(problem, equivalence_condition=function_condition(request.originals[0], reduction.folded))
-    return problem
+        problem = replace(problem, equivalence_condition=function_condition(request.originals[0], reduction.folded))
+    children = ()
+    if isinstance(reduction, _Singleton) and reduction.placement is not None:
+        children = (reduction.placement,)
+    check = step(method.code if method else "symbolic_rows", children)
+    if inputs.terminals is not None:
+        check = step("compare_terminal_inputs", (check,))
+    if inputs.endpoint_terminal:
+        check = step("common_terminal_order", (check,))
+    return request.record(problem, check, reduced_inputs=inputs.endpoint_terminal)
 
 
 def _build_problem(request: _Request) -> Problem | None:

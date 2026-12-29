@@ -20,6 +20,7 @@ from .ir import (
 from .methods import ReportMethod
 from .native_pair import load_native_pair
 from .reporting import reported_verdict
+from .evidence import Origin
 from .verify import SolverError, outcome_equality_metadata
 
 
@@ -56,6 +57,8 @@ def parser(*, native=False, native_endpoints=False, contracts=False, rewrites=Fa
     else:
         result.set_defaults(search_scalar_witness=False, via=[])
     result.add_argument("--timeout-ms", type=int, default=10_000)
+    result.add_argument("--explain-proof", action="store_true",
+                        help="include input identities, successful reductions and remaining solver obligations")
     result.add_argument("--explicit-rows", action="store_true",
                         help="cross-check a transformation pair or physical endpoints with the full row model at a small bound")
     result.add_argument(
@@ -278,7 +281,7 @@ def _chain_proof(options, original, load, direct):
     domain = None
     matched_choices = False
     observation = "bag_and_sequence"
-    local_fields = {"status", "proof_method", "observation_kind", "observation_source",
+    local_fields = {"status", "proof_method", "proof_origin", "proof_evidence", "observation_kind", "observation_source",
                     "native_structure_sha256", "solver_row_bound", "runtime_warnings"}
 
     def stopped(index, status, reason):
@@ -333,6 +336,7 @@ def _chain_proof(options, original, load, direct):
         if kind != "bag_and_sequence":
             observation = kind
         steps.append({"before": digest["before"], "after": digest["after"], "observation_kind": kind,
+                      **{k: link[k] for k in ("proof_origin", "proof_evidence") if k in link},
                       "proof_method": link.get("proof_method", ReportMethod.SMT.code)})
     expected = original.get("observation_kind")
     if expected is not None and observation not in {expected, "bag_and_sequence"}:
@@ -343,6 +347,7 @@ def _chain_proof(options, original, load, direct):
     if "runtime_warnings" in original:
         domain["runtime_warnings"] = original["runtime_warnings"]
     return 0, {**domain, "status": "VERIFIED_BOUNDED", "proof_method": ReportMethod.CHAIN.code,
+               "proof_origin": Origin.CHAIN.code,
                "observation_kind": observation, "native_structure_sha256": hashes, "proof_chain": steps}
 
 

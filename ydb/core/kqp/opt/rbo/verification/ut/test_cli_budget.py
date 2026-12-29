@@ -20,6 +20,21 @@ from .test_join import SOLVER
 
 
 class LoweredPlanDiagnosticsTest(unittest.TestCase):
+    def test_endpoint_cannot_use_an_independently_anchored_logical_proof(self):
+        from .test_row_lifting import plan
+
+        before, after = plan(("filter",)), plan(("filter",))
+        hashes = {"native_capture_sha256": "report", "native_structure_sha256": [{"before": "a", "after": "b"}]}
+        other = driver.build_transformation_pair_problem(before, after, 2, observation_snapshot=before)
+        self.assertTrue(other.unconditional_certificate)
+        with mock.patch.object(driver, "build_problem", return_value=other), mock.patch.object(driver, "solve") as solve:
+            code, verdict = cli.run(["--capture", "report", "--solver", "unused"],
+                                    native_capture_loader=lambda _: (((before, after),), hashes))
+        self.assertEqual((code, verdict["status"]), (2, "UNSUPPORTED"))
+        self.assertIn("different observation", verdict["reason"])
+        self.assertNotIn("proof_origin", verdict)
+        solve.assert_not_called()
+
     @staticmethod
     def _changed_capture(_):
         from .test_row_lifting import plan, staged_distinct
@@ -108,7 +123,7 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
             hashes = {"native_capture_sha256": "fixed", "native_structure_sha256": [{"before": "a", "after": "b"}] * slots}
             loader = mock.Mock(return_value=((pair,) * slots, hashes))
             output = io.StringIO()
-            args = ["--capture", "report", "--solver", str(SOLVER), "--explicit-rows",
+            args = ["--capture", "report", "--solver", str(SOLVER), "--explicit-rows", "--explain-proof",
                     "--row-bounds", "1", "2", str(10**18)]
             with redirect_stdout(output):
                 code = cli.main(args, native_loader=object(), native_capture_loader=loader)
@@ -123,6 +138,38 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
             self.assertIn("candidate rows", large["reason"])
             for row in (one, two):
                 self.assertEqual((row["status"], row.get("proof_method")), ("VERIFIED_BOUNDED", "smt"))
+                self.assertEqual(row["proof_origin"], "symbolic_rows")
+                self.assertEqual(len(row["proof_evidence"]["inputs"]), slots)
+                self.assertEqual(row["proof_evidence"]["bounds"]["row_bound"], row["row_bound"])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_only_the_largest_structural_check_is_run_and_reported_as_direct(self):
+        from .test_physical_congruence import aggregate_pair
+
+        for slots in (1, 2):
+            hashes = {"native_capture_sha256": "fixed", "native_structure_sha256": [{"before": "a", "after": "b"}] * slots}
+            loader = mock.Mock(return_value=((aggregate_pair(),) * slots, hashes))
+            args = ["--capture", "report", "--solver", str(SOLVER), "--explain-proof",
+                    "--row-bounds", "2", str(10**18)]
+            code, verdict = cli.run(args, native_loader=object(), native_capture_loader=loader)
+            self.assertEqual(code, 0)
+            small, large = verdict["results"]
+            self.assertEqual(large["proof_origin"], "structural")
+            self.assertEqual(small["proof_origin"], "inherited")
+            self.assertEqual(small["inherited_origin"], "structural")
+            self.assertEqual(small["proof_evidence"], large["proof_evidence"])
+            record = large["proof_evidence"]
+            self.assertEqual(record["bounds"], {"row_bound": 10**18, "task_bound": 2})
+            self.assertEqual(record["residual_obligations"], [])
+            self.assertEqual(len(record["inputs"]), slots)
+            tree = record["derivation"]
+            if slots == 2:
+                self.assertEqual(tree["rule"], "buffered_results")
+                self.assertEqual([s["facts"]["ordinal"] for s in tree["children"]], [0, 1])
+                tree = tree["children"][0]["children"][0]
+            placement, checked = tree["children"]
+            self.assertEqual(placement["children"][0]["rule"], "combine_partial_and_final_aggregate")
+            self.assertEqual(checked["facts"]["observation"], "bag")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_rounding_example_for_saved_pair_respects_bound_and_formula_request(self):
@@ -189,7 +236,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
         def build(before, after, *args, **kwargs):
             pair = names[id(before)] + names[id(after)]
             method = Method.BAG if pair == "ab" else None
-            return SimpleNamespace(pair=pair, observation_kind="bag", method=method, semantic_mode=None,
+            return SimpleNamespace(pair=pair, observation_kind="bag", method=method, semantic_mode=None, evidence=None,
                                    proof_method=method.code if method else None,
                                    model=ModelSemantics(), solver_row_bound=None, can_check_disjointness=False)
 
@@ -265,6 +312,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
                 self.assertEqual(verdict["native_structure_sha256"], expected)
                 if mutation in {"none", "first matches", "second matches"}:
                     self.assertEqual((code, verdict["status"], verdict["proof_method"]), (0, "VERIFIED_BOUNDED", "native_pair_chain"))
+                    self.assertEqual(verdict["proof_origin"], "chain")
                     if mutation != "none":
                         self.assertEqual(verdict["input_semantic_mode"], "binary64")
                         self.assertEqual(verdict["proof_obligation"], "outcome_language_equality")
@@ -350,7 +398,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
                 artifact = Path(directory) / "formula.smt2"
                 artifact.write_text("previous artifact")
-                problem = SimpleNamespace(observation_kind=None, formula=mock.Mock(return_value="formula"))
+                problem = SimpleNamespace(observation_kind=None, evidence=None, formula=mock.Mock(return_value="formula"))
                 if phase == "render":
                     problem.formula.side_effect = slow
                 output = io.StringIO()
@@ -386,7 +434,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
         with (
             mock.patch.object(driver, "load_snapshot"),
             mock.patch.object(driver, "build_problem", return_value=SimpleNamespace(
-                observation_kind=None, method=None, proof_method=None, solver_row_bound=None)),
+                observation_kind=None, method=None, evidence=None, proof_method=None, solver_row_bound=None)),
             mock.patch.object(driver, "solve", side_effect=solve),
             redirect_stdout(io.StringIO()) as output,
         ):

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from . import smt
 from .analysis import ValidatedPlan, analyze_validated
 from .bounds import RowBound
+from .evidence import Step, step
 from .ir import BINARY64_SEMANTIC_MODE
 from .methods import Method
 from .terminal_order import LogicalTerminal, logical_terminal
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 class Proof:
     method: Method
     observation: str
+    check: Step
 
 
 def guarded_inputs(left, right, bound, originals, exclusions):
@@ -96,7 +98,7 @@ class LogicalComparison:
         left, right = self.terminals
         return left.order == right.order and left.limit == right.limit
 
-    def _root_proof(self, method: Method, observation: str | None) -> Proof | None:
+    def _root_proof(self, method: Method, observation: str | None, check: Step | None = None) -> Proof | None:
         if observation not in ("bag", "sequence"):
             return None
         if observation == "bag":
@@ -104,16 +106,20 @@ class LogicalComparison:
                 return None
             if self.ordered is None and analyze_validated(self.roots[0]).logical_result_ordered():
                 return None
-        return Proof(method, "bag" if self.ordered is False else observation)
+        return Proof(method, "bag" if self.ordered is False else observation,
+                     check or step(method.code, observation=observation))
 
-    def _input_proof(self, method: Method, observation: str | None) -> Proof | None:
+    def _input_proof(self, method: Method, observation: str | None, *, rule=None, reverse=False) -> Proof | None:
+        if observation not in ("bag", "sequence"):
+            return None
+        check = step(rule or method.code, observation=observation, reverse=reverse)
         if self.terminals is None:
-            return self._root_proof(method, observation)
-        if not self.can_lift_bag_proof or observation not in ("bag", "sequence"):
+            return self._root_proof(method, observation, check)
+        if not self.can_lift_bag_proof:
             return None
         # The same bag permits exactly the same peer permutations. Applying
         # the same interval preserves equality of the resulting languages.
-        return self._root_proof(method, "sequence")
+        return self._root_proof(method, "sequence", step("common_order_and_slice", (check,)))
 
     def _prove_directed_bags(self, *, reverse: bool) -> Proof | None:
         """Match a source pattern and its expansion in either argument order.
@@ -135,16 +141,16 @@ class LogicalComparison:
             if restored is not None and proven_observation(
                     left.snapshot, restored.snapshot, before_evaluation=True, row_bound=bound,
                     schemas=(left.schemas, restored.schemas), preserve_scan_order=False) == "bag":
-                return self._input_proof(Method.BAG, "bag")
+                return self._input_proof(Method.BAG, "bag", rule="restore_full_join", reverse=reverse)
 
             from .subquery_congruence import correlated_bag_observation
             if correlated_bag_observation(left, right, bound) is not None:
-                return self._input_proof(Method.BAG, "bag")
+                return self._input_proof(Method.BAG, "bag", rule="correlated_bag", reverse=reverse)
             if self.terminals is None or not self.terminals[0].start:
                 from .projection_congruence import common_result_maps
                 limit = self.terminals[0].limit if self.terminals else None
                 if common_result_maps(left, right, bound, limit):
-                    return self._input_proof(Method.BAG, "bag")
+                    return self._input_proof(Method.BAG, "bag", rule="common_result_maps", reverse=reverse)
 
             # Keep each input paired with its enclosing LIMIT when checking
             # which scalar failures can reach the original result.
@@ -152,11 +158,11 @@ class LogicalComparison:
             first, second = self.roots[::-1] if reverse else self.roots
             result = checked_filter_observation(left, right, bound, (first.snapshot, second.snapshot))
             if result is not None:
-                return self._input_proof(Method.CHECKED_FILTER, result)
+                return self._input_proof(Method.CHECKED_FILTER, result, reverse=reverse)
 
         from .dependent_domain import proves_domain_elimination
         if proves_domain_elimination(left, right, bound):
-            return self._input_proof(Method.DOMAIN, "bag")
+            return self._input_proof(Method.DOMAIN, "bag", reverse=reverse)
         return None
 
     def prove_algebra(self) -> Proof | None:

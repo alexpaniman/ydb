@@ -118,6 +118,11 @@ class RowLiftingTest(unittest.TestCase):
                 with self.subTest(suffix=suffix, threshold=threshold):
                     problem, result = self.compare(left, right, 10**18)
                     self.assertEqual(problem.proof_method, "single_row_bag_smt")
+                    evidence = problem.evidence.to_json()
+                    self.assertEqual(evidence["origin"], "reduction_and_smt")
+                    self.assertEqual(evidence["solver_row_bound"], 1)
+                    self.assertEqual(evidence["bounds"]["row_bound"], 10**18)
+                    self.assertEqual(evidence["residual_obligations"], [{"name": "semantic_mismatch"}])
                     self.assertEqual(len(problem.witness["items"]), 1)
                     self.assertEqual(result.status, expected)
                     if threshold == 10:
@@ -125,6 +130,7 @@ class RowLiftingTest(unittest.TestCase):
                     for cap in (2, 3):
                         problem, direct = self.compare(left, right, cap, explicit=True)
                         self.assertIsNone(problem.proof_method)
+                        self.assertEqual(problem.evidence.origin, "symbolic_rows")
                         self.assertEqual(direct.status, expected)
 
     def test_visible_order_prefix_and_merge_match_explicit_rows(self):

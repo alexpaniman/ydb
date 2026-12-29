@@ -26,6 +26,18 @@ its premise cannot be established.
 | Compare two executions | [observation](rbo_verifier/observation.py) | Errors agree with errors. Successful observations require identical multiplicities or identical ordered rows, as chosen above. |
 | Compare all possible executions | [outcomes](rbo_verifier/outcomes.py), [comparison proofs](rbo_verifier/comparison_proofs.py), [solver protocol](rbo_verifier/solver.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
 
+### Reviewing an endpoint reduction
+
+Follow [physical folding](rbo_verifier/physical_folding.py) through
+`_safe_replication`, `_Placement` and `_Fold`. A local proof checks the
+relevant task count, ownership, keys, state and combining operation.
+The [endpoint checker](rbo_verifier/physical_congruence.py) still has
+to validate the resulting candidate and match its observable behavior.
+Only a successful path supplies steps to the [derivation](rbo_verifier/evidence.py).
+The derivation records the trusted checks. It is not a machine-checked proof
+of those Python rules. Test them with explicit rows and negative controls.
+See the [Q12 example](README.md) and [fault injections](HISTORICAL_MUTATIONS.md).
+
 ### Row list parameters
 
 The [exporter](native_structure_export_impl.h) marks an `EmptySource`
