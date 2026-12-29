@@ -12,7 +12,8 @@ from typing import TYPE_CHECKING
 from collections import Counter, defaultdict
 from dataclasses import replace
 
-from .model import Expr, Filter, Scan, _total_probe_expression
+from .effects import total_probe_expression
+from .model import Expr, Filter, Scan
 
 if TYPE_CHECKING:
     from .logical_terms import ResultSignature
@@ -29,7 +30,7 @@ def filtered_scan(node, nodes):
     """Collect total filters from consumer to scan. Callers must check the read itself."""
     filters = []
     while isinstance(node, Filter):
-        if not _total_probe_expression(node.predicate):
+        if not total_probe_expression(node.predicate):
             return None, ()
         filters.append(node)
         node = nodes[node.input]

@@ -232,6 +232,42 @@ Each rule checks an expression before symbolic execution. A window value comes f
 | `2` | Concat, EndsWith, EndsWithIgnoreCase, EqualsIgnoreCase, ILike, Like, Re2.Grep, Re2.Match, StartsWith, StartsWithIgnoreCase, StringContains, StringContainsIgnoreCase |
 | `3` | Substring, Unicode.ReplaceAll, Unicode.Substring |
 
+## Expression effects
+
+Read each row after type checking. Effects describe a single operation. Reusing a probe requires every operand to pass, including both branches. A declined probe can still be compared in its original evaluation context. A structural term preserves argument identity and does not authorize changing evaluation. Projections, aggregates and scans carry separate error checks. See [rbo_verifier/effects.py](../rbo_verifier/effects.py).
+
+| Evaluation | NULL | Error check | Repeatability | Probe | Structural term | Operations |
+| --- | --- | --- | --- | --- | --- | --- |
+| `binding or value` | input declaration | no local error | same inputs | admit | no | column |
+| `binding or value` | input declaration | no local error | same inputs | admit | yes | bound, literal, null, parameter, void |
+| `three-valued fold` | three-valued logic | no local error | same inputs | admit | yes | and, or |
+| `row expression` | propagate | no local error | same inputs | admit | yes | cast_decimal, in, not |
+| `row expression` | required | no local error | same inputs | admit | yes | exists |
+| `row expression` | required | no local error | same inputs | admit | no | decimal_column_lt, decimal_row_lt |
+| `row expression` | required if null-safe | no local error | same inputs | admit | yes | eq, gt, gte, lt, lte |
+| `row expression` | lookup and list mode | no local error | same inputs | decline | no | in_parameter |
+| `selected branch` | branch and condition | no local error | same inputs | admit | yes | if |
+| `selected branch` | branch result | no local error | same inputs | admit | yes | if_present |
+| `row expression` | type-specific | no local error | same inputs | integer or enabled Decimal | yes | add, div, mul, rem, sub |
+| `row expression` | propagate | no local error | same inputs | integer result | yes | widen_integral, wrap_integral |
+| `row expression` | may return NULL | no local error | same inputs | integer result | yes | cast_integral, decimal_to_int, temporal_to_int |
+| `row expression` | may return NULL | no local error | same inputs | UTC result | yes | int_to_utc |
+| `row expression` | type-specific | no local error | same inputs | decline | yes | bit_and, bit_not, bit_or, bit_xor, greatest, interval_from_days, interval_from_hours, interval_from_microseconds, interval_from_milliseconds, interval_from_minutes, interval_from_seconds, least, rotate_left, rotate_right, round_double, shift_left, shift_right, timestamp_from_microseconds, timestamp_from_milliseconds, timestamp_from_seconds, to_date, to_date32, to_datetime, to_datetime64, to_days, to_hours, to_interval, to_interval64, to_microseconds, to_milliseconds, to_minutes, to_seconds, to_timestamp, to_timestamp64, utc_day, utc_hour, utc_iso_week, utc_microsecond, utc_millisecond, utc_minute, utc_month, utc_ordinal, utc_second, utc_start_day, utc_start_month, utc_start_quarter, utc_start_week, utc_start_year, utc_week, utc_weekday, utc_year |
+| `row expression` | propagate | no local error | same inputs | decline | yes | abs_double, cast_double, ceil_double, decimal_abs, floor_double, integer_abs, is_finite_double, is_inf_double, is_nan_double, negate_double, sqrt_double, trunc_double, utf8_bytes |
+| `row expression` | may return NULL | no local error | same inputs | decline | yes | double_to_int |
+| `row expression` | required | byte bound | same inputs | decline | yes | stable_pickle |
+| `typed call` | call signature | see named call | same inputs | see named call | no | text_call |
+| `partition and order` | type-specific | window checks | same partition and schedule | decline | no | window_avg, window_count, window_dense_rank, window_frame_avg, window_frame_count, window_frame_max, window_frame_min, window_frame_sum, window_max, window_min, window_rank, window_row_number, window_rows_max, window_rows_sum, window_sum |
+| `typed call` | call signature | call contract | same function and inputs | reviewed total UDF | no | opaque |
+| `typed call` | call signature | call contract | same function and inputs | decline | yes | opaque_double |
+| `typed call` | call signature | byte bound | preserve evaluation site | decline | no | checked_concat |
+| `typed call` | propagate | no local error | same inputs | admit | no | EndsWith, FormatDate, FormatDatetime, FormatInteger, FormatTimestamp, StartsWith, String.AsciiToLower, String.AsciiToTitle, String.AsciiToUpper, StringContains, Unicode.GetLength, Unicode.ReplaceAll, Unicode.Strip, Unicode.Substring |
+| `typed call` | required | no local error | same inputs | admit | no | EndsWithIgnoreCase, EqualsIgnoreCase, ILike, Like, Re2.Grep, Re2.Match, StartsWithIgnoreCase, StringContainsIgnoreCase |
+| `typed call` | may return NULL | no local error | same inputs | admit | no | ParseDate, ParseInteger, ParseTimestamp |
+| `typed call` | may return NULL | no local error | same inputs | decline | no | ValidateUtf8 |
+| `typed call` | type-specific | no local error | same inputs | decline | no | Size, Substring |
+| `typed call` | propagate | byte bound | same inputs | decline | no | Concat, Unicode.ToLower, Unicode.ToTitle, Unicode.ToUpper |
+
 ## Relational nodes
 
 Logical windows are projects with window expressions. Column order and output names are observable.

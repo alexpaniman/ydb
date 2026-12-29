@@ -8,6 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_inputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition, slot_status
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.effects import closed_probe_input
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, Expr, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Stage, StageEdge, StageGraph, StageOutput, Table,
 )
@@ -38,6 +39,11 @@ def names(read, staged=False):
 
 
 class ScanEffectsTest(unittest.TestCase):
+    def test_closed_probe_input_rejects_both_kinds_of_fallible_read(self):
+        self.assertTrue(closed_probe_input("s", {"s": SCAN}, {}))
+        for read in READS:
+            self.assertFalse(closed_probe_input("s", {"s": read}, {}))
+
     def test_summary_cannot_drop_an_error_when_reordering_scan_columns(self):
         for read in READS:
             left = ValidatedPlan(names(replace(read, columns=read.columns[::-1])))

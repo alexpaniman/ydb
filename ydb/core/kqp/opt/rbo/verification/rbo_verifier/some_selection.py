@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from .effects import total_probe_expression
 from .bounds import table_rows
-from .model import Aggregate, Expr, Limit, Project, Sort, Table, _total_probe_expression
+from .model import Aggregate, Expr, Limit, Project, Sort, Table
 from .scan_matching import filtered_scan, rename_predicate
 
 if TYPE_CHECKING:
@@ -130,7 +131,7 @@ def selection(snapshot: Snapshot) -> Selection | None:
     stored = {c.output: c.source for c in scan.columns + scan.predicate_columns}
     predicates = [f.predicate for f in filters]
     if scan.predicate is not None:
-        if not _total_probe_expression(scan.predicate):
+        if not total_probe_expression(scan.predicate):
             return None
         predicates.append(scan.predicate)
     sources = {k: stored[v] if v is not None else None for k, v in arguments.items()}

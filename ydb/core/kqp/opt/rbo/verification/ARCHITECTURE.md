@@ -162,8 +162,13 @@ about matching reduction schedules.
 The [grammar](rbo_verifier/operations.py) assigns each operation an arity,
 a result declaration policy and a rule. The [type checker](rbo_verifier/expression_types.py)
 and [encoder](rbo_verifier/scalar.py) each register one implementation per
-rule. Missing rules prevent registration. The [reference](contracts/CATALOG.md#scalar-rules)
-reads the actual function names from these tables.
+rule. Missing rules prevent registration. Each operation and named text call
+also has an [effect rule](rbo_verifier/effects.py). The
+[reference](contracts/CATALOG.md#expression-effects) displays its evaluation
+scope, NULL behavior, possible failure, repeatability and proof permissions.
+Run `python3 -m rbo_verifier --explain if_present` for one operation.
+Reusing a closed probe checks all descendants. A matched structural term alone
+cannot justify dropping an evaluation that may fail.
 
 For example, consider `IfPresent(x, v -> v, 0)` for a nullable Int64 column.
 The [conditional rule](contracts/CATALOG.md#scalar-rules) checks that the
@@ -305,6 +310,7 @@ outcomes or requires every enabled pair of schedules to agree.
   and NULL rules. Keep [encoding](rbo_verifier/scalar.py) and
   [decoding](rbo_verifier/witness.py) consistent at the boundaries.
 - **Expression** — Register its shape and rule in [operations.py](rbo_verifier/operations.py).
+  Declare evaluation and proof permissions in [effects.py](rbo_verifier/effects.py).
   Check both [type inference](rbo_verifier/expression_types.py) and
   [symbolic evaluation](rbo_verifier/scalar.py). Justify the native lowering
   and error behavior. An unfamiliar function needs an

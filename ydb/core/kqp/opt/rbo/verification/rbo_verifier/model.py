@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence, TypeAlias
 from . import decimal, join
 from .list_parameters import LIST_TYPES
 from .types import (
-    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TEXT_CONVERSIONS,
-    TOTAL_TEXT_PREDICATES, UNICODE_TEXT, UTC_TYPES, integer_bounds, is_scalar_type, key_matches_itself, partition_reduction_type,
+    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES,
+    integer_bounds, is_scalar_type, key_matches_itself, partition_reduction_type,
     scalar_kind, supports_parameter,
 )
 from .floating import SEMANTIC_MODE as BINARY64_SEMANTIC_MODE
@@ -1264,68 +1264,6 @@ def _disjuncts(expression: Expr) -> tuple[Expr, ...]:
         for argument in expression.args
         for disjunct in _disjuncts(argument)
     )
-
-
-def _closed_probe_input(root, nodes, virtual_columns, *, allow_full_sort=False):
-    """Every invocation of these operators produces the same bag for the same database."""
-    pending, seen = [root], set()
-    while pending:
-        key = pending.pop()
-        if key in seen:
-            continue
-        seen.add(key)
-        if key in virtual_columns:
-            return False
-        source = nodes[key]
-        if isinstance(source, Scan):
-            if source.pushed_limit is not None or (source.predicate and not _total_probe_expression(source.predicate)):
-                return False
-        elif isinstance(source, Project) and all(
-            _total_probe_expression(c.expression) and not c.error_on_null and not c.require_total
-            and c.require_at_most_one is None for c in source.columns
-        ):
-            pending.append(source.input)
-        elif isinstance(source, Filter) and _total_probe_expression(source.predicate):
-            pending.append(source.input)
-        elif allow_full_sort and isinstance(source, Sort) and source.phase == "undefined" and source.limit is None:
-            pending.append(source.input)
-        elif isinstance(source, Join) and source.kind in {"inner", "cross"} and _total_probe_expression(source.predicate):
-            pending.extend((source.left, source.right))
-        elif isinstance(source, UnionAll):
-            pending.extend(item.node for item in source.inputs)
-        elif not isinstance(source, EmptySource):
-            return False
-    return True
-
-
-def _total_probe_expression(expression, *, decimal_arithmetic=False, native_udfs=False):
-    pending = [expression]
-    while pending:
-        term = pending.pop()
-        if term.kind not in {"column", "literal", "null", "void", "parameter", "eq", "lt", "lte", "gt", "gte", "in",
-                             "and", "or", "not", "exists", "if", "if_present", "bound", *DECIMAL_KEY_ORDERS} and not (
-            # A validated weak Decimal cast propagates NULL and saturates
-            # overflow to signed infinity, including on an integral input.
-            term.kind == "cast_decimal"
-        ) and not (
-            # Integral / and % return NULL on a bad divisor. They cannot raise.
-            term.kind in {"add", "sub", "mul", "div", "rem", "cast_integral", "widen_integral", "wrap_integral",
-                          "temporal_to_int", "decimal_to_int"}
-            and term.result_type in INTEGER_TYPES
-        ) and not (
-            term.kind == "int_to_utc" and term.result_type in UTC_TYPES
-        ) and not (
-            term.kind == "text_call" and term.fingerprint in {
-                "StartsWith", "EndsWith", "StringContains", "ParseDate", "ParseTimestamp",
-                *TOTAL_TEXT_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}
-        ) and not (
-            decimal_arithmetic and term.kind in {"add", "sub", "mul", "div", "rem"} and decimal.is_type(term.result_type)
-        ) and not (
-            native_udfs and term.kind == "opaque" and term.fingerprint.startswith(NATIVE_UDF_FINGERPRINT_PREFIX)
-        ):
-            return False
-        pending.extend(term.args)
-    return True
 
 
 def _validate_stored_column(table: str, column: Column, binary64_mode: bool) -> None:

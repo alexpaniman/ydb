@@ -142,6 +142,8 @@ class ReferenceTest(unittest.TestCase):
             kind = name if name in operations.OPERATIONS else "text_call"
             with self.subTest(name=name):
                 description = reference.describe(name)
+                self.assertIn("Probe reuse", description)
+                self.assertIn("rbo_verifier/effects.py", description)
                 for handler in (TYPE_HANDLERS[kind], VALUE_HANDLERS[kind]):
                     self.assertIn(handler.__qualname__, description)
                     self.assertIn(handler.__qualname__, catalog)

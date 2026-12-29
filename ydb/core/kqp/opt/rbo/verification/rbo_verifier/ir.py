@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .effects import closed_probe_input as _closed_probe_input
+from .effects import total_probe_expression as _total_probe_expression
 from .json_input import JsonInputError, decode_json
 from .list_parameters import LIST_TYPES as LIST_TYPES
 from .model import (  # noqa: F401
@@ -28,9 +30,9 @@ from .model import (  # noqa: F401
     VarianceStateType, WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_ORDERED_KINDS,
     WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS, WINDOW_RANKING_KINDS, WINDOW_RANK_FRAME,
     WINDOW_RANK_ORDER_TYPE, WINDOW_RANK_RESULT_TYPE, WINDOW_ROWS_KINDS, WINDOW_ROWS_ORDER_TYPE,
-    WINDOW_ROWS_PARTITION_TYPE, WindowFrame, _bool, _checked_concat_count, _closed_probe_input, _conjuncts,
+    WINDOW_ROWS_PARTITION_TYPE, WindowFrame, _bool, _checked_concat_count, _conjuncts,
     _disjuncts, _expression_kind_count, _fail, _index, _node_expressions, _plan_descendants, _shard_origin,
-    _string, _total_probe_expression, _unique, _validate_limit_literal, _validate_literal, _validate_parameter,
+    _string, _unique, _validate_limit_literal, _validate_literal, _validate_parameter,
     _validate_stored_column, binary64_average_state, checked_concat_corridor, column_scan_limit,
     column_shard_routes, decode_table_identity, expression_columns, has_bound_body, plan_node_inputs,
     query_parameters, snapshot_expressions, stage_input_slots, uses_binary64, validate_catalog,

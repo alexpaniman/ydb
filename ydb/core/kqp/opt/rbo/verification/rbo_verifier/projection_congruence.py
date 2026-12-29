@@ -5,6 +5,7 @@ from dataclasses import replace
 
 from .aggregate_inputs import fold_double_deduplication
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
+from .effects import STRUCTURAL_TERMS, preserve_demand
 from .ir import (
     Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, MarkJoin, OuterBind, Project,
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
@@ -13,7 +14,6 @@ from .ir import (
 from .join import Payload, shape
 from .join_traversal import traversal_changes
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_terms import PURE_OPERATIONS
 from .row_lifting import _pure_project
 from .subquery_rules import bag_observed_nodes
 from .types import STRING_TYPES, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES
@@ -250,13 +250,12 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
                 or expr.order_by is not None or expr.window_name is not None
                 or expr.execution_order is not None or expr.window_frame is not None):
             raise _OutsideProjectionProof
-        if expr.kind not in PURE_OPERATIONS and expr.kind not in {"opaque", "text_call", "checked_concat"}:
+        if expr.kind not in STRUCTURAL_TERMS and expr.kind not in {"opaque", "text_call", "checked_concat"}:
             raise _OutsideProjectionProof
         args = tuple(scalar(arg, columns) for arg in expr.args)
         # Comparing an opaque call in place needs its identity and arguments.
         # Changing the demand on its result would also need a totality contract.
-        checked = (expr.kind in {"checked_concat", "opaque", "opaque_double", "text_call"}
-                   or (expr.kind == "stable_pickle" and expr.source_type in STRING_TYPES))
+        checked = preserve_demand(expr)
         head = replace(expr, args=())
         can_fail = checked or not partial.isdisjoint(args)
         if not can_fail and _total_at_site(head):
@@ -704,7 +703,7 @@ def common_result_maps(before, after, row_bound, limit):
                 # The two occurrences have the same typed arguments on the
                 # same row, including when a native string would overflow.
                 has_call = True
-            elif expr.kind != "column" and expr.kind not in PURE_OPERATIONS:
+            elif expr.kind != "column" and expr.kind not in STRUCTURAL_TERMS:
                 return False
             pending.extend(expr.args)
         a, b = nodes[0][a.input], nodes[1][b.input]

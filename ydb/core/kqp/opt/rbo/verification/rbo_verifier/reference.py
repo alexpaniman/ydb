@@ -11,7 +11,7 @@ import textwrap
 from dataclasses import dataclass, fields
 from typing import get_args
 
-from . import construction, decimal, ir, join, operations, types
+from . import construction, decimal, effects, ir, join, operations, types
 from .conditions import Condition
 from .expression_types import TYPE_HANDLERS
 from .input_options import RESTRICTIONS
@@ -31,7 +31,7 @@ OVERVIEW = """Offline verifier reference
   --explain conditions     Extra premises, eligible plans and the fields to inspect
   --explain witnesses      What a satisfying solver model can establish
   --explain types          Scalar representations and permitted uses
-  --explain expressions    Expression kinds, arities, type rules and SMT encoders
+  --explain expressions    Expression kinds, effects, type rules and SMT encoders
   --explain nodes          Plan nodes, subplans, joins, aggregates and stage connections
   --explain limits         Model restrictions and explicit construction budgets
 
@@ -240,6 +240,23 @@ def _expressions():
         ("Arity", "Names"),
         tuple((str(n), _names(k for k in calls if calls[k] == n)) for n in sorted(set(calls.values()))),
         sources=("operations", "scalar"),
+    )
+    grouped = {}
+    for registry in (effects.EFFECTS, effects.TEXT_EFFECTS):
+        for operation, facts in registry.items():
+            grouped.setdefault(facts, []).append(operation)
+    yield Table(
+        "Expression effects",
+        "Read each row after type checking. Effects describe a single operation. "
+        "Reusing a probe requires every operand to pass, including both branches. "
+        "A declined probe can still be compared in its original evaluation context. "
+        "A structural term preserves argument identity and does not authorize changing evaluation. "
+        "Projections, aggregates and scans carry separate error checks.",
+        ("Evaluation", "NULL", "Error check", "Repeatability", "Probe", "Structural term", "Operations"),
+        tuple((fact.evaluation.value, fact.nulls.value, fact.failure.value, fact.repeatability.value,
+               fact.probe.value, "yes" if fact.structural else "no", _names(names))
+              for fact, names in grouped.items()),
+        sources=("effects",),
     )
 
 
@@ -460,9 +477,15 @@ def _operator_details(topic: str):
                 yield "\n".join(lines)
 
 
-def _expression_details(kind: str) -> str:
+def _expression_details(kind: str, name: str | None = None) -> str:
+    facts = effects.TEXT_EFFECTS[name] if name else effects.EFFECTS[kind]
     return (f"Type rule    rbo_verifier/expression_types.py  {TYPE_HANDLERS[kind].__qualname__}\n"
-            f"Value rule   rbo_verifier/scalar.py            {VALUE_HANDLERS[kind].__qualname__}")
+            f"Value rule   rbo_verifier/scalar.py            {VALUE_HANDLERS[kind].__qualname__}\n"
+            f"Evaluation   {facts.evaluation.value}, {facts.repeatability.value}\n"
+            f"NULL         {facts.nulls.value}\n"
+            f"Error check  {facts.failure.value}\n"
+            f"Probe reuse  {facts.probe.value} (all operands must also qualify)\n"
+            "Source       rbo_verifier/effects.py")
 
 
 def describe(topic: str | None) -> str:
@@ -493,7 +516,7 @@ def describe(topic: str | None) -> str:
                 f"{_expression_details(topic)}")
     if topic in operations.TEXT_ARITIES:
         return (f"{topic}\nNamed text_call with arity {operations.TEXT_ARITIES[topic]}.\n"
-                f"{_expression_details('text_call')}")
+                f"{_expression_details('text_call', topic)}")
     if details := tuple(_operator_details(topic)):
         return "\n\n".join(details)
     raise ValueError(f"unrecognized topic or name {topic!r}. Available topics include {_names(TOPICS)}.")

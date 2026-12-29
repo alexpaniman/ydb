@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Mapping
 
+from .effects import closed_probe_input, total_probe_expression
 from .types import BOOL, DOUBLE, equality_comparison_compatible, string_comparison_compatible
 from .expression_types import infer_expression
 from .model import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, InSubplan, LateralApply, Limit,
-    OuterBind, PlanNode, Project, ScalarSubplan, Scan, Sort, ValueType, _closed_probe_input,
-    _conjuncts, _fail, _node_expressions, _plan_descendants, _total_probe_expression, _unique,
+    OuterBind, PlanNode, Project, ScalarSubplan, Scan, Sort, ValueType,
+    _conjuncts, _fail, _node_expressions, _plan_descendants, _unique,
     expression_columns, has_bound_body, plan_node_inputs,
 )
 
@@ -272,8 +273,8 @@ def validate_subplans(
         return (isinstance(owner, ScalarSubplan) and all(c in main_nodes for c in owner.consumers)
                 and isinstance(nested, (InSubplan, ExistsSubplan)) and not nested.bound_body
                 and not nested_bindings_by_owner[nested.binding]
-                and (nested.predicate is None or _total_probe_expression(nested.predicate))
-                and _closed_probe_input(nested.root, nodes, virtual_columns))
+                and (nested.predicate is None or total_probe_expression(nested.predicate))
+                and closed_probe_input(nested.root, nodes, virtual_columns))
 
     nested_error = ("unsupported nested binding: IN accepts a leaf scalar or one-level IN, "
                     "and a top-level scalar accepts a deterministic leaf IN or EXISTS")
@@ -415,7 +416,7 @@ def validate_subplans(
                 outer_schema = schemas[consumer.input]
                 predicate = subplan.predicate
                 predicate_schema = dict(schema)
-                total_probe = _closed_probe_input(subplan.root, nodes, virtual_columns) and _total_probe_expression(predicate)
+                total_probe = closed_probe_input(subplan.root, nodes, virtual_columns) and total_probe_expression(predicate)
                 if not total_probe and len(subplan.dependencies) > 2:
                     _fail(f"{path}.dependencies", "EXISTS over this input supports at most two outer dependencies")
                 correlations: list[tuple[str, str]] = []
@@ -521,7 +522,7 @@ def validate_subplans(
                 # A closed deterministic bag is the same input for each probe.
                 # A limit, a throwing projection or a nested binding could require a
                 # fresh outcome for each consumer row and may not be shared this way.
-                if not _closed_probe_input(subplan.root, nodes, virtual_columns):
+                if not closed_probe_input(subplan.root, nodes, virtual_columns):
                     _fail(f"{path}.root", "correlated IN requires a closed deterministic input")
                 deps = set(subplan.dependencies)
                 if not deps <= outer_schema.keys() or not deps.isdisjoint(schema):
@@ -533,7 +534,7 @@ def validate_subplans(
                     if element != expected_output.value_type:
                         _fail(f"{path}.element", "correlated IN element disagrees with the declared output")
                     expressions.append(subplan.element)
-                if not all(_total_probe_expression(term) for term in expressions):
+                if not all(total_probe_expression(term) for term in expressions):
                     _fail(f"{path}.predicate", "correlated IN requires a total scalar predicate")
                 if infer_expression(subplan.predicate, scope, f"{path}.predicate", binary64_mode=binary64_mode).name != BOOL:
                     _fail(f"{path}.predicate", "correlated IN predicate must be Boolean")

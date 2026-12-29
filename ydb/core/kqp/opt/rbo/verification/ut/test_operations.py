@@ -3,7 +3,7 @@
 import unittest
 from dataclasses import replace
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import operations as ops
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import effects, operations as ops
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import TYPE_HANDLERS, infer_expression
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, SnapshotError, SortOrder, WindowFrame
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import VALUE_HANDLERS
@@ -11,6 +11,47 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.snapshot_reader import parse
 
 
 class OperationTest(unittest.TestCase):
+    def test_effects_cover_every_expression_and_named_text_call(self):
+        self.assertEqual(effects.EFFECTS.keys(), ops.OPERATIONS.keys())
+        self.assertEqual(effects.TEXT_EFFECTS.keys(), ops.TEXT_ARITIES.keys())
+        for store in (effects.EFFECTS, effects.TEXT_EFFECTS):
+            with self.assertRaises(TypeError):
+                store["extra"] = store[next(iter(store))]
+        for kind in ops.WINDOW_KINDS:
+            facts = effects.EFFECTS[kind]
+            self.assertIs(facts.repeatability, effects.Repeatability.WINDOW)
+            self.assertFalse(facts.structural)
+            self.assertFalse(effects.total_probe_expression(Expr(kind)))
+        with self.assertRaises(ValueError):
+            effects.Effects(effects.Nulls.NEVER, failure=effects.Failure.SIZE, probe=effects.Probe.ALWAYS)
+
+    def test_totality_does_not_follow_from_result_nullability_or_structural_equality(self):
+        a = Expr("column", column="a")
+        # A zero divisor may return NULL without raising. A required Concat
+        # may overflow its byte budget even when both inputs are required.
+        divide = Expr("div", (a, a), result_type="Int32", nullable=True)
+        concat = Expr("text_call", (a, a), result_type="Utf8", nullable=False, fingerprint="Concat")
+        self.assertTrue(effects.total_probe_expression(divide))
+        self.assertFalse(effects.total_probe_expression(concat))
+        self.assertTrue(effects.preserve_demand(concat))
+        decimal = replace(divide, result_type="Decimal(7,2)")
+        self.assertFalse(effects.total_probe_expression(decimal))
+        self.assertTrue(effects.total_probe_expression(decimal, decimal_arithmetic=True))
+        self.assertTrue(effects.preserve_demand(Expr("stable_pickle", source_type="String")))
+        self.assertFalse(effects.preserve_demand(Expr("stable_pickle", source_type="Int32")))
+
+    def test_probe_reuse_checks_both_branches_and_fails_closed(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
+
+        a = Expr("column", column="a")
+        udf = Expr("opaque", (a,), fingerprint=NATIVE_UDF_FINGERPRINT_PREFIX + "f")
+        self.assertFalse(effects.total_probe_expression(udf))
+        self.assertTrue(effects.total_probe_expression(udf, native_udfs=True))
+        for child in (Expr("unknown"), replace(udf, fingerprint="other"), Expr("text_call", fingerprint="F")):
+            for args in ((a, child, a), (a, a, child)):
+                self.assertFalse(effects.total_probe_expression(Expr("if", args), native_udfs=True))
+                self.assertFalse(effects.total_probe_expression(replace(udf, args=(child,)), native_udfs=True))
+
     def test_every_operation_has_one_type_and_value_rule(self):
         self.assertEqual(set(TYPE_HANDLERS), set(ops.OPERATIONS))
         self.assertEqual(set(VALUE_HANDLERS), set(ops.OPERATIONS))

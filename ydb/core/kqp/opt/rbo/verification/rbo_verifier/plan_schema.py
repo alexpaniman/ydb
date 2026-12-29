@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Mapping, Sequence
 
+from .effects import total_probe_expression
 from . import decimal
 from .types import BOOL, DOUBLE, INTEGER_TYPES, VOID, equality_comparison_compatible, supports_null_equal_join
 from .expression_types import infer_expression, validate_order_column
@@ -17,7 +18,7 @@ from .join import Payload, shape
 from .model import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, EmptySource, Filter, JOIN_KINDS, Join, JoinKey, LateralApply, Limit, MarkJoin,
     OPERATOR_PHASES, OuterBind, PlanNode, PointLookup, Project, Scan, Sort, Table, UnionAll, ValueType,
-    _bool, _fail, _string, _total_probe_expression, _unique, _validate_limit_literal,
+    _bool, _fail, _string, _unique, _validate_limit_literal,
 )
 from .aggregate_types import infer_aggregate_schema, validate_aggregate_options
 
@@ -207,7 +208,7 @@ def _scan(node: Scan, tables: Mapping[str, Table], binary64_mode: bool) -> dict[
         # No row bindings are in scope. This test must have a definite
         # value on every input, including a database with no rows.
         result_type = infer_expression(node.open_error, {}, path, binary64_mode=binary64_mode)
-        if result_type != ValueType(BOOL, False) or not _total_probe_expression(node.open_error):
+        if result_type != ValueType(BOOL, False) or not total_probe_expression(node.open_error):
             _fail(path, "scan opening error must be a total required Boolean")
     if node.predicate_columns and node.predicate is None:
         _fail(f"node {node.id!r}", "private scan inputs require a pushed predicate")

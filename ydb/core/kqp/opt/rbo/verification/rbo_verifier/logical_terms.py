@@ -16,14 +16,14 @@ from typing import NamedTuple
 from . import decimal, smt
 from .aggregate_stability import power_of_two_divisor
 from .integral_average import rounded_integer
-from .ir import DOUBLE_UNARY, Expr, WINDOW_PARTITION_KINDS, _conjuncts, _disjuncts
+from .effects import STRUCTURAL_TERMS, TOTAL_TEXT_TERMS
+from .ir import Expr, WINDOW_PARTITION_KINDS, _conjuncts, _disjuncts
 from .predicate_facts import PredicateFacts, integer_comparison_interval
 from .row_cardinality import RowCardinality
 from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
 from .text_bounds import TextBounds
 from .types import (
-    BIT_OPERATIONS, DATE_TIME_BOUNDS, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, SCALAR_EXTREMA, STRING_TYPES,
-    TEMPORAL_UNARY, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES, UNICODE_CASE, UNICODE_TEXT, VOID, integer_bounds,
+    DATE_TIME_BOUNDS, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STRING_TYPES, UNICODE_CASE, VOID, integer_bounds,
 )
 
 
@@ -31,17 +31,6 @@ class OutsideAlgebra(Exception):
     """Insufficient evidence for a structural signature. Try another proof method."""
 
 
-# The post-evaluation signature may use operations whose domain was checked by
-# the row evaluator. The pre-evaluation signature admits a narrower fragment.
-PURE_OPERATIONS = frozenset({
-    *BIT_OPERATIONS,
-    *SCALAR_EXTREMA,
-    "literal", "null", "void", "parameter", "bound", "exists", "not", "and", "or", "eq",
-    "lt", "lte", "gt", "gte", "in", "add", "sub", "mul", "div", "rem", "if", "if_present",
-    "utf8_bytes", "widen_integral", "wrap_integral", "cast_integral", "decimal_to_int", "decimal_abs", "integer_abs",
-    "cast_decimal", *TEMPORAL_UNARY, "stable_pickle", "cast_double", *DOUBLE_UNARY, "opaque_double",
-    "double_to_int", "round_double",
-})
 TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 VOID_LITERAL = Expr("void", result_type=VOID, nullable=False)
 FALSE = replace(TRUE, value=False)
@@ -384,9 +373,7 @@ class LogicalTerms:
             return project_window(expr)
         if expr.kind == "column":
             return columns[expr.column]
-        pure_text = expr.kind == "text_call" and expr.fingerprint in {
-            "StartsWith", "EndsWith", "StringContains", "Substring", "Size", "ValidateUtf8",
-            "ParseDate", "ParseTimestamp", *TOTAL_TEXT_PREDICATES, *TEXT_CONVERSIONS, *UNICODE_TEXT}
+        pure_text = expr.kind == "text_call" and expr.fingerprint in TOTAL_TEXT_TERMS
         if expr.kind == "text_call" and expr.fingerprint in UNICODE_CASE:
             # A stored string is at most 2**31-1 bytes. Changing the case of a valid
             # Utf8 input can at most double its byte length.
@@ -399,7 +386,7 @@ class LogicalTerms:
                                                           for env, limits in contexts)
         # Validated opaque calls use one deterministic function per typed
         # fingerprint. The call signature retains all operands and their scope.
-        if expr.kind not in PURE_OPERATIONS and not pure_text and expr.kind != "opaque":
+        if expr.kind not in STRUCTURAL_TERMS and not pure_text and expr.kind != "opaque":
             raise OutsideAlgebra
         if expr.kind == "if_present":
             optional, present, missing = expr.args

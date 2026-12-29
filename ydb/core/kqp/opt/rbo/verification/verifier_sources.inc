@@ -30,6 +30,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/distinct_unwrap.py
     rbo_verifier/double_reductions.py
     rbo_verifier/driver.py
+    rbo_verifier/effects.py
     rbo_verifier/endpoint_probe.py
     rbo_verifier/errors.py
     rbo_verifier/evaluation.py
