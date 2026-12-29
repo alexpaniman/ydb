@@ -311,6 +311,15 @@ row already has J better rows in that task. The interpreter checks the actual
 32-bit storage limit, the read predicate's totality, the key bindings, and
 the stage boundary before applying this rule.
 
+When a private, unfiltered ColumnShard read and its local TopSort both
+request the same 64-bit count, storage can still narrow it. If the low
+word is positive and smaller than the request, the adapter preserves
+two selections on each modeled source partition. The storage sort uses
+the low word and the local TopSort keeps its full count. For example,
+`ORDER BY id LIMIT 4294967297ul` can lose the second row on one shard.
+A zero low word disables the storage limit. Independently inconsistent
+read limits still have to pass the prefix check above.
+
 If a private local TopSort uses only a leading part of the key, the adapter
 keeps the complete storage order and its effective cap on each modeled
 source partition. For example, with key `(a, b)`, `ORDER BY a LIMIT 1` may
