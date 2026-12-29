@@ -2344,6 +2344,25 @@ class AdapterTest(unittest.TestCase):
                 with self.assertRaisesRegex(AdapterError, "entire input range"):
                     evaluate(invalid)
 
+    def test_strict_integral_to_decimal_uses_yql_width(self):
+        from native_adapter.scalars import Scalar, numeric_cast
+
+        for bits, digits in ((8, 3), (16, 5), (32, 10), (64, 20)):
+            for prefix in ("Int", "Uint"):
+                for optional in (False, True):
+                    key = Scalar({"kind": "column", "column": "k"}, f"{prefix}{bits}", optional)
+                    for scale in (0, 2, 35 - digits):
+                        target = f"Decimal({digits + scale},{scale})"
+                        self.assertEqual(numeric_cast("StrictCast", key, (target, optional)),
+                                         numeric_cast("SafeCast", key, (target, optional)))
+                        self.assertEqual(numeric_cast("StrictCast", key, (target, True)).signature, (target, True))
+                        if optional:
+                            with self.assertRaisesRegex(AdapterError, "remove NULL"):
+                                numeric_cast("StrictCast", key, (target, False))
+                        narrow = f"Decimal({digits + scale - 1},{scale})"
+                        with self.assertRaisesRegex(AdapterError, "entire input range"):
+                            numeric_cast("StrictCast", key, (narrow, optional))
+
     def test_strict_decimal_join_keys_require_exact_widening(self):
         from native_adapter.scalars import Scalar, numeric_cast
         for nullable in (False, True):

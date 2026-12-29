@@ -504,6 +504,11 @@ def numeric_cast(callable_name, source, target):
         require(nullable or not source.nullable, "StrictCast cannot remove NULL")
         if is_decimal_type(source.type) and is_decimal_type(name):
             return _strict_decimal(source, name, nullable)
+        if source.type in INTEGER_TYPES and is_decimal_type(name):
+            require(decimal.integral_cast_is_complete(source.type, name),
+                    "Decimal StrictCast must cover the entire input range")
+            value = numeric_cast("SafeCast", source, (name, source.nullable))
+            return _just("Just", [value]) if nullable and not source.nullable else value
         # For integers admit only total, exact widenings.
         require(source.type in INTEGER_TYPES and name in INTEGER_TYPES,
                 "StrictCast requires integral or Decimal widening")

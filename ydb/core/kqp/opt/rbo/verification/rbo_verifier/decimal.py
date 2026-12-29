@@ -307,6 +307,13 @@ def absolute(value: smt.Term) -> smt.Term:
     return smt.ite(smt.lt(value, smt.ZERO), smt.sub(smt.ZERO, value), value)
 
 
+def integral_cast_is_complete(source_type: str, result_type: str) -> bool:
+    """YQL CanConvertIntegralToDecimal uses the same width for both signs."""
+    digits = _integer_decimal_digits(source_type)
+    target = parse_type(result_type)
+    return digits is not None and target is not None and digits <= target.integral_digits
+
+
 def cast_integral(value: smt.Term, source_type: str, result_type: str) -> smt.Term:
     """Exactly cast a non-NULL YQL integer to ``Decimal(p,s)``.
 

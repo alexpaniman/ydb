@@ -2348,6 +2348,15 @@ with the source. It rejects NaN and inexact candidates. On the other
 values equality after a successful conversion is exact equality of the
 aligned coefficients. Routing still uses the original types and values.
 
+A native integer-to-Decimal `StrictCast` is exact when the target has
+enough digits before the point for the entire source type.
+[CastResult](../../../../../../yql/essentials/core/yql_expr_type_annotation.cpp)
+uses [3, 5, 10 or 20 digits](../../../../../../yql/essentials/public/udf/udf_data_type.cpp)
+for 8, 16, 32 or 64 bits. In this case [scaling the integer](rbo_verifier/decimal.py)
+cannot saturate. Source NULLs propagate. A smaller target remains outside
+this rule even if the current witness would fit. The cast stays at the
+captured projection, so hashing before conversion can still lose matches.
+
 [Schema validation](rbo_verifier/plan_schema.py) derives `JoinKey.equal_nan`
 from a staged plan and the two column types. The wire format cannot set
 it. A proof that removes routing, reorders keys or reverses a join must
