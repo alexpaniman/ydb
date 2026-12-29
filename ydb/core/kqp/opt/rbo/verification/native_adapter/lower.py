@@ -1125,6 +1125,43 @@ class Lowerer:
         semantic["predicate"] = predicate if residual is None else {"kind": "and", "args": [residual, predicate]}
         return semantic, schema
 
+    def _checked_storage_read(self, node):
+        """Check the execution record against ExportStorageRead before interpreting it.
+
+        ExportReadPredicate emits one inline test per non-deferred range or
+        OLAP program, in that order. The two markers delegate only the named
+        work to this reader. Scan errors arise here from checked expressions.
+        """
+        fields = node["fields"]
+        wire = self.execution["reads"][node["id"]]
+        keys(wire, {"id", "op", "table", "storage", "columns", "pushed_limit"},
+             {"predicate", "predicate_columns", "native_range", "native_olap_filter", "native_sort_direction"})
+        storage = uint(fields["storage_type"])
+        require(wire["id"] == node["id"] and wire["op"] == "scan" and wire["table"] == fields["table_identity"]
+                and storage in (1, 2) and wire["storage"] == ("row" if storage == 1 else "column"),
+                "physical read disagrees with captured storage")
+        require(wire["columns"] == [{"source": unhex(c["column_hex"]), "output": c["id"]}
+                                    for c in fields["columns"]], "physical read columns disagree")
+        roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
+        ranged = boolean(fields["has_range_info"])
+        olap = roles["olap_filter"] is not None
+        require(ranged or (roles["ranges"] is None and roles["literal_range"] is None),
+                "range predicate without range information")
+        require(not olap or storage == 2, "OLAP predicate requires a column read")
+        deferred_range = "native_range" in wire
+        deferred_olap = "native_olap_filter" in wire
+        require(not deferred_range or ranged and wire["native_range"] is True, "invalid native range reference")
+        require(not deferred_olap or olap and wire["native_olap_filter"] is True, "invalid native OLAP filter reference")
+        inline = (ranged and not deferred_range) + (olap and not deferred_olap)
+        predicate = wire.get("predicate")
+        require((predicate is not None) == bool(inline), "inconsistent physical read predicate coverage")
+        if inline == 2:
+            require(isinstance(predicate, dict) and predicate.get("kind") == "and"
+                    and len(array(predicate.get("args"))) == 2, "expected both physical read predicates")
+        # A later Filter can add error_on_nonempty. Never change the native
+        # bytes' in-memory representation or a second lowering of those bytes.
+        return dict(wire), roles
+
     def operator(self, node_id):
         if node_id in self.schemas:
             return self.schemas[node_id]
@@ -1184,14 +1221,7 @@ class Lowerer:
             semantic = lookup.join(self, node)
             schema = row_type(node["type"])
         elif kind == "Read" and self.execution is not None:
-            semantic = self.execution["reads"][node_id]
-            require(semantic.get("id") == node_id and semantic.get("op") == "scan"
-                    and semantic.get("table") == fields["table_identity"]
-                    and fields["storage_type"] in (1, 2)
-                    and semantic.get("storage") == ("row" if fields["storage_type"] == 1 else "column"),
-                    "physical read disagrees with captured storage")
-            require(semantic["columns"] == [{"source": unhex(c["column_hex"]), "output": c["id"]}
-                                            for c in fields["columns"]], "physical read columns disagree")
+            semantic, roles = self._checked_storage_read(node)
             schema = row_type(node["type"])
             direction = uint(fields["sort_direction"])
             require(direction in (0, 1, 2) and uint(semantic.get("native_sort_direction", 0)) == direction
@@ -1200,11 +1230,9 @@ class Lowerer:
             if "require_sorted_read" in fields:
                 require(fields["require_sorted_read"] is True and direction, "invalid sorted-read requirement")
             if direction:
-                semantic = dict(semantic)
                 semantic.pop("native_sort_direction")
                 if semantic["storage"] == "column":
                     self.read_directions[node_id] = direction
-            roles = self.roles(node, {"table", "olap_filter", "limit", "original_predicate", "ranges", "literal_range"})
             limit = self.scalar(roles["limit"], None, {}).expression if roles["limit"] is not None else None
             require(limit == semantic["pushed_limit"], "physical read limit differs from native expression")
             if semantic.get("predicate") is not None:
@@ -1212,14 +1240,10 @@ class Lowerer:
                     check_inline_row_range(semantic["predicate"])
                 semantic = {**semantic, "predicate": storage_predicate(semantic["predicate"], schema)}
             if "native_olap_filter" in semantic:
-                semantic = dict(semantic)
-                require(semantic.pop("native_olap_filter") is True and semantic["storage"] == "column",
-                        "invalid native OLAP filter reference")
+                del semantic["native_olap_filter"]
                 semantic, schema = self.routed_olap(node, semantic, schema, direction)
             if "native_range" in semantic:
-                require(semantic["native_range"] is True and semantic["table"] in self.tables,
-                        "invalid native range reference")
-                semantic = dict(semantic)
+                require(semantic["table"] in self.tables, "invalid native range reference")
                 del semantic["native_range"]
                 ranges = storage_range(self, node, semantic, self.tables[semantic["table"]]).bind(semantic)
                 residual = semantic.get("predicate")

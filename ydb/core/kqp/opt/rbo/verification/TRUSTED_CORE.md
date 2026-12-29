@@ -469,6 +469,12 @@ when updating the [adapter](native_adapter/udfs.py).
   made of ASCII letters, digits, spaces, underscores and parentheses.
   An unrecognized pattern alone never establishes a compilation error.
 
+For staged reads the adapter checks storage, columns and predicate
+coverage against the operator. Every range and OLAP program must have
+an inline predicate or an explicit reference to the native expression.
+The exporter remains responsible for the meaning of an inline predicate.
+Only the verifier can add scan error flags, on its own copy of the read.
+
 The adapter records `error_on_nonempty` only for a mandatory filter
 on one unconditional, unfiltered column read. Compound predicates,
 ranges and limits can change demand and stay outside that rule.

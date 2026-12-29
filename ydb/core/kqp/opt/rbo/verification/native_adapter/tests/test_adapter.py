@@ -896,6 +896,19 @@ class AdapterTest(unittest.TestCase):
         f.raw["execution"] = {"reads": {"o2": scan}, "graph": {
             "assumptions": [], "root_stage": "s0", "stages": [stage], "edges": []}}
         self.assertEqual(parse_snapshot(lower(f.raw)).stage_graph.root_stage, "s0")
+        for invalid in (True, 1.0, 2.0):
+            with self.subTest(storage=repr(invalid)), self.assertRaises(AdapterError):
+                bad = copy.deepcopy(f.raw)
+                storage = "column" if invalid == 2 else "row"
+                bad["operators"][2]["fields"]["storage_type"] = invalid
+                bad["execution"]["reads"]["o2"]["storage"] = storage
+                bad["execution"]["graph"]["stages"][0]["source_storage"] = storage
+                lower(bad)
+        for key, value in (("error_on_nonempty", True), ("open_error", {"kind": "literal", "type": "Bool", "value": True})):
+            with self.subTest(key=key), self.assertRaises(AdapterError):
+                bad = copy.deepcopy(f.raw)
+                bad["execution"]["reads"]["o2"][key] = value
+                lower(bad)
         scan["storage"] = "wrong"
         with self.assertRaisesRegex(AdapterError, "captured storage"):
             lower(f.raw)
@@ -1184,7 +1197,7 @@ class AdapterTest(unittest.TestCase):
             reader.scalar(logical, row, f.scope)
 
     def test_pushed_kernel_uses_positional_arguments_and_keeps_residual_predicate(self):
-        f = Fixture()
+        f, _ = conditional_scan(False)
         read = f.raw["operators"][2]
         read["fields"]["storage_type"] = 2
         scan = lower(f.raw)["plan"]["nodes"][0]
@@ -1221,6 +1234,19 @@ class AdapterTest(unittest.TestCase):
         comparison = {"kind": "lt", "left": {"kind": "column", "column": "1"}, "right": {"kind": "column", "column": "0"}}
         expected = {"kind": "and", "args": [residual, {"kind": "and", "args": [comparison, comparison]}]}
         self.assertEqual(lower(f.raw)["plan"]["nodes"][0]["predicate"], expected)
+        # A dropped range or OLAP predicate must not turn into a full read.
+        bad = copy.deepcopy(f.raw)
+        bad["execution"]["reads"]["o2"]["predicate"] = None
+        with self.assertRaisesRegex(AdapterError, "predicate"):
+            lower(bad)
+        bad = copy.deepcopy(f.raw)
+        bad_read = bad["operators"][2]
+        bad_read["fields"]["has_range_info"] = False
+        bad_read["expressions"] = [{**e, "root": None} if e["role"] == "ranges" else e for e in bad_read["expressions"]]
+        bad["execution"]["reads"]["o2"].pop("native_olap_filter")
+        bad["execution"]["reads"]["o2"]["predicate"] = None
+        with self.assertRaisesRegex(AdapterError, "predicate"):
+            lower(bad)
         for node, change, error in (
                 (kernel_name, {"content_hex": hx("custom")}, "named OLAP"),
                 (body, {"children": [flow, right]}, "free argument"),

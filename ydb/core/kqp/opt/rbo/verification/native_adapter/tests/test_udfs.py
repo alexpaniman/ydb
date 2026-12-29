@@ -231,6 +231,29 @@ class UdfTest(unittest.TestCase):
                         self.assertEqual(result["status"], "COUNTEREXAMPLE")
                         self.assertEqual(result["witness_error_side"], "before")
 
+    def test_lowering_a_filter_cannot_write_its_error_back_into_the_capture(self):
+        f = self.regexp_filter()
+        f.raw["language_version"] = 202603
+        scan = lower(f.raw)["plan"]["nodes"][0]
+        self.assertTrue(scan.pop("error_on_nonempty"))
+        f.raw.update(stage_graph_present=True, logical_complete=False)
+        f.raw["stage_graph"]["stage_ids"] = [5]
+        for node in f.raw["operators"]:
+            node["complete"] = False
+            if node["kind"] != "Root":
+                node["stage_id"] = 5
+        stage = {"id": "s0", "inputs": [], "nodes": ["o2", "o1", "o0"],
+                 "outputs": [{"index": 0, "node": "o0"}], "source_storage": "column"}
+        f.raw["execution"] = {"reads": {"o2": scan}, "graph": {
+            "assumptions": [], "root_stage": "s0", "stages": [stage], "edges": []}}
+        original = json.dumps(f.raw, sort_keys=True)
+        self.assertTrue(lower(f.raw)["plan"]["nodes"][0]["error_on_nonempty"])
+        self.assertEqual(json.dumps(f.raw, sort_keys=True), original)
+        calls = Calls(f)
+        f.raw["operators"][1]["expressions"][0]["root"] = f.lambda_(
+            lambda _: calls.literal("Bool", "false"), calls.annotation("Bool"))
+        self.assertNotIn("error_on_nonempty", lower(f.raw)["plan"]["nodes"][0])
+
     def assert_filter(self, f, expression, expected):
         before = fixtures.Fixture().raw
         def predicate(row):
