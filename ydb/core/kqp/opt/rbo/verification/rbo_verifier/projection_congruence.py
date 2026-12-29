@@ -1,7 +1,7 @@
 """Equality of logical operator DAGs modulo projections of total row expressions."""
 
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from .aggregate_inputs import fold_double_deduplication
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
@@ -167,81 +167,62 @@ def _selector_payloads_total(validated):
     return True
 
 
-def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expand_top_sort=False,
-               selector_payloads_total=False, preserve_traits=False, product_filters=False):
-    """Match operator occurrences by input port, resolving column names at each use.
+class _FieldTerms:
+    """Identify values and track which demands can fail on this side of the proof.
 
-    A shared producer has one site. Two equal-looking producers have two distinct
-    sites, with independent choices of order, peers and aggregate visitation.
+    The two sides share only the interning function. A producer, a subplan
+    invocation and a join port each have a separate identity. Only total
+    values can follow aliases across an operator that changes demand.
     """
-    records = []
-    # Each input is a proved bag in a caller-specified column order. Keep
-    # the proof's pair index distinct from traversal order and field names.
-    inputs_by_site = {v.snapshot.plan.root: (i, v.snapshot.plan.output) for i, v in enumerate(abstract_inputs)}
-    if len(inputs_by_site) != len(abstract_inputs):
-        raise _OutsideProjectionProof
-    layouts = []
-    seen = {}
-    binding_ids = {}
-    window_names = {}
-    composite_joins = {}
-    join_sites = {}
-    private_prefixes = private_union_prefixes(context.snapshot.plan, context.nodes) if expand_top_sort else set()
-    # A direct one-to-one copy of a live field forwards the original input
-    # demand. Keep a map that can fan one partial input out to several lanes.
-    partial = set()
-    needed = None
-    constants = set()
-    join_sources = {}
 
-    def live_fields(key):
-        nonlocal needed
-        if needed is None:
-            # Captures have additional demand edges. Keep all their fields.
-            captured = (context.snapshot.plan.subplans or context.lateral_closed_inputs
-                        or any(isinstance(n, LateralApply) for n in context.nodes.values()))
-            needed = context.schemas if captured else _live_fields(context)
-        return needed[key]
+    def __init__(self, intern, product_filters):
+        self.intern = intern
+        self.product_filters = product_filters
+        self.partial = set()
+        self.constants = set()
+        self.join_sources = {}
+        self.window_names = {}
 
-    def field(key, can_fail=False):
-        ident = intern(key)
+    def field(self, key, can_fail=False):
+        ident = self.intern(key)
         if can_fail:
-            partial.add(ident)
+            self.partial.add(ident)
         return ident
 
+    @staticmethod
     def order(keys, columns):
         return tuple((columns[k.column], replace(k, column="")) for k in keys)
 
-    def join_field(port, value, present):
-        if present and value in constants:
+    def join_field(self, port, value, present):
+        if present and value in self.constants:
             return value
-        result = field(("join field", *port, value), value in partial)
-        if present and value not in partial:
-            join_sources[result] = port, value
+        result = self.field(("join field", *port, value), value in self.partial)
+        if present and value not in self.partial:
+            self.join_sources[result] = port, value
         return result
 
-    def total_expression(head, args):
+    def total_expression(self, head, args):
         # A total function of a single input row can run before or after a
         # join which preserves that row's values. Keep the port even for a
         # self-join. Peeling the ports at the use avoids expanding the input DAG.
         ports = []
-        while args and join_sources:
-            sources = [join_sources.get(v) for v in args if v not in constants]
+        while args and self.join_sources:
+            sources = [self.join_sources.get(v) for v in args if v not in self.constants]
             if not sources or sources[0] is None:
                 break
             port = sources[0][0]
             if any(s is None or s[0] != port for s in sources[1:]):
                 break
             ports.append(port)
-            args = tuple(v if v in constants else join_sources[v][1] for v in args)
-        result = field(("expression", head, args))
-        if head.kind in {"literal", "null", "void", "parameter"} or args and all(v in constants for v in args):
-            constants.add(result)
+            args = tuple(v if v in self.constants else self.join_sources[v][1] for v in args)
+        result = self.field(("expression", head, args))
+        if head.kind in {"literal", "null", "void", "parameter"} or args and all(v in self.constants for v in args):
+            self.constants.add(result)
         for port in reversed(ports):
-            result = join_field(port, result, True)
+            result = self.join_field(port, result, True)
         return result
 
-    def scalar(expr, columns):
+    def scalar(self, expr, columns):
         if expr.kind == "column":
             if expr != Expr("column", column=expr.column):
                 raise _OutsideProjectionProof
@@ -252,22 +233,22 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
             raise _OutsideProjectionProof
         if expr.kind not in STRUCTURAL_TERMS and expr.kind not in {"opaque", "text_call", "checked_concat"}:
             raise _OutsideProjectionProof
-        args = tuple(scalar(arg, columns) for arg in expr.args)
+        args = tuple(self.scalar(arg, columns) for arg in expr.args)
         # Comparing an opaque call in place needs its identity and arguments.
         # Changing the demand on its result would also need a totality contract.
         checked = preserve_demand(expr)
         head = replace(expr, args=())
-        can_fail = checked or not partial.isdisjoint(args)
+        can_fail = checked or not self.partial.isdisjoint(args)
         if not can_fail and _total_at_site(head):
-            return total_expression(head, args)
-        return field(("expression", head, args), can_fail)
+            return self.total_expression(head, args)
+        return self.field(("expression", head, args), can_fail)
 
-    def filter_tests(predicate, scope):
-        if not product_filters:
-            return (scalar(predicate, scope),)
+    def filter_tests(self, predicate, scope):
+        if not self.product_filters:
+            return (self.scalar(predicate, scope),)
         # Compare conjunctions only after resolving aliases and join
         # ports. Short-circuiting a partial operand would be observable.
-        if not _total_probe_expression(predicate) or not partial.isdisjoint(scope.values()):
+        if not _total_probe_expression(predicate) or not self.partial.isdisjoint(scope.values()):
             raise _OutsideProjectionProof
         tests = []
         for term in predicate.args if predicate.kind == "and" else (predicate,):
@@ -275,26 +256,78 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
                 x, y = term.args
                 if scope[x.column] > scope[y.column]:
                     term = replace(term, args=(y, x))
-            tests.append(scalar(term, scope))
+            tests.append(self.scalar(term, scope))
         return tuple(sorted(tests))
 
-    def window(expr, columns):
+    def window(self, expr, columns):
         # The input stream, its partition and the peer-order choices belong
         # to this operator. Preserve name sharing and execution order.
-        if expr.args or expr.column is not None or expr.result_type in {"Double", "Interval"} or expr.kind in WINDOW_FRAME_KINDS:
+        if (expr.args or expr.column is not None or expr.result_type in {"Double", "Interval"}
+                or expr.kind in WINDOW_FRAME_KINDS):
             raise _OutsideProjectionProof
         value = columns[expr.window_input] if expr.window_input is not None else None
         partition = tuple(columns[n] for n in expr.partition_by)
-        keys = order(expr.order_by or (), columns)
-        name = None if expr.window_name is None else window_names.setdefault(expr.window_name, len(window_names))
+        keys = self.order(expr.order_by or (), columns)
+        name = None if expr.window_name is None else self.window_names.setdefault(expr.window_name, len(self.window_names))
         constructor = replace(expr, window_input=None, partition_by=None, order_by=None, window_name=None)
-        return field(("window", constructor, value, partition, keys, name),
-                     value in partial or any(v in partial for v in partition) or any(v in partial for v, _ in keys))
+        can_fail = (value in self.partial or not self.partial.isdisjoint(partition)
+                    or any(v in self.partial for v, _ in keys))
+        return self.field(("window", constructor, value, partition, keys, name), can_fail)
 
-    def subplan_call(subplan, body, inputs, site):
-        binding = binding_ids.setdefault(subplan.binding, len(binding_ids))
+
+@dataclass(frozen=True, slots=True)
+class _Consumer:
+    """The input fields, effects and identity visible at one use site."""
+
+    site: int
+    ports: tuple[int, ...]
+    inputs: dict[str, int]
+    calls: tuple
+    virtual: dict[str, int]
+
+    @property
+    def scope(self):
+        return self.inputs | self.virtual if self.virtual else self.inputs
+
+
+class _Signature:
+    """Compare operator occurrences in dependency order, preserving DAG sharing."""
+
+    def __init__(self, context, intern, *, abstract_body, abstract_inputs, expand_top_sort,
+                 selector_payloads_total, preserve_traits, product_filters):
+        self.context = context
+        self.terms = _FieldTerms(intern, product_filters)
+        self.abstract_body = abstract_body
+        self.abstract_inputs = abstract_inputs
+        self.expand_top_sort = expand_top_sort
+        self.selector_payloads_total = selector_payloads_total
+        self.preserve_traits = preserve_traits
+        self.records = []
+        self.layouts = []
+        self.seen = {}
+        self.binding_ids = {}
+        self.composite_joins = {}
+        self.join_sites = {}
+        self.needed = None
+        self.private_prefixes = private_union_prefixes(context.snapshot.plan, context.nodes) if expand_top_sort else set()
+        # Each input is a proved bag in a caller-specified column order. Keep
+        # the proof's pair index distinct from traversal order and field names.
+        self.inputs_by_site = {v.snapshot.plan.root: (i, v.snapshot.plan.output) for i, v in enumerate(abstract_inputs)}
+        if len(self.inputs_by_site) != len(abstract_inputs):
+            raise _OutsideProjectionProof
+
+    def live_fields(self, key):
+        if self.needed is None:
+            # Captures have additional demand edges. Keep all their fields.
+            captured = (self.context.snapshot.plan.subplans or self.context.lateral_closed_inputs
+                        or any(isinstance(n, LateralApply) for n in self.context.nodes.values()))
+            self.needed = self.context.schemas if captured else _live_fields(self.context)
+        return self.needed[key]
+
+    def subplan_call(self, subplan, body, inputs, site):
+        binding = self.binding_ids.setdefault(subplan.binding, len(self.binding_ids))
         captures = {name: inputs[name] for name in subplan.dependencies}
-        if subplan is abstract_body:
+        if subplan is self.abstract_body:
             # One hole at this consumer. Its row-dependent bag is compared
             # separately for every jointly bound tuple of parameter values.
             spec = ("Boolean body", type(subplan), binding, tuple(captures.items()))
@@ -312,11 +345,13 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
         if subplan.predicate is not None:
             # One scan may supply both rows of a correlated membership test.
             # Inner and outer references always inhabit different row scopes.
-            scope = {name: field(("outer value", site, binding, v), v in partial) for name, v in captures.items()}
-            scope.update({name: field(("inner value", site, binding, v), v in partial) for name, v in inner.items()})
-            predicate = scalar(subplan.predicate, scope)
+            scope = {name: self.terms.field(("outer value", site, binding, v), v in self.terms.partial)
+                     for name, v in captures.items()}
+            scope.update({name: self.terms.field(("inner value", site, binding, v), v in self.terms.partial)
+                          for name, v in inner.items()})
+            predicate = self.terms.scalar(subplan.predicate, scope)
             if isinstance(subplan, InSubplan) and subplan.element is not None:
-                element = scalar(subplan.element, scope)
+                element = self.terms.scalar(subplan.element, scope)
         if isinstance(subplan, ExistsSubplan):
             return (*spec, predicate)
         if isinstance(subplan, InSubplan):
@@ -326,238 +361,315 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
                     selected, result.type, result.nullable, subplan.nullable)
         raise _OutsideProjectionProof
 
-    def visit(key):
-        if key in seen:
-            return seen[key]
-        if key in inputs_by_site:
-            # The caller checks every path on which a change of visitation
-            # order could be seen. Bind every use to the same proved lane.
-            index, names = inputs_by_site[key]
-            site = len(records)
-            schema = context.schemas[key]
-            if (len(names) != len(schema) or set(names) != schema.keys()
-                    or tuple(schema[k] for k in names) != abstract_inputs[index].output_schema):
-                raise _OutsideProjectionProof
-            types = tuple(replace(schema[k], name="") for k in names)
-            records.append(("equivalent input", index, types))
-            seen[key] = site, {k: field(("input field", index, i)) for i, k in enumerate(names)}
-            return seen[key]
-        node = context.nodes[key]
-        if isinstance(node, Aggregate) and not abstract_inputs and abstract_body is None:
-            folded = fold_double_deduplication(node, context)
+    def _equivalent_input(self, key):
+        # The caller checks every path on which a change of visitation
+        # order could be seen. Bind every use to the same proved lane.
+        index, names = self.inputs_by_site[key]
+        site = len(self.records)
+        schema = self.context.schemas[key]
+        if (len(names) != len(schema) or set(names) != schema.keys()
+                or tuple(schema[k] for k in names) != self.abstract_inputs[index].output_schema):
+            raise _OutsideProjectionProof
+        types = tuple(replace(schema[k], name="") for k in names)
+        self.records.append(("equivalent input", index, types))
+        return site, {k: self.terms.field(("input field", index, i)) for i, k in enumerate(names)}
+
+    def _canonical_node(self, key):
+        node = self.context.nodes[key]
+        if isinstance(node, Aggregate) and not self.abstract_inputs and self.abstract_body is None:
+            folded = fold_double_deduplication(node, self.context)
             if folded is not node:
-                layouts.append((Aggregate, node.keys, node.aggregates))
+                self.layouts.append((Aggregate, node.keys, node.aggregates))
                 node = folded
-        if (abstract_body is None and not abstract_inputs and _plain_global_count(node)
-                and not live_fields(key)
-                and _closed_probe_input(node.input, context.nodes, context.subplans_by_consumer)):
+        if (self.abstract_body is None and not self.abstract_inputs and _plain_global_count(node)
+                and not self.live_fields(key)
+                and _closed_probe_input(node.input, self.context.nodes, self.context.subplans_by_consumer)):
             # No consumer uses a count, and evaluating its closed input cannot
             # fail. Preserve multiplicity with the single empty tuple. Keep
             # this producer's site and any other uses of its input separate.
-            layouts.append((Aggregate, node.aggregates))
+            self.layouts.append((Aggregate, node.aggregates))
             node = EmptySource(key)
-        children = [visit(k) for k in plan_node_inputs(node)]
+        return node
+
+    def _consumer(self, key, children):
         ports = tuple(stream for stream, _ in children)
-        subplans = context.subplans_by_consumer.get(key, ())
-        bodies = [None if sub is abstract_body else visit(sub.root) for sub in subplans]
-        site = len(records)
+        subplans = self.context.subplans_by_consumer.get(key, ())
+        bodies = [None if sub is self.abstract_body else self.visit(sub.root) for sub in subplans]
+        site = len(self.records)
         inputs = children[0][1] if children else {}
         # A scalar body can fail on its second row. Attach each invocation to
         # this consumer even if it appears inside a conditional expression.
-        calls = tuple(subplan_call(sub, body, inputs, site) for sub, body in zip(subplans, bodies))
-        virtual = {sub.binding: field(("invocation", site, i), True) for i, sub in enumerate(subplans)}
-        scope = inputs | virtual if virtual else inputs
+        calls = tuple(self.subplan_call(sub, body, inputs, site) for sub, body in zip(subplans, bodies))
+        virtual = {sub.binding: self.terms.field(("invocation", site, i), True) for i, sub in enumerate(subplans)}
+        return _Consumer(site, ports, inputs, calls, virtual)
 
+    def _scan(self, node, site):
+        if not node.can_summarize_as_bag:
+            raise _OutsideProjectionProof
+        columns = {c.output: self.terms.field(("field", site, c.source)) for c in node.columns}
+        private = {c.output: self.terms.field(("field", site, c.source)) for c in node.predicate_columns}
+        predicate = self.terms.scalar(node.predicate, columns | private) if node.predicate is not None else None
+        # An unlimited logical read visits the same storage rows. Bind
+        # every actual use (including the private predicate) by source.
+        self.layouts.append((Scan, node.columns))
+        spec = (node.table, node.storage, predicate)
+        return spec, columns
+
+    def _project(self, node, consumer):
+        """Forward a checked demand or keep its computation at this site."""
+        site, inputs, virtual = consumer.site, consumer.inputs, consumer.virtual
+        key, scope = node.id, consumer.scope
+        columns, definitions, aliases, evaluation = {}, [], [], []
+        computed = {}
+        input_can_fail = not self.terms.partial.isdisjoint(scope.values())
+        for p in node.columns:
+            expr = p.expression
+            if node.logical_window and expr.kind in WINDOW_KINDS:
+                value = self.terms.window(expr, inputs)
+            else:
+                value = self.terms.scalar(expr, scope)
+            count = inputs[p.require_at_most_one] if p.require_at_most_one is not None else None
+            checked = p.error_on_null or p.require_total or count is not None
+            if expr.kind == "column" and not checked and expr.column not in virtual:
+                columns[p.output] = value
+                aliases.append((p.output, expr.column))
+                if value in self.terms.partial and p.output in self.live_fields(key):
+                    evaluation.append(("forward", value))
+            elif not checked and not input_can_fail and _total_at_site(expr):
+                # The same expression on the same row has the same value.
+                # Dropping or duplicating it cannot raise an error. Field
+                # identities still distinguish both sides of an outer join.
+                columns[p.output] = value
+                aliases.append((p.output, value))
+            else:
+                result_type = replace(self.context.schemas[key][p.output], name="")
+                previous = computed.get((value, result_type))
+                if not checked and value not in self.terms.partial and previous is not None and _total_at_site(expr):
+                    # Both definitions evaluate on this very row at this
+                    # Map. Reusing the first leaves all partial lanes and
+                    # the Map's evaluation boundary in place.
+                    columns[p.output] = previous
+                    aliases.append((p.output, value))
+                    continue
+                i = len(definitions)
+                columns[p.output] = self.terms.field(("definition", site, i), checked or value in self.terms.partial)
+                if not checked and value not in self.terms.partial:
+                    computed[value, result_type] = columns[p.output]
+                definitions.append((value, result_type, p.error_on_null, p.require_total, count))
+                evaluation.append(("define", i))
+        self.layouts.append(tuple(aliases))
+        if (not definitions and not consumer.calls and not node.logical_window
+                and len(evaluation) == len(set(evaluation))):
+            return None, columns  # An alias alone adds no evaluation site.
+        spec = (node.ordered, node.logical_window, tuple(definitions), tuple(evaluation))
+        return spec, columns
+
+    def _lateral(self, node, children, site):
+        key = node.id
+        domain, body = (c for _, c in children)
+        # Each domain row invokes this body with these exact formal
+        # parameters. Closed input producers are shared across invocations.
+        bindings = tuple((self.seen[bind][0], domain[name]) for bind, name in node.bindings)
+        closed = tuple(self.seen[k][0] for k in self.context.lateral_closed_inputs[key])
+        spec = (bindings, closed)
+        # A same-named domain column wins in the result of a dependent join.
+        columns = {name: self.terms.field(("apply field", site, side, v), v in self.terms.partial)
+                   for side, source in enumerate((body, domain)) for name, v in source.items()}
+        return spec, columns
+
+    def _mark(self, node, children, site):
+        left, right = (c for _, c in children)
+        # Group equality selects eligible rows. A NULL comparison in
+        # the mark tuple can make IN unknown, so keep the two lists
+        # separate, including each key's null mode and input port.
+        spec = tuple(tuple((left[k.left], right[k.right], replace(k, left="", right="")) for k in keys)
+                     for keys in (node.keys, node.mark_keys))
+        checked = any(a in self.terms.partial or b in self.terms.partial for keys in spec for a, b, _ in keys)
+        columns = left | {node.output: self.terms.field(("mark", site), checked)}
+        return spec, columns
+
+    def _join(self, node, children, site):
+        key = node.id
+        self.join_sites[key] = site
+        left, right = (c for _, c in children)
+        # Even a shared scan supplies independent left and right row
+        # occurrences. Outer joins can NULL-extend one of these copies.
+        payloads = shape(node.kind).payloads
+        sides = [
+            {name: self.terms.join_field((site, side), value, payloads[side] is Payload.PRESENT)
+             for name, value in source.items()}
+            for side, source in enumerate((left, right))
+        ]
+        keys = tuple((left[k.left], right[k.right], replace(k, left="", right="")) for k in node.keys)
+        combined = sides[0] | sides[1]
+        spec = (node.kind, keys, self.terms.scalar(node.predicate, combined))
+        if node.kind == "inner" and len(keys) > 1:
+            self.composite_joins[site] = key
+        if payloads[1] is Payload.ABSENT:
+            columns = sides[0]
+        elif payloads[0] is Payload.ABSENT:
+            columns = sides[1]
+        else:
+            columns = combined
+        return spec, columns
+
+    def _aggregate(self, node, inputs, site):
+        keys = tuple(inputs[name] for name in node.keys)
+        columns = {} if node.distinct_all else {
+            name: self.terms.field(("group key", site, i), keys[i] in self.terms.partial)
+            for i, name in enumerate(node.keys)
+        }
+        traits, reductions = [], {}
+        for trait in node.aggregates:
+            argument = inputs[trait.input]
+            descriptor = (argument, replace(trait, input="", output=""))
+            # Ordinary logical accumulators in this group receive the same
+            # rows in the same order. Even a rounded AVG or Welford update
+            # therefore produces the same bits at both output aliases.
+            reusable = (not self.preserve_traits and node.phase == "undefined" and not node.distinct_all
+                        and not trait.distinct and not trait.unwrap and argument not in self.terms.partial
+                        and not (trait.binary64_reduction and trait.function in {"min", "max"})
+                        and trait.function in {"count", "min", "max", "sum", "avg", "stddev_samp"})
+            index = reductions.get(descriptor) if reusable else None
+            if index is None:
+                index = len(traits)
+                traits.append(descriptor)
+                if reusable:
+                    reductions[descriptor] = index
+            columns[trait.output] = self.terms.field(("aggregate", site, index), argument in self.terms.partial)
+        if len(traits) != len(node.aggregates):
+            self.layouts.append(tuple(columns.values()))
+        spec = (node.phase, node.distinct_all, keys, tuple(traits))
+        return spec, columns
+
+    def _union(self, node, children, site):
+        spec, columns = (node.ordered,), {}
+        for i, name in enumerate(node.output):
+            values = tuple(c[arm.columns[i]] for arm, (_, c) in zip(node.inputs, children))
+            columns[name] = self.terms.field(("union field", site, values), not self.terms.partial.isdisjoint(values))
+        return spec, columns
+
+    def _sort(self, node, consumer):
+        inputs, ports, site = consumer.inputs, consumer.ports, consumer.site
+        keys = self.terms.order(node.order, inputs)
+        # A TopSort can evaluate payloads on rows discarded by a later
+        # Limit. Keep the boundary unless their evaluation is total.
+        if (self.expand_top_sort and node.phase == "undefined" and node.limit is not None
+                and (self.terms.partial.isdisjoint(inputs.values()) or self.selector_payloads_total)):
+            if node.id in self.private_prefixes:
+                return ports[0], inputs
+            # Only the complete prefix can be shared.
+            self.records.append((Sort, ports, (node.phase, None, keys)))
+            self.records.append((Limit, (site,), (node.phase, node.limit, None, False)))
+            return site + 1, inputs
+        return self._record(node, consumer, (node.phase, node.limit, keys), inputs)
+
+    def _record(self, node, consumer, spec, columns):
+        if consumer.calls:
+            spec = ("with subplans", consumer.calls, spec)
+        self.records.append((type(node), consumer.ports, spec))
+        return consumer.site, columns
+
+    def _operator(self, node, children, consumer):
+        site, inputs = consumer.site, consumer.inputs
         if isinstance(node, EmptySource):
             spec, columns = (), {}
         elif isinstance(node, Scan):
-            if not node.can_summarize_as_bag:
-                raise _OutsideProjectionProof
-            columns = {c.output: field(("field", site, c.source)) for c in node.columns}
-            private = {c.output: field(("field", site, c.source)) for c in node.predicate_columns}
-            predicate = scalar(node.predicate, columns | private) if node.predicate is not None else None
-            # An unlimited logical read visits the same storage rows. Bind
-            # every actual use (including the private predicate) by source.
-            layouts.append((Scan, node.columns))
-            spec = (node.table, node.storage, predicate)
+            spec, columns = self._scan(node, site)
         elif isinstance(node, Project):
-            columns, definitions, aliases, evaluation = {}, [], [], []
-            computed = {}
-            input_can_fail = not partial.isdisjoint(scope.values())
-            for p in node.columns:
-                expr = p.expression
-                if node.logical_window and expr.kind in WINDOW_KINDS:
-                    value = window(expr, inputs)
-                else:
-                    value = scalar(expr, scope)
-                count = inputs[p.require_at_most_one] if p.require_at_most_one is not None else None
-                checked = p.error_on_null or p.require_total or count is not None
-                if expr.kind == "column" and not checked and expr.column not in virtual:
-                    columns[p.output] = value
-                    aliases.append((p.output, expr.column))
-                    if value in partial and p.output in live_fields(key):
-                        evaluation.append(("forward", value))
-                elif not checked and not input_can_fail and _total_at_site(expr):
-                    # The same expression on the same row has the same value.
-                    # Dropping or duplicating it cannot raise an error. Field
-                    # identities still distinguish both sides of an outer join.
-                    columns[p.output] = value
-                    aliases.append((p.output, value))
-                else:
-                    result_type = replace(context.schemas[key][p.output], name="")
-                    previous = computed.get((value, result_type))
-                    if not checked and value not in partial and previous is not None and _total_at_site(expr):
-                        # Both definitions evaluate on this very row at this
-                        # Map. Reusing the first leaves all partial lanes and
-                        # the Map's evaluation boundary in place.
-                        columns[p.output] = previous
-                        aliases.append((p.output, value))
-                        continue
-                    i = len(definitions)
-                    columns[p.output] = field(("definition", site, i), checked or value in partial)
-                    if not checked and value not in partial:
-                        computed[value, result_type] = columns[p.output]
-                    definitions.append((value, result_type, p.error_on_null, p.require_total, count))
-                    evaluation.append(("define", i))
-            layouts.append(tuple(aliases))
-            if not definitions and not calls and not node.logical_window and len(evaluation) == len(set(evaluation)):
-                seen[key] = ports[0], columns
-                return seen[key]
-            spec = (node.ordered, node.logical_window, tuple(definitions), tuple(evaluation))
+            spec, columns = self._project(node, consumer)
+            if spec is None:
+                return consumer.ports[0], columns
         elif isinstance(node, Filter):
-            spec, columns = filter_tests(node.predicate, scope), inputs
+            spec, columns = self.terms.filter_tests(node.predicate, consumer.scope), inputs
         elif isinstance(node, OuterBind):
             spec = (node.dependency, node.type, node.nullable)
-            columns = inputs | {node.local_column: field(("formal", site), True)}
+            columns = inputs | {node.local_column: self.terms.field(("formal", site), True)}
         elif isinstance(node, LateralApply):
-            domain, body = (c for _, c in children)
-            # Each domain row invokes this body with these exact formal
-            # parameters. Closed input producers are shared across invocations.
-            bindings = tuple((seen[bind][0], domain[name]) for bind, name in node.bindings)
-            closed = tuple(seen[k][0] for k in context.lateral_closed_inputs[key])
-            spec = (bindings, closed)
-            # A same-named domain column wins in the result of a dependent join.
-            columns = {name: field(("apply field", site, side, v), v in partial)
-                       for side, source in enumerate((body, domain)) for name, v in source.items()}
+            spec, columns = self._lateral(node, children, site)
         elif isinstance(node, Limit):
             spec, columns = (node.phase, node.count, node.offset, node.ensure_at_most_one), inputs
         elif isinstance(node, Sort):
-            keys = order(node.order, inputs)
-            # A TopSort can evaluate payloads on rows discarded by a later
-            # LIMIT. Keep that boundary for a potentially failing payload.
-            # A separate proof can establish coverage of its arguments.
-            if (expand_top_sort and node.phase == "undefined" and node.limit is not None
-                    and (partial.isdisjoint(inputs.values()) or selector_payloads_total)):
-                if key in private_prefixes:
-                    seen[key] = children[0]
-                    return seen[key]
-                # The logical row kernel sorts the input, then takes an
-                # ordered prefix. Only the complete prefix can be shared.
-                records.append((Sort, ports, (node.phase, None, keys)))
-                records.append((Limit, (site,), (node.phase, node.limit, None, False)))
-                seen[key] = site + 1, inputs
-                return seen[key]
-            spec, columns = (node.phase, node.limit, keys), inputs
+            return self._sort(node, consumer)
         elif isinstance(node, MarkJoin):
-            left, right = (c for _, c in children)
-            # Group equality selects eligible rows. A NULL comparison in
-            # the mark tuple can make IN unknown, so keep the two lists
-            # separate, including each key's null mode and input port.
-            spec = tuple(tuple((left[k.left], right[k.right], replace(k, left="", right="")) for k in keys)
-                         for keys in (node.keys, node.mark_keys))
-            checked = any(a in partial or b in partial for keys in spec for a, b, _ in keys)
-            columns = left | {node.output: field(("mark", site), checked)}
+            spec, columns = self._mark(node, children, site)
         elif isinstance(node, Join):
-            join_sites[key] = site
-            left, right = (c for _, c in children)
-            # Even a shared scan supplies independent left and right row
-            # occurrences. Outer joins can NULL-extend one of these copies.
-            payloads = shape(node.kind).payloads
-            sides = [
-                {name: join_field((site, side), value, payloads[side] is Payload.PRESENT)
-                 for name, value in source.items()}
-                for side, source in enumerate((left, right))
-            ]
-            keys = tuple((left[k.left], right[k.right], replace(k, left="", right="")) for k in node.keys)
-            combined = sides[0] | sides[1]
-            spec = (node.kind, keys, scalar(node.predicate, combined))
-            if node.kind == "inner" and len(keys) > 1:
-                composite_joins[site] = key
-            if payloads[1] is Payload.ABSENT:
-                columns = sides[0]
-            elif payloads[0] is Payload.ABSENT:
-                columns = sides[1]
-            else:
-                columns = combined
+            spec, columns = self._join(node, children, site)
         elif isinstance(node, Aggregate):
-            keys = tuple(inputs[name] for name in node.keys)
-            columns = {} if node.distinct_all else {
-                name: field(("group key", site, i), keys[i] in partial) for i, name in enumerate(node.keys)}
-            traits, reductions = [], {}
-            for trait in node.aggregates:
-                argument = inputs[trait.input]
-                descriptor = (argument, replace(trait, input="", output=""))
-                # Ordinary logical accumulators in this group receive the same
-                # rows in the same order. Even a rounded AVG or Welford update
-                # therefore produces the same bits at both output aliases.
-                reusable = (not preserve_traits and node.phase == "undefined" and not node.distinct_all
-                            and not trait.distinct and not trait.unwrap and argument not in partial
-                            and not (trait.binary64_reduction and trait.function in {"min", "max"})
-                            and trait.function in {"count", "min", "max", "sum", "avg", "stddev_samp"})
-                index = reductions.get(descriptor) if reusable else None
-                if index is None:
-                    index = len(traits)
-                    traits.append(descriptor)
-                    if reusable:
-                        reductions[descriptor] = index
-                columns[trait.output] = field(("aggregate", site, index), argument in partial)
-            if len(traits) != len(node.aggregates):
-                layouts.append(tuple(columns.values()))
-            spec = (node.phase, node.distinct_all, keys, tuple(traits))
+            spec, columns = self._aggregate(node, inputs, site)
         elif isinstance(node, UnionAll):
-            spec, columns = (node.ordered,), {}
-            for i, name in enumerate(node.output):
-                values = tuple(c[arm.columns[i]] for arm, (_, c) in zip(node.inputs, children))
-                columns[name] = field(("union field", site, values), not partial.isdisjoint(values))
+            spec, columns = self._union(node, children, site)
         else:
             raise _OutsideProjectionProof
+        return self._record(node, consumer, spec, columns)
 
-        records.append((type(node), ports, ("with subplans", calls, spec) if calls else spec))
-        seen[key] = site, columns
-        return seen[key]
+    def visit(self, key):
+        if key not in self.seen:
+            if key in self.inputs_by_site:
+                self.seen[key] = self._equivalent_input(key)
+            else:
+                node = self._canonical_node(key)
+                children = [self.visit(k) for k in plan_node_inputs(node)]
+                self.seen[key] = self._operator(node, children, self._consumer(key, children))
+        return self.seen[key]
 
-    stream, columns = visit(context.snapshot.plan.root)
-    expected = {abstract_body.binding} if abstract_body is not None else {s.binding for s in context.snapshot.plan.subplans}
-    if abstract_inputs:
-        if not inputs_by_site.keys() <= seen.keys():
+    def _bindings(self):
+        expected = ({self.abstract_body.binding} if self.abstract_body is not None
+                    else {s.binding for s in self.context.snapshot.plan.subplans})
+        if self.abstract_inputs:
+            if not self.inputs_by_site.keys() <= self.seen.keys():
+                raise _OutsideProjectionProof
+            expected = set()  # All subquery invocations must be inside the proved input.
+        if self.binding_ids.keys() != expected:
             raise _OutsideProjectionProof
-        expected = set()  # All subquery invocations must be inside the proved input.
-    if binding_ids.keys() != expected:
-        raise _OutsideProjectionProof
-    outputs = tuple(columns[n] for n in context.snapshot.plan.output)
-    if composite_joins and not partial and not context.snapshot.plan.subplans and not expand_top_sort:
-        hidden = _order_hidden_by_sort(context)
-        for site, key in composite_joins.items():
-            if key in hidden:
-                op, ports, (kind, keys, predicate) = records[site]
-                # Hashing the same conjunction in another key order can change
-                # the visitation. Only forget it behind the checked full sort.
-                records[site] = (op, ports, (kind, "unordered conjunction", tuple(sorted(keys)), predicate))
-    # A pass-through map can hide a direct scan or change the projected
-    # key used to compact a later join. Match the orientation at every
-    # site where some consumer can observe it. Synthetic products have
-    # already checked both original orders.
-    visits = {}
-    if join_sites and not product_filters:
-        bags = {} if context.logical_result_ordered() else bag_observed_nodes(context, context.nodes)
-        relevant = {name: site for name, site in join_sites.items() if not bags.get(name)}
-        if relevant:
-            for name, change in traversal_changes(context).items():
-                if name in relevant:
-                    if change is None:
-                        raise _OutsideProjectionProof
-                    visits[relevant[name]] = change
-    return (records, stream, outputs, visits), layouts
+
+    def _join_order(self):
+        if (self.composite_joins and not self.terms.partial and not self.context.snapshot.plan.subplans
+                and not self.expand_top_sort):
+            hidden = _order_hidden_by_sort(self.context)
+            for site, key in self.composite_joins.items():
+                if key in hidden:
+                    op, ports, (kind, keys, predicate) = self.records[site]
+                    # Hashing the same conjunction in another key order can change
+                    # the visitation. Only forget it behind the checked full sort.
+                    self.records[site] = (op, ports, (kind, "unordered conjunction", tuple(sorted(keys)), predicate))
+        # A pass-through map can hide a direct scan or change the projected
+        # key used to compact a later join. Match the orientation at every
+        # site where some consumer can observe it. Synthetic products have
+        # already checked both original orders.
+        visits = {}
+        if self.join_sites and not self.terms.product_filters:
+            bags = {} if self.context.logical_result_ordered() else bag_observed_nodes(self.context, self.context.nodes)
+            relevant = {name: site for name, site in self.join_sites.items() if not bags.get(name)}
+            if relevant:
+                for name, change in traversal_changes(self.context).items():
+                    if name in relevant:
+                        if change is None:
+                            raise _OutsideProjectionProof
+                        visits[relevant[name]] = change
+        return visits
+
+    def build(self):
+        plan = self.context.snapshot.plan
+        stream, columns = self.visit(plan.root)
+        self._bindings()
+        outputs = tuple(columns[n] for n in plan.output)
+        visits = self._join_order()
+        return (self.records, stream, outputs, visits), self.layouts
+
+
+def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expand_top_sort=False,
+               selector_payloads_total=False, preserve_traits=False, product_filters=False):
+    """Match operator occurrences by input port, resolving column names at each use.
+
+    A shared producer has one site. Two equal-looking producers have two distinct
+    sites, with independent choices of order, peers and aggregate visitation.
+    """
+    return _Signature(
+        context, intern, abstract_body=abstract_body, abstract_inputs=abstract_inputs,
+        expand_top_sort=expand_top_sort, selector_payloads_total=selector_payloads_total,
+        preserve_traits=preserve_traits, product_filters=product_filters,
+    ).build()
 
 
 def same_boolean_enclosure(left, right, left_body, right_body):

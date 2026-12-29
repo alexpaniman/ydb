@@ -26,6 +26,17 @@ its premise cannot be established.
 | Compare two executions | [observation](rbo_verifier/observation.py) | Errors agree with errors. Successful observations require identical multiplicities or identical ordered rows, as chosen above. |
 | Compare all possible executions | [outcomes](rbo_verifier/outcomes.py), [comparison proofs](rbo_verifier/comparison_proofs.py), [solver protocol](rbo_verifier/solver.py) | Rule out domain exclusions, missing executions and unmatched results. Interpret each solver answer according to the obligation that produced it. |
 
+### Reviewing projection equality
+
+The [projection checker](rbo_verifier/projection_congruence.py) shares a
+field interner across the two plans. Each side has its own `_FieldTerms`
+for constants, join ports and values whose evaluation can fail. The
+`_Signature` traversal assigns sites to producers and binds each use to
+its input port. A shared producer retains a single site. Two independent
+occurrences can make different choices. Removing an alias still has to
+preserve the demand on every partial computation. Final checks cover
+subplan bindings and any observable changes to join traversal order.
+
 ### Reviewing an endpoint reduction
 
 Follow [physical folding](rbo_verifier/physical_folding.py) through
