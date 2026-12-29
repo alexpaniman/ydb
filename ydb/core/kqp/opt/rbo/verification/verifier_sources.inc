@@ -34,6 +34,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/endpoint_probe.py
     rbo_verifier/errors.py
     rbo_verifier/evaluation.py
+    rbo_verifier/evidence.py
     rbo_verifier/explanations.py
     rbo_verifier/expression_types.py
     rbo_verifier/family_comparison.py
@@ -79,6 +80,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/outcomes.py
     rbo_verifier/output_contract.py
     rbo_verifier/physical_congruence.py
+    rbo_verifier/physical_folding.py
     rbo_verifier/physical_scalar.py
     rbo_verifier/plan_schema.py
     rbo_verifier/predicate_facts.py

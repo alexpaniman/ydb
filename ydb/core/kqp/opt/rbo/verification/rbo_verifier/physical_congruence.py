@@ -2,540 +2,24 @@
 
 from collections import Counter
 from dataclasses import dataclass, replace
-from functools import cache
 
 from .aggregate_inputs import fold_argument_deduplication
-from .analysis import ValidatedPlan, _order_insensitive_limits, project_effects, analyze_validated
-from .bounds import TableRowBounds, table_rows
+from .analysis import ValidatedPlan, project_effects, analyze_validated
 from .subquery_congruence import subquery_observation
 from .subquery_rules import is_key_only_group, simplify_probe_inputs
-from .distinct_unwrap import common_success, stored_unwraps
+from .distinct_unwrap import common_success
+from .evidence import Step, step
 from .ir import (
-    RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan, Join, Limit, Project, Projection,
-    MarkJoin, ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph, StageOutput, UnionAll,
-    _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, column_shard_routes, plan_node_inputs,
+    RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan,
+    Join, Limit, Project, Projection, ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph,
+    StageOutput, UnionAll, _closed_probe_input, _conjuncts, _plan_descendants, plan_node_inputs,
     snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
-from .join import Payload, shape
+from .join import shape
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .output_contract import padded_column
-from .stage_validation import replicate_input
-from .types import DOUBLE, INTEGER_TYPES, STRING_TYPES, is_decimal_type, is_exact_group_type, shuffle_key_type
-
-
-def _combined_group(partial, final):
-    # Floating sums depend on the reduction tree. Extrema can preserve
-    # different bits inside a peer class. Leave both phases to the
-    # schedule-aware SMT evaluator, even for one surviving partial.
-    # Interval AggrAdd may overflow before the final conversion.
-    if any(t.binary64_reduction or t.interval_sum for t in (*partial.aggregates, *final.aggregates)):
-        return None
-    # Every partial is consumed once. Grouped partials cover disjoint input
-    # subbags. The final groups must merge precisely the same grouping keys.
-    by_output = {trait.output: trait for trait in partial.aggregates}
-    if partial.distinct_all and final.distinct_all:
-        # DISTINCT retains every key tuple at least once. A second DISTINCT
-        # on any subset of its aliases is a single DISTINCT on those fields.
-        if any(t.function != "distinct" or t.unwrap or t.distinct or t.state is not None
-               for t in (*partial.aggregates, *final.aggregates)):
-            return None
-        keys = tuple(dict.fromkeys(by_output[key].input for key in final.keys))
-        traits = tuple(replace(t, input=by_output[t.input].input) for t in final.aggregates)
-        return replace(final, input=partial.input, keys=keys, aggregates=traits, phase="undefined")
-    if partial.keys != final.keys or partial.distinct_all or final.distinct_all:
-        return None
-    traits = []
-    for end in final.aggregates:
-        start = by_output.get(end.input)
-        if (start is None or start.distinct or end.distinct or start.unwrap or end.unwrap
-                or start.state != end.state or start.output_type != end.output_type
-                or start.function not in {"min", "max", "sum", "count", "avg", "stddev_samp"}):
-            return None
-        if start.function == "avg":
-            if start.state is None or start.state.kind not in {"integral_double_v1", "decimal"}:
-                return None
-        elif start.function == "stddev_samp":
-            if start.state is None or start.state.kind != "binary64_variance_v1" or start.state.source_type not in INTEGER_TYPES:
-                return None
-        elif start.state is not None:
-            return None
-        if end.function != ("sum" if start.function == "count" else start.function):
-            return None
-        if start.function == "count" and end.output_nullable:
-            return None
-        traits.append(replace(start, output=end.output, output_nullable=end.output_nullable))
-    if {t.input for t in final.aggregates} != by_output.keys():
-        return None
-    return replace(final, input=partial.input, aggregates=tuple(traits), phase="undefined")
-
-
-def _counted_prefixes(nodes, schemas, uses, routes, locations, tasks, total_projection):
-    """Preserve the size of a serial counted prefix or one scalar choice.
-
-    A COUNT of required values observes only the size. For a global cap
-    K, retaining at least min(K, shard size) occurrences per task suffices.
-    A COUNT/MIN scalar under LIMIT 1 also observes the selected value.
-    Require an unordered read and serial gather. Any eligible occurrence
-    can be kept locally and selected globally, including a NULL payload.
-    """
-    admitted = set()
-    if schemas is None:
-        return admitted
-    for group in nodes.values():
-        if (not isinstance(group, Aggregate) or group.phase not in {"intermediate", "final"}
-                or group.keys or group.distinct_all or not group.aggregates
-                or any(t.distinct or t.unwrap or t.state for t in group.aggregates)):
-            continue
-        prefix = nodes[group.input]
-        if (not isinstance(prefix, Project) or prefix.logical_window
-                or any(c.require_total or c.error_on_null or c.require_at_most_one is not None
-                       or not _total_probe_expression(c.expression) for c in prefix.columns)):
-            continue
-        limit = nodes[prefix.input]
-        if (not isinstance(limit, Limit) or limit.phase != "final" or limit.offset is not None
-                or limit.ensure_at_most_one or limit.count.kind != "literal" or limit.count.value <= 0):
-            continue
-        counts = all(t.function == "count" and not schemas[group.input][t.input].nullable for t in group.aggregates)
-        picked = (group.phase == "intermediate" and limit.count.value == 1
-                  and len(group.aggregates) == 2 and {t.function for t in group.aggregates} == {"count", "min"})
-        if not counts and not picked:
-            continue
-        # A local LIMIT or a per-task COUNT can multiply the cap. Require
-        # one gather before LIMIT and one copy all the way to COUNT.
-        if (any(uses[n.id] != 1 for n in (limit, prefix))
-                or any(tasks[locations[n.id]] != 1 for n in (limit, prefix, group))):
-            continue
-        consumer = limit
-        source = nodes[limit.input]
-        while total_projection(source) and locations[source.id] == locations[limit.id] and uses[source.id] == 1:
-            consumer, source = source, nodes[source.input]
-        edge = routes.get((consumer.id, 0))
-        if edge is None or uses[source.id] != 1:
-            continue
-        if isinstance(source, Scan) and edge.kind == "union_all" and not edge.parallel:
-            local = source.task_items_limit
-        elif counts and isinstance(source, Sort) and edge.kind == "merge":
-            # The edge pass already checked the complete order. A local
-            # top K also retains min(K, shard size) occurrences.
-            local = source.limit
-        else:
-            continue
-        if local is not None and local.value < limit.count.value:
-            continue
-        admitted.update((source.id, limit.id))
-        # Intermediate counts still need a matching final reduction.
-        if group.phase == "final":
-            admitted.add(group.id)
-    return admitted
-
-
-def _logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None):
-    graph = snapshot.stage_graph
-    if graph is None or snapshot.plan.subplans:
-        return None
-    tasks = stage_task_counts(snapshot)
-    nodes = snapshot.plan.node_map()
-    inert_limits = _order_insensitive_limits(snapshot, nodes, row_bound) if any(isinstance(n, Limit) for n in nodes.values()) else ()
-    parents = {child: node for node in nodes.values() for child in plan_node_inputs(node)}
-    uses = Counter(child for node in nodes.values() for child in plan_node_inputs(node))
-    if set(uses) != nodes.keys() - {snapshot.plan.root}:
-        return None
-    hubs = {}
-    for stage in graph.stages:
-        if len(stage.outputs) == 1:
-            continue
-        producer = replicate_input(nodes, [out.node for out in stage.outputs], set(stage.nodes), schemas)
-        if producer is None:
-            return None
-        hubs[producer] = len(stage.outputs)
-    if any(count != hubs.get(child, 1) for child, count in uses.items()):
-        return None
-    # Independent visits of a shared bag must keep every correlated choice.
-    # A sort can choose a tie order and a limit can select a different subset.
-    pending = list(hubs)
-    visited = set()
-    while pending:
-        current = pending.pop()
-        if current not in visited:
-            visited.add(current)
-            shared = nodes[current]
-            if isinstance(shared, (Limit, Sort)) or (isinstance(shared, Project) and shared.logical_window):
-                return None
-            pending.extend(plan_node_inputs(nodes[current]))
-
-    safe_unwraps = set()
-    if isinstance(row_bound, TableRowBounds) and row_bound.not_null_columns:
-        safe_unwraps = {site for site, field in stored_unwraps(snapshot).items() if field in row_bound.not_null_columns}
-
-    def total_projection(node):
-        # A local limit changes how many rows evaluate these expressions.
-        # A reviewed pure UDF can move with the selected row. Its arguments
-        # must also be total, and the merge keys still need direct aliases.
-        return (isinstance(node, Project) and node.ordered and not node.logical_window
-                and all((not c.error_on_null and not c.require_total or (node.id, c.output) in safe_unwraps)
-                        and c.require_at_most_one is None and _total_probe_expression(c.expression, native_udfs=True)
-                        for c in node.columns))
-
-    merged_sources = {}
-    routes = {}
-    locations = {n: stage.id for stage in graph.stages for n in stage.nodes}
-    inputs = {stage.id: stage_input_slots(snapshot.plan, stage) for stage in graph.stages}
-    # A serial gather with one producer task transports that task's sequence
-    # unchanged. Client limits and result projections can occupy a separate
-    # final stage after the global merge and SQL LIMIT/OFFSET.
-    by_id = graph.stage_map()
-    incoming_edges = {(e.consumer, e.consumer_input): e for e in graph.edges}
-    outgoing_count = Counter(e.producer for e in graph.edges)
-    terminal_stages = {graph.root_stage}
-    stage = by_id[graph.root_stage]
-    while (len(stage.inputs) == 1 and tasks[stage.id] == 1
-           and all(isinstance(nodes[n], (Project, Limit)) for n in stage.nodes)):
-        edge = incoming_edges[stage.id, 0]
-        if (edge.kind != "union_all" or edge.parallel or tasks[edge.producer] != 1
-                or outgoing_count[edge.producer] != 1):
-            break
-        terminal_stages.add(edge.producer)
-        stage = by_id[edge.producer]
-    for edge in graph.edges:
-        parent, index, producer = inputs[edge.consumer][edge.consumer_input]
-        if edge.kind == "broadcast":
-            # With multiple consumers only a join may use the replicated side.
-            if tasks[edge.consumer] != 1 and not isinstance(nodes[parent], (Join, MarkJoin)):
-                return None
-        elif edge.kind == "merge":
-            source = nodes[producer]
-            order = edge.order
-            while total_projection(source) and locations[source.id] == edge.producer:
-                aliases = {c.output: c.expression.column for c in source.columns if c.expression.kind == "column"}
-                if any(k.column not in aliases for k in order):
-                    return None
-                order = tuple(replace(k, column=aliases[k.column]) for k in order)
-                source = nodes[source.input]
-            if not isinstance(source, Sort) or source.order != order or locations[source.id] != edge.producer:
-                return None
-            if (source.id, edge.consumer) in merged_sources:
-                return None
-            merged_sources[source.id, edge.consumer] = (nodes[parent], source.id != producer)
-        elif edge.kind not in {"map", "hash_shuffle", "union_all"}:
-            return None
-        routes[parent, index] = edge
-
-    shard_routes = column_shard_routes(snapshot, schemas) if schemas is not None else {}
-
-    def real_inputs(node):
-        # A NULL-padded tuple can occur on multiple tasks. Only a side
-        # that contributes a real row on every output carries its route.
-        if isinstance(node, MarkJoin):
-            return (0,)
-        if isinstance(node, Join):
-            return tuple(i for i, payload in enumerate(shape(node.kind).payloads) if payload is Payload.PRESENT)
-        return ()
-
-    @cache
-    def forwarded_hash(key, storage=None):
-        """Recover the ordered hash vector of rows forwarded by a Map.
-
-        A preceding shuffle can be reused by several probes. Walk only
-        local or one-to-one edges. Broadcast, merge and union lose ownership.
-        For a storage shuffle we need that particular scan and the keys
-        that were hashed there, even if an intermediate Map renamed them.
-        """
-        node = nodes[key]
-        if isinstance(node, Scan) and storage is not None:
-            origin, keys = shard_routes[storage.id]
-            return replace(storage, keys=keys) if locations[node.id] == origin else None
-        if isinstance(node, (Project, Filter, Aggregate)):
-            ports = (0,)
-        else:
-            ports = real_inputs(node)
-        for index in ports:
-            route = routes.get((key, index))
-            if route is None or route.kind == "map":
-                route = forwarded_hash(plan_node_inputs(node)[index], storage)
-            elif storage is not None or route.hash_function == "ColumnShardHashV1":
-                # Crossing a second shuffle loses the original layout.
-                continue
-            if not route or route.kind != "hash_shuffle":
-                continue
-            if isinstance(node, Project):
-                copies = {c.expression.column: c.output for c in node.columns
-                          if c.expression.kind == "column" and not c.error_on_null and not c.require_total
-                          and c.require_at_most_one is None}
-                if node.logical_window or not all(k in copies for k in route.keys):
-                    continue
-                route = replace(route, keys=tuple(copies[k] for k in route.keys))
-            if isinstance(node, Aggregate) and (node.distinct_all or not set(route.keys).issubset(node.keys)):
-                continue
-            return route
-        return None
-
-    def hash_partition(edge, child, other):
-        if edge is None or edge.kind == "hash_shuffle":
-            return edge
-        if edge.kind != "map":
-            return None
-        storage = other if other is not None and other.id in shard_routes else None
-        return forwarded_hash(child.id, storage)
-
-    def distributed_join(node):
-        edges = [routes.get((node.id, i)) for i in (0, 1)]
-        broadcast = [i for i, edge in enumerate(edges) if edge and edge.kind == "broadcast"]
-        if len(broadcast) == 1:
-            # Every pair appears on the task owning its nonbroadcast row.
-            replicated = broadcast[0]
-            if isinstance(node, MarkJoin):
-                return replicated == 1
-            kept = "left" if replicated == 1 else "right"
-            return node.kind in {"inner", "cross", kept, kept + "_semi", kept + "_anti"}
-        left = hash_partition(edges[0], nodes[node.left], edges[1])
-        right = hash_partition(edges[1], nodes[node.right], edges[0])
-        if schemas is None or left is None or right is None:
-            return False
-        if left.hash_function != right.hash_function or len(left.keys) != len(right.keys) or not left.keys:
-            return False
-        # Matching rows hash to one task when the complete routing vectors
-        # consist of join equalities on the same hash representation.
-        matches = {(k.left, k.right) for k in node.keys}
-        for lkey, rkey in zip(left.keys, right.keys):
-            ltype, rtype = schemas[node.left][lkey].type, schemas[node.right][rkey].type
-            decimal_key = left.hash_function == "HashV2" and is_decimal_type(ltype)
-            if ((lkey, rkey) not in matches or not (ltype in INTEGER_TYPES | STRING_TYPES or decimal_key)
-                    or shuffle_key_type(left.hash_function, ltype) != shuffle_key_type(right.hash_function, rtype)):
-                return False
-        return True
-
-    def rowwise_project(node):
-        if not isinstance(node, Project) or node.logical_window:
-            return False
-        return not project_effects(node).has_windows
-
-    def merged_sort(node, stage, expected_limit=None):
-        match = merged_sources.get((node.id, stage))
-        if match is None:
-            return False
-        consumer, projected_source = match
-        if node.limit is None:
-            return True
-        # A local top K suffices for the global top K, including ties. Between
-        # merge and the matching limit, only total row-wise maps are admitted.
-        while (rowwise_project(consumer) and locations[consumer.id] == stage
-               and (not projected_source or total_projection(consumer))):
-            consumer = parents.get(consumer.id)
-        return (isinstance(consumer, Limit) and consumer.count == node.limit
-                and consumer.offset is None and not consumer.ensure_at_most_one
-                and locations[consumer.id] == stage and tasks[stage] == 1
-                and (expected_limit is None or consumer.id == expected_limit))
-
-    def union_prefixes(top, union):
-        # A global top K needs at most K rows from each UNION ALL arm.
-        # Restricting a global tie order to each arm realizes any legal prefix.
-        # Check the ordering columns through the arm's positional mapping.
-        redundant = set()
-        for arm in union.inputs:
-            limit = nodes[arm.node]
-            if not isinstance(limit, Limit) or limit.count != top.limit or limit.offset is not None or limit.ensure_at_most_one:
-                continue
-            stage = locations[limit.id]
-            names = [arm.columns[union.output.index(k.column)] for k in top.order]
-            branch = nodes[limit.input]
-            while rowwise_project(branch) and locations[branch.id] == stage:
-                aliases = {c.output: c.expression.column for c in branch.columns if c.expression.kind == "column"}
-                names = [aliases.get(k) for k in names]
-                branch = nodes[branch.input]
-            order = tuple(replace(k, column=name) for k, name in zip(top.order, names))
-            if (isinstance(branch, Sort) and branch.order == order and branch.limit == limit.count
-                    and merged_sort(branch, stage, limit.id)):
-                redundant.update((branch.id, limit.id))
-        return redundant
-
-    def identity_projection(node):
-        outputs = tuple(Projection(name, Expr("column", column=name)) for name in schemas[node.input])
-        return Project(node.id, node.input, outputs, True)
-
-    def unordered_input(limit):
-        # A local cap on a bag can choose any occurrences in that task.
-        # Row-wise operators below it keep the same qualifying occurrences
-        # on both sides. A Window or Sort could expose a specific prefix.
-        source = nodes[limit.input]
-        while True:
-            if isinstance(source, Limit) and source.offset is None and not source.ensure_at_most_one:
-                source = nodes[source.input]
-            elif isinstance(source, Filter) and _total_probe_expression(source.predicate):
-                source = nodes[source.input]
-            elif total_projection(source):
-                source = nodes[source.input]
-            else:
-                return (isinstance(source, (Scan, Aggregate, Join, MarkJoin))
-                        or (isinstance(source, UnionAll) and not source.ordered))
-
-    def unordered_local_limit(node, count):
-        # To produce an unordered global Take(K) after Skip(S), each task
-        # only needs K+S occurrences. Any permitted global subset can be
-        # retained locally and filled to the cap with other occurrences.
-        available = count.value
-        while (outer := parents.get(node.id)) is not None:
-            edge = routes.get((outer.id, 0))
-            if edge is not None and (edge.kind != "union_all" or edge.parallel or tasks[edge.consumer] != 1):
-                return False
-            if isinstance(outer, Limit) and not outer.ensure_at_most_one:
-                if locations[outer.id] == graph.root_stage:
-                    return edge is not None and (outer.count.value == 0 or
-                                                 available >= outer.count.value + (outer.offset.value if outer.offset else 0))
-                if outer.offset is not None:
-                    return False
-                available = min(available, outer.count.value)
-            elif not total_projection(outer) or edge is not None:
-                return False
-            node = outer
-        return False
-
-    def colocated_input(node, index, keys):
-        """Rows equal on these fields must arrive at the same task."""
-        if not keys:
-            return False
-        edge = routes.get((node.id, index))
-        if edge is not None:
-            if edge.kind == "hash_shuffle":
-                return bool(edge.keys) and set(edge.keys).issubset(keys)
-            if edge.kind != "map":
-                return False
-        child = nodes[plan_node_inputs(node)[index]]
-        if isinstance(child, Scan):
-            table = snapshot.table_map()[child.table]
-            columns = table.column_map()
-            fields = {c.source for c in child.columns if c.output in keys}
-            return any(set(key.columns).issubset(fields) and all(
-                columns[k].type in INTEGER_TYPES | STRING_TYPES and (not key.nulls_distinct or not columns[k].nullable)
-                for k in key.columns) for key in table.unique_keys)
-        if isinstance(child, Filter):
-            return colocated_input(child, 0, keys)
-        if isinstance(child, Project):
-            return colocated_input(child, 0, {c.expression.column for c in child.columns
-                                              if c.output in keys and c.expression.kind == "column"})
-        if isinstance(child, Aggregate) and child.keys:
-            fields = ({t.input for t in child.aggregates if t.output in keys} if child.distinct_all else keys)
-            return colocated_input(child, 0, fields.intersection(child.keys))
-        if schemas is not None:
-            for side in real_inputs(child):
-                source = plan_node_inputs(child)[side]
-                if colocated_input(child, side, keys.intersection(schemas[source])):
-                    return True
-        return False
-
-    terminal_sorts = {source for source, stage in merged_sources if stage in terminal_stages
-                      and merged_sort(nodes[source], stage)}
-    redundant = set()
-    if schemas is not None:
-        for top in snapshot.plan.nodes:
-            if isinstance(top, Sort) and top.limit is not None and isinstance(union := nodes[top.input], UnionAll):
-                if not union.ordered and merged_sort(top, graph.root_stage):
-                    redundant.update(union_prefixes(top, union))
-    result = []
-    numbered = []
-    counted = _counted_prefixes(nodes, schemas, uses, routes, locations, tasks, total_projection)
-    skipped = _plan_descendants(nodes, group_cut[0]) if group_cut else set()
-    for node in snapshot.plan.nodes:
-        if node.id in skipped:
-            if node.id == group_cut[0]:
-                result.extend(group_cut[1])
-            continue
-        count = tasks[locations[node.id]]
-        if node.id in counted:
-            if isinstance(node, Scan):
-                node = replace(node, pushed_limit=None)
-            elif isinstance(node, Sort):
-                node = replace(node, phase="undefined", limit=None)
-            else:
-                node = replace(node, phase="undefined")
-        elif node.id in redundant:
-            node = identity_projection(node)
-        elif isinstance(node, Aggregate):
-            if node.phase == "intermediate":
-                consumer = parents.get(node.id)
-                if not isinstance(consumer, Aggregate) or consumer.phase != "final":
-                    return None
-                continue
-            if node.phase != "final":
-                return None
-            partial = nodes[node.input]
-            if not isinstance(partial, Aggregate) or partial.phase != "intermediate":
-                return None
-            if count > 1 and not colocated_input(node, 0, set(node.keys)):
-                return None
-            node = _combined_group(partial, node)
-            if node is None:
-                return None
-        elif isinstance(node, Scan):
-            if node.pushed_limit is not None:
-                effective = node.task_items_limit
-                if effective is not None:
-                    # Every shard reads a subset of this same bounded table.
-                    table = snapshot.table_map()[node.table]
-                    if row_bound is None or table_rows(row_bound, table) > effective.value:
-                        if not unordered_local_limit(node, effective):
-                            return None
-                node = replace(node, pushed_limit=None)
-        elif isinstance(node, EmptySource):
-            if count != 1:
-                return None
-        elif isinstance(node, UnionAll):
-            if node.ordered:
-                return None
-        elif isinstance(node, Project):
-            effects = project_effects(node)
-            numbers = [rank for rank in effects.ranks if rank.kind == "window_row_number"]
-            if bool(effects.row_windows or numbers) != node.logical_window:
-                return None
-            if numbers:
-                # All functions in this Window share one validated partition.
-                numbered.append((node.input, numbers[0].partition_by))
-            # ANSI rank and whole-partition aggregates see the full partition
-            # after a gather or when every peer of its partition key is local.
-            if count > 1 and any(not colocated_input(node, 0, set(w.partition_by or ()))
-                                 for w in (*effects.ranks, *effects.partition_windows, *effects.row_windows)):
-                return None
-            if effects.ranks and node.id in hubs:
-                node = replace(node, logical_window=True)
-        elif isinstance(node, (Join, MarkJoin)):
-            if count > 1 and not distributed_join(node):
-                return None
-        elif isinstance(node, Sort):
-            if count > 1 or locations[node.id] not in terminal_stages:
-                if node.id not in terminal_sorts:
-                    return None
-                node = replace(node, limit=None)
-            node = replace(node, phase="undefined")
-        elif isinstance(node, Limit):
-            if node.ensure_at_most_one:
-                return None
-            if count != 1 or locations[node.id] not in terminal_stages:
-                # Zero is order-insensitive but still removes every row.
-                local_prefix = (node.offset is None and unordered_input(node)
-                                and unordered_local_limit(node, node.count))
-                if schemas is None or not ((node.count.value != 0 and node.id in inert_limits) or local_prefix):
-                    return None
-                node = identity_projection(node)
-            else:
-                outer = parents.get(node.id)
-                # A global prefix can be discarded when the next slice only
-                # reads rows inside it, including every skipped occurrence.
-                if (schemas is not None and node.offset is None and isinstance(outer, Limit)
-                        and not outer.ensure_at_most_one and locations[outer.id] == locations[node.id]
-                        and node.count.value >= outer.count.value + (outer.offset.value if outer.offset else 0)):
-                    node = identity_projection(node)
-                else:
-                    node = replace(node, phase="undefined")
-        elif not isinstance(node, Filter):
-            return None
-        result.append(node)
-    folded = replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(result)), stage_graph=None)
-    for source, partition in numbered:
-        if schemas is None or row_bound is None:
-            return None
-        maximum = input_cardinality_bound(folded, source, row_bound, schemas, group_columns=partition)
-        if maximum is None or maximum >= 1 << 64:
-            return None
-    return folded
+from .physical_folding import fold_endpoint, logical_endpoint as _logical_endpoint
+from .types import DOUBLE, INTEGER_TYPES, STRING_TYPES, is_exact_group_type
 
 
 def single_row_endpoint(before, after, row_bound):
@@ -549,14 +33,15 @@ def single_row_endpoint(before, after, row_bound):
     shape = single_row_shape(before.snapshot)
     if shape is None:
         return None
-    folded = _logical_endpoint(after.snapshot, after.schemas, row_bound=row_bound)
-    if folded is None:
+    fold = fold_endpoint(after.snapshot, after.schemas, row_bound=row_bound)
+    if fold is None:
         return None
+    folded = fold.candidate
     try:
         ValidatedPlan(folded)
     except SnapshotError:
         return None
-    return (shape.method, folded) if single_row_shape(folded) == shape else None
+    return (shape.method, folded, fold.check) if single_row_shape(folded) == shape else None
 
 
 def _subtree(snapshot, nodes, root, output):
@@ -1761,12 +1246,18 @@ def _checked_text_endpoint(plan):
         return None
 
 
-def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact_avg_inputs=False, exact_moment_inputs=False):
-    """Both inputs are validated. Row-locality, totality and headroom are checked again on the folded plan."""
+def proves_endpoint(before, after, row_bound, **conditions) -> bool:
+    """Boolean interface for callers that only test eligibility."""
+    return endpoint_proof(before, after, row_bound, **conditions) is not None
+
+
+def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_avg_inputs=False,
+                   exact_moment_inputs=False) -> Step | None:
+    """Return only the successful derivation. A physical fold alone proves no comparison."""
     from .some_reduction import equivalent
     from .some_selection import staged_some
     if before.snapshot.has_scan_error or after.snapshot.has_scan_error:
-        return False  # Evaluate failures on the shared input, including every buffered result.
+        return None  # Evaluate failures on the shared input, including every buffered result.
     # A regrouping can change both rounding and which signed zero or NaN
     # payload survives. Keep both stages in the schedule-aware evaluator.
     for node in after.snapshot.plan.nodes:
@@ -1774,74 +1265,92 @@ def proves_endpoint(before, after, row_bound, *, initial_group_limit=None, exact
             any(t.binary64_reduction or t.interval_sum for t in node.aggregates)
             or any(after.schemas[node.input][k].type == DOUBLE for k in node.keys)
         ):
-            return False
+            return None
     if staged_some(after.snapshot):
-        return equivalent(before.snapshot, after.snapshot, row_bound)
-    candidate = _logical_endpoint(after.snapshot, after.schemas, row_bound=row_bound)
-    if candidate is None:
-        candidate = _grouped_union_replacement(before, after, row_bound, initial_group_limit, exact_avg_inputs, exact_moment_inputs)
-    if candidate is None:
-        if not _split_scalar_groups(before, after, row_bound, initial_group_limit=initial_group_limit,
-                                    exact_avg_inputs=exact_avg_inputs, exact_moment_inputs=exact_moment_inputs):
-            return False
+        return step("staged_some") if equivalent(before.snapshot, after.snapshot, row_bound) else None
+
+    conditions = dict(initial_group_limit=initial_group_limit, exact_avg_inputs=exact_avg_inputs,
+                      exact_moment_inputs=exact_moment_inputs)
+    folded = fold_endpoint(after.snapshot, after.schemas, row_bound=row_bound)
+    if folded is not None:
+        candidate, placement = folded.candidate, folded.check
+    else:
+        candidate = _grouped_union_replacement(before, after, row_bound, **conditions)
+        if candidate is None:
+            if not _split_scalar_groups(before, after, row_bound, **conditions):
+                return None
+            analyze_validated(before)
+            analyze_validated(after)
+            return step("split_scalar_groups")
+        placement = step("grouped_union_replacement")
+
+    def matched(rule, observation):
         analyze_validated(before)
         analyze_validated(after)
-        return True
+        return step("physical_endpoint", (placement, step(rule, observation=observation)))
+
     try:
         schemas = after.schemas if candidate.plan == after.snapshot.plan else ValidatedPlan(candidate).schemas
     except SnapshotError:
-        return False
+        return None
     proved = proven_observation(before.snapshot, candidate, before_evaluation=True, row_bound=row_bound,
-                                schemas=(before.schemas, schemas), preserve_scan_order=False,
-                                initial_group_limit=initial_group_limit, exact_avg_inputs=exact_avg_inputs, exact_moment_inputs=exact_moment_inputs)
-    if proved is None and _returned_scalar(before, candidate, schemas, row_bound):
-        proved = "bag"
-    if proved is None and len(before.snapshot.plan.subplans) >= 2:
+                                schemas=(before.schemas, schemas), preserve_scan_order=False, **conditions)
+    if proved is not None:
+        return matched("logical_congruence", proved)
+    if _returned_scalar(before, candidate, schemas, row_bound):
+        return matched("returned_scalar", "bag")
+    if len(before.snapshot.plan.subplans) >= 2:
         from .returned_scalars import returned_endpoint
         if returned_endpoint(before, after, candidate, row_bound):
-            proved = "bag"
-    if proved is None and (success := common_success(before.snapshot, after.snapshot, candidate)):
+            return matched("returned_scalars", "bag")
+    if success := common_success(before.snapshot, after.snapshot, candidate):
         try:
             success_schemas = tuple(ValidatedPlan(s).schemas for s in success)
         except SnapshotError:
-            return False
+            return None
         proved = proven_observation(*success, before_evaluation=True, row_bound=row_bound,
                                     schemas=success_schemas, preserve_scan_order=False)
-    if proved is None and before.snapshot.plan.subplans and _membership_scalars(before, after, candidate, schemas, row_bound):
-        proved = "bag"
-    if proved is None and before.snapshot.plan.subplans:
+        if proved is not None:
+            return matched("common_success", proved)
+    if before.snapshot.plan.subplans:
+        if _membership_scalars(before, after, candidate, schemas, row_bound):
+            return matched("membership_scalars", "bag")
         proved = subquery_observation(before, candidate, schemas, row_bound)
-    if proved is None:
-        reduced = simplify_probe_inputs(candidate, schemas)
-        if reduced is not None:
-            try:
-                reduced_schemas = ValidatedPlan(reduced).schemas
-            except SnapshotError:
-                return False
-            proved = proven_observation(before.snapshot, reduced, before_evaluation=True, row_bound=row_bound,
-                                        schemas=(before.schemas, reduced_schemas), preserve_scan_order=False)
-            if proved is None and before.snapshot.plan.subplans:
-                proved = subquery_observation(before, reduced, reduced_schemas, row_bound)
-    if proved is None and any(project_effects(n).partition_windows for n in before.snapshot.plan.nodes
-                              if isinstance(n, Project)):
+        if proved is not None:
+            return matched("subquery_congruence", proved)
+    reduced = simplify_probe_inputs(candidate, schemas)
+    if reduced is not None:
+        try:
+            reduced_schemas = ValidatedPlan(reduced).schemas
+        except SnapshotError:
+            return None
+        proved = proven_observation(before.snapshot, reduced, before_evaluation=True, row_bound=row_bound,
+                                    schemas=(before.schemas, reduced_schemas), preserve_scan_order=False)
+        if proved is not None:
+            return matched("simplify_probe_inputs", proved)
+        if before.snapshot.plan.subplans:
+            proved = subquery_observation(before, reduced, reduced_schemas, row_bound)
+            if proved is not None:
+                return matched("simplified_subquery", proved)
+    if any(project_effects(n).partition_windows for n in before.snapshot.plan.nodes if isinstance(n, Project)):
         window = _window_endpoint(candidate, schemas, row_bound)
         if window is not None:
             try:
                 window_schemas = ValidatedPlan(window).schemas
             except SnapshotError:
-                return False
+                return None
             proved = proven_observation(before.snapshot, window, before_evaluation=True, row_bound=row_bound,
                                         schemas=(before.schemas, window_schemas), preserve_scan_order=False)
-    if proved is None:
-        left = _checked_text_endpoint(before)
-        if left is not None:
-            right = _checked_text_endpoint(after)
-            if right is not None and left.fingerprint == right.fingerprint:
-                return proves_endpoint(left.plan, right.plan, row_bound)
-        return False
-    analyze_validated(before)
-    analyze_validated(after)
-    return True
+            if proved is not None:
+                return matched("window_endpoint", proved)
+    left = _checked_text_endpoint(before)
+    if left is not None:
+        right = _checked_text_endpoint(after)
+        if right is not None and left.fingerprint == right.fingerprint:
+            child = endpoint_proof(left.plan, right.plan, row_bound)
+            if child is not None:
+                return step("checked_text", (child,))
+    return None
 
 
 def _concat_condition(before, checked):

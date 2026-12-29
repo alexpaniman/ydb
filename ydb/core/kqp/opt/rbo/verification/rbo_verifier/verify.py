@@ -12,6 +12,7 @@ from .analysis import AnalysisError, analyze_validated
 from .bounds import RowBound, at_most_rows, default_rows, validate_domain
 from .errors import ObservationSchemaMismatch, RelationError, SchemaMismatch, SolverError, VerificationError
 from .evaluation import BoundaryObserver, INTEGRAL_AVG_EXCLUSION
+from .evidence import Step
 from .ir import (
     NativeContextBoundary, NativeWindowProgram, ResultObservation, Snapshot, plan_node_inputs,
 )
@@ -334,6 +335,7 @@ class _Singleton:
 
     method: Method
     folded: Snapshot | None = None  # Logical counterpart of a staged endpoint.
+    placement: Step | None = None
     rows = 1
 
 

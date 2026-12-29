@@ -332,6 +332,22 @@ def phased_interval(micros):
 
 
 class EndpointCongruenceTest(unittest.TestCase):
+    def test_partial_aggregate_needs_placement_state_and_a_matching_logical_result(self):
+        logical, physical = aggregate_pair()
+        proof = physical_congruence.endpoint_proof(ValidatedPlan(logical), ValidatedPlan(physical), 2)
+        placement, result = proof.children
+        self.assertEqual(placement.rule, "stage_placement")
+        group, = placement.children
+        self.assertEqual(group.rule, "combine_partial_and_final_aggregate")
+        checks = dict(group.facts)
+        self.assertEqual((checks["partial"], checks["final"]), ("partial", "group"))
+        self.assertEqual(checks["ownership"], "single_task")
+        self.assertEqual(checks["state_types"], ("Int64",))
+        self.assertEqual(checks["merge_functions"], ("sum",))
+        self.assertEqual(dict(result.facts)["observation"], "bag")
+        for pair in (aggregate_pair(final_function="max"), aggregate_pair(missing=True)):
+            self.assertIsNone(physical_congruence.endpoint_proof(*map(ValidatedPlan, pair), 2))
+
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_interval_overflow_can_reset_a_partial_sum_before_the_next_row(self):
         day = 86_400_000_000
