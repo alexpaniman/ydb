@@ -37,8 +37,11 @@ The table gives the differences observed on the main `32979253d20` build.
 
 For [#64058](https://github.com/ydb-platform/ydb/issues/64058), `Mod` stores
 keys 2 and 4 across two MODULO_N shards. The other table stores `(1,2)` and
-`(2,4)`. With one exchange eliminated, the join loses key 4. Both controls
-return both rows. One keeps the exchange and the other uses uniform shards.
+`(2,4)`. With one exchange eliminated, the join loses key 4. Inspect the
+`new_hash_exchanges` field for the actual `DqCnHashShuffle` lines. The
+failing plan uses a single `ColumnShardHashV1`. The two controls return
+both rows. One uses two `HashV2` exchanges and the other uses a single
+`ColumnShardHashV1` with uniform shards.
 This is a runtime reproduction. The [offline experiment](../HISTORICAL_MUTATIONS.md#inject-before-native-lowering)
 reports the missing co-partitioning evidence. The two cases where both
 engines agree on the wrong answer illustrate why the verifier compares the

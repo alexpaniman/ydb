@@ -129,6 +129,12 @@ def main():
         for mode in ("legacy", "new"):
             work = args.work / f"{test.name}-{mode}"
             entry[mode] = replay(work, binary, mode == "new", test.query, files)
+            if mode == "new" and test.query.startswith("Sharding"):
+                # The hint is a request. Keep the actual exchanges separate
+                # from the SQL answer when comparing a future optimizer.
+                program = (work / "program.yql").read_text()
+                entry["new_hash_exchanges"] = [line.strip() for line in program.splitlines()
+                                               if "(DqCnHashShuffle " in line]
         report["results"][test.name] = entry
         print(test.name, json.dumps(entry), flush=True)
     with (args.work / "results.json").open("x") as stream:
