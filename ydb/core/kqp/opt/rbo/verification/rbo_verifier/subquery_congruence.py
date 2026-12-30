@@ -10,6 +10,7 @@ from .ir import (
     ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
     _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs, query_parameters, snapshot_expressions,
 )
+from .scalar_inputs import closed_lookup, counted_scalar, has_only_blocking_limits
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, is_decimal_type, key_matches_itself
 from .logical_congruence import input_cardinality_bound, proven_observation, required_filter_columns
 from .shared_subtrees import order_independent_groups
@@ -348,10 +349,9 @@ def _scalar_count_fits(context, group, row_bound):
 
 def _distinct_count_source(context, guard, row_bound):
     """Find a bag whose distinct integer keys are counted by the scalar guard."""
-    from .physical_congruence import _closed_lookup
     nodes = context.nodes
     group = nodes[nodes[guard].input]
-    # _counted_scalar established COUNT of a required field, so every
+    # counted_scalar established COUNT of a required field, so every
     # group counts once, including a group for the NULL key.
     _, unique = projection_chain(nodes, nodes[group.input])
     if (not isinstance(unique, Aggregate) or len(unique.keys) != 1
@@ -378,7 +378,7 @@ def _distinct_count_source(context, guard, row_bound):
         if value.kind != "column" or context.schemas[source.input][value.column].type != kind:
             return None
         source, key = nodes[source.input], value.column
-    return _closed_lookup(context.snapshot, nodes, source.id, key)
+    return closed_lookup(context.snapshot, nodes, source.id, key)
 
 
 def _checked_join_form(context, guard, value, row_bound):
@@ -415,7 +415,7 @@ def _checked_join_form(context, guard, value, row_bound):
             or probe.type != context.schemas[guard][value].type
             or value in _live_fields(context, skip_predicates={site_id})[guard]):
         return None
-    # _counted_scalar established a keyless COUNT/MIN with one output
+    # counted_scalar established a keyless COUNT/MIN with one output
     # even on empty input. Each probe reaches the same comparison once.
     # With no probes the guarded right input remains in the same position.
     group = nodes[nodes[guard].input]
@@ -556,12 +556,12 @@ def _split_checked_filter(context, guards):
 
 def checked_filter_observation(before, after, row_bound, originals):
     """Compare the guarded sites as well as the complete successful bags."""
-    from .physical_congruence import _counted_scalar, _has_only_blocking_limits
     from .projection_congruence import _total_at_site, projected_observation
+
     if (after.snapshot.plan.subplans or before.snapshot.semantic_mode or after.snapshot.semantic_mode
             or not any(isinstance(n, Project) and any(c.require_at_most_one is not None for c in n.columns)
                        for n in before.snapshot.plan.nodes)
-            or any(s.stage_graph or not _has_only_blocking_limits(s) for s in originals)):
+            or any(s.stage_graph or not has_only_blocking_limits(s) for s in originals)):
         return None
     forms = []
     checks = []
@@ -589,7 +589,7 @@ def checked_filter_observation(before, after, row_bound, originals):
                     return None
                 for c in node.columns:
                     if c.require_at_most_one is not None:
-                        if node.id in guards or _counted_scalar(nodes, node, c, side.schemas) is None:
+                        if node.id in guards or counted_scalar(nodes, node, c, side.schemas) is None:
                             return None
                         guards[node.id] = c.output
                         nodes[node.id] = replace(node, columns=tuple(

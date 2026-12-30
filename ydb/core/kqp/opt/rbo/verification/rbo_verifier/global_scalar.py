@@ -13,16 +13,16 @@ from functools import cache
 
 from .analysis import ValidatedPlan
 from .ir import (
-    Aggregate, Column, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan,
+    Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan,
     Snapshot, SnapshotError, Sort, UnionAll, _plan_descendants, _total_probe_expression,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .logical_scalar import GuardReduction, _plain_projection, bounded_page, comparison_input, read_conditions
+from .logical_scalar import GuardReduction, _plain_projection, comparison_input, read_conditions
 from .outcomes import GuardKind, ScalarGuard
-from .physical_congruence import (
-    _closed_lookup, _counted_scalar, _has_only_blocking_limits, _lookup_survives_probe, guarded_logical_bags,
-)
 from .scalar_decision import ReadConditions
+from .scalar_inputs import (
+    bounded_page, closed_lookup, counted_scalar, has_only_blocking_limits, lookup_survives_probe,
+)
 from .subquery_rules import copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type
 
@@ -130,7 +130,7 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
     """Recognize one scalar call or its checked COUNT/MIN expansion."""
     if snapshot.semantic_mode or snapshot.stage_graph:
         return None
-    skip = 0 if _has_only_blocking_limits(snapshot) else _sorted_offset(snapshot)
+    skip = 0 if has_only_blocking_limits(snapshot) else _sorted_offset(snapshot)
     if skip is None:
         return None
     plan = snapshot.plan
@@ -163,7 +163,7 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
         if checked.logical_window or any(c.expression.kind != "column" or c.error_on_null or c.require_total
                                          for c in checked.columns):
             return None
-        counted = _counted_scalar(nodes, checked, column, schemas)
+        counted = counted_scalar(nodes, checked, column, schemas)
         if counted is None:
             return None
         use = _checked_use(nodes, schemas, site, visible, checked, column)
@@ -185,8 +185,8 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
         return None
     if use is None:
         return None
-    outer = _closed_lookup(snapshot, nodes, use.probe, allow_branches=True)
-    inner = _closed_lookup(snapshot, nodes, lookup, output, allow_branches=True)
+    outer = closed_lookup(snapshot, nodes, use.probe, allow_branches=True)
+    inner = closed_lookup(snapshot, nodes, lookup, output, allow_branches=True)
     if outer is None or inner is None:
         return None
     # A comparison below the full sort must run even for an empty page.
@@ -210,7 +210,7 @@ def _must_probe(comparison: GlobalUse, schemas, bound) -> bool:
         probe = nodes[probe.input]
     # EmptySource denotes the single empty tuple, e.g. SELECT 1.
     return isinstance(probe, EmptySource) or (
-        isinstance(probe, Scan) and _lookup_survives_probe(comparison.lookup, probe, (), schemas, bound))
+        isinstance(probe, Scan) and lookup_survives_probe(comparison.lookup, probe, (), schemas, bound))
 
 
 def _covers_checked_probes(a, b, bound, schemas):
@@ -231,7 +231,7 @@ def _covers_checked_probes(a, b, bound, schemas):
     gate = nodes[checked.probe.plan.root]
     if not isinstance(gate, Filter):
         return False
-    wider = _closed_lookup(checked.probe, nodes, gate.input, allow_branches=True)
+    wider = closed_lookup(checked.probe, nodes, gate.input, allow_branches=True)
     if wider is None:
         return False
     return equal(wider, b.probe) if checked is a else equal(a.probe, wider)
@@ -248,7 +248,7 @@ def _closed_minimum(before, nodes, sub, bound):
             or minimum.unwrap or minimum.distinct or minimum.state is not None
             or not is_exact_group_type(minimum.output_type)):
         return None
-    lookup = _closed_lookup(before.snapshot, nodes, group.input, minimum.input)
+    lookup = closed_lookup(before.snapshot, nodes, group.input, minimum.input)
     if lookup is None:
         return None
     maximum = input_cardinality_bound(lookup, group.input, bound, before.schemas)
@@ -312,7 +312,7 @@ def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tupl
         return {}
 
     def use(plan, original):
-        if not _has_only_blocking_limits(original):
+        if not has_only_blocking_limits(original):
             return offset_use(original)
         return global_use(plan.snapshot, plan.schemas)
 
@@ -432,3 +432,92 @@ def guard_reduction(left, right, bound, originals) -> GuardReduction | None:
             return None
         maximum = max(maximum, limit)
     return GuardReduction(maximum, _unprobed(checked))
+
+
+def guarded_logical_bags(before, after, row_bound, checked=frozenset(), *, allow_branches=False):
+    """Use statically bounded lookups or count exclusions retained by the row evaluator."""
+    lookups = []
+    removable = set()
+    for side, validated in (("before", before), ("after", after)):
+        snapshot = validated.snapshot
+        if snapshot.stage_graph is not None:
+            return False
+        nodes = snapshot.plan.node_map()
+        for n in snapshot.plan.nodes:
+            if not isinstance(n, Project):
+                continue
+            for c in n.columns:
+                if c.require_at_most_one is None:
+                    continue
+                site = side, n.id, c.output
+                if (side, n.id) in checked:
+                    removable.add(site)
+                counted = counted_scalar(nodes, n, c, validated.schemas)
+                if counted is None:
+                    continue
+                group, sole = counted
+                lookup = closed_lookup(snapshot, nodes, group.input, sole.input, allow_branches=allow_branches)
+                if lookup is None:
+                    continue
+                maximum = input_cardinality_bound(lookup, group.input, row_bound, validated.schemas)
+                # A closed lookup with at most one row can never fail its
+                # count check, even if the consumer never demands the scalar.
+                # This says nothing about other checks in the same project.
+                if maximum is not None and maximum <= 1:
+                    removable.add(site)
+                if site in removable and maximum is not None and maximum < 1 << 64:
+                    lookups.append((lookup, sole.output_type, validated.schemas))
+
+    if not removable:
+        return False
+
+    def normalize(side, validated):
+        snapshot = validated.snapshot
+        original = snapshot.plan.node_map()
+        nodes = dict(original)
+        for node in snapshot.plan.nodes:
+            if isinstance(node, Project):
+                columns = tuple(replace(c, require_at_most_one=None) if (side, node.id, c.output) in removable else c
+                                for c in node.columns)
+                nodes[node.id] = replace(node, columns=columns)
+        descriptors = []
+        for sub in snapshot.plan.subplans:
+            if isinstance(sub, ScalarSubplan) and not sub.dependencies:
+                # The independent COUNT covers NULL rows and the entire
+                # closed lookup. Its global group exists even on empty input.
+                # On this domain MIN is NULL or the scalar's only value.
+                value = sub.output.column
+                source = closed_lookup(snapshot, original, sub.root, value, allow_branches=allow_branches)
+                if source is not None and any(
+                    sub.output.type == kind and proven_observation(
+                        source, target, before_evaluation=True, row_bound=row_bound,
+                        schemas=(validated.schemas, schemas), preserve_scan_order=False) == "bag"
+                    for target, kind, schemas in lookups
+                ):
+                    name = "$lookup_min." + sub.binding
+                    if name in nodes:
+                        return None
+                    trait = AggregateTrait(value, "min", value, sub.output.type, True, False, False)
+                    nodes[name] = Aggregate(name, sub.root, (), (trait,), "undefined", False)
+                    sub = replace(sub, root=name, output=replace(sub.output, nullable=True))
+            descriptors.append(sub)
+        return ValidatedPlan(replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes.values()),
+                                                            subplans=tuple(descriptors))))
+
+    try:
+        lhs, rhs = normalize("before", before), normalize("after", after)
+    except SnapshotError:
+        return False
+    if lhs is None or rhs is None:
+        return False
+    # Inlining can move one use of a shared table in front of other
+    # occurrences of that table. The bag proof can re-pair them, but
+    # still checks every normalized lookup and the complete consumer.
+    if proven_observation(lhs.snapshot, rhs.snapshot, before_evaluation=True, row_bound=row_bound,
+                          schemas=(lhs.schemas, rhs.schemas), preserve_scan_order=False) is not None:
+        return True
+    from .subquery_congruence import correlated_bag_observation
+    if rhs.snapshot.plan.subplans and not lhs.snapshot.plan.subplans:
+        lhs, rhs = rhs, lhs
+    return (matching_scalar_visits(lhs, rhs, row_bound)
+            or correlated_bag_observation(lhs, rhs, row_bound) is not None)

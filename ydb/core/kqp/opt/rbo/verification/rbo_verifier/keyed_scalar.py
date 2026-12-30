@@ -24,8 +24,8 @@ from .logical_scalar import (
     unordered_inputs,
 )
 from .outcomes import GuardKind, ScalarGuard, Side
-from .physical_congruence import _counted_scalar, _has_only_blocking_limits, _subtree
 from .scalar_decision import ReadConditions, ScalarDecision
+from .scalar_inputs import counted_scalar, has_only_blocking_limits, input_subtree
 from .subquery_rules import bag_consumer, copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type
 
@@ -189,7 +189,7 @@ def _obligations(form, join, group, count, bound, *, producer=False):
     if maximum is None or maximum >= 2**64:
         return None
     root = group.id if producer else join.id
-    counts = _subtree(snapshot, snapshot.plan.node_map(), root, (count,))
+    counts = input_subtree(snapshot, snapshot.plan.node_map(), root, (count,))
     return _Obligations(form, ValidatedPlan(counts))
 
 
@@ -281,7 +281,7 @@ def _correlated(validated, sub, bound, other):
 
 def _lookup(validated, checked, column, bound, timing, raw_guard):
     nodes = validated.snapshot.plan.node_map()
-    counted = _counted_scalar(nodes, checked, column, validated.schemas, allow_group_keys=True)
+    counted = counted_scalar(nodes, checked, column, validated.schemas, allow_group_keys=True)
     if not counted or not counted[0].keys:
         return None
     if timing == "consumer" and raw_guard == checked.id:
@@ -350,12 +350,12 @@ def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None, prefi
     needs_complete_prefix = False
     for side in originals:
         if timing is not None:
-            if not _has_only_blocking_limits(side):
+            if not has_only_blocking_limits(side):
                 return False
         elif any(isinstance(n, Limit) or (isinstance(n, Sort) and n.limit is not None) for n in side.plan.nodes):
             test = blocking_filter(side)
             if test is None or any(sub.consumers != (test.id,) for sub in side.plan.subplans):
-                if not prefix or not _has_only_blocking_limits(side):
+                if not prefix or not has_only_blocking_limits(side):
                     return False
                 needs_complete_prefix = True
     try:
@@ -512,7 +512,7 @@ def unprobed_key_bound(validated: ValidatedPlan) -> tuple[str, int] | None:
     (checked, column), = guards
     join = _attachment(validated, checked, column)
     nodes = snapshot.plan.node_map()
-    counted = _counted_scalar(nodes, checked, column, validated.schemas, allow_group_keys=True)
+    counted = counted_scalar(nodes, checked, column, validated.schemas, allow_group_keys=True)
     if join is None or not counted or not counted[0].keys:
         return None
     group, _ = counted

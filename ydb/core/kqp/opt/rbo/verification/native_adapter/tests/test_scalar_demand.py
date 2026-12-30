@@ -1011,7 +1011,7 @@ class GlobalScalarTests(unittest.TestCase):
 
     def test_cutoff_requires_the_exact_evaluated_guards(self):
         a, b = (self.filtered(s, 7) for s in pair())
-        with mock.patch("rbo_verifier.logical_scalar.demanded_error", side_effect=lambda _, family, *args, **kw: family):
+        with mock.patch("rbo_verifier.scalar_failures.demanded_error", side_effect=lambda _, family, *args, **kw: family):
             with self.assertRaisesRegex(verify.VerificationError, "guard obligations"):
                 verify.build_transformation_pair_problem(a, b, 3, observation_snapshot=a)
 

@@ -11,7 +11,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, Column, Expr, Join, JoinKey, Project, Scan, ScanColumn, Table, UnionAll, UnionInput, UniqueKey,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.physical_congruence import guarded_logical_bags
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.global_scalar import guarded_logical_bags
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_rules import copy_column

@@ -1532,7 +1532,7 @@ declines this split in both directions, with and without a grouping key.
 
 For a [split aggregate](#logical-aggregates-split-across-union-all),
 inspect the input port on each path to the unordered union.
-[The port check](rbo_verifier/split_aggregate.py) follows direct
+[The port check](rbo_verifier/split_aggregate_inputs.py) follows direct
 projections, optional lifts and NULL padding. The union feeds a single
 final group. Partial keys must map to the final keys in order, and
 every output must have exactly one contributing arm. The intermediate
@@ -1875,7 +1875,7 @@ bags below matching terminal sorts with positive blocking limits.
 For `logical_guarded_congruence`, the row evaluator records the actual
 inputs to checked logical projections on both sides. A successful input
 row with a missing count or a count above one initially triggers an
-exclusion. The [demand analysis](rbo_verifier/logical_scalar.py) can move
+exclusion. The [demand analysis](rbo_verifier/scalar_failures.py) can move
 a mandatory failure to the query error channel. Such a guard no longer
 justifies erasing the check on all admitted inputs. The verifier must
 then prove the error domains equal as well as the successful results.
@@ -1968,7 +1968,7 @@ cases against the explicit evaluator.
 The [layout proof](rbo_verifier/projection_congruence.py) preserves a
 TopSort on potentially failing payloads. Expanding it to Sort and Limit
 or removing a private union prefix could change demand on discarded rows.
-For grouped split aggregates, the [split recognizer](rbo_verifier/split_aggregate.py)
+For grouped split aggregates, the [split recognizer](rbo_verifier/split_aggregate_inputs.py)
 can show that every checked unwrap receives a present value from exactly
 one contributing arm per group. Only the presence fact transfers. Both
 original reduction trees remain in the comparison.
@@ -2034,7 +2034,7 @@ the [verifier](rbo_verifier/ir.py) traces shard placement through a chain
 of Map edges. A broadcast input does not determine the receiving task.
 An explicit shuffle establishes a new placement.
 
-The [join proof](rbo_verifier/physical_congruence.py) separately traces the
+The [join proof](rbo_verifier/physical_folding.py) separately traces the
 values of the ordered integer storage keys. It requires direct copies or
 preserved group keys on the path from the scan and join equalities matching
 the opposite shuffle in order. A computed column with the same name cannot
@@ -2061,7 +2061,7 @@ A global count of zero observes an empty
 result for any local cap. The proof still checks the operators below the cap.
 
 When a serial COUNT is the only observer, a narrower argument suffices.
-[Counted prefixes](rbo_verifier/physical_congruence.py) require a positive
+[Counted prefixes](rbo_verifier/physical_folding.py) require a positive
 global LIMIT with no offset. Each task contributes at least the smaller of
 the global cap and its input size. A scan gathered without ordering and a
 local TopSort followed by a checked merge both meet this condition if
@@ -2099,7 +2099,7 @@ model when a direct local sort uses the complete required integer primary
 key in the scan direction. A row outside a shard's prefix of J has at least
 J better rows in the same task. It cannot reach a local top K with K ≤ J.
 The pushed filter must be total, including both branches of IfPresent.
-The [merge proof](rbo_verifier/physical_congruence.py) checks sort keys
+The [merge proof](rbo_verifier/physical_folding.py) checks sort keys
 through column copies. A reviewed pure UDF in a different column can move
 across the local prefix if all arguments are total. The result comparison
 still checks the fingerprint, argument values and types.
@@ -2593,7 +2593,7 @@ arguments in binary64 mode. NULLs and nonmembers are skipped. A global
 empty input or an all-NULL group gives NULL. Required input remains
 required in a nonempty keyed group. An intermediate reduction
 returns a scalar partial. The final reduction applies the same operation
-to the non-NULL partials. The [physical checker](rbo_verifier/physical_congruence.py)
+to the non-NULL partials. The [physical checker](rbo_verifier/physical_folding.py)
 excludes these phases from the rule for exact, merge-order-independent
 reductions. A change to a merge tree can affect the result.
 
@@ -3741,7 +3741,7 @@ the consuming tasks. A checked column sent directly to the join and
 returned by the query therefore needs its count check on every row.
 A limit or missing implementation evidence breaks this argument.
 
-Second, [fold the routing](rbo_verifier/physical_congruence.py). After
+Second, [fold the routing](rbo_verifier/physical_folding.py). After
 a final group, a projection in the same task may add the check. The
 Map edge preserves the partition only for keys copied unchanged from
 the group. Recheck that the two hash functions, key representations
@@ -3763,7 +3763,7 @@ for an error on the complete physical plan.
 The [global scalar proof](rbo_verifier/global_scalar.py) can compare
 the order of rows that reach a reduction when bag equality alone would
 require an arithmetic bound. First account for every cardinality error
-separately. On successful inputs the [guarded comparison](rbo_verifier/physical_congruence.py)
+separately. On successful inputs the [guarded comparison](rbo_verifier/global_scalar.py)
 can replace a scalar lookup by a global MIN over its zero or one row.
 The result is NULL on an empty lookup or a single NULL.
 
@@ -4357,7 +4357,7 @@ ordering, union port alignment and the Uint64 boundary.
 
 For a single physical result, [endpoint_reduction_projection](rbo_verifier/conditional_proofs.py)
 starts again from the original Initial and Final plans and the requested
-bounds. The [stage check](rbo_verifier/physical_congruence.py) must account
+bounds. The [stage check](rbo_verifier/physical_folding.py) must account
 for every partial state, prove that groups meet at one task, and match
 local sorted prefixes to the merge and global limit. The resulting logical
 plan must preserve the output schema and agree with Initial on whether
@@ -4449,7 +4449,7 @@ argument. Z3 sees the reduced obligation. The
 binding and the boundary with explicit evaluation.
 
 If a partition reduction exceeds its arithmetic bound, the
-[diagnostic](rbo_verifier/window_proof.py) tries a cap on rows per
+[diagnostic](rbo_verifier/restricted_proof.py) tries a cap on rows per
 common stored partition key. Without a common key it caps the base
 table. It preserves any limits already supplied. A binary search over
 the structural checks only proposes a candidate. The complete comparison
@@ -4696,7 +4696,7 @@ order would matter and the staged check declines. The
 fresh sort before any order observation. It can cross integer reductions
 such as the COUNT and MIN used to check a scalar lookup.
 
-The [physical proof](rbo_verifier/physical_congruence.py) can replace
+The [physical proof](rbo_verifier/physical_folding.py) can replace
 those local Windows with one logical Window when every partition is
 confined to one task and every partition count fits Uint64. Each partition
 then has the same occurrences and the same possible peer orders. A shared
@@ -5112,7 +5112,7 @@ nonempty grouping key with no reductions preserves the set. So does
 partition column. Each nonempty partition retains at least one match.
 The Window remains in the proof, including its capacity checks.
 
-A [physical COUNT](rbo_verifier/physical_congruence.py) over a gathered
+A [physical COUNT](rbo_verifier/physical_folding.py) over a gathered
 prefix observes only the retained size when every counted value is
 required and the intervening projection is total. For shard sizes
 `nᵢ`, global limit `K > 0` and per-shard cap `B ≥ K`,
@@ -5428,7 +5428,7 @@ identical possible prefixes, even if a tie straddles the cut. For Double
 the singleton comparison preserves the bits. The conclusion compares
 sets of outcomes and permits the two executions to pick different peers.
 
-For a physical endpoint the [stage proof](rbo_verifier/physical_congruence.py)
+For a physical endpoint the [stage proof](rbo_verifier/physical_folding.py)
 first checks placement and any pushed limits at the **original** bound.
 It must reconstruct the same bag or ordered suffix, including the
 global limit. The solver then evaluates the original Initial

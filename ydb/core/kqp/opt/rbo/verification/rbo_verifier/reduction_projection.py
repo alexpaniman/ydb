@@ -18,7 +18,7 @@ from .ir import (
     DOUBLE_TESTS, DOUBLE_UNARY, expression_columns, plan_node_inputs,
 )
 from .logical_congruence import moment_summary, proven_observation
-from .split_aggregate import collapse_for_bag_proof
+from .split_aggregate_inputs import collapse_for_bag_proof
 from .subquery_rules import repeatable_lookup_group
 from .terminal_order import common_leading_keys
 from .types import DOUBLE

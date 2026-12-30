@@ -101,6 +101,8 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/rows.py
     rbo_verifier/scalar.py
     rbo_verifier/scalar_decision.py
+    rbo_verifier/scalar_failures.py
+    rbo_verifier/scalar_inputs.py
     rbo_verifier/scalar_lookup.py
     rbo_verifier/scan_filters.py
     rbo_verifier/scan_matching.py
@@ -118,6 +120,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/sort_strategy.py
     rbo_verifier/sorting.py
     rbo_verifier/split_aggregate.py
+    rbo_verifier/split_aggregate_inputs.py
     rbo_verifier/stable_pickle.py
     rbo_verifier/stage_validation.py
     rbo_verifier/stages.py

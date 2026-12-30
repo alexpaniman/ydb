@@ -16,6 +16,7 @@ from .join import Payload, shape
 from .join_traversal import traversal_changes
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .row_lifting import _pure_project
+from .split_aggregate_inputs import split_unwraps_total
 from .subquery_rules import bag_observed_nodes
 from .types import STRING_TYPES, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES
 
@@ -163,7 +164,6 @@ def _selector_payloads_total(validated):
             return False
     if any(p.error_on_null or p.require_total or p.require_at_most_one is not None
            for n in snapshot.plan.nodes if isinstance(n, Project) for p in n.columns):
-        from .split_aggregate import split_unwraps_total
         return split_unwraps_total(validated)
     return True
 

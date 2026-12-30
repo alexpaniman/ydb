@@ -8,7 +8,9 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, decimal, guar
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.global_scalar import guarded_logical_bags
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar_inputs import has_only_blocking_limits, input_subtree
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import checked_filter_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import GuardKind, ScalarGuard
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -516,7 +518,7 @@ class EndpointCongruenceTest(unittest.TestCase):
         original = ValidatedPlan(sum_after_filter(range_subplans(attached)))
 
         def guarded(changed, bound=10**18, sites=("lo", "hi")):
-            return physical_congruence.guarded_logical_bags(
+            return guarded_logical_bags(
                 original, ValidatedPlan(changed), bound, {("after", k) for k in sites})
 
         inlined = sum_after_filter(attached)
@@ -612,7 +614,7 @@ class EndpointCongruenceTest(unittest.TestCase):
                                      ("mul", 0, "COUNTEREXAMPLE")):
             plan, _ = checked_range_pair(upper_op=op, upper_offset=offset)
             nodes = plan.plan.node_map()
-            a, b = (physical_congruence._subtree(plan, nodes, key, ("n",)) for key in ("lo_total", "hi_total"))
+            a, b = (input_subtree(plan, nodes, key, ("n",)) for key in ("lo_total", "hi_total"))
             raw = verify.build_logical_kernel_problem_for_tests(a, b, 2, 10000)
             self.assertIsNone(raw.proof_method)
             self.assertEqual(verify.solve(raw, SOLVER, 2, 10000).status, expected)
@@ -907,7 +909,7 @@ class EndpointCongruenceTest(unittest.TestCase):
             take = replace(zero, id="take", input=ordered.id, count=replace(zero.count, value=first))
             client = replace(zero, id="client", input=take.id, count=replace(zero.count, value=last))
             plan = replace(left.plan, nodes=(*left.plan.nodes, ordered, take, client), root=client.id)
-            self.assertEqual(physical_congruence._has_only_blocking_limits(replace(left, plan=plan)), expected)
+            self.assertEqual(has_only_blocking_limits(replace(left, plan=plan)), expected)
 
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
     def test_guarded_bag_proof_keeps_exclusions_and_checks_the_counted_rows(self):
@@ -945,9 +947,9 @@ class EndpointCongruenceTest(unittest.TestCase):
             self.assertEqual(verdict.to_json()["in_domain_proof_method"], "logical_guarded_congruence")
         lhs, rhs = ValidatedPlan(initial), ValidatedPlan(inlined())
         checked_nodes = {("after", checked.id)}
-        self.assertFalse(physical_congruence.guarded_logical_bags(lhs, rhs, 2, set()))
-        self.assertFalse(physical_congruence.guarded_logical_bags(lhs, rhs, 2**64, checked_nodes))
-        self.assertTrue(physical_congruence.guarded_logical_bags(lhs, rhs, 2**64 - 1, checked_nodes))
+        self.assertFalse(guarded_logical_bags(lhs, rhs, 2, set()))
+        self.assertFalse(guarded_logical_bags(lhs, rhs, 2**64, checked_nodes))
+        self.assertTrue(guarded_logical_bags(lhs, rhs, 2**64 - 1, checked_nodes))
         # Two uses of one table can trade positions during inlining. Rename
         # both scans so only the checked inputs and outputs identify them.
         lookup = replace(probe, table="A")
@@ -965,7 +967,7 @@ class EndpointCongruenceTest(unittest.TestCase):
             return ValidatedPlan(Snapshot(tables, plan))
 
         def compare(operator, checked_sites):
-            return physical_congruence.guarded_logical_bags(
+            return guarded_logical_bags(
                 ValidatedPlan(shared), reordered(operator), 10**18, checked_sites)
 
         self.assertTrue(compare("eq", checked_nodes))
@@ -1001,7 +1003,7 @@ class EndpointCongruenceTest(unittest.TestCase):
         for change in (inlined(counter=replace(count, input="v")),
                        inlined(source=replace(values, predicate=Expr("exists", (col("v"),)))),
                        inlined(condition=true)):
-            self.assertFalse(physical_congruence.guarded_logical_bags(lhs, ValidatedPlan(change), 2, checked_nodes))
+            self.assertFalse(guarded_logical_bags(lhs, ValidatedPlan(change), 2, checked_nodes))
             self.assertIsNone(guard_probe.prepare(initial, change, initial, 10, 5000))
             problem = verify.build_transformation_pair_problem(initial, change, 2, observation_snapshot=initial)
             self.assertIsNone(problem.proof_method)

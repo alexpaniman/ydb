@@ -272,7 +272,8 @@ class Evaluation:
                 page = logical_scalar.returned_page(page_source) if page_source is not None else None
                 global_page = offset_use(global_page_source) if global_page_source is not None else None
                 if model_scalar_demand or page is not None or global_page is not None:
-                    return logical_scalar.demanded_error(
+                    from .scalar_failures import demanded_error
+                    return demanded_error(
                         evaluator, result, self.exclusions, side, complete_output=complete_output, page=page,
                         global_page=global_page)
             return result

@@ -4,22 +4,25 @@ from collections import Counter
 from dataclasses import dataclass, replace
 
 from .aggregate_inputs import fold_argument_deduplication
-from .analysis import ValidatedPlan, project_effects, analyze_validated
-from .subquery_congruence import subquery_observation
-from .subquery_rules import is_key_only_group, simplify_probe_inputs
+from .analysis import ValidatedPlan, analyze_validated, project_effects
 from .distinct_unwrap import common_success
 from .evidence import Step, step
 from .ir import (
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, Aggregate, AggregateTrait, EmptySource, Expr, Filter, InSubplan,
     Join, Limit, Project, Projection, ScalarSubplan, Scan, SnapshotError, Sort, Stage, StageEdge, StageGraph,
     StageOutput, UnionAll, _closed_probe_input, _conjuncts, _plan_descendants, plan_node_inputs,
-    snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
+    stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
 from .join import shape
 from .logical_congruence import input_cardinality_bound, proven_observation, signature_match
 from .output_contract import padded_column
 from .physical_folding import fold_endpoint, logical_endpoint as _logical_endpoint
-from .types import DOUBLE, INTEGER_TYPES, STRING_TYPES, is_exact_group_type
+from .scalar_inputs import (
+    closed_lookup, counted_scalar, has_only_blocking_limits, input_subtree, lookup_survives_probe,
+)
+from .subquery_congruence import subquery_observation
+from .subquery_rules import is_key_only_group, simplify_probe_inputs
+from .types import DOUBLE, STRING_TYPES
 
 
 def single_row_endpoint(before, after, row_bound):
@@ -42,12 +45,6 @@ def single_row_endpoint(before, after, row_bound):
     except SnapshotError:
         return None
     return (shape.method, folded, fold.check) if single_row_shape(folded) == shape else None
-
-
-def _subtree(snapshot, nodes, root, output):
-    keep = _plan_descendants(nodes, root)
-    return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(n for n in snapshot.plan.nodes if n.id in keep),
-                                          root=root, output=tuple(output)))
 
 
 def _window_join(snapshot, schemas, join, nodes, row_bound):
@@ -79,8 +76,8 @@ def _window_join(snapshot, schemas, join, nodes, row_bound):
     inputs = schemas[group.input]
     if any(detail[lhs].value_type != inputs[rhs].value_type for lhs, rhs in zip(left_keys, right_keys)):
         return None
-    right = _subtree(snapshot, nodes, group.input, (*right_keys, trait.input))
-    left = _subtree(snapshot, nodes, join.left, left_keys)
+    right = input_subtree(snapshot, nodes, group.input, (*right_keys, trait.input))
+    left = input_subtree(snapshot, nodes, join.left, left_keys)
     if any(isinstance(n, (Limit, Sort)) for source in (left, right) for n in source.plan.nodes):
         return None
     # Candidate aliases may be pruned or renamed. Limit independent comparisons
@@ -133,22 +130,6 @@ def _scalar_input(nodes, node, output, stop=None):
     return node, output
 
 
-def _counted_scalar(nodes, checked, value, schemas, *, allow_group_keys=False):
-    """Recognize MIN(value) and a count that includes every input row, even NULL."""
-    group = nodes[checked.input]
-    if (not isinstance(group, Aggregate) or (group.keys and not allow_group_keys) or group.distinct_all or group.phase != "undefined"
-            or len(group.aggregates) != 2 or any(t.unwrap or t.distinct or t.state for t in group.aggregates)):
-        return None
-    traits = {t.output: t for t in group.aggregates}
-    count, sole = traits.get(value.require_at_most_one), traits.get(value.expression.column)
-    if (count is None or count.function != "count" or count.output_type != "Uint64" or count.output_nullable
-            or schemas[group.input][count.input].nullable
-            or sole is None or sole.function != "min" or (not group.keys and not sole.output_nullable)
-            or not is_exact_group_type(sole.output_type)):
-        return None
-    return group, sole
-
-
 def bounded_scalar_guards(snapshot, guards, row_bound):
     """Can every named physical COUNT/MIN guard receive at most one lookup row?"""
     validated = ValidatedPlan(snapshot)
@@ -160,7 +141,7 @@ def bounded_scalar_guards(snapshot, guards, row_bound):
     for project, column in guards:
         if nodes.get(project.id) != project:
             return False
-        counted = _counted_scalar(nodes, project, column, schemas, allow_group_keys=True)
+        counted = counted_scalar(nodes, project, column, schemas, allow_group_keys=True)
         if counted is None:
             return False
         group, _ = counted
@@ -181,131 +162,6 @@ def bounded_scalar_guards(snapshot, guards, row_bound):
     return True
 
 
-def _closed_lookup(snapshot, nodes, root, column=None, *, allow_branches=False):
-    """Extract a deterministic, total lookup. Omit the column for a row-count comparison."""
-    ids = _plan_descendants(nodes, root)
-    if any(ids.intersection(s.consumers) for s in snapshot.plan.subplans):
-        return None
-    for key in ids:
-        node = nodes[key]
-        if isinstance(node, Project):
-            if node.logical_window or any(c.require_total or c.error_on_null or c.require_at_most_one is not None
-                                          for c in node.columns):
-                return None
-        elif isinstance(node, Aggregate):
-            if not (node.distinct_all or node.keys and not node.aggregates):
-                return None
-        elif isinstance(node, Scan):
-            if node.pushed_limit is not None:
-                return None
-        elif allow_branches and isinstance(node, Join):
-            if node.kind not in {"inner", "cross"}:
-                return None
-        elif allow_branches and isinstance(node, UnionAll):
-            continue
-        elif not isinstance(node, (EmptySource, Filter)):
-            return None
-    output = () if column is None else (column,)
-    fragment = _subtree(replace(snapshot, plan=replace(snapshot.plan, subplans=())), nodes, root, output)
-    for expr in snapshot_expressions(fragment):
-        if expr.kind in {"add", "sub", "mul"} and expr.result_type in INTEGER_TYPES:
-            continue
-        if expr.kind not in {"column", "literal", "null", "bound", "parameter", "if", "if_present", "exists",
-                             "and", "or", "not", "eq", "lt", "lte", "gt", "gte", "in"}:
-            return None
-    return fragment
-
-
-def guarded_logical_bags(before, after, row_bound, checked=frozenset(), *, allow_branches=False):
-    """Use statically bounded lookups or count exclusions retained by the row evaluator."""
-    lookups = []
-    removable = set()
-    for side, validated in (("before", before), ("after", after)):
-        snapshot = validated.snapshot
-        if snapshot.stage_graph is not None:
-            return False
-        nodes = snapshot.plan.node_map()
-        for n in snapshot.plan.nodes:
-            if not isinstance(n, Project):
-                continue
-            for c in n.columns:
-                if c.require_at_most_one is None:
-                    continue
-                site = side, n.id, c.output
-                if (side, n.id) in checked:
-                    removable.add(site)
-                counted = _counted_scalar(nodes, n, c, validated.schemas)
-                if counted is None:
-                    continue
-                group, sole = counted
-                lookup = _closed_lookup(snapshot, nodes, group.input, sole.input, allow_branches=allow_branches)
-                if lookup is None:
-                    continue
-                maximum = input_cardinality_bound(lookup, group.input, row_bound, validated.schemas)
-                # A closed lookup with at most one row can never fail its
-                # count check, even if the consumer never demands the scalar.
-                # This says nothing about other checks in the same project.
-                if maximum is not None and maximum <= 1:
-                    removable.add(site)
-                if site in removable and maximum is not None and maximum < 1 << 64:
-                    lookups.append((lookup, sole.output_type, validated.schemas))
-
-    if not removable:
-        return False
-
-    def normalize(side, validated):
-        snapshot = validated.snapshot
-        original = snapshot.plan.node_map()
-        nodes = dict(original)
-        for node in snapshot.plan.nodes:
-            if isinstance(node, Project):
-                columns = tuple(replace(c, require_at_most_one=None) if (side, node.id, c.output) in removable else c
-                                for c in node.columns)
-                nodes[node.id] = replace(node, columns=columns)
-        descriptors = []
-        for sub in snapshot.plan.subplans:
-            if isinstance(sub, ScalarSubplan) and not sub.dependencies:
-                # The independent COUNT covers NULL rows and the entire
-                # closed lookup. Its global group exists even on empty input.
-                # On this domain MIN is NULL or the scalar's only value.
-                value = sub.output.column
-                source = _closed_lookup(snapshot, original, sub.root, value, allow_branches=allow_branches)
-                if source is not None and any(
-                    sub.output.type == kind and proven_observation(
-                        source, target, before_evaluation=True, row_bound=row_bound,
-                        schemas=(validated.schemas, schemas), preserve_scan_order=False) == "bag"
-                    for target, kind, schemas in lookups
-                ):
-                    name = "$lookup_min." + sub.binding
-                    if name in nodes:
-                        return None
-                    trait = AggregateTrait(value, "min", value, sub.output.type, True, False, False)
-                    nodes[name] = Aggregate(name, sub.root, (), (trait,), "undefined", False)
-                    sub = replace(sub, root=name, output=replace(sub.output, nullable=True))
-            descriptors.append(sub)
-        return ValidatedPlan(replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes.values()),
-                                                            subplans=tuple(descriptors))))
-
-    try:
-        lhs, rhs = normalize("before", before), normalize("after", after)
-    except SnapshotError:
-        return False
-    if lhs is None or rhs is None:
-        return False
-    # Inlining can move one use of a shared table in front of other
-    # occurrences of that table. The bag proof can re-pair them, but
-    # still checks every normalized lookup and the complete consumer.
-    if proven_observation(lhs.snapshot, rhs.snapshot, before_evaluation=True, row_bound=row_bound,
-                          schemas=(lhs.schemas, rhs.schemas), preserve_scan_order=False) is not None:
-        return True
-    from .global_scalar import matching_scalar_visits
-    from .subquery_congruence import correlated_bag_observation
-    if rhs.snapshot.plan.subplans and not lhs.snapshot.plan.subplans:
-        lhs, rhs = rhs, lhs
-    return (matching_scalar_visits(lhs, rhs, row_bound)
-            or correlated_bag_observation(lhs, rhs, row_bound) is not None)
-
-
 def prove_scalar_lookup_bound(before, after, row_bound):
     """Return the Initial scalar lookups required to have at most one row, or None if unproved."""
     if proves_endpoint(before, after, row_bound):
@@ -318,7 +174,7 @@ def prove_scalar_lookup_bound(before, after, row_bound):
     original = left.plan.node_map()
     for sub in left.plan.subplans:
         if isinstance(sub, ScalarSubplan) and not sub.dependencies:
-            lookup = _closed_lookup(left, original, sub.root, sub.output.column)
+            lookup = closed_lookup(left, original, sub.root, sub.output.column)
             if lookup is not None:
                 inputs.append((sub, lookup))
     if not inputs:
@@ -334,11 +190,11 @@ def prove_scalar_lookup_bound(before, after, row_bound):
         for column in node.columns:
             if column.require_at_most_one is None:
                 continue
-            counted = _counted_scalar(nodes, node, column, schemas)
+            counted = counted_scalar(nodes, node, column, schemas)
             if counted is None:
                 continue
             group, sole = counted
-            target = _closed_lookup(candidate, nodes, group.input, sole.input)
+            target = closed_lookup(candidate, nodes, group.input, sole.input)
             if target is None:
                 continue
             for sub, lookup in inputs:
@@ -444,7 +300,7 @@ def _returned_scalar(before, candidate, schemas, row_bound):
     if (node != checked or names != (value.output,) or checked.logical_window or
             any(c.expression.kind != "column" or c.error_on_null or c.require_total for c in checked.columns)):
         return False
-    counted = _counted_scalar(nodes, checked, value, schemas)
+    counted = counted_scalar(nodes, checked, value, schemas)
     if counted is None:
         return False
     group, sole = counted
@@ -454,8 +310,8 @@ def _returned_scalar(before, candidate, schemas, row_bound):
     # COUNT of a required value counts NULL scalar rows too. Below Uint64
     # wraparound it distinguishes 0/1/many. MIN returns NULL on zero rows and
     # the sole value on one row. On many rows the projected Ensure must fail.
-    lhs = _subtree(replace(left, plan=replace(left.plan, subplans=())), initial, sub.root, (sub.output.column,))
-    rhs = _subtree(candidate, nodes, group.input, (sole.input,))
+    lhs = input_subtree(replace(left, plan=replace(left.plan, subplans=())), initial, sub.root, (sub.output.column,))
+    rhs = input_subtree(candidate, nodes, group.input, (sole.input,))
     maximum = input_cardinality_bound(rhs, group.input, row_bound, schemas)
     return (maximum is not None and maximum < 1 << 64 and
             proven_observation(lhs, rhs, before_evaluation=True, row_bound=row_bound,
@@ -466,82 +322,6 @@ def _through_projects(nodes, node):
     while isinstance(node, Project):
         node = nodes[node.input]
     return node
-
-
-def _has_only_blocking_limits(snapshot, *, filter_offset=None):
-    # A positive TopSort reads its input to completion. A streaming Take, or
-    # a zero Take even after a sort, can avoid opening an input altogether.
-    nodes = snapshot.plan.node_map()
-    single = nodes.keys()
-    if snapshot.stage_graph is not None:
-        tasks = stage_task_counts(snapshot)
-        single = {n for s in snapshot.stage_graph.stages if tasks[s.id] == 1 for n in s.nodes}
-    for node in snapshot.plan.nodes:
-        if isinstance(node, Limit):
-            source = nodes[node.input]
-            chain = [node.id]
-            while isinstance(source, Project):
-                chain.append(source.id)
-                source = nodes[source.input]
-            # A positive client Take over a positive single-stream Take
-            # still requests the first row from the underlying blocking sort.
-            serial_limit = isinstance(source, Limit) and source.id in single and all(n in single for n in chain)
-            if not (isinstance(source, Sort) or serial_limit):
-                return False
-            # Only the logical filter proof can name a Skip/Take which
-            # must open a full sort or a TopSort covering that offset.
-            if node.offset is not None:
-                from .logical_scalar import bounded_page
-                if node.id != filter_offset or not isinstance(source, Sort) or not bounded_page(node, source.limit):
-                    return False
-            count = node.count
-        elif isinstance(node, Sort) and node.limit is not None:
-            count = node.limit
-        else:
-            continue
-        if count.kind != "literal" or type(count.value) is not int or count.value <= 0:
-            return False
-    return True
-
-
-def _lookup_survives_probe(lookup, probe, conditions, schemas, row_bound):
-    """Prove that a nonempty scalar input implies an eligible row of the probe scan."""
-    nodes = lookup.plan.node_map()
-    base = nodes[lookup.plan.root]
-    while isinstance(base, (Project, Filter)):
-        base = nodes[base.input]
-    if not isinstance(base, Scan) or base.table != probe.table or probe.pushed_limit is not None:
-        return False
-    predicates = ([probe.predicate] if probe.predicate is not None else []) + list(conditions)
-    if not predicates:
-        return True
-    bindings = {c.source: c.output for c in (*base.columns, *base.predicate_columns)}
-    aliases = {c.output: bindings[c.source] for c in (*probe.columns, *probe.predicate_columns) if c.source in bindings}
-
-    def rename(expr):
-        if expr.kind == "column":
-            return replace(expr, column=aliases[expr.column])
-        return replace(expr, args=tuple(rename(a) for a in expr.args))
-
-    try:
-        terms = tuple(rename(p) for p in predicates)
-    except KeyError:
-        return False
-    if base.predicate is not None:
-        terms += (base.predicate,)
-    narrowed = replace(base, predicate=terms[0] if len(terms) == 1 else Expr("and", terms))
-    restricted = replace(lookup, plan=replace(lookup.plan, nodes=tuple(
-        narrowed if n.id == base.id else n for n in lookup.plan.nodes)))
-    if _closed_lookup(restricted, restricted.plan.node_map(), restricted.plan.root, restricted.plan.output[0]) is None:
-        return False
-    try:
-        restricted_schemas = ValidatedPlan(restricted).schemas
-    except SnapshotError:
-        return False
-    # The same lookup bag survives the probe predicate, so one of those
-    # actual base rows must demand the scalar if the lookup has many rows.
-    return proven_observation(lookup, restricted, before_evaluation=True, row_bound=row_bound,
-                              schemas=(schemas, restricted_schemas), preserve_scan_order=False) == "bag"
 
 
 def _membership_filters(plan, nodes, members):
@@ -588,8 +368,8 @@ def _membership_scalar_inputs(before, row_bound):
         # producer therefore invokes the scalar and propagates its failure
         # even when the main lookup has no rows. On success MIN has the same
         # value for both the empty relation and the singleton (including NULL).
-        inner = _subtree(replace(left, plan=replace(left.plan, subplans=())), nodes, sub.root, (sub.output.column,))
-        if not _lookup_survives_probe(inner, probe, [t for t in terms if t != comparisons[0]], before.schemas, row_bound):
+        inner = input_subtree(replace(left, plan=replace(left.plan, subplans=())), nodes, sub.root, (sub.output.column,))
+        if not lookup_survives_probe(inner, probe, [t for t in terms if t != comparisons[0]], before.schemas, row_bound):
             return None
         pending.append((probe.table, inner))
         name = "$scalar_min." + sub.binding
@@ -664,17 +444,17 @@ def _checked_membership_inputs(validated, guards, row_bound):
     updated = dict(nodes)
     bare = replace(snapshot, plan=replace(plan, subplans=()))
     for checked, value in guards:
-        counted = _counted_scalar(nodes, checked, value, validated.schemas)
+        counted = counted_scalar(nodes, checked, value, validated.schemas)
         probe = _guard_probe(checked, value, nodes, validated.schemas, parent, sets)
         if counted is None or probe is None:
             return None
         group, sole = counted
         if not _closed_probe_input(group.input, nodes, bindings):
             return None
-        inner = _subtree(bare, nodes, group.input, (sole.input,))
+        inner = input_subtree(bare, nodes, group.input, (sole.input,))
         maximum = input_cardinality_bound(inner, group.input, row_bound, validated.schemas)
         if (maximum is None or maximum >= 1 << 64
-                or not _lookup_survives_probe(inner, probe, (), validated.schemas, row_bound)):
+                or not lookup_survives_probe(inner, probe, (), validated.schemas, row_bound)):
             return None
         pending.append((probe.table, inner))
         updated[checked.id] = replace(checked, columns=tuple(
@@ -687,7 +467,7 @@ def logical_membership_observation(before, after, row_bound, originals):
     sides = before, after
     guards = [[(n, c) for n in side.snapshot.plan.nodes if isinstance(n, Project)
                for c in n.columns if c.require_at_most_one is not None] for side in sides]
-    if not any(guards) or any(s.stage_graph is not None or not _has_only_blocking_limits(s) for s in originals):
+    if not any(guards) or any(s.stage_graph is not None or not has_only_blocking_limits(s) for s in originals):
         return None
     results = []
     for side, checks in zip(sides, guards):
@@ -718,7 +498,7 @@ def logical_membership_observation(before, after, row_bound, originals):
 
 def _membership_scalars(before, after, candidate, schemas, row_bound):
     """Compare errors of a scalar evaluated while building a closed IN relation."""
-    if not _has_only_blocking_limits(before.snapshot) or not _has_only_blocking_limits(after.snapshot):
+    if not has_only_blocking_limits(before.snapshot) or not has_only_blocking_limits(after.snapshot):
         return False
     extracted = _membership_scalar_inputs(before, row_bound)
     if extracted is None:
@@ -735,7 +515,7 @@ def _membership_scalars(before, after, candidate, schemas, row_bound):
     uses = Counter(child for n in right.values() for child in plan_node_inputs(n))
     parents = {child: n for n in right.values() for child in plan_node_inputs(n)}
     for checked, value in guards:
-        counted = _counted_scalar(right, checked, value, schemas)
+        counted = counted_scalar(right, checked, value, schemas)
         parent = parents.get(checked.id)
         if (counted is None or value.expression.kind != "column" or checked.id not in outputs
                 or physical_nodes.get(checked.id) != checked or uses[checked.id] != 1
@@ -749,10 +529,10 @@ def _membership_scalars(before, after, candidate, schemas, row_bound):
         if field != value.output or not isinstance(probe, Scan) or probe.pushed_limit is not None:
             return False
         group, sole = counted
-        inner = _subtree(candidate, right, group.input, (sole.input,))
+        inner = input_subtree(candidate, right, group.input, (sole.input,))
         maximum = input_cardinality_bound(inner, group.input, row_bound, schemas)
         if (maximum is None or maximum >= 1 << 64
-                or probe.predicate is not None and not _lookup_survives_probe(inner, probe, (), schemas, row_bound)):
+                or probe.predicate is not None and not lookup_survives_probe(inner, probe, (), schemas, row_bound)):
             return False
         match = next((i for i, (table, source) in enumerate(pending) if table == probe.table and
                       proven_observation(source, inner, before_evaluation=True, row_bound=row_bound,
@@ -1063,7 +843,7 @@ def _grouped_union_replacement(before, after, row_bound, initial_group_limit=Non
             (combined is None or combined.kind != "hash_shuffle" or combined.keys != final.keys)):
         return None
     proved = set()
-    left_fragment = _subtree(left, left.plan.node_map(), original.id, original.keys)
+    left_fragment = input_subtree(left, left.plan.node_map(), original.id, original.keys)
     if any(not isinstance(n, (Scan, Filter, Project, Aggregate)) for n in left_fragment.plan.nodes):
         return None
     for index, arm in enumerate(union.inputs):

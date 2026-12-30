@@ -43,7 +43,7 @@ def guarded_inputs(left, right, bound, originals, exclusions):
         return False
     if all(g.logical_producer for g in guards):
         checked = {(g.side, g.node) for g in guards}
-        from .physical_congruence import guarded_logical_bags
+        from .global_scalar import guarded_logical_bags
         if len(checked) == len(guards) and guarded_logical_bags(left, right, bound, checked):
             return True
     from .keyed_scalar import guarded_keyed_scalar
@@ -201,7 +201,8 @@ class LogicalComparison:
 
         # Scalar errors may be hidden by an enclosing LIMIT. Check demand
         # against the original plans even when proving the inputs as bags.
-        from .physical_congruence import guarded_logical_bags, logical_membership_observation
+        from .global_scalar import guarded_logical_bags
+        from .physical_congruence import logical_membership_observation
         originals = self.roots[0].snapshot, self.roots[1].snapshot
         result = logical_membership_observation(left, right, bound, originals)
         if result is not None:

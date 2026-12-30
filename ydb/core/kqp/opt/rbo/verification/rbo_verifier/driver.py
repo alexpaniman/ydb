@@ -677,10 +677,10 @@ def check(options, native_loader, native_capture_loader, comparison_scope, nativ
     except (SnapshotError, VerificationError) as error:
         if (isinstance(error, WindowBoundError) and request is not None and options.solver is not None
                 and options.emit_smt is None and not options.explicit_rows):
-            from .window_proof import explain_limit
+            from .restricted_proof import explain_window_limit
             try:
                 with construction_deadline(_remaining(started, options.construction_timeout_ms)):
-                    report = explain_limit(
+                    report = explain_window_limit(
                         error.before, error.after, request.bound, str(error), solver_ms, options.solver,
                     )
                 if report is not None:

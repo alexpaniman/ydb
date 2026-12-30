@@ -18,7 +18,7 @@ from rbo_verifier.ir import (
 from rbo_verifier.keyed_scalar import GroupedProbe, grouped_probe, keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound
 from rbo_verifier.logical_scalar import matched_failure
-from rbo_verifier.physical_congruence import _counted_scalar, _has_only_blocking_limits
+from rbo_verifier.scalar_inputs import counted_scalar, has_only_blocking_limits
 from rbo_verifier.relation import Database, MismatchBranch
 from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import TASKS
@@ -36,7 +36,7 @@ def _bounded(validated, guards, bound):
     snapshot = validated.snapshot
     nodes = snapshot.plan.node_map()
     for node, column in guards:
-        counted = _counted_scalar(nodes, node, column, validated.schemas, allow_group_keys=True)
+        counted = counted_scalar(nodes, node, column, validated.schemas, allow_group_keys=True)
         if counted is None:
             return False
         group, _ = counted
@@ -120,7 +120,7 @@ def _sites(validated):
     sites = {}
     use = global_use(validated.snapshot, validated.schemas)
     for node, c in guarded_columns(validated.snapshot.plan):
-        counted = _counted_scalar(context.nodes, node, c, context.schemas, allow_group_keys=True)
+        counted = counted_scalar(context.nodes, node, c, context.schemas, allow_group_keys=True)
         if counted is None or node.id in sites:
             raise ValueError(f"expected a single COUNT/MIN lookup at {node.id}")
         if counted[0].keys:
@@ -382,7 +382,7 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
             raise ValueError("scalar timing requires the default scalar mode")
         if all(_bounded(v, columns, bound) for v, columns in guards):
             return {**report, "status": "NO_CANDIDATE", "proof_method": ReportMethod.GUARD_CARDINALITY.code}
-        if not all(_has_only_blocking_limits(v) for v in (before, after)):
+        if not all(has_only_blocking_limits(v) for v in (before, after)):
             raise ValueError("streaming limits can suppress scalar evaluation")
         # If both plans must consume every failing group, neither timing
         # hypothesis can change their agreement, even on the paired search.

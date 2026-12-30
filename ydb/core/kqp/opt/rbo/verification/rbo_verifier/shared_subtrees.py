@@ -17,7 +17,7 @@ from .logical_congruence import input_cardinality_bound
 from .methods import ReportMethod
 from .projection_congruence import _total_at_site, projected_observation
 from .row_lifting import _pure_project
-from .split_aggregate import order_insensitive_split_arms
+from .split_aggregate_inputs import order_insensitive_split_arms
 from .types import DOUBLE
 
 

@@ -237,6 +237,33 @@ about matching reduction schedules.
 | Render | [Typed terms](rbo_verifier/smt.py), [SMT-LIB renderer](rbo_verifier/smt_render.py) | Each quantifier starts a new scope. Local names must avoid every captured symbol. The solver deadline covers rendering. An interrupted formula supplies no evidence. |
 | Decide | [Solver](rbo_verifier/solver.py), [Z3 protocol](rbo_verifier/smt_process.py), [replay](rbo_verifier/replay.py), [witness decoding](rbo_verifier/witness.py) | Exclude unsupported executions first. Cover the whole difference for a proof. A witness needs only one real difference within the domain. |
 
+### Which modules can call one another
+
+The [dependency test](offline/tests/test_reference.py) checks the core
+for cycles, including imports inside functions. It also checks that the
+[shared source list](verifier_sources.inc) packages every library module.
+The adapter interprets native archives and supplies the typed plans. The
+core has no dependency on the adapter or on the offline experiment runner.
+
+Three examples illustrate how to keep a proof separate from its premises.
+
+* [Scalar inputs](rbo_verifier/scalar_inputs.py) recognize a closed lookup,
+  the MIN and COUNT guard and blocking limits. [Logical scalar rules](rbo_verifier/logical_scalar.py)
+  trace which consumers use the value. The [global](rbo_verifier/global_scalar.py)
+  and [keyed](rbo_verifier/keyed_scalar.py) rules check their respective
+  rewrites. Only [the demand check on evaluated rows](rbo_verifier/scalar_failures.py)
+  turns a possible producer failure into a mandatory error on a particular
+  input. If a probe can skip that lookup, the unresolved exclusion stays.
+* [Aggregate reconstruction](rbo_verifier/split_aggregate_inputs.py) can
+  recover an input or show that an UNWRAP receives a value. The
+  [split proof](rbo_verifier/split_aggregate.py) still has to check the
+  arithmetic and compare complete results. A projection check may use
+  the presence fact without assuming that two reduction orders agree.
+* [Window checks](rbo_verifier/window_proof.py) can decline a bound.
+  The [diagnostic](rbo_verifier/restricted_proof.py) can then try a
+  smaller one. Only a fresh comparison at that bound can support the
+  restricted claim. It cannot change the original verdict.
+
 ## Follow an expression through both checks
 
 The [grammar](rbo_verifier/operations.py) assigns each operation an arity,

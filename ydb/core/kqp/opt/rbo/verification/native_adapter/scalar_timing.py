@@ -9,14 +9,14 @@ from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table
 from rbo_verifier.methods import Method, ReportMethod
 from rbo_verifier.problem import diagnostic_problem
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
-from rbo_verifier.global_scalar import global_use
+from rbo_verifier.global_scalar import global_use, guarded_logical_bags
 from rbo_verifier.ir import (
     Aggregate, Expr, Filter, Join, Project, ScalarSubplan, _plan_descendants, query_parameters,
 )
 from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound, proven_observation
-from rbo_verifier.physical_congruence import (
-    _closed_lookup, _counted_scalar, _has_only_blocking_limits, _subtree, guarded_logical_bags,
+from rbo_verifier.scalar_inputs import (
+    closed_lookup, counted_scalar, has_only_blocking_limits, input_subtree,
 )
 from rbo_verifier.relation import Database, MismatchBranch, bag_equal
 from rbo_verifier.scalar import Encoder
@@ -77,7 +77,7 @@ def _probe(snapshot, nodes, site):
     if any(kept.intersection(s.consumers) for s in snapshot.plan.subplans):
         return None
     closed = replace(snapshot, plan=replace(snapshot.plan, subplans=()))
-    return _subtree(closed, nodes, node.id, ())
+    return input_subtree(closed, nodes, node.id, ())
 
 
 def _demands(plan, sites, timing, bound):
@@ -97,7 +97,7 @@ def _demands(plan, sites, timing, bound):
     for node, column in guarded_columns(snapshot.plan):
         if node.id not in main or sites[node.id].grouped:
             return None
-        group, value = _counted_scalar(nodes, node, column, plan.schemas)
+        group, value = counted_scalar(nodes, node, column, plan.schemas)
         lookups.append((group.input, value.input))
         if timing == "consumer":
             uses = sites[node.id].uses
@@ -123,7 +123,7 @@ def _demands(plan, sites, timing, bound):
             return None
     closed = []
     for root, name in lookups:
-        lookup = _closed_lookup(snapshot, nodes, root, name)
+        lookup = closed_lookup(snapshot, nodes, root, name)
         if lookup is None:
             return None
         maximum = input_cardinality_bound(lookup, root, bound, plan.schemas)
@@ -215,7 +215,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         if any(s.stage_graph is not None or s.semantic_mode is not None for s in (before, after, observation)):
             raise ValueError("scalar timing requires logical plans in the default scalar mode")
         left, right, anchor = validate_transformation(before, after, observation, bound)
-        if not all(_has_only_blocking_limits(s) for s in (before, after)):
+        if not all(has_only_blocking_limits(s) for s in (before, after)):
             raise ValueError("streaming limits can suppress scalar evaluation")
         ordered = analyze_validated(anchor).logical_result_ordered()
         report["observation_kind"] = "sequence" if ordered else "bag"

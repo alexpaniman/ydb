@@ -13,7 +13,7 @@ from .bounds import RowBound
 from .integral_average import integral_average_input
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Project, SnapshotError
 from .projection_congruence import _selector_payloads_total, projected_observation
-from .split_aggregate import collapse_for_bag_proof
+from .split_aggregate_inputs import collapse_for_bag_proof
 from .types import DOUBLE, INTEGER_TYPES, is_exact_group_type
 
 

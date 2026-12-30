@@ -1,13 +1,13 @@
 """Small independent side conditions for native window replay."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from . import decimal
 from .aggregate_stability import (
     bounded_average_sums, common_rounded_integer, power_of_two_divisor, stable_decimal_sum, stable_integer_average,
 )
 from .bounds import (
-    KeyRowBound, RowBound, as_table_bounds, column_decimal_abs_sum, column_integer_range, distinct_group_bound,
+    RowBound, column_decimal_abs_sum, column_integer_range, distinct_group_bound,
     rows_with_fixed_columns, table_rows,
 )
 from .ir import NativePartitionStep, NativeWindowProgram, Table
@@ -153,44 +153,3 @@ def proof_method(before, after, observation, row_bound) -> Method:
         for name, argument, signature in left.calls:
             _check_reduction(name, argument, signature, partition)
     return Method.PARTITION if expanded else Method.SCALAR_PRODUCT
-
-
-def explain_limit(before, after, bound, reason, timeout_ms, solver):
-    """Suggest one cap, then independently recheck the complete window programs."""
-    from .restricted_proof import prove_restricted_pair, restricted_report
-
-    table = next(t for t in before.tables if t.name == before.steps[0][1])
-    if table.derived_from is not None:
-        return None
-    limits = as_table_bounds(bound)
-    # A cap per common stored key also bounds every finer partition.
-    # A global aggregate or assigned count can require a table-wide cap.
-    keys = [{t[1] for t in a.partition if t[0] == "stored"}
-            for a, b in zip(before.steps, after.steps) if a != b and isinstance(a, NativePartitionStep)]
-    columns = tuple(sorted(set.intersection(*keys))) if keys else ()
-    if before.assigned_count_join or after.assigned_count_join:
-        columns = ()
-
-    def candidate(n):
-        if not columns:
-            return replace(limits, caps={**limits.caps, table.name: n})
-        caps = {(k.table, k.columns): k for k in limits.key_row_bounds}
-        caps[table.name, columns] = KeyRowBound(table.name, columns, n)
-        return replace(limits, key_row_bounds=tuple(sorted(caps.values())))
-
-    # Search only structural checks. An accepted point always gets its
-    # own full proof, so the search need not establish a necessary bound.
-    lo, hi = 0, min(rows_with_fixed_columns(limits, table, frozenset(columns)), 1 << 64)
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        try:
-            proof_method(before, after, before.observation, candidate(mid))
-            lo = mid
-        except ReductionLimit:
-            hi = mid
-    if not lo:
-        return None
-    proof = prove_restricted_pair(before, after, before.observation, candidate(lo), timeout_ms, solver)
-    if proof is None:
-        return None
-    return restricted_report(bound, reason, {"key_rows" if columns else "table_rows": proof})

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import get_args
 from unittest.mock import patch
@@ -26,7 +27,55 @@ from rbo_verifier.witness_policy import WitnessCheck
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class RuntimeImports(ast.NodeVisitor):
+    """Include lazy imports in functions. Pure type hints have no runtime edge."""
+
+    def __init__(self):
+        self.dependencies = set()
+
+    def visit_If(self, node):
+        if isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+            for statement in node.orelse:
+                self.visit(statement)
+        else:
+            self.generic_visit(node)
+
+    def visit_ImportFrom(self, node):
+        if node.level == 1 or node.module == "rbo_verifier":
+            if node.level and node.module:
+                self.dependencies.add(node.module)
+            else:
+                self.dependencies.update(item.name for item in node.names)
+        elif node.module:
+            self._absolute(node.module)
+
+    def visit_Import(self, node):
+        for item in node.names:
+            self._absolute(item.name)
+
+    def _absolute(self, name):
+        package, _, component = name.partition(".")
+        if package in {"native_adapter", "offline"}:
+            raise AssertionError(f"verifier core cannot depend on {name}")
+        if package == "rbo_verifier" and component:
+            self.dependencies.add(component)
+
+
 class ReferenceTest(unittest.TestCase):
+    def test_core_dependencies_are_acyclic_and_packaged(self):
+        modules = {p.stem: p for p in (ROOT / "rbo_verifier").glob("*.py")}
+        manifest = (ROOT / "verifier_sources.inc").read_text(encoding="utf-8").split()
+        # The packaged program has its own entry point in bin/__main__.py.
+        self.assertCountEqual([path for path in manifest if path.endswith(".py")],
+                              [f"rbo_verifier/{module}.py" for module in modules if module != "__main__"])
+        graph = TopologicalSorter()
+        for module, path in modules.items():
+            scan = RuntimeImports()
+            scan.visit(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
+            self.assertFalse(scan.dependencies - modules.keys(), module)
+            graph.add(module, *scan.dependencies)
+        graph.prepare()  # CycleError reports the entire offending import path.
+
     def test_ir_admission_loads_without_the_adapter_or_proof_engine(self):
         # A fresh interpreter keeps the assertion independent of test order.
         check = subprocess.run(
