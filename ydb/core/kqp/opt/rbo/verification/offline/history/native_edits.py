@@ -183,6 +183,44 @@ def bypass_distinct(raw):
     return _bypass(raw, group)
 
 
+def pull_up_map(raw):
+    """Move a nullable calculation above the LEFT input's NULL extension."""
+    join = _join(raw, "Full")
+    ops = {op["id"]: op for op in raw["operators"]}
+    tree = _one((op for op in ops.values() if op["kind"] == "CBOTree" and op["fields"]["tree_root"] == join["id"]),
+                "packed FULL JOIN")
+    parent = _one((op for op in ops.values() if op["children"] == [tree["id"]]), "consumer of FULL JOIN")
+    project = ops[join["children"][0]]
+    require(project["kind"] == "Map" and join["children"] == tree["children"] and join["type"] == tree["type"],
+            "expected Map below the left side of the packed join")
+    definition = _one(project["fields"]["definitions"], "computed field")
+    output = definition["output"]
+    exprs = {e["id"]: e for e in raw["expressions"]}
+    root = definition["expression"]
+    test, _, _ = _args(_body(exprs, root), "If", 3)
+    exists, = _args(exprs[test], "Not", 1)
+    field, = _args(exprs[exists], "Exists", 1)
+    require(_column_names(raw)[_member(exprs, field)] == ("a", "c"), "expected IF testing a.c IS NULL")
+    arguments = exprs[exprs[root]["children"][0]]
+    parameter = exprs[_one(arguments["children"], "Map argument")]
+
+    # The Map now consumes the original join row minus its own output.
+    # The captured calculation still reads the same nullable Int32.
+    result = tree["type"]
+    row = result["item"]
+    names = [unhex(item["name_hex"]) for item in row["items"]]
+    require(names.count(output) == 1 and all(item["type"]["text"] == "Optional<Int32>" for item in row["items"]),
+            "unexpected FULL JOIN outputs")
+    items = [item for name, item in zip(names, row["items"]) if name != output]
+    text = "Struct<" + ",".join(f"'{name}':Int32?" for name in names if name != output) + ">"
+    parameter["type"] = {**row, "items": items, "text": text}
+    join["type"] = tree["type"] = {**result, "item": parameter["type"], "text": f"List<{text}>"}
+    join["children"][0] = tree["children"][0] = _one(project["children"], "Map input")
+    project.update(children=[tree["id"]], type=result)
+    parent["children"] = [project["id"]]
+    return project["id"]
+
+
 def lose_grouped_equality(raw):
     """Find MIN(b.c) = c.id as a join key or as a residual after reordering."""
     ops = raw["operators"]
@@ -199,8 +237,20 @@ def lose_grouped_equality(raw):
         join["fields"]["keys"].remove(key)
         return join["id"]
 
-    predicate = _one(filters, "residual above the reordered LEFT")
-    require(not keys and predicate["children"] == [_join(raw, "Left")["id"]], "ambiguous grouped equality")
+    require(not keys, "ambiguous grouped equality")
+    return _drop_residual(raw, targets)
+
+
+def lose_residual(raw):
+    names = _column_names(raw)
+    targets = {field for field, name in names.items() if name in {("b", "c"), ("c", "b")}}
+    require(len(targets) == 2, "expected b.c and c.b")
+    return _drop_residual(raw, [targets])
+
+
+def _drop_residual(raw, targets):
+    predicate = _one((op for op in raw["operators"] if op["kind"] == "Filter"), "residual above the reordered LEFT")
+    require(predicate["children"] == [_join(raw, "Left")["id"]], "expected a residual above LEFT")
     exprs = {e["id"]: e for e in raw["expressions"]}
     expression = _one(predicate["expressions"], "residual equality")
     require(expression["role"] == "predicate", "expected the filter predicate")

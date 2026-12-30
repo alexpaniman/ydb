@@ -8,13 +8,14 @@ described below.
 ## Historical optimizer queries
 
 Use an existing `kqprun` and start in the verifier directory. Omit the
-`--case` options to run all 34 inputs for the 33 queries. Two inputs
+`--case` options to run all 37 inputs for the 36 queries. Two inputs
 exercise different equalities of the same three-table query.
 
 ```bash
 work=$(mktemp -d)
 PYTHONPATH=. python3 runtime_ut/replay_history.py --work "$work" \
-  --case storage-shuffle --case two-shuffles --case uniform --case lookup-hash
+  --case storage-shuffle --case two-shuffles --case uniform \
+  --case lookup-hash --case lookup-chain --case implicit-closure
 ```
 
 The [script](replay_history.py) executes the [original SQL](../tools/fixtures/optimizer-history.sql)

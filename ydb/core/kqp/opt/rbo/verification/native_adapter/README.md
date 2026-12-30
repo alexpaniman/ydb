@@ -316,7 +316,10 @@ On a staged join, StreamLookup preserves the probe task through a lookup.
 The [routing check](../rbo_verifier/model.py) traces a uniform column-store
 layout separately from the value of the join key. The capture must include
 the graph and the actual hash algorithm. Older captures reporting missing
-source partitioning need recapture.
+source partitioning need recapture. A second lookup may use
+`OptionalIf(x = y, x)` for the two equalities `x = k AND y = k`.
+The [adapter](lookup.py) checks the projected operands, the guard and
+the full set of ordinary equalities before evaluating the physical key.
 
 An ordered ColumnShard read records its direction and item limit in the
 execution archive. If its only consumer sorts the complete required integer

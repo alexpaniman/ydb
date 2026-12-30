@@ -26,6 +26,7 @@ from tools.regression_inputs import FIXTURES, saved_inputs
 # These are SQL answers on the seeds below. Derive neither the answers
 # nor the required nullability of the right key from either engine.
 EXPECTED = {
+    "PullMap-01": [[None, 4]], "Residual-01": [],
     "Hyperedge-01": [], "OuterNull-01": [[1, 9]], "Pair-01": [[1, 1]],
     "Opposite-01": [[1], [4]], "Distinct-01": [[1]], "Semi-01": [[0]],
     "FullGroup-01": [[None, 2]], "Shuffle-01": [[1, 1]],
@@ -35,6 +36,7 @@ EXPECTED = {
     **{f"Width-{i:02}": [[1], [4]] for i in range(1, 4)},
     **{f"Sharding-{i:02}": [[2, 1], [4, 2]] for i in range(1, 4)},
     "LookupHash-01": [[2, 2, 2], [3, 3, 3]],
+    "LookupHash-02": [[2, 2, 2, 2], [3, 3, 3, 3]],
     "LeftFilter-01": [[1, None]], "ExistsFilter-01": [], "ExistsFilter-02": [[1]],
     "GroupedKey-01": [], "FloatClosure-01": [[2**53, 2**53 + 1]], "Coalesced-01": [[7]],
     "FloatClosure-02": [[1, 1]],
@@ -125,7 +127,7 @@ def replay(work, binary, new, query, files):
             raise
         return {"error": message}
     rows = [[result_value(c) for c in r["items"]] for r in result.get("rows", [])]
-    if query in ("Rollup-01", "LookupHash-01"):
+    if query in ("Rollup-01", "LookupHash-01", "LookupHash-02"):
         # These queries have no ORDER BY.
         rows.sort(key=lambda row: (row[0] is not None, row[0]))
     answer = {"rows": rows}

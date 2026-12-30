@@ -19,8 +19,24 @@ PARTITION BY HASH(a) WITH (STORE=COLUMN, PARTITION_COUNT=2);
 CREATE TABLE `/Root/Matches` (a Int32 NOT NULL, b Int32 NOT NULL, PRIMARY KEY (a))
 PARTITION BY HASH(a) WITH (STORE=COLUMN, PARTITION_COUNT=2);
 CREATE TABLE `/Root/LookupRows` (a Int32 NOT NULL, PRIMARY KEY (a));
+CREATE TABLE `/Root/MoreRows` (a Int32 NOT NULL, PRIMARY KEY (a));
 CREATE TABLE `/Root/Payload` (id Int64 NOT NULL, s String, PRIMARY KEY (id))
 PARTITION BY HASH(id) WITH (STORE=COLUMN, PARTITION_COUNT=16);
+
+-- PullMap-01
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='0';
+SELECT x.computed AS computed, y.id AS y FROM
+    (SELECT a.id AS id, a.c AS p, IF(a.c IS NULL,7,NULL) AS computed
+     FROM `/Root/A` AS a INNER JOIN `/Root/C` AS c ON a.id=c.id) AS x
+FULL JOIN `/Root/B` AS y ON x.id=y.b ORDER BY computed, y;
+
+-- Residual-01
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.OptimizerHints='JoinOrder((a c) b)';
+SELECT a.id AS k, c.id AS c FROM `/Root/A` AS a LEFT JOIN `/Root/B` AS b ON a.id=b.b
+JOIN `/Root/C` AS c ON a.id=c.id AND b.c=c.b ORDER BY k, c;
 
 -- Hyperedge-01
 PRAGMA YqlSelect='force';
@@ -171,6 +187,18 @@ PRAGMA ydb.ShuffleEliminationJoinNumCutoff='3';
 PRAGMA ydb.OptimizerHints='JoinType(a l Lookup) JoinType(a l b Shuffle) JoinOrder((a l) b)';
 SELECT a.a AS x, l.a AS y, b.b AS z FROM `/Root/Uni` AS a
 JOIN `/Root/LookupRows` AS l ON a.a=l.a
+JOIN `/Root/Matches` AS b ON a.a=b.b;
+
+-- LookupHash-02
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.UseBlockHashJoin='false';
+PRAGMA ydb.OptShuffleElimination='true';
+PRAGMA ydb.ShuffleEliminationJoinNumCutoff='3';
+PRAGMA ydb.OptimizerHints='JoinType(a l Lookup) JoinType(a l m Lookup) JoinType(a l m b Shuffle) JoinOrder(((a l) m) b)';
+SELECT a.a AS x, l.a AS y, m.a AS z, b.b AS w FROM `/Root/Uni` AS a
+JOIN `/Root/LookupRows` AS l ON a.a=l.a
+JOIN `/Root/MoreRows` AS m ON a.a=m.a
 JOIN `/Root/Matches` AS b ON a.a=b.b;
 
 -- LeftFilter-01

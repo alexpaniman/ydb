@@ -2039,6 +2039,18 @@ probe task. The storage layout of the fetched table supplies no evidence
 about this task. A broadcast input does not determine the receiving task.
 An explicit shuffle establishes a new placement.
 
+The [lookup check](native_adapter/lookup.py) matches every logical
+equality to an ordered component of the physical primary key. A component
+can also be `OptionalIf(x = y AND x = z, x)`. This represents the three
+equalities `x = k`, `y = k`, `z = k` on a single target column k.
+When the guard fails the component is NULL and the lookup cannot match.
+Otherwise all three values agree and a single lookup tests them all.
+The same argument covers any positive number of such comparisons. The
+checker requires one common operand, required fields of the same exact
+type, unchanged copies through the projection and precisely the listed
+equalities. It evaluates the actual conditional component. An extra,
+missing or null-safe test is outside this rule.
+
 The capture checks the layout of the probe independently of the hash
 chosen on the other side. With visible uniform keys, the [row evaluator](rbo_verifier/stages.py)
 routes equal storage keys in one scan together. Only a ColumnShardHashV1

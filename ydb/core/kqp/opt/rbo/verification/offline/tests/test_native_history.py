@@ -58,7 +58,7 @@ class NativeHistoryTest(unittest.TestCase):
         self.assertEqual(len(names), len(EXPERIMENTS))
         self.assertEqual(DATABASES.keys(), {t.name for t in EXPERIMENTS if t.expected == "DETECTED"})
         stages = Counter(stage for test in EXPERIMENTS if test.edit for stage in test.stages)
-        self.assertEqual(stages, {"logical": 13, "cbo": 13, "final": 17})
+        self.assertEqual(stages, {"logical": 13, "cbo": 15, "final": 18})
         self.assertEqual(Counter(t.expected for t in EXPERIMENTS if not t.edit),
                          {"DETECTED": 4, "EQUIVALENT": 7, "SCHEMA_MISMATCH": 1, "OUTSIDE": 1, "DOMAIN_EXCLUSION": 1})
         with tempfile.TemporaryDirectory() as work:

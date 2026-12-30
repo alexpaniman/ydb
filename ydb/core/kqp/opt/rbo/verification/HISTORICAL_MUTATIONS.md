@@ -11,9 +11,9 @@ separate ways to check the evidence.
   the unchanged SQL with each optimizer. These can expose execution failures
   for which the verifier lacks a complete model.
 
-On the main fixture, 43 of 43 injected archive changes produced replayed
-differences. The 43 unchanged controls passed. Separately, seven of the
-34 unmodified database inputs differed from the SQL expectation in New RBO.
+On the main fixture, 46 of 46 injected archive changes produced replayed
+differences. The 46 unchanged controls passed. Separately, seven of the
+37 unmodified database inputs differed from the SQL expectation in New RBO.
 Four had semantic counterexamples, one had a schema mismatch and two
 exposed modeling gaps. These experiments overlap the report sample.
 
@@ -65,7 +65,7 @@ coefficients of `1` and `1.0` reach different tasks with two outputs.
 
 ## Inject before native lowering
 
-The [33 SQL queries](tools/fixtures/optimizer-history.sql) include alternatives
+The [36 SQL queries](tools/fixtures/optimizer-history.sql) include alternatives
 for sharding, key conversion and large limits. Use an existing capture binary
 to prepare them once. Run these commands from the verification directory.
 The capture process writes temporary files, so run it in the new directory.
@@ -104,12 +104,14 @@ admitted plan. Each injected case compares Initial with the unchanged
 candidate first. Both evaluation modes must prove that control. A detection
 then needs the same two independent input checks as the typed cases.
 
-On the main `32979253d20` fixture, all **43 edits and 43 controls** passed.
-This tests twenty scenarios at up to three stages. Repeated stage checks of
+On the main `32979253d20` fixture, all **46 edits and 46 controls** passed.
+This tests 23 scenarios at up to three stages. Repeated stage checks of
 one fault do not count as additional bugs.
 
 | Injected change | Logical | CBO | Final |
 | --- | ---: | ---: | ---: |
+| Compute a left-side expression after FULL JOIN padding | | 1 | |
+| Lose a residual equality above a reordered LEFT | | 1 | |
 | Omit either of two equalities above LEFT | 2 | 2 | 2 |
 | Turn a NULL-preserving LEFT into INNER | 1 | 1 | 1 |
 | Cross two key pairs | 1 | 1 | 1 |
@@ -124,10 +126,10 @@ one fault do not count as additional bugs.
 | Return just the left copy of a merged FULL JOIN key | 1 | | |
 | Remove regrouping after FULL JOIN | | | 1 |
 | Reverse the keys of one exchange | | | 1 |
-| Lose the probe's storage hash through StreamLookup | | | 1 |
+| Lose the probe's storage hash through one or two StreamLookups | | | 2 |
 | Shuffle before converting an implicit or explicit integer key | | | 2 |
 | Shuffle before aligning Decimal scales | | | 1 |
-| Total | 13 | 13 | 17 |
+| Total | 13 | 15 | 18 |
 
 The [experiment definitions](offline/history/native_cases.py) give the row
 bounds and restrict the cast tests to finite values. The late-cast mutations
@@ -139,6 +141,8 @@ In `lookup-hash` the scan feeds a row-table lookup. Its output stays on
 the probe task. The next join receives a Map from that lookup and a
 ColumnShardHashV1 exchange from the other input. The edit changes only
 the hash algorithm to HashV2 in both descriptions of that exchange.
+`lookup-chain` repeats the test through two lookups. The second probe
+combines two equalities using a [conditional key](native_adapter/lookup.py).
 The [engine replay](runtime_ut/README.md#historical-optimizer-queries)
 checks actual routing on the same SQL.
 
@@ -158,11 +162,40 @@ Two cases record specific gaps. Neither counts as a detection.
 
 Every confirmed difference also tests the structural prover at three
 and 10¹⁸ rows per table. Both domains contain the counterexample. An
-equivalence proof at either bound would contradict it. All 88 pairs
-(41 typed and 47 native) declined a direct proof at both bounds. The
-32 staged pairs also declined the separate bundle proof at both bounds.
+equivalence proof at either bound would contradict it. All 91 pairs
+(41 typed and 50 native) declined a direct proof at both bounds. The
+33 staged pairs also declined the separate bundle proof at both bounds.
 The report keeps these checks in `structural_checks` and fails the run
 on a contradiction or an incomplete check. No large table is instantiated.
+
+### Seven historical optimizer fixes
+
+The verifier detects a representative failure for **six of seven** selected
+fixes by alexpaniman. These are targeted regressions. The starting points are
+fresh captures of the fixed optimizer. A small archive edit recreates the
+effect of a bad rewrite. The verifier sees no PR numbers or expected answers.
+This measures whether the failure is visible at a captured boundary. It
+does not estimate the probability of discovering an arbitrary optimizer bug.
+
+| Fix | Native case | Observable effect of the injection |
+| --- | --- | --- |
+| [#55420](https://github.com/ydb-platform/ydb/pull/55420) | `pull-up-map` | On a right-only row, computing after NULL extension returns 7 in place of NULL. This exercises the outer-join guard in the fix. |
+| [#59855](https://github.com/ydb-platform/ydb/pull/59855) | `lost-residual` | Removing the Filter on `b.c = c.b` after join reordering admits a row. |
+| [#62928](https://github.com/ydb-platform/ydb/pull/62928) | `implicit-closure` | Inferring exact integer equality through Double loses a matching pair at CBO and Final. |
+| [#63241](https://github.com/ydb-platform/ydb/pull/63241) | `late-key-cast` | Shuffling the Int64 before converting it to Decimal can separate equal keys. |
+| [#63577](https://github.com/ydb-platform/ydb/pull/63577) | `lookup-hash` | Changing the opposite exchange after a lookup can separate equal keys. |
+| [#63583](https://github.com/ydb-platform/ydb/pull/63583) | `full-null-group` | Skipping the exchange after FULL can produce two counts for the same NULL group. |
+| [#58206](https://github.com/ydb-platform/ydb/pull/58206) | Outside capture | The FULL JOIN filter can survive Final and be dropped while generating the physical program. Deleting it from Final by hand would test a different failure. |
+
+Use the captures above to reproduce the six checks offline. The seven
+comparisons include both CBO and Final for `implicit-closure`.
+
+```bash
+python3 -m offline history --native-captures "$work" --solver "$RBO_Z3" \
+  --case pull-up-map --case lost-residual --case implicit-closure \
+  --case late-key-cast --case lookup-hash --case full-null-group \
+  --output "$work/six.json"
+```
 
 ### Reading the CBO experiments
 
@@ -209,11 +242,11 @@ PYTHONPATH=. python3 runtime_ut/check_history_sql.py "$work/native-results.json"
 ```
 
 Add `--details` for the two result sets on each input. With SQLite 3.51.2,
-all **111 comparisons** differed as bags (37 edits across 14 faults, three
+all **117 comparisons** differed as bags (39 edits across 16 faults, three
 inputs per edit). The script removes YDB pragmas and makes both integer
 promotions to Double explicit in the two closure cases. This checks
 that the inputs distinguish the intended SQL semantics. It cannot validate
-the translation of an edited plan into verifier IR. The six changes to
+the translation of an edited plan into verifier IR. The seven changes to
 distributed routing are excluded.
 
 ## Applying generic changes to benchmark plans

@@ -426,6 +426,14 @@ def _conditional(name, args):
                    "else": failure.expression, "type": success.type, "nullable": nullable}, success.type, nullable)
 
 
+def _optional_if(name, args):
+    # KQP expands OptionalIf(p, v) to If(p, Just(v), Nothing).
+    require(len(args) == 2 and not args[1].nullable, "OptionalIf needs a condition and a non-optional value")
+    condition, value = args
+    missing = Scalar({"kind": "null", "type": value.type}, value.type, True)
+    return _conditional("If", [condition, value, missing])
+
+
 def _just(name, args):
     require(len(args) == 1 and not args[0].nullable, "nested optional is unsupported")
     value = args[0]
@@ -702,6 +710,7 @@ DEFAULT_SCALAR_HANDLERS = {
     **{name: _text_call for name in ("Substring", "EndsWith", "StringContains", "Concat")},
     **{name: _unary_numeric for name in ("Plus", "Minus", "Abs")},
     "If": _conditional,
+    "OptionalIf": _optional_if,
     "Just": _just,
     "Unwrap": _unwrap,
     "Coalesce": _coalesce,

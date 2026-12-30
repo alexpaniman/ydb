@@ -32,6 +32,10 @@ class Experiment:
 # Stages of a single query exercise different adapter paths. Count them
 # as independent checks, never as independent optimizer bugs.
 EXPERIMENTS = (
+    Experiment("pull-up-map", "PullMap-01", ("cbo",), "compute the left value after FULL JOIN padding",
+               edits.pull_up_map, rows=1),
+    Experiment("lost-residual", "Residual-01", ("cbo",), "drop a residual equality above a reordered LEFT join",
+               edits.lose_residual, rows=1),
     Experiment("drop-xz", "Hyperedge-01", ALL, "omit x.c = z.id",
                partial(edits.omit_equality, above_left=False), rows=1),
     Experiment("drop-yz", "Hyperedge-01", ALL, "omit y.c = z.b",
@@ -45,6 +49,8 @@ EXPERIMENTS = (
     Experiment("full-null-group", "FullGroup-01", FINAL, "remove the grouping exchange", edits.skip_regroup),
     Experiment("reversed-shuffle", "Shuffle-01", FINAL, "reverse one shuffle's keys", edits.reverse_shuffle, rows=1),
     Experiment("lookup-hash", "LookupHash-01", FINAL, "forget the probe's storage hash after a lookup",
+               edits.lose_lookup_hash),
+    Experiment("lookup-chain", "LookupHash-02", FINAL, "forget the probe's storage hash after two lookups",
                edits.lose_lookup_hash),
     Experiment("late-key-cast", "LateCast-01", FINAL, "move the generated cast after the shuffle", edits.late_cast, rows=1),
     Experiment("late-explicit-cast", "LateCast-02", FINAL, "move the SQL cast after the shuffle", edits.late_cast, rows=1),
@@ -87,7 +93,11 @@ _TWO = {"A": [{"id": 1}, {"id": 4}]}
 _PAIR = {"A": [{"id": 1, "b": 2, "c": 3}], "B": [{"id": 1, "b": 2, "c": 3}]}
 _CAST = {"Nums": [{"k": 1}], "Decs": [{"id": 1, "k": 100}]}
 _REJECTED_MATCH = {"A": [{"id": 1, "c": 3}], "B": [{"id": 2, "c": 3}]}
+_LOOKUP = {"Uni": [{"a": 2}, {"a": 3}], "LookupRows": [{"a": 2}, {"a": 3}],
+           "Matches": [{"a": 2, "b": 2}, {"a": 3, "b": 3}]}
 DATABASES = {
+    "pull-up-map": {"A": [], "B": [{"id": 4, "b": 23}], "C": []},
+    "lost-residual": {"A": [{"id": 1}], "B": [{"id": 11, "b": 1, "c": 5}], "C": [{"id": 1, "b": 6}]},
     "drop-xz": {"A": [{"id": 1, "b": 1, "c": 1}], "B": [{"id": 1, "c": 4}], "C": [{"id": 2, "b": 4}]},
     "drop-yz": {"A": [{"id": 1, "b": 1, "c": 1}], "B": [], "C": [{"id": 1, "b": 2}]},
     "null-rejecting": {"A": [{"id": 1, "b": 5, "c": 9}], "B": [], "C": [{"id": 9, "b": None}]},
@@ -98,8 +108,8 @@ DATABASES = {
     "existence": {"A": [{"id": 1, "c": 1}], "B": []},
     "full-null-group": {"A": [], "B": [{"id": 1, "c": 1}, {"id": 2, "c": 2}]},
     "reversed-shuffle": _PAIR,
-    "lookup-hash": {"Uni": [{"a": 2}, {"a": 3}], "LookupRows": [{"a": 2}, {"a": 3}],
-                    "Matches": [{"a": 2, "b": 2}, {"a": 3, "b": 3}]},
+    "lookup-hash": _LOOKUP,
+    "lookup-chain": {**_LOOKUP, "MoreRows": [{"a": 2}, {"a": 3}]},
     "late-key-cast": _CAST,
     "late-explicit-cast": _CAST,
     "different-scales": {"D": [{"id": 1, "b": 1}], "E": [{"id": 1, "b": 10}]},

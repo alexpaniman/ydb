@@ -24,6 +24,8 @@ from tools.regression_inputs import FIXTURES, saved_inputs
 # identifiers from the report are executed. Only data values are bound.
 OMIT_RANGE = (" AND a.id>b.id", "")
 CHANGES = {
+    "pull-up-map": ("x.computed AS computed", "IIF(x.p IS NULL,7,NULL) AS computed"),
+    "lost-residual": (" AND b.c=c.b", ""),
     "drop-xz": ("x.c=z.id AND ", ""),
     "drop-yz": (" AND y.c=z.b", ""),
     "null-rejecting": ("LEFT JOIN", "INNER JOIN"),
@@ -40,13 +42,15 @@ CHANGES = {
     "full-using-coalesce": ("COALESCE(a.b,b.b)", "a.b"),
 }
 ROUTING = {"full-null-group", "reversed-shuffle", "late-key-cast", "late-explicit-cast", "different-scales",
-           "lookup-hash"}
+           "lookup-hash", "lookup-chain"}
 COLUMNS = {"A": "id b c s", "B": "id b c", "C": "id b", "Nums": "k", "Decs": "id k",
            "LeftNums": "id k", "DoubleKeys": "pk id k", "RightNums": "id k"}
 
 
 def statements(kind, query):
     sql = "\n".join(line for line in query.splitlines() if not line.startswith("PRAGMA"))
+    if kind == "pull-up-map":
+        sql = sql.replace("IF(", "IIF(")
     if kind == "lossy-closure":
         # Make both implicit YQL promotions to binary64 explicit. Comparing
         # the original integer directly with a REAL can retain more precision.

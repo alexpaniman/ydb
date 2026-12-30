@@ -77,6 +77,52 @@ def target_scan(reader, node, probe):
             "columns": columns, "predicate": None, "pushed_limit": None}, result
 
 
+def _guarded_sources(project, schema, source):
+    """Check PrepareLookupKeys' OptionalIf(x=y AND x=z, x) projection.
+
+    With required exact operands this key matches k iff x=k, y=k and
+    z=k all hold. The join refers to the projection's outputs, while
+    the guard reads its inputs. Require unchanged copies of all operands.
+    """
+    error = "unverified conditional lookup key"
+    require(project["op"] == "project" and schema[source][1], error)
+    definitions = {c["output"]: c["expression"] for c in project["columns"]}
+    value = definitions[source]
+    dtype = schema[source][0]
+    require(value["kind"] == "if" and value["else"] == {"kind": "null", "type": dtype}
+            and value["then"]["kind"] == "column", error)
+    selected = value["then"]
+    sources = {selected["column"]}
+    guard = value["condition"]
+    tests = guard["args"] if guard["kind"] == "and" else [guard]
+    for test in tests:
+        require(test["kind"] == "eq" and not test.get("null_safe"), error)
+        left, right = test["left"], test["right"]
+        require(selected in (left, right) and left["kind"] == right["kind"] == "column", error)
+        sources.update((left["column"], right["column"]))
+    require(len(sources) == len(tests) + 1 and all(
+        schema.get(name) == (dtype, False) and definitions.get(name) == {"kind": "column", "column": name}
+        for name in sources), error)
+    return sources
+
+
+def _check_keys(probe, schema, physical, logical):
+    # Physical components follow primary-key order. Logical equality is
+    # unordered and can name several probe fields for a single component.
+    error = "IndexLookupJoin keys differ from the physical lookup"
+    by_target = {key["right"]: set() for key in physical}
+    for item in logical:
+        keys(item, {"left", "right", "equal_nulls"})
+        left, right = string(item["left"]), string(item["right"])
+        require(item["equal_nulls"] is False and right in by_target and left not in by_target[right], error)
+        by_target[right].add(left)
+    for key in physical:
+        actual = by_target[key["right"]]
+        source = key["left"]
+        if actual != {source}:
+            require(len(actual) > 1 and actual == _guarded_sources(probe, schema, source), error)
+
+
 def join(reader, node):
     reader.roles(node, set())
     fields = node["fields"]
@@ -102,13 +148,7 @@ def join(reader, node):
                 and type_name in INTEGER_TYPES | STRING_TYPES | {"Bool", "Date", "Datetime", "Timestamp"},
                 "lookup key must have the same exact scalar type on both sides")
         expected.append({"left": source, "right": right, "equal_nulls": False})
-    # The physical lookup follows primary-key order. Join equalities form a
-    # conjunction and the optimizer may store them in the opposite order.
-    actual = array(fields["keys"])
-    for item in actual:
-        keys(item, {"left", "right", "equal_nulls"})
-        require(item["equal_nulls"] is False and item in expected, "IndexLookupJoin keys differ from the physical lookup")
-    require(len(actual) == len(expected) and all(k in actual for k in expected), "incomplete IndexLookupJoin keys")
+    _check_keys(reader.nodes[probe], reader.schemas[probe], expected, array(fields["keys"]))
 
     predicate = {"kind": "literal", "type": "Bool", "value": True}
     condition = reader.roles(lookup, {"table", "filter"})["filter"]
