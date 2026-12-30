@@ -223,9 +223,6 @@ class _Search:
             # the unswapped visit, a single flush epoch and left folds.
             choices = problem.script.quantified_choice_dependencies((self.predicate,))
             yield self._trial("double_pair_input", pair, *(smt.eq(c, smt.ZERO) for c in choices), ground=True)
-        if binary64 and (precision := witness_search.integer_precision(problem)) is not None:
-            yield self._trial("integer_precision", precision, ground=True)
-
         # A SAT mismatch may just reflect two different schedules. Check
         # whether any input can pass replay before sampling more models.
         if _disjoint_replay_impossible(problem, self.solver, self.budget):
@@ -244,6 +241,11 @@ class _Search:
             yield from self._ground_trials()
 
     def _ground_trials(self) -> Iterator[_Trial]:
+        # A dropped row may distinguish the plans independently of how
+        # integers round. Try that stronger replay before relying on any
+        # ground conversion facts for a precision-boundary collision.
+        if (precision := witness_search.integer_precision(self.problem)) is not None:
+            yield self._trial("integer_precision", precision, ground=True)
         # Welford reduces two copies to zero but one copy to NaN.
         # Try duplicates without constraining replay.
         if {"div", "sqrt"} <= dict(self.problem.model.binary64_primitives).keys():
