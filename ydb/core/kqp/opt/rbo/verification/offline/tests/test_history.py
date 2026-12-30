@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from offline.corpus import OfflineError, read_json
+from offline.history.outcome import _structural_check
 from offline.history.runner import cases, classify, run_history
 from rbo_verifier import bundle
 from rbo_verifier.conditional_proofs import verify_logical_inputs
@@ -60,12 +61,25 @@ class HistoricalMutationsTest(unittest.TestCase):
                         proof = verify_logical_inputs(before, after, before, case.rows, condition, **options)
                         self.assertFalse(proof.proved)
 
+    def test_structural_probe_recognizes_an_actual_equivalence_certificate(self):
+        pair = next(c for c in cases() if c.name == "missing-hyperedge")
+        # Feed the probe an unchanged comparison to exercise its alarm.
+        check = _structural_check(pair.before, pair.before, 10**18, 5000)
+        self.assertEqual(check["status"], "CONFLICT")
+        self.assertTrue(check["proof_method"])
+
     def test_no_credit_for_timeout_contradiction_or_wrong_error(self):
         target = next(c for c in cases() if c.name == "empty-consumer")
-        success = {"status": "COUNTEREXAMPLE", "witness_error_side": "after"}
+        success = {"status": "COUNTEREXAMPLE", "witness_error_side": "after", "row_bound": 2}
+        checks = [{"row_bound": n, "status": "DECLINED"} for n in (3, 10**18)]
         pair = {"verdict": success, "explicit": success, "replay_source": "verdict",
-                "replay": "COUNTEREXAMPLE", "fixed_replay": success}
+                "replay": "COUNTEREXAMPLE", "fixed_replay": success, "structural_checks": checks}
         self.assertEqual(classify(target, pair), "DETECTED")
+        for incomplete in ([], checks[:1], checks[:1] * 2):
+            self.assertEqual(classify(target, dict(pair, structural_checks=incomplete)), "UNCONFIRMED")
+        for flag, expected in (("CONFLICT", "CONFLICT"), ("INCONCLUSIVE", "UNCONFIRMED")):
+            trial = dict(pair, structural_checks=[checks[0], dict(checks[1], status=flag)])
+            self.assertEqual(classify(target, trial), expected)
         self.assertEqual(classify(target, dict(pair, explicit={"status": "VERIFIED_BOUNDED"})), "CONFLICT")
         for field in ("explicit", "fixed_replay"):
             self.assertEqual(classify(target, dict(pair, **{field: {"status": "UNKNOWN"}})), "UNCONFIRMED")
@@ -88,5 +102,11 @@ class HistoricalMutationsTest(unittest.TestCase):
                 self.assertEqual(item["control"]["explicit"]["status"], "VERIFIED_BOUNDED")
                 if item["outcome"] == "DETECTED":
                     self.assertEqual(item["fixed_replay"]["status"], "COUNTEREXAMPLE")
+                    probes = item["structural_checks"]
+                    self.assertEqual([c["row_bound"] for c in probes], [3, 10**18])
+                    for probe in probes:
+                        self.assertEqual(probe["status"], "DECLINED")
+                        self.assertEqual("bundle_proved" in probe, item["endpoint"])
+                        self.assertFalse(probe.get("bundle_proved"))
             with self.assertRaisesRegex(OfflineError, "new historical report"):
                 run_history(output, Path(SOLVER))

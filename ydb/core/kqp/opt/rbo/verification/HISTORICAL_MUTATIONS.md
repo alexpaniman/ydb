@@ -131,6 +131,14 @@ export of execution evidence with a specific co-partitioning error. The
 database lost a matching row on this input. The missing evidence prevents
 claiming a verifier detection.
 
+Every confirmed difference also tests the structural prover at three
+and 10¹⁸ rows per table. Both domains contain the counterexample. An
+equivalence proof at either bound would contradict it. All 69 pairs
+(41 typed and 28 native) declined a direct proof at both bounds. The
+25 staged pairs also declined the separate bundle proof at both bounds.
+The report keeps these checks in `structural_checks` and fails the run
+on a contradiction or an incomplete check. No large table is instantiated.
+
 ## Applying generic changes to benchmark plans
 
 For comparison, the general mutation command samples distinct queries

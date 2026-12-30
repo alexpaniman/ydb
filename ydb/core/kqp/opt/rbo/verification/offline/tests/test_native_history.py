@@ -150,3 +150,5 @@ class NativeHistoryTest(unittest.TestCase):
             self.assertEqual(row["control"]["explicit"]["status"], "VERIFIED_BOUNDED")
             self.assertEqual(row["fixed_replay"]["status"], "COUNTEREXAMPLE")
             self.assertEqual(row["replay"], "COUNTEREXAMPLE")
+            self.assertEqual([(r["row_bound"], r["status"]) for r in row["structural_checks"]],
+                             [(3, "DECLINED"), (10**18, "DECLINED")])

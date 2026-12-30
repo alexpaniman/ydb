@@ -4,12 +4,12 @@ from collections import Counter
 from pathlib import Path
 
 from ..corpus import OfflineError, atomic_json, digest
-from ..mutations import Mutation, check
+from ..mutations import Mutation
 from ..runner import source_identity
 from . import joins, legacy_cases, relational, stages
 from .examples import Case
 from .inputs import INPUTS
-from .outcome import comparison_outcome, with_control
+from .outcome import check_history, comparison_outcome, with_control
 
 
 def cases():
@@ -43,8 +43,7 @@ def classify(case: Case, result: dict) -> str:
 def run_case(case: Case, solver: Path, timeout_ms: int):
     def compare(after, change, fixed_input=None):
         mutation = Mutation(case.name, after.plan.root, change, after)
-        return check(case.before, mutation, case.before, case.rows, solver, timeout_ms,
-                     endpoint=after.stage_graph is not None, fixed_input=fixed_input)
+        return check_history(case.before, mutation, case.rows, solver, timeout_ms, fixed_input)
 
     # A repaired alternative is preferable. If none is provided, compare
     # the unmodified snapshot with itself, including explicit evaluation.

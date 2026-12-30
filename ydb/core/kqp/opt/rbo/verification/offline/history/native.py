@@ -14,9 +14,9 @@ from native_adapter.lower import Lowerer
 from rbo_verifier.bounds import bound_json
 
 from ..corpus import OfflineError, digest, fingerprint, read_json, relative_file
-from ..mutations import Mutation, check
+from ..mutations import Mutation
 from .native_cases import DATABASES, EXPERIMENTS, STAGES, inputs
-from .outcome import comparison_outcome, with_control
+from .outcome import check_history, comparison_outcome, with_control
 
 
 def _load(root, stage, query, metadata):
@@ -86,8 +86,7 @@ def _run(test, stage, initial, candidate, solver, timeout_ms):
 
     def compare(after, changed_node, change, fixed=None):
         require((after.stage_graph is not None) == endpoint, "wrong execution scope")
-        return check(before, Mutation(test.name, changed_node, change, after), before, bound, solver,
-                     timeout_ms, endpoint=endpoint, fixed_input=fixed)
+        return check_history(before, Mutation(test.name, changed_node, change, after), bound, solver, timeout_ms, fixed)
 
     original = _lower(candidate, endpoint)
     extra = {}
