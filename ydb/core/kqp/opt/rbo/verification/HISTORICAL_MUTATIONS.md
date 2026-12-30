@@ -87,7 +87,7 @@ capture_history_stage cbo --rbo-stop-after-stage 'Invoke CBO'
 capture_history_stage final --rbo-final
 ```
 
-All further checks use only the saved inputs and Z3.
+The next two commands use only the saved inputs and Z3.
 
 ```bash
 python3 -m offline history --native-captures "$work" --solver "$RBO_Z3" \
@@ -180,6 +180,27 @@ on a contradiction or an incomplete check. No large table is instantiated.
   of [#62267](https://github.com/ydb-platform/ydb/pull/62267). Its injection
   is logical only. YqlSelect rejects USING with star projection.
   These experiments overlap the [fix history](#more-faults-from-fix-history).
+
+## Cross-check the witnesses with SQL
+
+The normal and explicit modes share their scalar encoding. An optional
+[SQLite check](runtime_ut/check_history_sql.py) runs each original query
+and a hand-written faulty variant on three databases from the full native
+report. It reads both solver witnesses and the independently chosen input.
+For that last input the original SQL must also return the expected rows
+from the [YDB check](runtime_ut/replay_history.py).
+
+```bash
+PYTHONPATH=. python3 runtime_ut/check_history_sql.py "$work/native-results.json"
+```
+
+Add `--details` for the two result sets on each input. With SQLite 3.51.2,
+all **105 comparisons** differed as bags (35 edits across 13 faults, three
+inputs per edit). The script removes YDB pragmas and makes both integer
+promotions to Double explicit in the lossy equality case. This checks
+that the inputs distinguish the intended SQL semantics. It cannot validate
+the translation of an edited plan into verifier IR. The five changes to
+distributed routing are excluded.
 
 ## Applying generic changes to benchmark plans
 
