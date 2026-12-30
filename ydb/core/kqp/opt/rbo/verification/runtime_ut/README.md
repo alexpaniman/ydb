@@ -42,13 +42,19 @@ On `implicit-closure` both Int64 values, 2⁵³ and 2⁵³ + 1, match a Double
 equal to 2⁵³. The December 14 binary returned no rows with either optimizer.
 On December 26 New RBO returned the matching pair. Legacy still lost it.
 
-On `lookup-hash` the December 14 binary used HashV2 after StreamLookup
-and returned zero rows with New RBO. The December 26 binary used
-ColumnShardHashV1 and returned `(2,2,2)` and `(3,3,3)`. Legacy returned
-both rows on both builds. The report retains the actual exchange names.
+On `lookup-hash` the December 14 binary (`d1f2ce9dd65`) used HashV2 after
+StreamLookup. New RBO lost one or both matches on the input with keys 2
+and 3. The December 26 binary used ColumnShardHashV1 and returned
+`(2,2,2)` and `(3,3,3)`. Legacy returned both rows on both builds.
+The report retains the actual exchange names.
+
 The verifier models possible routing by independent hash functions.
-The solver's first input returned a row on both binaries. The separate
-input with keys 2 and 3 above reproduced the historical loss in YDB.
+The solver supplied another input with one matching row, `(2,2,2)`.
+New RBO lost that row in four of five fresh databases on December 14's
+build. It returned the row in all three runs on December 26's build.
+For `lookup-chain` the solver input lost its only match on the older
+build and returned it on the newer one. A separate run of the older
+binary on the two-match input timed out. A timeout gives no row comparison.
 
 The two UNWRAP queries leave SQL frontend selection at its default.
 On this fixture the first row is `(1, "present")` and the discarded row
