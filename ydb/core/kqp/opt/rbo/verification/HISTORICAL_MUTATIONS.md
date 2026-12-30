@@ -36,14 +36,14 @@ applicable [conditional entry points](offline/tests/test_history.py).
 
 ## Typed plan results
 
-On 2026-12-29 with Z3 4.16.0, one or two rows per table and up to two
-tasks, 53 cases had these outcomes. All 53 controls passed in both modes.
-Fifteen use a corrected plan, the other 38 compare the original to itself.
+On 2026-12-30 with Z3 4.16.0, one or two rows per table and up to two
+tasks, 54 cases had these outcomes. All 54 controls passed in both modes.
+Sixteen use a corrected plan, the other 38 compare the original to itself.
 
 | Outcome | Cases | Evidence |
 | --- | ---: | --- |
 | `DETECTED` | 41 | Normal and explicit evaluation both found a difference. A fresh explicit model confirmed the normal witness. Another confirmed a separately chosen input. |
-| `SCHEMA_MISMATCH` | 1 | The public result type changed. |
+| `SCHEMA_MISMATCH` | 2 | The public result type changed. |
 | `REJECTED` | 5 | A missing field, unresolved binding or duplicate name failed the expected admission check. |
 | `OUTSIDE` | 3 | The IR cannot express the necessary evaluation guarantee or storage placement. |
 | `EQUIVALENT` | 3 | Surplus work or changed estimates preserve the modeled outcomes. |
@@ -259,7 +259,8 @@ both preserve the modeled answer.
 
 ## More faults from fix history
 
-All nine changes below replayed. This is a separate list of changes from
+Nine changes below replayed with distinct results. A tenth changed the
+result type. This is a separate list of changes from
 pull requests. It overlaps the issue sample and does not establish who
 discovered a bug. The reductions exercise the visible effect of the fix.
 In particular, `wrong-inherited-key` models a downstream bad exchange and
@@ -277,6 +278,7 @@ the original property propagation or compilation failure.
 | `lossy-closure` | [#62928](https://github.com/ydb-platform/ydb/pull/62928) | Two distinct integers can equal the same Double. |
 | `keyless-left` | [#63251](https://github.com/ydb-platform/ydb/pull/63251) | LEFT ON TRUE must retain rows when the right side is empty. |
 | `exclusion-null-group` | [#63583](https://github.com/ydb-platform/ydb/pull/63583) | EXCLUSION also needs regrouping on the extended NULL key. |
+| `required-scalar-count` | [#64094](https://github.com/ydb-platform/ydb/pull/64094) | Inlining a global count must keep the optional scalar result type. The checked repair restores that wrapper. |
 
 ## Crosswalk to the older repair inventory
 

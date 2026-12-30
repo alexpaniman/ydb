@@ -42,6 +42,22 @@ def scalars():
     yield Case("masked-scalar-error", "ledger/H7", "Drop an inherited scalar check below an empty filter",
                before, after, error_side="before")
 
+    # A global COUNT returns exactly one required Uint64. As a scalar
+    # subquery its public type is still Optional<Uint64>, even on empty input.
+    total = count(inner, (), "v")
+    scalar = replace(binding, root=total.id, output=SubplanOutput("n", "Uint64", False))
+    before = plan((a, b), ("id", "x"), outer, inner, total, select, subplans=(scalar,))
+    product = join("single", outer, total, "cross")
+    optional = Expr("if", (value(True, "Bool"), col("n"), replace(value(0, "Uint64"), nullable=True)),
+                    result_type="Uint64", nullable=True)
+
+    def inlined(expr):
+        return plan((a, b), ("id", "x"), outer, inner, total, product,
+                    project("result", product, id=col("id"), x=expr))
+
+    yield Case("required-scalar-count", "pr/64094", "Skip Just when inlining a global count",
+               before, inlined(col("n")), expected="SCHEMA_MISMATCH", control=inlined(optional))
+
 
 def ordering():
     t = table("items", ("id", "Int32", False), ("s", "String", True))
