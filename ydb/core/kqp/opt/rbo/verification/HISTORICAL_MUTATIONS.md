@@ -1,5 +1,8 @@
 # Which historical optimizer faults can this verifier find?
 
+The [optimizer team audit](OPTIMIZER_AUDIT.md) checks unedited captures,
+including faults already present at Initial and failures during execution.
+
 Of [29 named report items](#public-issue-sample), 14 have a matching
 semantic counterexample and one has a schema difference. There are three
 separate ways to check the evidence.

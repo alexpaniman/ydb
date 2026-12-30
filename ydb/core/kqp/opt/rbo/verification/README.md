@@ -370,6 +370,8 @@ lowering. The [six regression cases](HISTORICAL_MUTATIONS.md#seven-historical-op
 cover join reordering, implicit Double comparisons, key conversion and
 partitioning through lookups and FULL joins. The same SQL has a separate
 [paired engine replay](runtime_ut/README.md#historical-optimizer-queries).
+The [optimizer team audit](OPTIMIZER_AUDIT.md) shows when to compare
+against an independent initial plan or run an engine check.
 
 The normal development loop uses saved exports and source Python. It does not
 build native code or start YDB. Use the [offline corpus workflow](offline/README.md)
