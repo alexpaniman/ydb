@@ -502,6 +502,12 @@ def numeric_cast(callable_name, source, target):
     name, nullable = target
     if callable_name == "StrictCast":
         require(nullable or not source.nullable, "StrictCast cannot remove NULL")
+        if name == "Double" and source.type in INTEGER_TYPES:
+            # ExpandOptionalDataCast tests source == converted. This also
+            # promotes the source to Double, so every present integer passes,
+            # even if two different integers round to the same finite value.
+            value = numeric_cast("Convert", source, (name, source.nullable))
+            return _just("Just", [value]) if nullable and not source.nullable else value
         if is_decimal_type(source.type) and is_decimal_type(name):
             return _strict_decimal(source, name, nullable)
         if source.type in INTEGER_TYPES and is_decimal_type(name):

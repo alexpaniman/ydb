@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from replay_history import EXPECTED
+from replay_history import EXPECTED, finite_double
 
 from offline.history.native_cases import EXPERIMENTS, STAGES
 from tools.regression_inputs import FIXTURES, saved_inputs
@@ -36,11 +36,13 @@ CHANGES = {
     "anti-negated-filter": (" AND a.id>b.id", " AND a.id<=b.id"),
     "grouped-equality": (" AND b.c=c.id", ""),
     "lossy-closure": (" ORDER BY a, c", " AND a.k=c.id ORDER BY a, c"),
+    "implicit-closure": (" AND c.id=b.id", " AND c.id=b.id AND a.k=c.k"),
     "full-using-coalesce": ("COALESCE(a.b,b.b)", "a.b"),
 }
 ROUTING = {"full-null-group", "reversed-shuffle", "late-key-cast", "late-explicit-cast", "different-scales",
            "lookup-hash"}
-COLUMNS = {"A": "id b c s", "B": "id b c", "C": "id b", "Nums": "k", "Decs": "id k"}
+COLUMNS = {"A": "id b c s", "B": "id b c", "C": "id b", "Nums": "k", "Decs": "id k",
+           "LeftNums": "id k", "DoubleKeys": "pk id k", "RightNums": "id k"}
 
 
 def statements(kind, query):
@@ -50,6 +52,9 @@ def statements(kind, query):
         # the original integer directly with a REAL can retain more precision.
         for key in ("a.k", "c.id"):
             sql = sql.replace(f"{key}=CAST(b.k AS Double)", f"CAST({key} AS REAL)=CAST(b.k AS REAL)")
+    if kind == "implicit-closure":
+        for key in ("a.k", "c.k"):
+            sql = sql.replace(f"{key}=b.k", f"CAST({key} AS REAL)=b.k")
     old, new = CHANGES[kind]
     if sql.count(old) != 1:
         raise ValueError(f"{kind}: expected a single occurrence of {old!r}")
@@ -72,6 +77,8 @@ def execute(pair, data):
                 # The unused Decimal coefficient in FloatClosure can exceed
                 # SQLite's integer range. Preserve its digits as text.
                 values = [str(row[k]) if (table, k) == ("Decs", "k") else row[k] for k in columns]
+                if table == "DoubleKeys":
+                    values[columns.index("k")] = finite_double(row["k"])
                 db.execute(f"INSERT INTO `/Root/{table}` VALUES ({','.join('?' * len(columns))})", values)
         return [db.execute(sql).fetchall() for sql in pair]
 

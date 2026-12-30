@@ -1,0 +1,150 @@
+"""Join key comparison, result payload and routing are distinct obligations."""
+
+import copy
+import os
+import unittest
+
+from native_adapter import AdapterError
+from native_adapter.lower import Lowerer
+from native_adapter.scalars import Scalar, numeric_cast
+from native_adapter.tests.test_adapter import Fixture, hx, row_type, solve_pair
+from rbo_verifier import floating, smt
+from rbo_verifier.scalar import Encoder, Value
+
+
+def join_plan(left_type="Int64", right_type="Double", *, nullable=True):
+    """Two reads with distinct bindings and a stored, unconverted id key."""
+    example = Fixture()
+    raw = example.raw
+    root, _, read = raw["operators"]
+    raw.update(unordered_result=True, registry=[], expressions=[])
+    raw["catalog"]["tables"] = []
+
+    def source(name, dtype, start):
+        scan = copy.deepcopy(read)
+        columns = [(str(start), "id", "Int32", False), (str(start + 1), "v", dtype, nullable)]
+        types = {iu: (t, opt) for iu, _, t, opt in columns}
+        scan.update(id=name, type=row_type(types))
+        scan["fields"].update(table_identity=name, columns=[dict(id=i, column_hex=hx(k)) for i, k, _, _ in columns])
+        raw["registry"].extend(dict(id=i, alias_hex=hx(name), column_hex=hx(k)) for i, k, _, _ in columns)
+        schema = [dict(name=k, type=t, nullable=opt) for _, k, t, opt in columns]
+        raw["catalog"]["tables"].append(dict(name=name, columns=schema, unique_keys=[]))
+        return scan, types
+
+    left, a = source("L", left_type, 0)
+    right, b = source("R", right_type, 2)
+    keys = [dict(left="0", right="2", equal_nulls=False), dict(left="1", right="3", equal_nulls=False)]
+    fields = dict(keys=keys, predicates=[], join_kind="Inner", preserve_input_order=False)
+    join = example.op("o1", "Join", ["L", "R"], row_type({**a, **b}), fields, [])
+    raw["operators"] = [root, join, left, right]
+    return raw, join, a, b
+
+
+def assign(raw, join, algorithm, **props):
+    raw.update(logical_complete=False, join_settings={"use_block_hash_join": True})
+    join.update(complete=False, physical_properties_present=True, unstaged_properties=dict(join_algo=algorithm, **props))
+
+
+class JoinKeyTest(unittest.TestCase):
+    def test_rounding_is_a_condition_not_an_integer_key(self):
+        for integer in ("Int32", "Int64", "Uint64"):
+            for lhs, rhs, side in ((integer, "Double", 0), ("Double", integer, 1)):
+                raw, _, _, _ = join_plan(lhs, rhs, nullable=False)
+                snapshot = Lowerer(raw).run(parsed=True)
+                self.assertEqual(snapshot.semantic_mode, floating.SEMANTIC_MODE)
+                node = snapshot.plan.node_map()["o1"]
+                self.assertEqual([(k.left, k.right) for k in node.keys], [("0", "2")])
+                self.assertEqual(node.predicate.kind, "eq")
+                cast = node.predicate.args[side]
+                self.assertEqual((cast.kind, cast.source_type, cast.args[0].column),
+                                 ("cast_double", integer, ("1", "3")[side]))
+
+    def test_block_key_equality_handles_zero_nan_and_optional_values(self):
+        raw, join, _, _ = join_plan("Double", "Double")
+
+        def cell(bits):
+            return Value("Double", smt.bool_value(bits is None), smt.int_value(bits or 0))
+
+        for null_safe in (False, True):
+            join["fields"]["keys"][1]["equal_nulls"] = null_safe
+            snapshot = Lowerer(raw).run(parsed=True)
+            test = snapshot.plan.node_map()["o1"].predicate
+            encoder = Encoder(smt.Script(), semantic_mode=snapshot.semantic_mode)
+            nan = 0x7FF8000000000000
+            for x, y, expected in ((None, None, null_safe), (None, 0, False), (0, None, False),
+                                   (0, 1 << 63, True), (nan, nan + 1, True), (nan, 1, False), (0, 1, False)):
+                with self.subTest(x=x, y=y, null_safe=null_safe):
+                    result = encoder.evaluate(test, {"1": cell(x), "3": cell(y)})
+                    self.assertEqual(encoder.is_true(result), smt.bool_value(expected))
+
+    def test_unstaged_broadcast_needs_block_selection_and_bag_observation(self):
+        raw, join, _, _ = join_plan()
+        assign(raw, join, 3)
+        Lowerer(raw).run(parsed=True)
+        raw["unordered_result"] = False
+        with self.assertRaisesRegex(AdapterError, "visible result"):
+            Lowerer(raw).run(parsed=True)
+        raw["unordered_result"] = True
+        for settings in ({}, {"use_block_hash_join": False}):
+            if settings:
+                raw["join_settings"] = settings
+            else:
+                del raw["join_settings"]
+            with self.assertRaisesRegex(AdapterError, "enabled BlockHashJoin"):
+                Lowerer(raw).run(parsed=True)
+
+    def test_unstaged_routes_cannot_silently_drop_a_promoted_key(self):
+        raw, join, _, _ = join_plan()
+        assign(raw, join, 4, left_shuffle_by=["0"], right_shuffle_by=["2"])
+        Lowerer(raw).run(parsed=True)
+        for props in ({}, {"left_shuffle_by": ["0"]}, {"right_shuffle_by": ["2"]},
+                      {"left_shuffle_by": ["1"], "right_shuffle_by": ["3"]}):
+            assign(raw, join, 4, **props)
+            with self.assertRaisesRegex(AdapterError, "aligned"):
+                Lowerer(raw).run(parsed=True)
+
+    def test_unreviewed_cast_or_join_selection_is_refused(self):
+        raw, node, left, right = join_plan()
+        reader = Lowerer(raw)
+        reader.execution = {}
+        fields = node["fields"]
+        for block in (None, False):
+            if block is not None:
+                fields["use_block_hash_join"] = block
+            with self.assertRaisesRegex(AdapterError, "captured BlockHashJoin"):
+                reader.join(node, left, right)
+        fields["use_block_hash_join"] = True
+        reader.join(node, left, right)
+        for kind in ("Left", "LeftSemi", "LeftOnly", "Cross"):
+            fields["join_kind"] = kind
+            with self.assertRaises(AdapterError):
+                reader.join(node, left, right)
+        fields["join_kind"] = "Inner"
+        for change in ({"equal_nulls": True}, {"equal_nulls": 0}, {"left": "3"}, {"right": "1"}, {"extra": 0}):
+            bad = copy.deepcopy(node)
+            bad["fields"]["keys"][1].update(change)
+            with self.assertRaises(AdapterError):
+                reader.join(bad, left, right)
+        with self.assertRaisesRegex(AdapterError, "Double join conversion"):
+            reader.join(node, {**left, "1": ("String", True)}, right)
+
+    def test_strict_cast_for_materialized_shuffle_preserves_optional_input(self):
+        for t in ("Int64", "Uint64"):
+            for nullable in (False, True):
+                source = Scalar({"kind": "column", "column": "k"}, t, nullable)
+                cast = numeric_cast("StrictCast", source, ("Double", nullable))
+                self.assertEqual(cast, numeric_cast("Convert", source, ("Double", nullable)))
+                target = numeric_cast("StrictCast", source, ("Double", True))
+                self.assertEqual(target.signature, ("Double", True))
+                if nullable:
+                    with self.assertRaisesRegex(AdapterError, "remove NULL"):
+                        numeric_cast("StrictCast", source, ("Double", False))
+                else:
+                    self.assertEqual(target.guaranteed_value, cast.expression)
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "set RBO_Z3 to run the bounded check")
+    def test_equal_keys_do_not_authorize_replacing_the_returned_bits(self):
+        raw, _, _, _ = join_plan("Double", "Double")
+        changed = copy.deepcopy(raw)
+        changed["operators"][0]["fields"]["columns"][1]["id"] = "3"
+        self.assertEqual(solve_pair(raw, changed).status, "COUNTEREXAMPLE")

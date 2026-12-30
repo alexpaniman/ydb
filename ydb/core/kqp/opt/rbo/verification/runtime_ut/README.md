@@ -8,7 +8,7 @@ described below.
 ## Historical optimizer queries
 
 Use an existing `kqprun` and start in the verifier directory. Omit the
-`--case` options to run all 33 inputs for the 32 queries. Two inputs
+`--case` options to run all 34 inputs for the 33 queries. Two inputs
 exercise different equalities of the same three-table query.
 
 ```bash
@@ -35,11 +35,19 @@ The table gives the differences observed on the main `32979253d20` build.
 | `nan-packed` | `(1)` | `(1)` | No rows |
 | `empty-sum` | `(1,NULL)` | `(1,NULL)` | `(1,0)` |
 | `unwrap-top`, 16 shards | `("present")` | Failed to unwrap empty optional | `("present")` |
+| `implicit-closure` | No rows | `(1,1)` | `(1,1)` |
+
+On `implicit-closure` both Int64 values, 2⁵³ and 2⁵³ + 1, match a Double
+equal to 2⁵³. The December 14 binary returned no rows with either optimizer.
+On December 26 New RBO returned the matching pair. Legacy still lost it.
 
 On `lookup-hash` the December 14 binary used HashV2 after StreamLookup
 and returned zero rows with New RBO. The December 26 binary used
 ColumnShardHashV1 and returned `(2,2,2)` and `(3,3,3)`. Legacy returned
 both rows on both builds. The report retains the actual exchange names.
+The verifier models possible routing by independent hash functions.
+The solver's first input returned a row on both binaries. The separate
+input with keys 2 and 3 above reproduced the historical loss in YDB.
 
 The two UNWRAP queries leave SQL frontend selection at its default.
 On this fixture the first row is `(1, "present")` and the discarded row

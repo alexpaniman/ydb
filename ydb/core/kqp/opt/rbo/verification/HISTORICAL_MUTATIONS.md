@@ -11,9 +11,9 @@ separate ways to check the evidence.
   the unchanged SQL with each optimizer. These can expose execution failures
   for which the verifier lacks a complete model.
 
-On the main fixture, 41 of 41 injected archive changes produced replayed
-differences. The 41 unchanged controls passed. Separately, seven of the
-33 unmodified database inputs differed from the SQL expectation in New RBO.
+On the main fixture, 43 of 43 injected archive changes produced replayed
+differences. The 43 unchanged controls passed. Separately, seven of the
+34 unmodified database inputs differed from the SQL expectation in New RBO.
 Four had semantic counterexamples, one had a schema mismatch and two
 exposed modeling gaps. These experiments overlap the report sample.
 
@@ -65,7 +65,7 @@ coefficients of `1` and `1.0` reach different tasks with two outputs.
 
 ## Inject before native lowering
 
-The [32 SQL queries](tools/fixtures/optimizer-history.sql) include alternatives
+The [33 SQL queries](tools/fixtures/optimizer-history.sql) include alternatives
 for sharding, key conversion and large limits. Use an existing capture binary
 to prepare them once. Run these commands from the verification directory.
 The capture process writes temporary files, so run it in the new directory.
@@ -104,8 +104,8 @@ admitted plan. Each injected case compares Initial with the unchanged
 candidate first. Both evaluation modes must prove that control. A detection
 then needs the same two independent input checks as the typed cases.
 
-On the main `32979253d20` fixture, all **41 edits and 41 controls** passed.
-This tests nineteen scenarios at up to three stages. Repeated stage checks of
+On the main `32979253d20` fixture, all **43 edits and 43 controls** passed.
+This tests twenty scenarios at up to three stages. Repeated stage checks of
 one fault do not count as additional bugs.
 
 | Injected change | Logical | CBO | Final |
@@ -120,13 +120,14 @@ one fault do not count as additional bugs.
 | Negate a range predicate inside anti join | 1 | 1 | 1 |
 | Omit the equality on a grouped input | 1 | 1 | 1 |
 | Infer exact integer equality through Double | 1 | 1 | 1 |
+| Add an exact key across implicit Double comparisons | | 1 | 1 |
 | Return just the left copy of a merged FULL JOIN key | 1 | | |
 | Remove regrouping after FULL JOIN | | | 1 |
 | Reverse the keys of one exchange | | | 1 |
 | Lose the probe's storage hash through StreamLookup | | | 1 |
 | Shuffle before converting an implicit or explicit integer key | | | 2 |
 | Shuffle before aligning Decimal scales | | | 1 |
-| Total | 13 | 12 | 16 |
+| Total | 13 | 13 | 17 |
 
 The [experiment definitions](offline/history/native_cases.py) give the row
 bounds and restrict the cast tests to finite values. The late-cast mutations
@@ -157,9 +158,9 @@ Two cases record specific gaps. Neither counts as a detection.
 
 Every confirmed difference also tests the structural prover at three
 and 10¹⁸ rows per table. Both domains contain the counterexample. An
-equivalence proof at either bound would contradict it. All 86 pairs
-(41 typed and 45 native) declined a direct proof at both bounds. The
-31 staged pairs also declined the separate bundle proof at both bounds.
+equivalence proof at either bound would contradict it. All 88 pairs
+(41 typed and 47 native) declined a direct proof at both bounds. The
+32 staged pairs also declined the separate bundle proof at both bounds.
 The report keeps these checks in `structural_checks` and fails the run
 on a contradiction or an incomplete check. No large table is instantiated.
 
@@ -177,10 +178,15 @@ on a contradiction or an incomplete check. No large table is instantiated.
   The test makes no claim about selecting among multiple ANY candidates.
 * In `lossy-closure`, both `a.k` and `c.id` compare equal to
   `CAST(b.k AS Double)`. The edit substitutes `c.id = a.k` for the
-  second comparison. Both tables are limited to one row, and their keys
-  range from 2⁵³ to 2⁵³ + 1. Both integers round to the same binary64
-  value. [Ground replay](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
-  confirms the difference. The unrestricted search was inconclusive.
+  second comparison. The input bound is one row per table.
+* In `implicit-closure` the query compares two Int64 columns to the
+  same stored Double. CBO joins A and C on id first. The edit adds
+  `a.k = c.k` there and retains **both** comparisons to `b.k`.
+  The input bound is two rows per table. Both closure experiments use
+  the full Int64 range. Witness search tries the adjacent integers at
+  ±2⁵³ that round to the same binary64 value. This suggestion never
+  limits a proof. [Ground replay](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
+  checks the conversions on the chosen input.
 * `anti-negated-filter` tests the sign error from [#38462](https://github.com/ydb-platform/ydb/pull/38462).
   With the same equal keys and a false range test, `left-residual`
   and `semi-residual` check two other ways of mishandling a join filter.
@@ -203,9 +209,9 @@ PYTHONPATH=. python3 runtime_ut/check_history_sql.py "$work/native-results.json"
 ```
 
 Add `--details` for the two result sets on each input. With SQLite 3.51.2,
-all **105 comparisons** differed as bags (35 edits across 13 faults, three
+all **111 comparisons** differed as bags (37 edits across 14 faults, three
 inputs per edit). The script removes YDB pragmas and makes both integer
-promotions to Double explicit in the lossy equality case. This checks
+promotions to Double explicit in the two closure cases. This checks
 that the inputs distinguish the intended SQL semantics. It cannot validate
 the translation of an edited plan into verifier IR. The six changes to
 distributed routing are excluded.
@@ -346,7 +352,7 @@ the original property propagation or compilation failure.
 | `wrong-inherited-key` | [#35857](https://github.com/ydb-platform/ydb/pull/35857) | A reversed join must preserve the correct key metadata. |
 | `anti-negated-filter` | [#38462](https://github.com/ydb-platform/ydb/pull/38462) | Negating the anti join's residual reverses inclusion. |
 | `full-using-coalesce` | [#62267](https://github.com/ydb-platform/ydb/pull/62267) | Right-only rows need the right copy of a merged key. |
-| `lossy-closure` | [#62928](https://github.com/ydb-platform/ydb/pull/62928) | Two distinct integers can equal the same Double. |
+| `lossy-closure`, `implicit-closure` | [#62928](https://github.com/ydb-platform/ydb/pull/62928) | Two distinct integers can equal the same Double. |
 | `keyless-left` | [#63251](https://github.com/ydb-platform/ydb/pull/63251) | LEFT ON TRUE must retain rows when the right side is empty. |
 | `lookup-hash` | [#63577](https://github.com/ydb-platform/ydb/pull/63577) | A StreamLookup preserves the probe task for subsequent shuffles. |
 | `exclusion-null-group` | [#63583](https://github.com/ydb-platform/ydb/pull/63583) | EXCLUSION also needs regrouping on the extended NULL key. |

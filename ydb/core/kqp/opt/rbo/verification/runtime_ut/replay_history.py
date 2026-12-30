@@ -7,8 +7,10 @@ the two observations next to the reference, even if both engines agree.
 import argparse
 from decimal import Decimal
 import json
+import math
 from pathlib import Path
 import re
+import struct
 import subprocess
 
 from replay_integer_arithmetic import run_kqprun
@@ -35,6 +37,7 @@ EXPECTED = {
     "LookupHash-01": [[2, 2, 2], [3, 3, 3]],
     "LeftFilter-01": [[1, None]], "ExistsFilter-01": [], "ExistsFilter-02": [[1]],
     "GroupedKey-01": [], "FloatClosure-01": [[2**53, 2**53 + 1]], "Coalesced-01": [[7]],
+    "FloatClosure-02": [[1, 1]],
     "Unwrap-01": [["present"]], "Unwrap-02": [["present"]], "ScalarType-01": [[1, 0]],
 }
 OPTIONAL_RESULTS = {"Required-01": "b", "ScalarType-01": "n"}
@@ -61,6 +64,13 @@ def database(test):
     return DATABASES[test.name]
 
 
+def finite_double(value):
+    number, = struct.unpack(">d", bytes.fromhex(value["bits"]))
+    if not math.isfinite(number):
+        raise ValueError("the SQL replay needs a finite Double key")
+    return number
+
+
 def literal(table, key, value):
     if value is None:
         return "NULL"
@@ -73,7 +83,10 @@ def literal(table, key, value):
         text = "nan" if value == NAN else format(Decimal(value).scaleb(-scale), "f")
         cast = f"CAST('{text}' AS Decimal({precision},{scale}))"
         return f"Unwrap({cast})" if table == "Decs" else cast
-    return str(value) + ("l" if table in ("Nums", "Decs", "Payload") else "")
+    if (table, key) == ("DoubleKeys", "k"):
+        return repr(finite_double(value))
+    wide = table in ("Nums", "Decs", "Payload", "LeftNums", "RightNums") or (table, key) == ("DoubleKeys", "id")
+    return str(value) + ("l" if wide else "")
 
 
 def seed(data):

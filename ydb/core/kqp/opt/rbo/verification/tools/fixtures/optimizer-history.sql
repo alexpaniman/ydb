@@ -8,6 +8,9 @@ CREATE TABLE `/Root/Nums` (k Int64 NOT NULL, PRIMARY KEY (k))
 PARTITION BY HASH(k) WITH (STORE=COLUMN, PARTITION_COUNT=4);
 CREATE TABLE `/Root/Decs` (id Int64 NOT NULL, k Decimal(22,2) NOT NULL, PRIMARY KEY (id))
 PARTITION BY HASH(id) WITH (STORE=COLUMN, PARTITION_COUNT=4);
+CREATE TABLE `/Root/LeftNums` (id Int64 NOT NULL, k Int64 NOT NULL, PRIMARY KEY (id)) WITH (STORE=COLUMN);
+CREATE TABLE `/Root/DoubleKeys` (k Double NOT NULL, id Int64, pk Int32 NOT NULL, PRIMARY KEY (pk)) WITH (STORE=COLUMN);
+CREATE TABLE `/Root/RightNums` (id Int64 NOT NULL, k Int64 NOT NULL, PRIMARY KEY (id)) WITH (STORE=COLUMN);
 
 CREATE TABLE `/Root/Mod` (a Int32 NOT NULL, PRIMARY KEY (a))
 PARTITION BY HASH(a) WITH (STORE=COLUMN, PARTITION_COUNT=2, PARTITION_BY_HASH_FUNCTION='modulo_n');
@@ -196,6 +199,14 @@ PRAGMA YqlSelect='force';
 SELECT a.k AS a, c.id AS c FROM `/Root/Nums` AS a
 JOIN `/Root/Nums` AS b ON a.k=CAST(b.k AS Double)
 JOIN `/Root/Decs` AS c ON c.id=CAST(b.k AS Double) ORDER BY a, c;
+
+-- FloatClosure-02
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.OptimizerHints='JoinOrder((a c) b)';
+SELECT a.id AS x, c.id AS y FROM `/Root/LeftNums` AS a
+JOIN `/Root/DoubleKeys` AS b ON a.k=b.k AND a.id=b.id
+JOIN `/Root/RightNums` AS c ON c.k=b.k AND c.id=b.id;
 
 -- Coalesced-01
 PRAGMA YqlSelect='force';

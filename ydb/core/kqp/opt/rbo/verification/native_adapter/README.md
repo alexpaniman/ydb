@@ -303,6 +303,15 @@ Standalone lowering requires enough evidence to evaluate the plan. Older
 captures with only a physical-property presence flag report the missing
 join semantics. [Proof conditions](../TRUSTED_CORE.md#unstaged-cbo-joins)
 
+Integer and Double join keys compare after promotion to Double when the
+join selects that type. The [adapter](relational.py) puts the comparison
+in the ON condition and keeps both original payloads. A lossy comparison
+cannot justify an exact equality or a shuffle on unconverted values.
+Staged joins need BlockHashJoin evidence. For an unstaged shuffle on
+promoted keys, check the Final capture with `verify-endpoint` so the
+actual cast and routing are available. The [admission conditions](../TRUSTED_CORE.md#unstaged-cbo-joins)
+include the treatment of NULL, NaNs and signed zeros.
+
 On a staged join, StreamLookup preserves the probe task through a lookup.
 The [routing check](../rbo_verifier/model.py) traces a uniform column-store
 layout separately from the value of the join key. The capture must include

@@ -223,6 +223,8 @@ class _Search:
             # the unswapped visit, a single flush epoch and left folds.
             choices = problem.script.quantified_choice_dependencies((self.predicate,))
             yield self._trial("double_pair_input", pair, *(smt.eq(c, smt.ZERO) for c in choices), ground=True)
+        if binary64 and (precision := witness_search.integer_precision(problem)) is not None:
+            yield self._trial("integer_precision", precision, ground=True)
 
         # A SAT mismatch may just reflect two different schedules. Check
         # whether any input can pass replay before sampling more models.

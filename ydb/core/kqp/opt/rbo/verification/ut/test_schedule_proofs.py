@@ -325,6 +325,8 @@ class ScheduleProofTest(unittest.TestCase):
         for dtype in ("Int64", "Uint64"):
             for x in range(2**53, 2**53 + 5):
                 check(kernel.from_integer(smt.int_value(x), dtype), float(x))
+                if dtype == "Int64":
+                    check(kernel.from_integer(smt.int_value(-x), dtype), float(-x))
         for x in (0., 0.5, 1., 2., 4.):
             a = floating.literal_bits(bits(x))
             if x.is_integer():

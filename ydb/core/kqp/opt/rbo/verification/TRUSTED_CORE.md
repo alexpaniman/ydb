@@ -732,7 +732,10 @@ distinguish two filters that compare these results with zero.
 
 * The table covers +0, 1, 2 and 4 for integer conversion and also 0.5
   for arithmetic on Double inputs. It also checks conversion of the five
-  Int64 and Uint64 values starting at 2⁵³. The representable values there
+  Int64 and Uint64 values starting at 2⁵³ and their negatives for Int64.
+  The [search](rbo_verifier/witness_search.py) can try a one-row input
+  near this boundary. It discards the hint before replay. No sample
+  restricts the inputs of an equivalence proof. The representable values there
   have spacing two. At offsets 1 and 3 ties round to even, giving offsets
   0 and 4 respectively. Every other sampled conversion, addition,
   subtraction, product, quotient and remainder with a finite result is
@@ -5174,6 +5177,30 @@ would additionally require the partitioning of its producer.
 [Stage assignment](../rules/assign_stages.cpp) and
 [hash propagation](../rules/propagate_hash_func_stage.cpp)
 
+For [Double join keys](native_adapter/relational.py) the adapter emits
+a scalar condition inside the join. The [IR](rbo_verifier/plan_schema.py)
+still forbids Double in the list of exact keys. In particular, if two
+integers compare equal to a common Double, no rule can use those
+comparisons to substitute one original integer for the other.
+
+* [GetJoinKeyTypes](../kqp_rbo_utils.cpp) selects the common type for
+  symmetric joins and the retained type for sided joins. The adapter
+  accepts integer promotion to Double and declines a required narrowing
+  from Double. A materialized integer StrictCast has the same value.
+  [ExpandOptionalDataCast](../physical_conversion/kqp_rbo_physical_strict_cast.cpp)
+  tests the original integer against its converted value by promoting it
+  again. This succeeds even when the conversion rounded the integer.
+* [YQL join keys](../../../../../../yql/essentials/docs/en/syntax/join.md)
+  group NaNs together. [BlockHashJoin](../../../../../library/yql/dq/comp_nodes/hash_join_utils/tuple.h)
+  also canonicalizes both zeros and keeps the original payload for output.
+  Group equality followed by a presence test when both operands are optional
+  implements ordinary keys. A null-equal key omits that test. Mixed
+  null-equal types and unconfirmed physical implementations are refused.
+* A broadcast needs no equality of hash destinations. For a shuffle
+  assignment the original key vector, including implicit defaults, must
+  use only exact pairs in order. A converted shuffle key needs a Final
+  capture that shows the projections and both exchanges.
+
 An unstaged join with a selected algorithm can also carry the query's
 effective `join_settings.use_block_hash_join`. For the admitted kinds,
 MapJoin and GraceJoin select the block implementation when this setting
@@ -5186,7 +5213,8 @@ residual filters still require a model of their evaluation.
 [Physical join builder](../physical_conversion/kqp_rbo_physical_join_builder.cpp)
 
 The independent row interpretation requires total row expressions and
-bag-determined operators throughout. An empty null-safe unique key at the
+bag-determined operators throughout. An explicitly unordered unsliced
+result observes the complete bag. An empty null-safe unique key at the
 root proves there is at most one row. This permits an unsorted result
 such as a scalar COUNT. Every operator below it still passes the same
 checks, including limits, error guards and reductions.

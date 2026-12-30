@@ -61,6 +61,29 @@ def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
                     *(small(c) for c in problem.parameters.values()))
 
 
+def integer_precision(problem: Problem) -> smt.Term | None:
+    """Try a one-row collision where binary64 stops representing every integer."""
+    operations = dict(problem.model.binary64_primitives)
+    types = {t for t in ("Int64", "Uint64") if "from_" + t in operations}
+    if not types:
+        return None
+    base = floating.INTEGER_PRECISION_LIMIT
+    sample = (*floating.REPLAY_INTEGERS, base, base + 1)
+    domains = {t: tuple(map(smt.int_value, sample + ((-base, -base - 1) if t == "Int64" else ())))
+               for t in types}
+    domains["Double"] = tuple(map(floating.exact_bits, (*floating.REPLAY_INTEGERS, base, -base)))
+
+    def suggest(cell):
+        return smt.or_(*(smt.eq(cell.value, value) for value in domains[cell.type]))
+
+    cells = [c for rows in problem.witness.values() for row in rows[:1] for c in row.cells.values()]
+    cells.extend(problem.parameters.values())
+    if not any(c.type in types for c in cells):
+        return None
+    return smt.and_(*(suggest(c) for c in cells if c.type in domains),
+                    *(smt.not_(row.present) for rows in problem.witness.values() for row in rows[1:]))
+
+
 def finite_input(problem: Problem) -> smt.Term | None:
     """Prefer finite bits if MIN or MAX could share a signed zero or NaN."""
     if problem.model.binary64_primitives:

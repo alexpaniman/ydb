@@ -81,7 +81,8 @@ and [fmod](../../../../../../../yql/essentials/minikql/invoke_builtins/mkql_buil
 The [sample deviation finish](../../../../../../../yql/essentials/mount/lib/yql/aggregate.yqls)
 applies `Math.Sqrt` to the quotient. A square root of the NaN from
 `+0 / +0` remains NaN. For the five Int64 and Uint64 cast inputs starting
-at 2⁵³, halfway cases round to the even significand. All other finite
+at 2⁵³ and the corresponding negative Int64 inputs, halfway cases round
+to the even significand. All other finite
 sample results are exact.
 No NaN payload is fixed. For the [Math UDFs](../../../../../../../yql/essentials/udfs/common/math/math_udf.cpp)
 replay uses floor toward negative infinity, ceiling toward positive

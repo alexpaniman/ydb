@@ -2320,7 +2320,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(snapshot["plan"]["output"], ["result[0]:key", "result[1]:value", "result[2]:value"])
         self.assertEqual([c.nullable for c in parse_snapshot(snapshot).output_schema()], [False, True, True])
 
-    def test_strict_cast_must_be_lossless_for_all_join_keys(self):
+    def test_strict_integer_to_integer_cast_must_cover_all_join_keys(self):
         for nullable in (False, True):
             f = Fixture(nullable)
             arg = f.expr("Argument", "row", annotation=struct_type(f.scope))

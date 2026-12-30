@@ -58,7 +58,7 @@ class NativeHistoryTest(unittest.TestCase):
         self.assertEqual(len(names), len(EXPERIMENTS))
         self.assertEqual(DATABASES.keys(), {t.name for t in EXPERIMENTS if t.expected == "DETECTED"})
         stages = Counter(stage for test in EXPERIMENTS if test.edit for stage in test.stages)
-        self.assertEqual(stages, {"logical": 13, "cbo": 12, "final": 16})
+        self.assertEqual(stages, {"logical": 13, "cbo": 13, "final": 17})
         self.assertEqual(Counter(t.expected for t in EXPERIMENTS if not t.edit),
                          {"DETECTED": 4, "EQUIVALENT": 7, "SCHEMA_MISMATCH": 1, "OUTSIDE": 1, "DOMAIN_EXCLUSION": 1})
         with tempfile.TemporaryDirectory() as work:
@@ -68,6 +68,31 @@ class NativeHistoryTest(unittest.TestCase):
             self.assertEqual(inputs.keys(), {t.query + ".sql" for t in EXPERIMENTS})
             for name, metadata in inputs.items():
                 self.assertEqual(metadata["sha256"], digest(root / "queries" / name))
+
+    def test_inference_requires_two_comparisons_to_the_same_column(self):
+        registry = [dict(id=alias + col, alias_hex=hx(alias), column_hex=hx(col))
+                    for alias in "abc" for col in ("id", "k")]
+        registry.append(dict(id="other", alias_hex=hx("b"), column_hex=hx("k")))
+
+        def pair(left, right):
+            return dict(left=left, right=right, equal_nulls=False)
+
+        def join(name, children, *pairs):
+            return dict(id=name, kind="Join", children=children, fields=dict(join_kind="Inner", keys=list(pairs)))
+
+        # Reverse both join sides relative to the written SQL.
+        for rhs in ("bk", "other", "bid"):
+            lower = join("j", ["c", "a"], pair("cid", "aid"))
+            upper = join("k", ["b", "j"], pair("bk", "ak"), pair(rhs, "ck"))
+            raw = dict(registry=registry, operators=[upper, lower])
+            if rhs == "bk":
+                self.assertEqual(native_edits.infer_integer_equality(raw), "j")
+                self.assertEqual(lower["fields"]["keys"], [pair("cid", "aid"), pair("ck", "ak")])
+                self.assertEqual(len(upper["fields"]["keys"]), 2)
+            else:
+                with self.assertRaises(AdapterError):
+                    native_edits.infer_integer_equality(raw)
+                self.assertEqual(lower["fields"]["keys"], [pair("cid", "aid")])
 
     def test_only_a_proved_baseline_can_earn_a_detection(self):
         for status in ("UNSUPPORTED", "COUNTEREXAMPLE", "UNKNOWN", "SCHEMA_MISMATCH"):

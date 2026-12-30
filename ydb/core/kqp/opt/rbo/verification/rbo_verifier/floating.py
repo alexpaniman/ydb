@@ -26,6 +26,7 @@ _LIMIT = 1 << 64
 _INFINITY = 0x7FF0000000000000
 SEMANTIC_MODE = "binary64_uf_universal_v1"
 REPLAY_INTEGERS = (0, 1, 2, 4)
+INTEGER_PRECISION_LIMIT = 1 << 53
 REPLAY_OPERANDS = (*REPLAY_INTEGERS, 0.5)
 REPLAY_FRACTIONS = (-1.5, -0.5, 0.5, 1.5)
 ROUNDING_RESULTS = {"floor": (-2, -1, 0, 1), "ceil": (-1, -0.0, 1, 2), "trunc": (-1, -0.0, 0, 1)}
@@ -141,9 +142,11 @@ def replay_facts(primitives: Primitives) -> smt.Term:
                 # The first binade with spacing two. Consecutive integers
                 # can join to the same Double without being equal to each
                 # other. Both halfway cases round to the even significand.
-                base = 1 << 53
-                for delta, rounded in enumerate((0, 0, 2, 4, 4)):
-                    facts.append(smt.eq(function(smt.int_value(base + delta)), exact_bits(base + rounded)))
+                base = INTEGER_PRECISION_LIMIT
+                for sign in ((1, -1) if name == "from_Int64" else (1,)):
+                    for delta, rounded in enumerate((0, 0, 2, 4, 4)):
+                        argument = smt.int_value(sign * (base + delta))
+                        facts.append(smt.eq(function(argument), exact_bits(sign * (base + rounded))))
         elif name == "sqrt":
             for x in (0, 1, 2):
                 facts.append(smt.eq(function(exact_bits(x * x)), exact_bits(x)))

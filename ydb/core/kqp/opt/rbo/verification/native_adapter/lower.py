@@ -728,25 +728,11 @@ class Lowerer:
         require(native_kind in JOIN_KINDS or native_kind == "LeftMark", f"unsupported join kind {native_kind}")
         self.roles(node, set())
         predicates = array(fields["predicates"])
-        require(not predicates or left.keys().isdisjoint(right), "ambiguous column in join predicate")
-        scope = left | right
-        conditions = []
-        for root in predicates:
-            require(string(root) in self.archive.expressions, "dangling join predicate")
-            value = self.expression(root, scope)
-            require(value.type == "Bool", "join predicate must be Bool")
-            conditions.append(value.expression)
-        predicate = {"kind": "literal", "type": "Bool", "value": True}
-        if conditions:
-            predicate = conditions[0] if len(conditions) == 1 else {"kind": "and", "args": conditions}
         key_pairs = array(fields["keys"])
         for key in key_pairs:
             keys(key, {"left", "right", "equal_nulls"})
-        if node["id"] in self.unstaged_joins:
-            obligation = cbo.check_join(node, left, right, self.archive.raw.get("join_settings", {}))
-            if obligation:
-                self.unstaged_obligation = obligation
         if native_kind == "LeftMark":
+            require(node["id"] not in self.unstaged_joins, "unstaged mark join is unsupported")
             require(not predicates, "mark joins cannot have residual filters")
             mark_keys = array(fields["mark_keys"])
             for key in mark_keys:
@@ -755,11 +741,33 @@ class Lowerer:
                 require(fields.get("use_block_hash_join") is True, "mark join requires captured BlockHashJoin selection")
             return {"op": "mark_join", "left": node["children"][0], "right": node["children"][1],
                     "keys": key_pairs, "mark_keys": mark_keys, "output": string(fields["mark_output"])}
+        require(native_kind != "Cross" or not key_pairs, "Cross join with equality keys")
+        key_pairs, conditions = relational.split_join_keys(node, left, right)
+        if conditions:
+            self.uses_binary64 = True
+            if self.execution is not None:
+                # Non-block implementations may compare raw bytes, e.g.
+                # distinguishing -0.0 from +0.0 in a Grace join.
+                require(fields.get("use_block_hash_join") is True,
+                        "Double keys require captured BlockHashJoin selection")
+        if node["id"] in self.unstaged_joins:
+            obligation = cbo.check_join(node, left, right, self.raw.get("join_settings", {}), key_pairs)
+            if obligation:
+                self.unstaged_obligation = obligation
         if self.execution is not None and (predicates or any(key["equal_nulls"] for key in key_pairs)):
             # Only BlockHashJoin implements residual lambdas and null-equal keys.
             # In particular the narrow Cross FlatMap builds an unfiltered product.
             require(fields.get("use_block_hash_join") is True, "join predicate requires captured BlockHashJoin selection")
-        require(native_kind != "Cross" or not key_pairs, "Cross join with equality keys")
+        require(not predicates or left.keys().isdisjoint(right), "ambiguous column in join predicate")
+        scope = left | right
+        for root in predicates:
+            require(string(root) in self.archive.expressions, "dangling join predicate")
+            value = self.expression(root, scope)
+            require(value.type == "Bool", "join predicate must be Bool")
+            conditions.append(value.expression)
+        predicate = {"kind": "literal", "type": "Bool", "value": True}
+        if conditions:
+            predicate = conditions[0] if len(conditions) == 1 else {"kind": "and", "args": conditions}
         # RBO retains residual filters on a keyless product until filter inlining.
         kind = "inner" if native_kind == "Cross" and predicates else JOIN_KINDS[native_kind]
         return {"op": "join", "left": node["children"][0], "right": node["children"][1],

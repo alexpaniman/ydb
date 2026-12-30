@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 
-from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import BINARY64_SEMANTIC_MODE, Expr, Filter
 
 from .examples import Case, col, distinct, join, plan, project, scan, table, value
@@ -130,7 +129,5 @@ def type_closure():
         return plan((a, b, c), ("ak", "ck"), left, middle, right, ab, abc, test,
                     semantic_mode=BINARY64_SEMANTIC_MODE)
 
-    bounds = TableRowBounds(1, {}, integer_ranges={("a", "ak"): (2**53, 2**53 + 1),
-                                                  ("c", "ck"): (2**53, 2**53 + 1)})
     yield Case("lossy-closure", "pr/62928", "Infer exact Int64 equality through Double comparisons",
-               query(), query(Expr("eq", (col("ak"), col("ck")))), rows=bounds)
+               query(), query(Expr("eq", (col("ak"), col("ck")))), rows=1)

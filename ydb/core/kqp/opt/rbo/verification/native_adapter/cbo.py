@@ -5,7 +5,7 @@ from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.group_cardinality import single_position_partition
 from rbo_verifier.ir import (
     Aggregate, EmptySource, Filter, Join, Project, RequiredGroupBound, Scan, Sort, UnionAll,
-    _total_probe_expression, expression_columns,
+    _total_probe_expression, expression_columns, uses_binary64,
 )
 from rbo_verifier.join import Payload, shape
 from rbo_verifier.terminal_order import logical_terminal
@@ -21,7 +21,7 @@ _VISIBLE_ORDER = "unstaged join needs a sort determining the visible result"
 _EXACT_TYPES = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL, "Void"}
 
 
-def check_join(node, left, right, join_settings):
+def check_join(node, left, right, join_settings, exact_keys):
     """Discharge the two input routes from the pre-stage CBO assignment."""
     props, fields = node["unstaged_properties"], node["fields"]
     keys(props, {"join_algo"}, {"left_shuffle_by", "right_shuffle_by"})
@@ -29,9 +29,12 @@ def check_join(node, left, right, join_settings):
     require(algorithm in {_MAP_JOIN, _GRACE_JOIN}, "unreviewed unstaged join algorithm")
     require(fields["join_kind"] in {"Inner", "Left", "LeftSemi", "LeftOnly"} and fields["keys"],
             "unstaged join requires a supported equijoin")
-    pairs = [(string(k["left"]), string(k["right"])) for k in fields["keys"]]
-    require(all(lhs in left and rhs in right and left[lhs][0] == right[rhs][0] and left[lhs][0] in INTEGER_TYPES | STRING_TYPES
+    pairs = [(k["left"], k["right"]) for k in exact_keys]
+    require(all(left[lhs][0] == right[rhs][0] and left[lhs][0] in INTEGER_TYPES | STRING_TYPES
                 for lhs, rhs in pairs), "unstaged join needs matching key representations")
+    if len(exact_keys) != len(fields["keys"]):
+        require(join_settings.get("use_block_hash_join") is True,
+                "unstaged promoted join requires an enabled BlockHashJoin setting")
     if algorithm == _MAP_JOIN:
         # AssignStage broadcasts the right side. Each preserved left occurrence
         # is on one task, with all matching right payloads available there.
@@ -39,7 +42,10 @@ def check_join(node, left, right, join_settings):
     else:
         # An absent vector defaults to the full join key. An explicitly empty
         # vector eliminates that shuffle and needs evidence from the producer.
-        left_keys, right_keys = zip(*pairs)
+        # A promoted equality does not imply equal hashes of the original
+        # keys. Check the actual defaults against the exact subset, even
+        # if only one of the vectors was omitted.
+        left_keys, right_keys = zip(*((k["left"], k["right"]) for k in fields["keys"]))
         if "left_shuffle_by" in props:
             left_keys = tuple(map(string, array(props["left_shuffle_by"])))
         if "right_shuffle_by" in props:
@@ -64,11 +70,14 @@ def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...
     nodes = snapshot.plan.node_map()
     payloads = {ident: {k for k, c in columns.items() if c.type not in _EXACT_TYPES}
                 for ident, columns in schemas.items()}
+    binary64 = uses_binary64(snapshot.semantic_mode)
+    promoted = {n.id for n in nodes.values() if binary64 and isinstance(n, Join)
+                and _binary64_key_test(n.predicate, schemas[n.left] | schemas[n.right])}
     if any(payloads.values()):
         for node in nodes.values():
-            _check_payloads(node, schemas, payloads)
+            _check_payloads(node, schemas, payloads, binary64, node.id in promoted)
     unique = _unique_keys(snapshot, schemas)
-    terminal, order_bound = _visible_order(snapshot.plan, nodes, unique, schemas)
+    terminal, order_bound = _visible_order(snapshot, nodes, unique, schemas)
     required = []
     for node in nodes.values():
         if isinstance(node, Project) and node.logical_window:
@@ -81,7 +90,7 @@ def observation_requirements(snapshot, schemas) -> tuple[RequiredGroupBound, ...
                 (p.expression.kind == "void" or _total_value(p.expression))
                 and not p.error_on_null and not p.require_total for p in node.columns)
         elif isinstance(node, (Join, Filter)):
-            admitted = _total_probe_expression(node.predicate)
+            admitted = node.id in promoted or _total_probe_expression(node.predicate)
         elif isinstance(node, Scan):
             admitted = node.pushed_limit is None and (node.predicate is None or _total_probe_expression(node.predicate))
         elif isinstance(node, Aggregate):
@@ -125,20 +134,34 @@ def _total_value(expr):
     return _packed_column(expr) or _total_probe_expression(expr)
 
 
-def _check_payloads(node, schemas, payloads):
-    """Track where a Decimal or an AVG result can affect an observation."""
+def _binary64_key_test(expr, inputs):
+    """Total scalar comparisons produced by split_join_keys on an unstaged join."""
+    if expr.kind == "and":
+        return all(_binary64_key_test(arg, inputs) for arg in expr.args)
+    if expr.kind != "exists" and not (expr.kind == "eq" and expr.null_safe):
+        return False
+
+    def operand(arg):
+        if arg.kind == "column":
+            return inputs[arg.column].type == "Double"
+        return arg.kind == "cast_double" and arg.source_type in INTEGER_TYPES and arg.args[0].kind == "column"
+
+    return all(operand(arg) for arg in expr.args)
+
+
+def _check_payloads(node, schemas, payloads, binary64, promoted):
+    """Track where a Decimal or a Double can affect an observation."""
     error = "unstaged join observation has an unreviewed scalar carrier"
     outputs = payloads[node.id]
     require(all(schemas[node.id][k].type == "Double" or decimal.is_type(schemas[node.id][k].type)
                 for k in outputs), error)
     if isinstance(node, Scan):
-        # A Double can only come from the reviewed integral AVG below.
-        require(not outputs or node.predicate is None and all(decimal.is_type(schemas[node.id][k].type)
-                                                              for k in outputs), error)
+        require(not outputs or node.predicate is None and (
+            binary64 or all(decimal.is_type(schemas[node.id][k].type) for k in outputs)), error)
     elif isinstance(node, Join):
         a, b = payloads[node.left], payloads[node.right]
         require(all(k.left not in a and k.right not in b for k in node.keys)
-                and not (expression_columns(node.predicate) & (a | b)), error)
+                and (promoted or not (expression_columns(node.predicate) & (a | b))), error)
     elif isinstance(node, Project):
         inputs = payloads[node.input]
         for p in node.columns:
@@ -181,8 +204,9 @@ def _project_inputs(node, outputs):
     return {name for p in node.columns if p.output in outputs for name in expression_columns(p.expression)}
 
 
-def _visible_order(plan, nodes, unique, schemas) -> tuple[Sort | None, RequiredGroupBound | None]:
+def _visible_order(snapshot, nodes, unique, schemas) -> tuple[Sort | None, RequiredGroupBound | None]:
     """Find the terminal sort and prove that its peer choices are unobservable."""
+    plan = snapshot.plan
     visible = set(plan.output)
     selectors = set()
     node = nodes[plan.root]
@@ -193,9 +217,9 @@ def _visible_order(plan, nodes, unique, schemas) -> tuple[Sort | None, RequiredG
         else:
             selectors.update(expression_columns(node.predicate))
         node = nodes[node.input]
-    if not isinstance(node, Sort) and unique[plan.root] == frozenset():
-        # A null-safe empty key proves at most one visible row. There are
-        # no peers to permute. Inner limits and errors are still checked.
+    if not isinstance(node, Sort) and (snapshot.unordered_result or unique[plan.root] == frozenset()):
+        # Either only the bag is observed or at most one row can be
+        # returned. Inner limits and errors are still checked separately.
         return None, None
     require(isinstance(node, Sort) and node.order and all(k.comparison is None for k in node.order),
             _VISIBLE_ORDER)

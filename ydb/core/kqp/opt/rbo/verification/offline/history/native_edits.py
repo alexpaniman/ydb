@@ -121,6 +121,29 @@ def assume_lossless_conversion(raw):
     return top["id"]
 
 
+def infer_integer_equality(raw):
+    """Keep both comparisons to b.k and add a.k = c.k below them."""
+    names = _column_names(raw)
+    joins = [op for op in raw["operators"] if op["kind"] == "Join" and op["fields"]["join_kind"] == "Inner"]
+    lower = _one((op for op in joins if len(op["fields"]["keys"]) == 1), "single-key inner join")
+    upper = _one((op for op in joins if lower["id"] in op["children"]), "join with Double keys")
+    key, = lower["fields"]["keys"]
+    left, right = names[key["left"]], names[key["right"]]
+    require({left, right} == {("a", "id"), ("c", "id")} and not key["equal_nulls"],
+            "expected the inferred id equality")
+    side, other = ("left", "right") if upper["children"][0] == lower["id"] else ("right", "left")
+
+    def comparison(alias):
+        return _one((k for k in upper["fields"]["keys"] if not k["equal_nulls"]
+                     and names[k[side]] == (alias, "k") and names[k[other]] == ("b", "k")),
+                    f"{alias}.k = b.k")
+
+    lhs, rhs = comparison(left[0]), comparison(right[0])
+    require(lhs[other] == rhs[other], "expected a common Double column")
+    lower["fields"]["keys"].append(dict(left=lhs[side], right=rhs[side], equal_nulls=False))
+    return lower["id"]
+
+
 def lose_coalesced_key(raw):
     """Use only the left copy of a FULL JOIN key, even for right-only rows."""
     join = _join(raw, "Full")

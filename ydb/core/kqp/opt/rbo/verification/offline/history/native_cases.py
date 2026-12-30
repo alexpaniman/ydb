@@ -59,6 +59,9 @@ EXPERIMENTS = (
                edits.lose_grouped_equality, rows=1),
     Experiment("lossy-closure", "FloatClosure-01", ALL, "infer exact equality through two Double comparisons",
                edits.assume_lossless_conversion, rows=1),
+    Experiment("implicit-closure", "FloatClosure-02", ("cbo", "final"),
+               "add a transitive integer key across two implicit Double comparisons",
+               edits.infer_integer_equality),
     Experiment("full-using-coalesce", "Coalesced-01", ("logical",), "use only the left copy of the merged key",
                edits.lose_coalesced_key, rows=1),
 
@@ -109,6 +112,9 @@ DATABASES = {
     "anti-negated-filter": _REJECTED_MATCH,
     "grouped-equality": {"A": [{"id": 1}], "B": [{"id": 2, "b": 1, "c": 9}], "C": [{"id": 5, "b": 1}]},
     "lossy-closure": {"Nums": [{"k": 2**53}], "Decs": [{"id": 2**53 + 1, "k": 0}]},
+    "implicit-closure": {"LeftNums": [{"id": 1, "k": 2**53}],
+                         "DoubleKeys": [{"pk": 1, "id": 1, "k": {"bits": "4340000000000000"}}],
+                         "RightNums": [{"id": 1, "k": 2**53 + 1}]},
     "full-using-coalesce": {"A": [], "B": [{"id": 1, "b": 7}]},
 }
 
@@ -138,8 +144,4 @@ def inputs(test, before):
     if test.edit == edits.late_cast and "Nums" in names:
         bound = TableRowBounds(bound, {}, integer_ranges={(names["Nums"], "k"): (1, 16)},
                                decimal_abs_sums={(names["Decs"], "k"): 1600})
-    if test.name == "lossy-closure":
-        # A SAT model outside the exact ground replay table can be spurious.
-        pair = (2**53, 2**53 + 1)
-        bound = TableRowBounds(bound, {}, integer_ranges={(names["Nums"], "k"): pair, (names["Decs"], "id"): pair})
     return bound, data
