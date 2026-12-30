@@ -14,6 +14,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_proofs import LogicalComparison
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar_inputs import closed_lookup, lookup_survives_probe
 from .test_join import SOLVER
 
 
@@ -43,6 +44,20 @@ class ScanEffectsTest(unittest.TestCase):
         self.assertTrue(closed_probe_input("s", {"s": SCAN}, {}))
         for read in READS:
             self.assertFalse(closed_probe_input("s", {"s": read}, {}))
+
+    def test_a_scalar_lookup_requires_total_reads_on_both_sides(self):
+        source = names(SCAN)
+        schemas = ValidatedPlan(source).schemas
+        lookup = closed_lookup(source, source.plan.node_map(), SCAN.id)
+        self.assertIsNotNone(lookup)
+        self.assertTrue(lookup_survives_probe(lookup, SCAN, (), schemas, BOUND))
+        for read in READS:
+            with self.subTest(read=read):
+                snapshot = names(read)
+                self.assertIsNone(closed_lookup(snapshot, snapshot.plan.node_map(), read.id))
+                self.assertFalse(lookup_survives_probe(lookup, read, (), schemas, BOUND))
+                failing = replace(lookup, plan=replace(lookup.plan, nodes=(read,)))
+                self.assertFalse(lookup_survives_probe(failing, SCAN, (), schemas, BOUND))
 
     def test_summary_cannot_drop_an_error_when_reordering_scan_columns(self):
         for read in READS:

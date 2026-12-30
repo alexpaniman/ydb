@@ -54,7 +54,7 @@ def closed_lookup(snapshot, nodes, root, column=None, *, allow_branches=False):
             if not (node.distinct_all or node.keys and not node.aggregates):
                 return None
         elif isinstance(node, Scan):
-            if node.pushed_limit is not None:
+            if not node.can_summarize_as_bag:
                 return None
         elif allow_branches and isinstance(node, Join):
             if node.kind not in {"inner", "cross"}:
@@ -80,7 +80,8 @@ def lookup_survives_probe(lookup, probe, conditions, schemas, row_bound):
     base = nodes[lookup.plan.root]
     while isinstance(base, (Project, Filter)):
         base = nodes[base.input]
-    if not isinstance(base, Scan) or base.table != probe.table or probe.pushed_limit is not None:
+    if (not isinstance(base, Scan) or base.table != probe.table
+            or not base.can_summarize_as_bag or not probe.can_summarize_as_bag):
         return False
     predicates = ([probe.predicate] if probe.predicate is not None else []) + list(conditions)
     if not predicates:
