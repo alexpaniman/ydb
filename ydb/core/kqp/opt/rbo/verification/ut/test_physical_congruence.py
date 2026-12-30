@@ -332,6 +332,32 @@ def phased_interval(micros):
 
 
 class EndpointCongruenceTest(unittest.TestCase):
+    def placement_checks(self, pair, rule, bound=2):
+        proof = physical_congruence.endpoint_proof(*map(ValidatedPlan, pair), bound)
+        self.assertIsNotNone(proof)
+        placement = proof.children[0]
+        self.assertEqual(placement.rule, "stage_placement")
+        return [dict(child.facts) for child in placement.children if child.rule == rule]
+
+    def test_join_ownership_reports_the_checked_input_and_hash_vector(self):
+        rule = "distributed_join_ownership"
+        for kind, routes, owner, copied in (
+                ("left_anti", ("map", "broadcast"), "left", "right"),
+                ("inner", ("broadcast", "map"), "right", "left")):
+            with self.subTest(kind=kind):
+                facts, = self.placement_checks(joined(kind, routes), rule)
+                self.assertEqual(facts, {"node": "join", "tasks": 2, "kind": kind, "strategy": "broadcast",
+                                         "owner": owner, "broadcast_input": copied})
+
+        routes = ("hash_shuffle", "hash_shuffle")
+        facts, = self.placement_checks(joined("full", routes), rule)
+        self.assertEqual(facts, {"node": "join", "tasks": 2, "kind": "full", "strategy": "hash",
+                                 "left_input": "hash_shuffle", "left_keys": ("L.k",),
+                                 "right_input": "hash_shuffle", "right_keys": ("R.k",),
+                                 "hash_function": "HashV1", "key_types": ("Int64",)})
+        for pair in (joined("inner", routes, ("HashV1", "HashV2")), joined("left", ("broadcast", "map"))):
+            self.assertIsNone(physical_congruence.endpoint_proof(*map(ValidatedPlan, pair), 2))
+
     def test_partial_aggregate_needs_placement_state_and_a_matching_logical_result(self):
         logical, physical = aggregate_pair()
         proof = physical_congruence.endpoint_proof(ValidatedPlan(logical), ValidatedPlan(physical), 2)
@@ -1422,6 +1448,8 @@ class EndpointCongruenceTest(unittest.TestCase):
         problem = verify.build_problem(*same_scale, finite, 4000, use_physical_congruence=True)
         self.assertEqual(verify.solve(problem, SOLVER, finite, 4000).status, "VERIFIED_BOUNDED")
         self.assertEqual(problem.mismatch_branches[0].name, "physical_plan_congruence")
+        facts, = self.placement_checks(same_scale, "distributed_join_ownership", finite)
+        self.assertEqual((facts["hash_function"], facts["key_types"]), ("HashV2", ("Decimal(scale=0)",)))
         for kind in ("left_semi", "left_anti"):
             for types in ((low, high), (high, low)):
                 with self.subTest(kind=kind, types=types):
@@ -1501,6 +1529,10 @@ class EndpointCongruenceTest(unittest.TestCase):
                  StageEdge("rj", "r", "root", 0, 0, 1, "hash_shuffle", ("R.k",), "ColumnShardHashV1", False))
         after = replace(before, stage_graph=StageGraph("root", stages, edges))
         self.compare((before, after), "VERIFIED_BOUNDED", proved=True)
+        cross, match = self.placement_checks((before, after), "distributed_join_ownership")
+        self.assertEqual((cross["node"], cross["owner"]), ("cross", "left"))
+        self.assertEqual((match["hash_function"], match["left_input"]), ("ColumnShardHashV1", "map"))
+        self.assertEqual((match["uniform_shard_stage"], match["uniform_shard_keys"]), ("l", ("L.k",)))
         wrong = (replace(edges[0], kind="broadcast"), replace(edges[1], kind="map"), *edges[2:])
         with self.assertRaisesRegex(SnapshotError, "uniform shard keys"):
             ValidatedPlan(replace(after, stage_graph=replace(after.stage_graph, edges=wrong)))
@@ -1907,6 +1939,8 @@ class EndpointCongruenceTest(unittest.TestCase):
             return replace(left, plan=replace(left.plan, nodes=nodes), stage_graph=graph)
 
         self.compare((left, physical(prefix, prefix)), "VERIFIED_BOUNDED", proved=True)
+        merge, = self.placement_checks((left, physical(prefix, prefix)), "merge_order")
+        self.assertEqual((merge["order"], merge["directions"], merge["nulls"]), (("L.k",), ("ASC",), ("FIRST",)))
         self.compare((left, physical(count, count)), "COUNTEREXAMPLE", proved=False)
         wrong_key = physical(prefix, prefix, "L.x")
         self.assertIsNone(physical_congruence._logical_endpoint(wrong_key, ValidatedPlan(wrong_key).schemas))

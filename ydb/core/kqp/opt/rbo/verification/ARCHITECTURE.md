@@ -128,6 +128,23 @@ Its sort keys use zero-based result positions. The interval starts at
 result for `unbounded`. Both sides must have the same ordering, NULL
 placement and slice. A different comparator cannot inherit this proof.
 
+A physical proof first checks [stage placement](rbo_verifier/physical_folding.py).
+For a `distributed_join_ownership` step, check how the tasks divide the output.
+
+* With a broadcast, the task holding the `owner` row has all matching rows
+  from `broadcast_input`. Changing which side is copied can invalidate an
+  outer, semi, anti or mark join.
+* With a hash, read `left_keys`, `right_keys` and `key_types` position by
+  position. Each pair must come from a join equality and use compatible
+  hashes before join conversion. For example, HashV2 needs the same
+  Decimal scale. A `map` can carry an earlier placement. Reusing the
+  storage layout requires a verified `uniform_shard_stage` and its
+  `uniform_shard_keys`. [The MODULO_N example](HISTORICAL_MUTATIONS.md#inject-before-native-lowering)
+  shows why a shared column name alone cannot establish co-location.
+
+For `merge_order`, the columns, directions and NULL placements describe
+the source sort after tracing any aliases through projections.
+
 In a [buffered result](rbo_verifier/bundle.py) some slots can be checked
 structurally while others need rows. A certified slot that can fail may
 still appear in `symbolic_slots` because its error hides the other results.

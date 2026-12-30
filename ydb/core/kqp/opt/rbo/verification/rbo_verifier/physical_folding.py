@@ -311,32 +311,53 @@ class _Placement:
         storage = other if other is not None and other.id in self.shard_routes else None
         return self.forwarded_hash(child.id, storage)
 
-    def distributed_join(self, node):
+    def distributed_join(self, node: Join | MarkJoin, count: int) -> Step | None:
+        """Explain which task owns each result, or decline the fold."""
         edges = [self.routes.get((node.id, i)) for i in (0, 1)]
+        kind = "mark" if isinstance(node, MarkJoin) else node.kind
         broadcast = [i for i, edge in enumerate(edges) if edge and edge.kind == "broadcast"]
         if len(broadcast) == 1:
             # Every pair appears on the task owning its nonbroadcast row.
             replicated = broadcast[0]
-            if isinstance(node, MarkJoin):
-                return replicated == 1
             kept = "left" if replicated == 1 else "right"
-            return node.kind in {"inner", "cross", kept, kept + "_semi", kept + "_anti"}
+            if isinstance(node, MarkJoin):
+                if replicated != 1:
+                    return None
+            elif kind not in {"inner", "cross", kept, kept + "_semi", kept + "_anti"}:
+                return None
+            return step("distributed_join_ownership", node=node.id, tasks=count, kind=kind,
+                        strategy="broadcast", owner=kept, broadcast_input="right" if replicated == 1 else "left")
         left = self.hash_partition(edges[0], self.nodes[node.left], edges[1])
         right = self.hash_partition(edges[1], self.nodes[node.right], edges[0])
         if self.schemas is None or left is None or right is None:
-            return False
+            return None
         if left.hash_function != right.hash_function or len(left.keys) != len(right.keys) or not left.keys:
-            return False
+            return None
         # Matching rows hash to one task when the complete routing vectors
         # consist of join equalities on the same hash representation.
         matches = {(k.left, k.right) for k in node.keys}
+        key_types = []
         for lkey, rkey in zip(left.keys, right.keys):
             ltype, rtype = self.schemas[node.left][lkey].type, self.schemas[node.right][rkey].type
             decimal_key = left.hash_function == "HashV2" and is_decimal_type(ltype)
-            if ((lkey, rkey) not in matches or not (ltype in INTEGER_TYPES | STRING_TYPES or decimal_key)
-                    or shuffle_key_type(left.hash_function, ltype) != shuffle_key_type(right.hash_function, rtype)):
-                return False
-        return True
+            if (lkey, rkey) not in matches or not (ltype in INTEGER_TYPES | STRING_TYPES or decimal_key):
+                return None
+            key_type = shuffle_key_type(left.hash_function, ltype)
+            if key_type != shuffle_key_type(right.hash_function, rtype):
+                return None
+            key_types.append(key_type)
+
+        # A Map can carry a previous shuffle or the storage layout. Only
+        # column_shard_routes certifies the latter from the scan catalog.
+        storage = {}
+        for edge in edges:
+            if edge.id in self.shard_routes:
+                source, keys = self.shard_routes[edge.id]
+                storage = {"uniform_shard_stage": source, "uniform_shard_keys": keys}
+        return step("distributed_join_ownership", node=node.id, tasks=count, kind=kind,
+                    strategy="hash", hash_function=left.hash_function, key_types=tuple(key_types),
+                    left_input=edges[0].kind, left_keys=left.keys, right_input=edges[1].kind, right_keys=right.keys,
+                    **storage)
 
     def colocated_input(self, node, index, keys):
         """Rows equal on these fields must arrive at the same task."""
@@ -579,16 +600,19 @@ class _Fold:
             return self._project(node, count)
         if isinstance(node, (Join, MarkJoin)):
             if count > 1:
-                if not self.layout.distributed_join(node):
+                ownership = self.layout.distributed_join(node, count)
+                if ownership is None:
                     return None
-                self.checks.append(step("distributed_join_ownership", node=node.id, tasks=count))
+                self.checks.append(ownership)
             return node
         if isinstance(node, Sort):
             if count > 1 or self.layout.locations[node.id] not in self.terminal:
                 if node.id not in self.terminal_sorts:
                     return None
                 self.checks.append(step("merge_order", node=node.id, tasks=count,
-                                        order=tuple(k.column for k in node.order)))
+                                        order=tuple(k.column for k in node.order),
+                                        directions=tuple("ASC" if k.ascending else "DESC" for k in node.order),
+                                        nulls=tuple("FIRST" if k.nulls_first else "LAST" for k in node.order)))
                 node = replace(node, limit=None)
             return replace(node, phase="undefined")
         if isinstance(node, Limit):
