@@ -658,6 +658,18 @@ class ScalarGuardTest(unittest.TestCase):
 
 
 class ProofEvidenceTest(unittest.TestCase):
+    def test_derivation_rejects_malformed_and_mutable_facts(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evidence import Step
+
+        for facts in ([("k", 1)], ((),), (("k",),), (([], True),), (("", 1),),
+                      (("k", 1), ("k", 2)), (("k", ["x"]),), (("k", ("x", 1)),)):
+            with self.subTest(facts=facts), self.assertRaises(verify.VerificationError):
+                Step("keys", facts=facts)
+        node = Step("keys", facts=(("columns", ("x", "y")),))
+        record = node.to_json()
+        record["facts"]["columns"].clear()
+        self.assertEqual(node.to_json()["facts"]["columns"], ["x", "y"])
+
     def test_derivation_is_bound_to_the_actual_pair_anchor_and_domain(self):
         before, after, anchor = _snapshot(), _snapshot(), _snapshot()
         limit = TableRowBounds(8, {"A": 3}, {("A", "k"): (1, 4)})

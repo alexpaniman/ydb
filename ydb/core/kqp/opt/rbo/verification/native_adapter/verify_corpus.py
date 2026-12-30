@@ -131,6 +131,8 @@ def run(options):
         flags.append("--explicit-rows")
     if options.search_scalar_witness:
         flags.append("--search-scalar-witness")
+    if options.explain_proof:
+        flags.append("--explain-proof")
     groups = defaultdict(list)
     for case in cases:
         groups[case["inputs"]["observation"]["sha256"]].append(case)
@@ -182,6 +184,8 @@ def main(arguments):
     parser.add_argument("--workers", type=int, default=1, help="parallel groups of cases, default 1")
     parser.add_argument("--timeout-ms", type=int, default=10000, help="solver budget per case")
     parser.add_argument("--construction-timeout-ms", type=int, default=120000)
+    parser.add_argument("--explain-proof", action="store_true",
+                        help="include input identities, successful reductions and remaining solver obligations")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--explicit-rows", action="store_true")
     mode.add_argument("--search-scalar-witness", action="store_true")

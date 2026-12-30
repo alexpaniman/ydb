@@ -70,6 +70,11 @@ can also come from the frozen benchmark provenance. Use
 `--explicit-rows` separately to cross-check a small bound with all
 structural shortcuts and intermediate proof chains disabled.
 
+Add `--explain-proof` to keep the derivation for each check in a batch.
+For a proof by a chain of rewrites, inspect `proof_chain` for the
+evidence on each link. A smaller bound can inherit a proof. In that case
+`proof_origin` says `inherited` and the evidence keeps the checked bound.
+
 Read `counts` first. Each element of `results` contains `case_id`,
 `case_sha256` and the same `verdict` as a single rewrite check. Results
 follow manifest order. The exit code is the largest individual exit code.

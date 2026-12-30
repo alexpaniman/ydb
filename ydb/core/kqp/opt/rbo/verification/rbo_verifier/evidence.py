@@ -48,12 +48,20 @@ class Step:
             raise VerificationError("a proof step needs a rule")
         if type(self.children) is not tuple or not all(isinstance(s, Step) for s in self.children):
             raise VerificationError("a proof step needs immutable child checks")
-        if (type(self.facts) is not tuple or len(dict(self.facts)) != len(self.facts)
-                or any(type(item) is not tuple or not isinstance(item[0], str) or not item[0]
-                       or not (type(item[1]) in (str, int, bool)
-                               or type(item[1]) is tuple and all(isinstance(v, str) for v in item[1]))
-                       for item in self.facts)):
+        if type(self.facts) is not tuple:
             raise VerificationError("a proof step needs named immutable facts")
+        seen = set()
+        for item in self.facts:
+            if type(item) is not tuple or len(item) != 2:
+                raise VerificationError("expected a name and a value for each proof fact")
+            name, value = item
+            if type(name) is not str or not name or name in seen:
+                raise VerificationError("proof facts need distinct nonempty names")
+            seen.add(name)
+            if type(value) not in (str, int, bool) and not (
+                type(value) is tuple and all(type(v) is str for v in value)
+            ):
+                raise VerificationError("a proof fact needs an immutable scalar or tuple of names")
 
     def to_json(self) -> dict:
         record = {"rule": self.rule}

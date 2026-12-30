@@ -141,7 +141,7 @@ class CorpusTest(unittest.TestCase):
         entries = [self.add("a-same", self.original, self.original),
                    self.add("b-changed", self.changed, self.original)]
         for bounds, mode in (([2, 10**18, 2], []), ([2, 0], ["--explicit-rows"])):
-            flags = ["--solver", SOLVER, "--row-bounds", *bounds, *mode]
+            flags = ["--solver", SOLVER, "--explain-proof", "--row-bounds", *bounds, *mode]
             code, result = invoke("verify-corpus", self.corpus, "--workers", 2, *flags)
             self.assertEqual(code, 1)
             self.assertEqual(result["row_bounds"], list(dict.fromkeys(bounds)))
@@ -155,9 +155,15 @@ class CorpusTest(unittest.TestCase):
                 self.assertEqual(row["verdict"], expected)
             if mode:
                 self.assertEqual(result["counts_by_bound"]["0"], {"VERIFIED_BOUNDED": 2})
+                first = result["results"][0]["verdict"]["results"][0]
+                self.assertEqual(first["proof_evidence"]["origin"], "symbolic_rows")
             else:
                 self.assertEqual(result["counts_by_bound"][str(10**18)], result["counts_by_bound"]["2"])
-                self.assertEqual(result["results"][0]["verdict"]["results"][0]["implied_by_row_bound"], 10**18)
+                inherited, direct = result["results"][0]["verdict"]["results"]
+                self.assertEqual(inherited["implied_by_row_bound"], 10**18)
+                self.assertEqual(inherited["proof_origin"], "inherited")
+                self.assertEqual(inherited["proof_evidence"], direct["proof_evidence"])
+                self.assertEqual(direct["proof_evidence"]["bounds"]["row_bound"], 10**18)
                 self.assertEqual(result["results"][1]["verdict"]["results"][1]["witness_row_bound"], 1)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
@@ -168,7 +174,7 @@ class CorpusTest(unittest.TestCase):
             self.add("c", self.original, self.changed),
         ]
         flags = ["--solver", SOLVER, "--rows", "2"]
-        for mode in ([], ["--explicit-rows"], ["--search-scalar-witness"]):
+        for mode in ([], ["--explicit-rows"], ["--search-scalar-witness"], ["--explain-proof"]):
             expected = []
             for entry in entries:
                 paths = {k: self.corpus / v["path"] for k, v in entry["inputs"].items()}
