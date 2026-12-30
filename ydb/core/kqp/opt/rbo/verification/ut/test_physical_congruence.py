@@ -15,7 +15,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import c
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import GuardKind, ScalarGuard
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, EmptySource, Expr, Filter,
-    InSubplan, Join, JoinKey, Limit, MarkJoin, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot,
+    InSubplan, Join, JoinKey, Limit, LookupKey, MarkJoin, Plan, PointLookup, Project, Projection, ScalarSubplan,
+    Scan, ScanColumn, Snapshot,
     SnapshotError, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput, SubplanOutput, Table, UnionAll,
     UnionInput, UniqueKey, WINDOW_RANK_FRAME, parse_snapshot,
 )
@@ -1539,6 +1540,34 @@ class EndpointCongruenceTest(unittest.TestCase):
         with self.assertRaisesRegex(SnapshotError, "uniform shard keys"):
             ValidatedPlan(replace(after, stage_graph=replace(after.stage_graph, edges=wrong)))
 
+    def test_stream_lookup_inherits_probe_tasks_but_not_fetched_key_values(self):
+        logical, staged = joined("inner", ("map", "hash_shuffle"), (None, "ColumnShardHashV1"))
+        left, right, join = logical.plan.nodes
+        probe = replace(logical.tables[0], columns=logical.tables[1].columns, primary_key=("k",),
+                        unique_keys=(UniqueKey(("k",), False),), uniform_column_shard_keys=("k",))
+        target = replace(probe, name="T", columns=probe.columns + (Column("payload", "Int64", False),),
+                         uniform_column_shard_keys=())
+        scan = replace(left, id="scan", columns=(ScanColumn("k", "probe"),))
+        graph = staged.stage_graph
+        lookup_stage = stage("a", ["L"], ["scan"])
+        stream = StageEdge("probe", "source", "a", 0, 0, 0, "stream_lookup")
+        graph = replace(graph, stages=(stage("source", ["scan"], storage="column"), lookup_stage, *graph.stages[1:]),
+                        edges=(stream, *graph.edges))
+        for field in ("k", "payload"):
+            lookup = PointLookup("L", "scan", "T", (LookupKey("probe", "k"),), (ScanColumn(field, "L.k"),))
+            plan = replace(logical.plan, nodes=(scan, lookup, right, join))
+            before = replace(logical, tables=(probe, target, logical.tables[1]), plan=plan)
+            after = replace(before, stage_graph=graph)
+            expected = "VERIFIED_BOUNDED" if field == "k" else "COUNTEREXAMPLE"
+            self.compare((before, after), expected, proved=False)
+            wrong = replace(graph.edges[-1], hash_function="HashV2")
+            broken = replace(after, stage_graph=replace(graph, edges=(*graph.edges[:-1], wrong)))
+            self.compare((before, broken), "COUNTEREXAMPLE", proved=False)
+        # A layout on the fetched table cannot substitute for the probe's.
+        with self.assertRaisesRegex(SnapshotError, "uniform shard keys"):
+            ValidatedPlan(replace(after, tables=(replace(probe, uniform_column_shard_keys=()),
+                                                replace(target, uniform_column_shard_keys=("k",)), logical.tables[1])))
+
     def test_shard_layout_does_not_prove_a_recomputed_key_follows_the_scan(self):
         logical, staged = joined("inner", ("hash_shuffle", "map"), ("ColumnShardHashV1", None))
         probe, storage = logical.tables
@@ -1565,7 +1594,7 @@ class EndpointCongruenceTest(unittest.TestCase):
             self.compare((before, after), expected, proved=expected == "VERIFIED_BOUNDED")
             # A second shuffle breaks the task-index lineage.
             shuffled = replace(incoming, kind="hash_shuffle", keys=(key,), hash_function="HashV2", use_spilling=False)
-            with self.assertRaisesRegex(SnapshotError, "task-preserving Map"):
+            with self.assertRaisesRegex(SnapshotError, "task-preserving path"):
                 ValidatedPlan(replace(after, stage_graph=replace(after.stage_graph, edges=(shuffled, *edges[1:]))))
 
     def test_column_store_shuffle_uses_the_mapped_scans_ordered_catalog_keys(self):

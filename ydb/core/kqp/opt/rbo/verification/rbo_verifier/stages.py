@@ -19,6 +19,7 @@ from .ir import (
     column_shard_routes,
     stage_input_slots,
     stage_task_counts,
+    uniform_scan_keys,
 )
 from .database import Database
 from .limit import limit_family
@@ -125,9 +126,8 @@ class Evaluator:
         self.schemas = _context.schemas
         routes = column_shard_routes(self.snapshot, self.schemas)
         # Each scan has its own shard-to-task placement. Only the matching
-        # shuffle inherits its mapping through the executor's Map input.
+        # shuffle inherits its mapping through the driving input.
         self.shard_routers = {source: Router(router.script) for source, _ in routes.values()}
-        self.shard_keys = {source: keys for source, keys in routes.values()}
         self.shuffle_routers = {edge: self.shard_routers[source] for edge, (source, _) in routes.items()}
         self.task_counts = stage_task_counts(self.snapshot)
         self.stages = self.graph.stage_map()
@@ -256,12 +256,17 @@ class Evaluator:
         # task. Later joins may preserve just the latter property.
         table = self.snapshot.table_map()[scan.table]
         stored_key = key_facts.scan_unique_key(scan, table) if table.derived_from is None else None
+        # Equal storage keys within this scan stay together even when the
+        # opposite shuffle uses an unrelated hash function.
+        keys = uniform_scan_keys(scan, table) if stage.source_storage == "column" else ()
+        if keys and stage.id not in self.shard_routers:
+            self.shard_routers[stage.id] = Router(self.router.script)
 
         def source_partition(relation: Relation, task_index: int) -> Relation:
             rows = []
             for slot, row in enumerate(relation.rows):
-                if stage.id in self.shard_keys:
-                    task = self.shard_routers[stage.id].key_task("ColumnShardHashV1", self.shard_keys[stage.id], row)
+                if keys:
+                    task = self.shard_routers[stage.id].key_task("ColumnShardHashV1", keys, row)
                 else:
                     task = self.router.source_task(scan.table, slot)
                 belongs = smt.not_(task) if task_index == 0 else task
@@ -331,7 +336,7 @@ class Evaluator:
         tasks: int,
         parallel_offset: int,
     ) -> Partitions:
-        if edge.kind in {"map", "stream_lookup"}:
+        if edge.preserves_task_index:
             if len(source.relations) != tasks:
                 raise StageError("map connection cannot change task count")
             return source

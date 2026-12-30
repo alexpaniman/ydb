@@ -15,6 +15,7 @@ CREATE TABLE `/Root/Uni` (a Int32 NOT NULL, PRIMARY KEY (a))
 PARTITION BY HASH(a) WITH (STORE=COLUMN, PARTITION_COUNT=2);
 CREATE TABLE `/Root/Matches` (a Int32 NOT NULL, b Int32 NOT NULL, PRIMARY KEY (a))
 PARTITION BY HASH(a) WITH (STORE=COLUMN, PARTITION_COUNT=2);
+CREATE TABLE `/Root/LookupRows` (a Int32 NOT NULL, PRIMARY KEY (a));
 CREATE TABLE `/Root/Payload` (id Int64 NOT NULL, s String, PRIMARY KEY (id))
 PARTITION BY HASH(id) WITH (STORE=COLUMN, PARTITION_COUNT=16);
 
@@ -157,6 +158,17 @@ PRAGMA ydb.CostBasedOptimizationLevel='4';
 PRAGMA ydb.OptShuffleElimination='true';
 PRAGMA ydb.OptimizerHints='JoinType(x y Shuffle) JoinOrder(x y)';
 SELECT x.a AS k, y.a AS v FROM `/Root/Uni` AS x JOIN `/Root/Matches` AS y ON x.a=y.b ORDER BY k;
+
+-- LookupHash-01
+PRAGMA YqlSelect='force';
+PRAGMA ydb.CostBasedOptimizationLevel='4';
+PRAGMA ydb.UseBlockHashJoin='false';
+PRAGMA ydb.OptShuffleElimination='true';
+PRAGMA ydb.ShuffleEliminationJoinNumCutoff='3';
+PRAGMA ydb.OptimizerHints='JoinType(a l Lookup) JoinType(a l b Shuffle) JoinOrder((a l) b)';
+SELECT a.a AS x, l.a AS y, b.b AS z FROM `/Root/Uni` AS a
+JOIN `/Root/LookupRows` AS l ON a.a=l.a
+JOIN `/Root/Matches` AS b ON a.a=b.b;
 
 -- LeftFilter-01
 PRAGMA YqlSelect='force';

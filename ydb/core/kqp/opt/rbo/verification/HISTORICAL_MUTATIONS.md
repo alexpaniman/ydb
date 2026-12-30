@@ -11,9 +11,9 @@ separate ways to check the evidence.
   the unchanged SQL with each optimizer. These can expose execution failures
   for which the verifier lacks a complete model.
 
-On the main fixture, 40 of 40 injected archive changes produced replayed
-differences. The 40 unchanged controls passed. Separately, seven of the
-32 unmodified database inputs differed from the SQL expectation in New RBO.
+On the main fixture, 41 of 41 injected archive changes produced replayed
+differences. The 41 unchanged controls passed. Separately, seven of the
+33 unmodified database inputs differed from the SQL expectation in New RBO.
 Four had semantic counterexamples, one had a schema mismatch and two
 exposed modeling gaps. These experiments overlap the report sample.
 
@@ -65,7 +65,7 @@ coefficients of `1` and `1.0` reach different tasks with two outputs.
 
 ## Inject before native lowering
 
-The [31 SQL queries](tools/fixtures/optimizer-history.sql) include alternatives
+The [32 SQL queries](tools/fixtures/optimizer-history.sql) include alternatives
 for sharding, key conversion and large limits. Use an existing capture binary
 to prepare them once. Run these commands from the verification directory.
 The capture process writes temporary files, so run it in the new directory.
@@ -104,8 +104,8 @@ admitted plan. Each injected case compares Initial with the unchanged
 candidate first. Both evaluation modes must prove that control. A detection
 then needs the same two independent input checks as the typed cases.
 
-On the main `32979253d20` fixture, all **40 edits and 40 controls** passed.
-This tests eighteen faults at up to three stages. Repeated stage checks of
+On the main `32979253d20` fixture, all **41 edits and 41 controls** passed.
+This tests nineteen scenarios at up to three stages. Repeated stage checks of
 one fault do not count as additional bugs.
 
 | Injected change | Logical | CBO | Final |
@@ -123,15 +123,23 @@ one fault do not count as additional bugs.
 | Return just the left copy of a merged FULL JOIN key | 1 | | |
 | Remove regrouping after FULL JOIN | | | 1 |
 | Reverse the keys of one exchange | | | 1 |
+| Lose the probe's storage hash through StreamLookup | | | 1 |
 | Shuffle before converting an implicit or explicit integer key | | | 2 |
 | Shuffle before aligning Decimal scales | | | 1 |
-| Total | 13 | 12 | 15 |
+| Total | 13 | 12 | 16 |
 
 The [experiment definitions](offline/history/native_cases.py) give the row
 bounds and restrict the cast tests to finite values. The late-cast mutations
 move a projection to the receiving side. They keep the SQL equality and
 change which representation determines task placement. The verifier
 models possible routing. It does not execute this fabricated plan in YDB.
+
+In `lookup-hash` the scan feeds a row-table lookup. Its output stays on
+the probe task. The next join receives a Map from that lookup and a
+ColumnShardHashV1 exchange from the other input. The edit changes only
+the hash algorithm to HashV2 in both descriptions of that exchange.
+The [engine replay](runtime_ut/README.md#historical-optimizer-queries)
+checks actual routing on the same SQL.
 
 There are **fourteen more comparisons with no edits**. Four found semantic
 differences on the original endpoints (scalar demand, ROLLUP, Decimal NaN
@@ -149,9 +157,9 @@ Two cases record specific gaps. Neither counts as a detection.
 
 Every confirmed difference also tests the structural prover at three
 and 10¹⁸ rows per table. Both domains contain the counterexample. An
-equivalence proof at either bound would contradict it. All 85 pairs
-(41 typed and 44 native) declined a direct proof at both bounds. The
-30 staged pairs also declined the separate bundle proof at both bounds.
+equivalence proof at either bound would contradict it. All 86 pairs
+(41 typed and 45 native) declined a direct proof at both bounds. The
+31 staged pairs also declined the separate bundle proof at both bounds.
 The report keeps these checks in `structural_checks` and fails the run
 on a contradiction or an incomplete check. No large table is instantiated.
 
@@ -199,7 +207,7 @@ all **105 comparisons** differed as bags (35 edits across 13 faults, three
 inputs per edit). The script removes YDB pragmas and makes both integer
 promotions to Double explicit in the lossy equality case. This checks
 that the inputs distinguish the intended SQL semantics. It cannot validate
-the translation of an edited plan into verifier IR. The five changes to
+the translation of an edited plan into verifier IR. The six changes to
 distributed routing are excluded.
 
 ## Applying generic changes to benchmark plans
@@ -322,7 +330,7 @@ both preserve the modeled answer.
 
 ## More faults from fix history
 
-Nine changes below replayed with distinct results. A tenth changed the
+Ten changes below replayed with distinct results. An eleventh changed the
 result type. This is a separate list of changes from
 pull requests. It overlaps the issue sample and does not establish who
 discovered a bug. The reductions exercise the visible effect of the fix.
@@ -340,6 +348,7 @@ the original property propagation or compilation failure.
 | `full-using-coalesce` | [#62267](https://github.com/ydb-platform/ydb/pull/62267) | Right-only rows need the right copy of a merged key. |
 | `lossy-closure` | [#62928](https://github.com/ydb-platform/ydb/pull/62928) | Two distinct integers can equal the same Double. |
 | `keyless-left` | [#63251](https://github.com/ydb-platform/ydb/pull/63251) | LEFT ON TRUE must retain rows when the right side is empty. |
+| `lookup-hash` | [#63577](https://github.com/ydb-platform/ydb/pull/63577) | A StreamLookup preserves the probe task for subsequent shuffles. |
 | `exclusion-null-group` | [#63583](https://github.com/ydb-platform/ydb/pull/63583) | EXCLUSION also needs regrouping on the extended NULL key. |
 | `required-scalar-count` | [#64094](https://github.com/ydb-platform/ydb/pull/64094) | Inlining a global count must keep the optional scalar result type. The checked repair restores that wrapper. |
 

@@ -650,6 +650,11 @@ class StageEdge:
     parallel: bool | None = None
     order: tuple[SortOrder, ...] = ()
 
+    @property
+    def preserves_task_index(self) -> bool:
+        """Task i consumes probe partition i. This says nothing about output keys."""
+        return self.kind in {"map", "stream_lookup"}
+
 
 @dataclass(frozen=True, slots=True)
 class StageGraph:
@@ -1164,10 +1169,10 @@ def stage_input_slots(plan: Plan, stage: Stage) -> tuple[tuple[str, int, str], .
     )
 
 
-def _shard_origin(stages, nodes, map_inputs, stage_id, path):
+def _shard_origin(stages, nodes, task_inputs, stage_id, path):
     """Trace executor task indices, without making claims about row values.
 
-    A compute stage inherits TaskIndexByHash from its unique Map input.
+    A compute stage inherits TaskIndexByHash from its unique driving input.
     Fused scans have already been separated from their local consumer.
     The hash shortcut must independently check the lineage of every key.
     """
@@ -1178,10 +1183,18 @@ def _shard_origin(stages, nodes, map_inputs, stage_id, path):
             if len(scans) == 1 and scans[0].pushed_limit is None:
                 return stage, scans[0]
             break
-        if stage_id not in map_inputs:
+        if stage_id not in task_inputs:
             break
-        stage_id = map_inputs[stage_id]
-    _fail(path, "ColumnShardHashV1 requires a task-preserving Map path from a column-store scan")
+        stage_id = task_inputs[stage_id]
+    _fail(path, "ColumnShardHashV1 requires a task-preserving path from a column-store scan")
+
+
+def uniform_scan_keys(scan: Scan, table: Table) -> tuple[str, ...]:
+    """The storage hash input in scan output names, if fully visible."""
+    names = {field.source: field.output for field in scan.columns}
+    if not all(k in names for k in table.uniform_column_shard_keys):
+        return ()
+    return tuple(names[k] for k in table.uniform_column_shard_keys)
 
 
 def column_shard_routes(snapshot, schemas):
@@ -1190,8 +1203,8 @@ def column_shard_routes(snapshot, schemas):
     if graph is None or not any(e.hash_function == "ColumnShardHashV1" for e in graph.edges):
         return {}
     stages, nodes, tables = graph.stage_map(), snapshot.plan.node_map(), snapshot.table_map()
-    # Task-count validation has ruled out competing Map inputs.
-    map_inputs = {e.consumer: e.producer for e in graph.edges if e.kind == "map"}
+    # Task-count validation has ruled out competing driving inputs.
+    task_inputs = {e.consumer: e.producer for e in graph.edges if e.preserves_task_index}
     routes = {}
     for edge in graph.edges:
         if edge.hash_function != "ColumnShardHashV1":
@@ -1206,12 +1219,10 @@ def column_shard_routes(snapshot, schemas):
         other_join, other_ordinal, _ = slots[mapped.consumer_input]
         if other_join != join or not isinstance(nodes[join], (Join, MarkJoin)) or other_ordinal == ordinal:
             _fail(path, "ColumnShardHashV1 requires a sibling Map into the same join")
-        source, scan = _shard_origin(stages, nodes, map_inputs, mapped.producer, path)
-        table = tables[scan.table]
-        names = {field.source: field.output for field in scan.columns}
-        if not table.uniform_column_shard_keys or not all(k in names for k in table.uniform_column_shard_keys):
+        source, scan = _shard_origin(stages, nodes, task_inputs, mapped.producer, path)
+        keys = uniform_scan_keys(scan, tables[scan.table])
+        if not keys:
             _fail(path, "ColumnShardHashV1 requires the catalog's uniform shard keys in the scan output")
-        keys = tuple(names[k] for k in table.uniform_column_shard_keys)
         if tuple(schemas[producer][k].type for k in edge.keys) != tuple(schemas[scan.id][k].type for k in keys):
             _fail(path, "ColumnShardHashV1 key types must match the ordered storage keys")
         routes[edge.id] = (source.id, keys)

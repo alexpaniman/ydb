@@ -303,6 +303,12 @@ Standalone lowering requires enough evidence to evaluate the plan. Older
 captures with only a physical-property presence flag report the missing
 join semantics. [Proof conditions](../TRUSTED_CORE.md#unstaged-cbo-joins)
 
+On a staged join, StreamLookup preserves the probe task through a lookup.
+The [routing check](../rbo_verifier/model.py) traces a uniform column-store
+layout separately from the value of the join key. The capture must include
+the graph and the actual hash algorithm. Older captures reporting missing
+source partitioning need recapture.
+
 An ordered ColumnShard read records its direction and item limit in the
 execution archive. If its only consumer sorts the complete required integer
 primary key in the same direction, each shard can discard everything after

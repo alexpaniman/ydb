@@ -32,6 +32,7 @@ EXPECTED = {
     "Scale-01": [[1]], "Required-01": [[1, 2]], "DecimalNan-01": [], "EmptySum-01": [[1, 0]],
     **{f"Width-{i:02}": [[1], [4]] for i in range(1, 4)},
     **{f"Sharding-{i:02}": [[2, 1], [4, 2]] for i in range(1, 4)},
+    "LookupHash-01": [[2, 2, 2], [3, 3, 3]],
     "LeftFilter-01": [[1, None]], "ExistsFilter-01": [], "ExistsFilter-02": [[1]],
     "GroupedKey-01": [], "FloatClosure-01": [[2**53, 2**53 + 1]], "Coalesced-01": [[7]],
     "Unwrap-01": [["present"]], "Unwrap-02": [["present"]], "ScalarType-01": [[1, 0]],
@@ -111,8 +112,8 @@ def replay(work, binary, new, query, files):
             raise
         return {"error": message}
     rows = [[result_value(c) for c in r["items"]] for r in result.get("rows", [])]
-    if query == "Rollup-01":
-        # No ORDER BY in the grouping sets example.
+    if query in ("Rollup-01", "LookupHash-01"):
+        # These queries have no ORDER BY.
         rows.sort(key=lambda row: (row[0] is not None, row[0]))
     answer = {"rows": rows}
     if key := OPTIONAL_RESULTS.get(query):
@@ -145,7 +146,7 @@ def main():
         for mode in ("legacy", "new"):
             work = args.work / f"{test.name}-{mode}"
             entry[mode] = replay(work, binary, mode == "new", test.query, files)
-            if mode == "new" and test.query.startswith("Sharding"):
+            if mode == "new" and test.query.startswith(("Sharding", "LookupHash")):
                 # The hint is a request. Keep the actual exchanges separate
                 # from the SQL answer when comparing a future optimizer.
                 program = (work / "program.yql").read_text()

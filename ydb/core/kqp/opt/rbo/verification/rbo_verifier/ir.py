@@ -35,7 +35,7 @@ from .model import (  # noqa: F401
     _string, _unique, _validate_limit_literal, _validate_literal, _validate_parameter,
     _validate_stored_column, binary64_average_state, checked_concat_corridor, column_scan_limit,
     column_shard_routes, decode_table_identity, expression_columns, has_bound_body, plan_node_inputs,
-    query_parameters, snapshot_expressions, stage_input_slots, uses_binary64, validate_catalog,
+    query_parameters, snapshot_expressions, stage_input_slots, uniform_scan_keys, uses_binary64, validate_catalog,
 )
 from .plan_schema import resolve_physical_keys
 from .snapshot import Snapshot, validate_snapshot

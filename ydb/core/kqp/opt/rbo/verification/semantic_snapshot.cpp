@@ -14241,19 +14241,25 @@ private:
         StagePortHubs[stageId] = hub;
     }
 
+    // Both connections pair tasks by index in kqp_tasks_graph.cpp. A
+    // StreamLookup inherits the probe's placement, even when it fetches
+    // rows from a table with a different storage layout.
+    static bool PreservesTaskIndex(const TConnection& connection) {
+        return dynamic_cast<const TMapConnection*>(&connection) ||
+            dynamic_cast<const TStreamLookupConnection*>(&connection);
+    }
+
     void IndexShardOrigins() {
-        // The executor takes TaskIndexByHash from the fused scan or from
-        // the unique Map input (kqp_tasks_graph.cpp). The stage program
-        // can change the rows but cannot renumber its tasks. The verifier
-        // separately checks which keys, if any, still carry this routing.
+        // Follow the executor's TaskIndexByHash. The verifier separately
+        // checks which keys, if any, still carry this routing.
         for (const auto stageId : TopologicalStages) {
             const auto& stage = *Graph.Stages()[stageId];
             if (stage.IsSource()) {
                 continue;
             }
-            // ValidateTaskSemantics rejects a second Map.
+            // ValidateTaskSemantics rejects competing task mappings.
             for (const auto* edge : Graph.IncomingEdges(stage)) {
-                if (dynamic_cast<const TMapConnection*>(&edge->Connection())) {
+                if (PreservesTaskIndex(edge->Connection())) {
                     ShardOrigins[stageId] = ShardOrigins[DenseStageIds.at(edge->Producer().Id())];
                     break;
                 }
@@ -14275,14 +14281,16 @@ private:
         }
     }
 
-    bool HasColumnShardMap(const IOperator& join, ui32 mapSide) const {
+    bool HasUniformShardInput(const IOperator& join, ui32 mapSide) const {
         if (join.GetKind() != EOperator::Join) {
             return false;
         }
         const auto* map = Root.PlanProps.GetStageInputEdge(join, mapSide);
         const auto* other = Root.PlanProps.GetStageInputEdge(join, 1 - mapSide);
-        const auto* shuffle = other ? dynamic_cast<const TShuffleConnection*>(&other->Connection()) : nullptr;
-        if (!shuffle || shuffle->HashFuncType != NYql::NDq::EHashShuffleFuncType::ColumnShardHashV1) {
+        // Establish the storage side independently of the chosen hash.
+        // HashFunction exports the actual algorithm so a mismatched
+        // shuffle can reach the verifier along with the valid ones.
+        if (!other || !dynamic_cast<const TShuffleConnection*>(&other->Connection())) {
             return false;
         }
         const auto& stage = other->Consumer();
@@ -14308,13 +14316,10 @@ private:
 
     bool HasExplicitPartition(const IOperator& join, ui32 side) const {
         const auto* edge = Root.PlanProps.GetStageInputEdge(join, side);
-        if (!edge) {
-            return HasColumnShardMap(join, side);
-        }
-        if (dynamic_cast<const TShuffleConnection*>(&edge->Connection()) || HasColumnShardMap(join, side)) {
+        if ((edge && dynamic_cast<const TShuffleConnection*>(&edge->Connection())) || HasUniformShardInput(join, side)) {
             return true;
         }
-        if (!dynamic_cast<const TMapConnection*>(&edge->Connection())) {
+        if (!edge || !dynamic_cast<const TMapConnection*>(&edge->Connection())) {
             return false;
         }
         // A Map edge preserves task indices, including through a second
@@ -14536,7 +14541,7 @@ private:
                 if (boundary.ConsumerNode->GetKind() == EOperator::Join) {
                     for (ui32 side : {0U, 1U}) {
                         if (boundary.ConsumerNode->GetChild(1 - side).Get() == boundary.ProducerNode &&
-                            HasColumnShardMap(*boundary.ConsumerNode, side)) {
+                            HasUniformShardInput(*boundary.ConsumerNode, side)) {
                             return "ColumnShardHashV1";
                         }
                     }
@@ -14897,8 +14902,7 @@ private:
             for (const auto* edge : Graph.IncomingEdges(*Graph.Stages()[stageId])) {
                 const auto producer = DenseStageIds.at(edge->Producer().Id());
                 const auto* connection = &edge->Connection();
-                if (dynamic_cast<const TMapConnection*>(connection) ||
-                    dynamic_cast<const TStreamLookupConnection*>(connection)) {
+                if (PreservesTaskIndex(*connection)) {
                     taskCount = TaskCounts[producer];
                     forceMapTasks = true;
                     ++mapConnectionCount;
@@ -14926,8 +14930,7 @@ private:
             for (const auto* edge : Graph.IncomingEdges(*Graph.Stages()[stageId])) {
                 const auto producer = DenseStageIds.at(edge->Producer().Id());
                 const auto* connection = &edge->Connection();
-                if (dynamic_cast<const TMapConnection*>(connection) ||
-                    dynamic_cast<const TStreamLookupConnection*>(connection)) {
+                if (PreservesTaskIndex(*connection)) {
                     if (TaskCounts[producer] != taskCount) {
                         Unsupported(
                             "StageGraph Map producer and consumer task counts must match");

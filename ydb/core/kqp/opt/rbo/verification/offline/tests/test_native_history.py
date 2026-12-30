@@ -58,7 +58,7 @@ class NativeHistoryTest(unittest.TestCase):
         self.assertEqual(len(names), len(EXPERIMENTS))
         self.assertEqual(DATABASES.keys(), {t.name for t in EXPERIMENTS if t.expected == "DETECTED"})
         stages = Counter(stage for test in EXPERIMENTS if test.edit for stage in test.stages)
-        self.assertEqual(stages, {"logical": 13, "cbo": 12, "final": 15})
+        self.assertEqual(stages, {"logical": 13, "cbo": 12, "final": 16})
         self.assertEqual(Counter(t.expected for t in EXPERIMENTS if not t.edit),
                          {"DETECTED": 4, "EQUIVALENT": 7, "SCHEMA_MISMATCH": 1, "OUTSIDE": 1, "DOMAIN_EXCLUSION": 1})
         with tempfile.TemporaryDirectory() as work:
@@ -117,6 +117,23 @@ class NativeHistoryTest(unittest.TestCase):
         raw = {"operators": [{"kind": "Join", "fields": {"join_kind": "Left"}}] * 2}
         with self.assertRaisesRegex(AdapterError, "exactly one"):
             native_edits.null_rejecting(raw)
+
+    def test_hash_edit_needs_a_driving_lookup_and_consistent_native_algorithm(self):
+        shuffle = dict(id="e", kind="hash_shuffle", producer="r", producer_output=0, consumer="join",
+                       keys=["k"], hash_function="ColumnShardHashV1")
+        connection = {"kind": "HashShuffle", "from": 2, "to": 3, "output_index": 0, "keys": ["k"], "hash_function": 1}
+        edges = [shuffle, dict(kind="map", producer="lookup", consumer="join")]
+        raw = dict(execution=dict(graph=dict(edges=edges, stages=[dict(id=k) for k in ("s", "lookup", "r", "join")])),
+                   stage_graph=dict(stage_ids=[0, 1, 2, 3], connections=[connection]))
+        with self.assertRaisesRegex(AdapterError, "driving StreamLookup"):
+            native_edits.lose_lookup_hash(raw)
+        edges.append(dict(kind="stream_lookup", producer="s", consumer="lookup"))
+        connection["hash_function"] = 2
+        with self.assertRaisesRegex(AdapterError, "native ColumnShardHashV1"):
+            native_edits.lose_lookup_hash(raw)
+        connection["hash_function"] = 1
+        self.assertEqual(native_edits.lose_lookup_hash(raw), "e")
+        self.assertEqual((shuffle["hash_function"], connection["hash_function"]), ("HashV2", 2))
 
     def test_reordered_join_needs_the_filter_on_the_grouped_column(self):
         expressions = [

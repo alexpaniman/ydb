@@ -8,13 +8,13 @@ described below.
 ## Historical optimizer queries
 
 Use an existing `kqprun` and start in the verifier directory. Omit the
-`--case` options to run all 32 inputs for the 31 queries. Two inputs
+`--case` options to run all 33 inputs for the 32 queries. Two inputs
 exercise different equalities of the same three-table query.
 
 ```bash
 work=$(mktemp -d)
 PYTHONPATH=. python3 runtime_ut/replay_history.py --work "$work" \
-  --case storage-shuffle --case two-shuffles --case uniform
+  --case storage-shuffle --case two-shuffles --case uniform --case lookup-hash
 ```
 
 The [script](replay_history.py) executes the [original SQL](../tools/fixtures/optimizer-history.sql)
@@ -35,6 +35,11 @@ The table gives the differences observed on the main `32979253d20` build.
 | `nan-packed` | `(1)` | `(1)` | No rows |
 | `empty-sum` | `(1,NULL)` | `(1,NULL)` | `(1,0)` |
 | `unwrap-top`, 16 shards | `("present")` | Failed to unwrap empty optional | `("present")` |
+
+On `lookup-hash` the December 14 binary used HashV2 after StreamLookup
+and returned zero rows with New RBO. The December 26 binary used
+ColumnShardHashV1 and returned `(2,2,2)` and `(3,3,3)`. Legacy returned
+both rows on both builds. The report retains the actual exchange names.
 
 The two UNWRAP queries leave SQL frontend selection at its default.
 On this fixture the first row is `(1, "present")` and the discarded row

@@ -2030,9 +2030,20 @@ when the group exposes every routing key. The join compares those keys in
 shuffle order and checks both hash versions. For a ColumnShardHashV1 shuffle
 into a join, the capture checks the scheme-cache version, uniform consistency
 hash, tablet order and active layout. Like the [task graph](../../../executer_actor/kqp_tasks_graph.cpp),
-the [verifier](rbo_verifier/ir.py) traces shard placement through a chain
-of Map edges. A broadcast input does not determine the receiving task.
+the [verifier](rbo_verifier/model.py) traces shard placement through the
+unique driving Map or StreamLookup at each stage. A lookup inherits the
+probe task. The storage layout of the fetched table supplies no evidence
+about this task. A broadcast input does not determine the receiving task.
 An explicit shuffle establishes a new placement.
+
+The capture checks the layout of the probe independently of the hash
+chosen on the other side. With visible uniform keys, the [row evaluator](rbo_verifier/stages.py)
+routes equal storage keys in one scan together. Only a ColumnShardHashV1
+exchange with the matching scan shares that routing function. A HashV2
+exchange can send matching rows to different tasks. A counterexample on
+these symbolic functions needs a runtime check to identify actual YDB
+destinations. An unsupported layout such as MODULO_N stays outside this
+model of shuffle elimination.
 
 The [join proof](rbo_verifier/physical_folding.py) separately traces the
 values of the ordered integer storage keys. It requires direct copies or

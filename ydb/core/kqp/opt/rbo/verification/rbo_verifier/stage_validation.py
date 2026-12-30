@@ -611,7 +611,7 @@ def infer_stage_task_counts(graph: StageGraph, path: str) -> dict[str, int]:
             map_count = 0
             for edge in edges:
                 producer_tasks = task_count(edge.producer)
-                if edge.kind in {"map", "stream_lookup"}:
+                if edge.preserves_task_index:
                     result = producer_tasks
                     force_map_tasks = True
                     map_count += 1
@@ -631,7 +631,7 @@ def infer_stage_task_counts(graph: StageGraph, path: str) -> dict[str, int]:
             # Channel builders impose these constraints after task counting.
             for edge in edges:
                 producer_tasks = task_count(edge.producer)
-                if edge.kind in {"map", "stream_lookup"} and producer_tasks != result:
+                if edge.preserves_task_index and producer_tasks != result:
                     _fail(
                         f"stage {stage_id!r}.inputs",
                         "Map producer and consumer task counts must match",

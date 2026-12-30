@@ -206,6 +206,20 @@ def reverse_shuffle(raw):
     return edge["id"]
 
 
+def lose_lookup_hash(raw):
+    """Keep the keys and wiring, but use the default hash after StreamLookup."""
+    edge, connection = _route(raw, lambda e, _: e["hash_function"] == "ColumnShardHashV1")
+    edges = raw["execution"]["graph"]["edges"]
+    probe = _one((e for e in edges if e["kind"] == "map" and e["consumer"] == edge["consumer"]),
+                 "sibling Map from lookup")
+    _one((e for e in edges if e["kind"] == "stream_lookup" and e["consumer"] == probe["producer"]),
+         "driving StreamLookup")
+    require(connection["hash_function"] == 1, "expected native ColumnShardHashV1")
+    edge["hash_function"] = "HashV2"
+    connection["hash_function"] = 2
+    return edge["id"]
+
+
 def skip_regroup(raw):
     owner = _join(raw, "Full")["stage_id"]
     edge, connection = _route(raw, lambda e, ids: ids[e["producer"]] == owner)

@@ -2,7 +2,7 @@
 
 The two queries express the original SQL and the effect of a specific rewrite.
 They run without the verifier's scalar encoding, lowering or proof rules.
-The five edits that change task placement have no single-node SQL equivalent.
+Edits that change task placement have no single-node SQL equivalent.
 """
 
 import argparse
@@ -38,7 +38,8 @@ CHANGES = {
     "lossy-closure": (" ORDER BY a, c", " AND a.k=c.id ORDER BY a, c"),
     "full-using-coalesce": ("COALESCE(a.b,b.b)", "a.b"),
 }
-ROUTING = {"full-null-group", "reversed-shuffle", "late-key-cast", "late-explicit-cast", "different-scales"}
+ROUTING = {"full-null-group", "reversed-shuffle", "late-key-cast", "late-explicit-cast", "different-scales",
+           "lookup-hash"}
 COLUMNS = {"A": "id b c s", "B": "id b c", "C": "id b", "Nums": "k", "Decs": "id k"}
 
 
