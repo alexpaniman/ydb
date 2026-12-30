@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from .aggregate_inputs import fold_double_deduplication
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .effects import STRUCTURAL_TERMS, preserve_demand
+from .evidence import ObservationMatch, step
 from .ir import (
     Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, MarkJoin, OuterBind, Project,
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
@@ -700,9 +701,14 @@ def same_enclosure(left, right, *, bodies=(None, None), inputs=((), ())):
         return False
 
 
-def projected_observation(before, after, *, require_layout_change=True, expand_top_sort=False,
-                          preserve_traits=False, product_filters=False):
-    """Return the common observation when projected field computations match at their uses."""
+def projected_observation(before, after, **options) -> str | None:
+    match = projection_match(before, after, **options)
+    return match.observation if match else None
+
+
+def projection_match(before, after, *, require_layout_change=True, expand_top_sort=False,
+                     preserve_traits=False, product_filters=False) -> ObservationMatch | None:
+    """Match projected field computations at their uses and preserve observable traversal."""
     left, right = before.snapshot, after.snapshot
     if (left.stage_graph is not None or right.stage_graph is not None
             or left.tables != right.tables or left.semantic_mode != right.semantic_mode
@@ -729,7 +735,11 @@ def projected_observation(before, after, *, require_layout_change=True, expand_t
                                           preserve_traits=preserve_traits, product_filters=product_filters,
                                           selector_payloads_total=expand_top_sort and _selector_payloads_total(after))
         if first == second and (not require_layout_change or left_layout != right_layout):
-            return "sequence" if context.logical_result_ordered() else "bag"
+            records, _, outputs, visits = first
+            check = step("equal_consumer_signatures", operator_sites=len(records), output_terms=len(outputs),
+                         join_traversals=len(visits), layout_changed=left_layout != right_layout,
+                         expanded_top_sort=expand_top_sort)
+            return ObservationMatch("sequence" if context.logical_result_ordered() else "bag", check)
     except (_OutsideProjectionProof, AnalysisError, KeyError, RecursionError):
         pass
     return None

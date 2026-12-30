@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evidence import ObservationMatch, step
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Limit, Project, SnapshotError, Sort, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_proofs import LogicalComparison
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import certify, complete_order_mismatch, logical_terminal
@@ -160,7 +161,16 @@ class LogicalProofObservationTest(unittest.TestCase):
             pair = LogicalComparison((left, left), 10**18, observed)
             self.assertIsNotNone(pair.terminals)
             self.assertIs(pair.input_order, False)
-            self.assertEqual(pair.prove_algebra().observation, expected)
+            proof = pair.prove_algebra()
+            self.assertEqual(proof.observation, expected)
+            self.assertEqual(proof.check.rule, "common_order_and_slice")
+            self.assertEqual(dict(proof.check.facts), {
+                "start": 1, "exclusive_end": 3, "order": ("0 ASC NULLS FIRST",),
+            })
+            signature, = proof.check.children[0].children
+            self.assertEqual(signature.rule, "equal_result_signatures")
+            self.assertEqual(dict(signature.facts)["output_terms"], 3)
+            self.assertFalse(dict(signature.facts)["ordered"])
 
         for right in (self.slice(skip=2), self.slice(take=1)):
             pair = LogicalComparison((left, right), 10**18, True)
@@ -170,8 +180,8 @@ class LogicalProofObservationTest(unittest.TestCase):
     def test_bag_only_root_proof_cannot_inherit_a_terminal_order(self):
         # Isolate the admission check from matching. The layout matcher
         # claims only bag equality, even though its inputs have a sort.
-        with mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence.projected_observation",
-                        return_value="bag"):
+        with mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence.projection_match",
+                        return_value=ObservationMatch("bag", step("test_match"))):
             roots = self.plan, self.plan
             for observed in (None, True):
                 self.assertIsNone(LogicalComparison(roots, 2, observed).prove_layout())
@@ -402,8 +412,11 @@ class TerminalOrderBuilderScopeTest(unittest.TestCase):
                     mock.patch.object(driver, "solve", return_value=result), contextlib.redirect_stdout(output):
                 code = cli.main(["before.json", "after.json", "--rows", "2", "--solver", "never-started"])
             self.assertEqual(code, 0 if status == "VERIFIED_BOUNDED" else 1)
-            self.assertEqual(json.loads(output.getvalue()), result.to_json())
-            self.assertNotIn("observation_kind", json.loads(output.getvalue()))
+            expected = result.to_json()
+            if status == "VERIFIED_BOUNDED":
+                expected["proof_origin"] = "reduction_and_smt"
+            self.assertEqual(json.loads(output.getvalue()), expected)
+            self.assertNotIn("observation_kind", expected)
 
     def test_only_plain_endpoint_requests_certificate_before_any_smt_allocation(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt, terminal_order, verify

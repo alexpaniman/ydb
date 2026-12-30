@@ -109,17 +109,23 @@ class LogicalComparison:
         return Proof(method, "bag" if self.ordered is False else observation,
                      check or step(method.code, observation=observation))
 
-    def _input_proof(self, method: Method, observation: str | None, *, rule=None, reverse=False) -> Proof | None:
+    def _input_proof(self, method: Method, observation: str | None, *, rule=None, reverse=False,
+                     children: tuple[Step, ...] = ()) -> Proof | None:
         if observation not in ("bag", "sequence"):
             return None
-        check = step(rule or method.code, observation=observation, reverse=reverse)
+        check = step(rule or method.code, children, observation=observation, reverse=reverse)
         if self.terminals is None:
             return self._root_proof(method, observation, check)
         if not self.can_lift_bag_proof:
             return None
         # The same bag permits exactly the same peer permutations. Applying
         # the same interval preserves equality of the resulting languages.
-        return self._root_proof(method, "sequence", step("common_order_and_slice", (check,)))
+        terminal = self.terminals[0]
+        order = tuple(f"{pos} {'ASC' if asc else 'DESC'} NULLS {'FIRST' if first else 'LAST'}"
+                      for pos, asc, first in terminal.order)
+        end = terminal.limit if terminal.limit is not None else "unbounded"
+        lift = step("common_order_and_slice", (check,), order=order, start=terminal.start, exclusive_end=end)
+        return self._root_proof(method, "sequence", lift)
 
     def _prove_directed_bags(self, *, reverse: bool) -> Proof | None:
         """Match a source pattern and its expansion in either argument order.
@@ -170,16 +176,16 @@ class LogicalComparison:
         if not self.can_lift_bag_proof:
             return None
 
-        from .logical_congruence import matching_decimal_scan_reductions, proven_observation
+        from .logical_congruence import matching_decimal_scan_reductions, signature_match
         left, right = self.inputs
         before, after = left.snapshot, right.snapshot
         bound = self.row_bound
-        result = proven_observation(
+        match = signature_match(
             before, after, before_evaluation=True, row_bound=bound,
             schemas=(left.schemas, right.schemas), match_scalar_errors=True,
         )
-        if result is not None:
-            return self._input_proof(Method.BAG, result)
+        if match is not None:
+            return self._input_proof(Method.BAG, match.observation, children=(match.check,))
 
         if matching_decimal_scan_reductions(left, right, bound):
             return self._input_proof(Method.SCAN_REDUCTION, "bag")
@@ -215,19 +221,19 @@ class LogicalComparison:
                 return self._input_proof(Method.RETURNED_SCALARS, "bag")
         if (self.input_order is not True and before.semantic_mode is None
                 and guarded_logical_bags(left, right, bound)):
-            return self._input_proof(Method.BAG, "bag")
+            return self._input_proof(Method.BAG, "bag", rule="guarded_logical_bags")
         return None
 
     def prove_layout(self) -> Proof | None:
         """Check whole-plan transformations, then try independent aggregate arms."""
-        from .projection_congruence import projected_observation, reassociated_union_observation
+        from .projection_congruence import projection_match, reassociated_union_observation
         roots, bound = self.roots, self.row_bound
-        result = projected_observation(*roots)
-        if result is not None:
-            return self._root_proof(Method.PROJECTION, result)
-        result = projected_observation(*roots, require_layout_change=False, expand_top_sort=True)
-        if result is not None:
-            return self._root_proof(Method.SORT_LIMIT, result)
+        match = projection_match(*roots)
+        if match is not None:
+            return self._root_proof(Method.PROJECTION, match.observation, match.check)
+        match = projection_match(*roots, require_layout_change=False, expand_top_sort=True)
+        if match is not None:
+            return self._root_proof(Method.SORT_LIMIT, match.observation, match.check)
 
         from .lookup_reduction import matching_lookup_reductions
         if self.can_lift_bag_proof and matching_lookup_reductions(*self.inputs, bound):

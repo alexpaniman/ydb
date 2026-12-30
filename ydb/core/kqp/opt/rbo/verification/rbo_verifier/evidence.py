@@ -76,6 +76,18 @@ def step(rule: str, children: tuple[Step, ...] = (), **facts) -> Step:
     return Step(rule, children, tuple(facts.items()))
 
 
+@dataclass(frozen=True, slots=True)
+class ObservationMatch:
+    """Local equality. The caller still has to check the original observation and premises."""
+
+    observation: str
+    check: Step
+
+    def __post_init__(self):
+        if self.observation not in ("bag", "sequence") or not isinstance(self.check, Step):
+            raise VerificationError("a local match needs a checked bag or sequence observation")
+
+
 def _ir_digest(value) -> str:
     """Type-sensitive, deterministic digest of the lowered IR, including DAGs.
 

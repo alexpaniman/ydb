@@ -345,6 +345,9 @@ class EndpointCongruenceTest(unittest.TestCase):
         self.assertEqual(checks["state_types"], ("Int64",))
         self.assertEqual(checks["merge_functions"], ("sum",))
         self.assertEqual(dict(result.facts)["observation"], "bag")
+        signature, = result.children
+        self.assertEqual(signature.rule, "equal_result_signatures")
+        self.assertEqual(dict(signature.facts)["scalar_errors"], 0)
         for pair in (aggregate_pair(final_function="max"), aggregate_pair(missing=True)):
             self.assertIsNone(physical_congruence.endpoint_proof(*map(ValidatedPlan, pair), 2))
 

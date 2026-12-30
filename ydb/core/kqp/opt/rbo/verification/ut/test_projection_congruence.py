@@ -15,7 +15,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     UnionAll, UnionInput, VarianceStateType, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import (
-    common_result_maps, projected_observation, reassociated_union_observation,
+    common_result_maps, projected_observation, projection_match, reassociated_union_observation,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import logical_terminal
@@ -152,6 +152,15 @@ class ProjectionCongruenceTest(unittest.TestCase):
         def check(left, right, matches):
             observed = projected_observation(ValidatedPlan(left), ValidatedPlan(right), require_layout_change=False, expand_top_sort=True)
             self.assertEqual(observed is not None, matches)
+            match = projection_match(ValidatedPlan(left), ValidatedPlan(right),
+                                     require_layout_change=False, expand_top_sort=True)
+            if matches:
+                self.assertEqual(match.observation, observed)
+                self.assertEqual(match.check.rule, "equal_consumer_signatures")
+                self.assertTrue(dict(match.check.facts)["expanded_top_sort"])
+                self.assertEqual(dict(match.check.facts)["output_terms"], len(left.plan.output))
+            else:
+                self.assertIsNone(match)
             raw = build_logical_kernel_problem_for_tests(left, right, 2, 10000)
             self.assertIsNone(raw.proof_method)
             self.assertEqual(solve(raw, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED" if matches else "COUNTEREXAMPLE")

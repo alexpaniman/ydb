@@ -27,7 +27,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, ExistsSubplan, InSubplan, ScalarSubplan, SubplanOutput, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import (
-    equivalent, input_cardinality_bound, moment_summary, proven_observation,
+    equivalent, input_cardinality_bound, moment_summary, proven_observation, signature_match,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.shared_subtrees import shared_subtree_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation
@@ -819,6 +819,13 @@ class LogicalCongruenceTest(unittest.TestCase):
             proof = proven_observation(left, right, before_evaluation=True, row_bound=10**18,
                                        schemas=schemas, match_scalar_errors=True)
             self.assertEqual(proof, "bag" if expected == "VERIFIED_BOUNDED" else None)
+            match = signature_match(left, right, before_evaluation=True, row_bound=10**18,
+                                    schemas=schemas, match_scalar_errors=True)
+            if expected == "VERIFIED_BOUNDED":
+                self.assertEqual(match.observation, proof)
+                self.assertEqual(dict(match.check.facts)["strategy"], "reject_outer_join_padding")
+            else:
+                self.assertIsNone(match)
             problem = build_logical_kernel_problem_for_tests(left, right, 2, 10000)
             self.assertIsNone(problem.proof_method)
             self.assertEqual(solve(problem, SOLVER, 2, 10000).status, expected)
@@ -2143,10 +2150,9 @@ class LogicalCongruenceTest(unittest.TestCase):
         ):
             with self.subTest(**options):
                 before, after = distinct_count_pair(**options)
-                # Disable the optimized certificate while retaining independent tie choices.
-                with mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence.proven_observation",
-                                return_value=None):
-                    reference = build_transformation_pair_problem(before, after, 3, 10000, observation_snapshot=before)
+                reference = build_transformation_pair_problem(
+                    before, after, 3, 10000, observation_snapshot=before, explicit_rows=True)
+                self.assertIsNone(reference.proof_method)
                 self.assertEqual(solve(reference, SOLVER, 3, 10000).status, status)
                 actual = build_transformation_pair_problem(before, after, 3, 10000, observation_snapshot=before)
                 self.assertEqual(solve(actual, SOLVER, 3, 10000).status, status)
@@ -2196,9 +2202,9 @@ class LogicalCongruenceTest(unittest.TestCase):
             actual = build_transformation_pair_problem(before, after, bound, 5000, observation_snapshot=before)
             self.assertEqual(evaluate.called, status != "VERIFIED_BOUNDED")
         self.assertEqual(solve(actual, SOLVER, bound, 5000).status, status)
-        with mock.patch("ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence.proven_observation",
-                        return_value=None):
-            reference = build_transformation_pair_problem(before, after, bound, 5000, observation_snapshot=before)
+        reference = build_transformation_pair_problem(
+            before, after, bound, 5000, observation_snapshot=before, explicit_rows=True)
+        self.assertIsNone(reference.proof_method)
         self.assertEqual(solve(reference, SOLVER, bound, 5000).status, status)
 
     @unittest.skipUnless(SOLVER, "requires Z3")

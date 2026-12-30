@@ -15,6 +15,7 @@ from dataclasses import replace
 
 from . import decimal
 from .aggregate_inputs import fold_argument_deduplication
+from .evidence import ObservationMatch, step
 from .ir import (
     Aggregate, Filter, Join, Limit, Project, ScalarSubplan, Scan, WINDOW_PARTITION_KINDS, _conjuncts, _total_probe_expression,
     plan_node_inputs,
@@ -22,13 +23,13 @@ from .ir import (
 from .logical_algebra import RewriteRules, input_cardinality_bound, moment_summary, picked_scalar_signature, result_signature
 from .logical_premises import InitialInputs, RecordedInputs
 from .logical_reductions import ScheduledReductions, scheduled_trait
-from .logical_terms import OutsideAlgebra
+from .logical_terms import OutsideAlgebra, ResultSignature
 from .scan_matching import match_scan_occurrences, scan_labels_for_aliases
 
 
 __all__ = [
     "equivalent", "input_cardinality_bound", "joint_reduction_observation", "matching_decimal_scan_reductions",
-    "moment_summary", "proven_observation", "required_filter_columns",
+    "moment_summary", "proven_observation", "required_filter_columns", "signature_match",
 ]
 
 
@@ -53,6 +54,20 @@ def required_filter_columns(predicate):
             for a in term.args if a.kind == "column"}
 
 
+def _agreement(signature: ResultSignature, strategy: str) -> ObservationMatch:
+    """Describe the successful comparison without exposing local term numbers.
+
+    Counts explain the scope of equality. Every caller first compares the
+    full signatures in the same symbol table, including output position.
+    """
+    return ObservationMatch(signature.observation, step(
+        "equal_result_signatures", strategy=strategy,
+        factors=len(signature.factors), predicates=len(signature.predicates),
+        output_terms=len(signature.output), scalar_errors=len(signature.scalar_errors),
+        ordered=signature.order is not None, sliced=signature.limit is not None,
+    ))
+
+
 def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors):
     """Compare complete results after discarding provably rejected padding.
 
@@ -74,11 +89,12 @@ def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors
 
     reduced = tuple(signature(i, sites) for i, sites in enumerate(filters))
     if reduced[0] is not None and reduced[0] == reduced[1]:
-        return reduced[0].observation
+        return _agreement(reduced[0], "reject_outer_join_padding")
     if all(filters):
         for i, result in enumerate(reduced):
             if result is not None and result == signature(1 - i, None):
-                return result.observation
+                return _agreement(result, "reject_outer_join_padding_before" if i == 0 else
+                                  "reject_outer_join_padding_after")
     return None
 
 
@@ -243,10 +259,18 @@ def _distinct_strategies(before, after, before_evaluation):
                 return
 
 
-def proven_observation(before, after, *, before_evaluation=False, row_bound=decimal.INF,
-                       schemas=(None, None), preserve_scan_order=True, initial_group_limit=None, exact_avg_inputs=False,
-                       bounded_concat_inputs=False, exact_moment_inputs=False, match_scalar_errors=False):
-    """Return the common observation kind for a sufficient logical proof."""
+def proven_observation(before, after, **options) -> str | None:
+    """Use only the observation kind where the enclosing rule supplies the rest of the proof."""
+    match = signature_match(before, after, **options)
+    return match.observation if match else None
+
+
+def signature_match(
+    before, after, *, before_evaluation=False, row_bound=decimal.INF, schemas=(None, None),
+    preserve_scan_order=True, initial_group_limit=None, exact_avg_inputs=False,
+    bounded_concat_inputs=False, exact_moment_inputs=False, match_scalar_errors=False,
+) -> ObservationMatch | None:
+    """Retain the successful signature comparison. Failed alternatives contribute no evidence."""
     if before.semantic_mode != after.semantic_mode:
         return None
     identifiers = {}
@@ -284,7 +308,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
             for label_pair in strategies:
                 left, right = signatures(rules, label_pair, intern, intern)
                 if left == right:
-                    return left.observation
+                    return _agreement(left, "scan_aliases" if label_pair[0] else "scan_occurrences")
         # A self-join may read a single shared scan through several ports.
         # The unlabelled signature numbers each independent row occurrence.
         if before_evaluation and not preserve_scan_order and any(
@@ -295,13 +319,13 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
 
             matched = match_scan_occurrences(unlabelled_pair)
             if matched is not None:
-                return matched.observation
+                return _agreement(matched, "match_self_join_occurrences")
     except OutsideAlgebra:
         pass
 
     if (before_evaluation and preserve_scan_order and all(s is not None for s in schemas)
             and _matching_scan_reductions(before, after, schemas, row_bound, intern)):
-        return "bag"
+        return ObservationMatch("bag", step("same_scan_and_reduction_lanes"))
 
     if (before_evaluation and not conditional and all(s is not None for s in schemas)
             and bool(before.plan.subplans) != bool(after.plan.subplans)
@@ -315,7 +339,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
             a, b = (picked_scalar_signature(s, intern, row_bound=row_bound, schemas=types)
                     for s, types in zip((before, after), schemas))
             if a == b:
-                return a[0].observation
+                return _agreement(a[0], "same_scalar_choice_domain")
         except OutsideAlgebra:
             pass
 
@@ -336,7 +360,7 @@ def proven_observation(before, after, *, before_evaluation=False, row_bound=deci
                 for snapshot, schema in zip((before, after), schemas)
             )
             if left == right:
-                return left.observation
+                return _agreement(left, "partition_window_and_grouped_lookup")
         except OutsideAlgebra:
             pass
     if before_evaluation and all(s is not None for s in schemas):

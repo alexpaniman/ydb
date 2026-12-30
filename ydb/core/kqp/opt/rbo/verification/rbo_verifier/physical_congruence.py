@@ -16,7 +16,7 @@ from .ir import (
     snapshot_expressions, stage_input_slots, stage_task_counts, WHOLE_PARTITION_DECIMAL_SUM_TYPE,
 )
 from .join import shape
-from .logical_congruence import input_cardinality_bound, proven_observation
+from .logical_congruence import input_cardinality_bound, proven_observation, signature_match
 from .output_contract import padded_column
 from .physical_folding import fold_endpoint, logical_endpoint as _logical_endpoint
 from .types import DOUBLE, INTEGER_TYPES, STRING_TYPES, is_exact_group_type
@@ -1284,19 +1284,19 @@ def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_
             return step("split_scalar_groups")
         placement = step("grouped_union_replacement")
 
-    def matched(rule, observation):
+    def matched(rule, observation, children=()):
         analyze_validated(before)
         analyze_validated(after)
-        return step("physical_endpoint", (placement, step(rule, observation=observation)))
+        return step("physical_endpoint", (placement, step(rule, children, observation=observation)))
 
     try:
         schemas = after.schemas if candidate.plan == after.snapshot.plan else ValidatedPlan(candidate).schemas
     except SnapshotError:
         return None
-    proved = proven_observation(before.snapshot, candidate, before_evaluation=True, row_bound=row_bound,
-                                schemas=(before.schemas, schemas), preserve_scan_order=False, **conditions)
-    if proved is not None:
-        return matched("logical_congruence", proved)
+    match = signature_match(before.snapshot, candidate, before_evaluation=True, row_bound=row_bound,
+                            schemas=(before.schemas, schemas), preserve_scan_order=False, **conditions)
+    if match is not None:
+        return matched("logical_congruence", match.observation, (match.check,))
     if _returned_scalar(before, candidate, schemas, row_bound):
         return matched("returned_scalar", "bag")
     if len(before.snapshot.plan.subplans) >= 2:
@@ -1308,10 +1308,10 @@ def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_
             success_schemas = tuple(ValidatedPlan(s).schemas for s in success)
         except SnapshotError:
             return None
-        proved = proven_observation(*success, before_evaluation=True, row_bound=row_bound,
-                                    schemas=success_schemas, preserve_scan_order=False)
-        if proved is not None:
-            return matched("common_success", proved)
+        match = signature_match(*success, before_evaluation=True, row_bound=row_bound,
+                                schemas=success_schemas, preserve_scan_order=False)
+        if match is not None:
+            return matched("common_success", match.observation, (match.check,))
     if before.snapshot.plan.subplans:
         if _membership_scalars(before, after, candidate, schemas, row_bound):
             return matched("membership_scalars", "bag")
@@ -1324,10 +1324,10 @@ def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_
             reduced_schemas = ValidatedPlan(reduced).schemas
         except SnapshotError:
             return None
-        proved = proven_observation(before.snapshot, reduced, before_evaluation=True, row_bound=row_bound,
-                                    schemas=(before.schemas, reduced_schemas), preserve_scan_order=False)
-        if proved is not None:
-            return matched("simplify_probe_inputs", proved)
+        match = signature_match(before.snapshot, reduced, before_evaluation=True, row_bound=row_bound,
+                                schemas=(before.schemas, reduced_schemas), preserve_scan_order=False)
+        if match is not None:
+            return matched("simplify_probe_inputs", match.observation, (match.check,))
         if before.snapshot.plan.subplans:
             proved = subquery_observation(before, reduced, reduced_schemas, row_bound)
             if proved is not None:
@@ -1339,10 +1339,10 @@ def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_
                 window_schemas = ValidatedPlan(window).schemas
             except SnapshotError:
                 return None
-            proved = proven_observation(before.snapshot, window, before_evaluation=True, row_bound=row_bound,
-                                        schemas=(before.schemas, window_schemas), preserve_scan_order=False)
-            if proved is not None:
-                return matched("window_endpoint", proved)
+            match = signature_match(before.snapshot, window, before_evaluation=True, row_bound=row_bound,
+                                    schemas=(before.schemas, window_schemas), preserve_scan_order=False)
+            if match is not None:
+                return matched("window_endpoint", match.observation, (match.check,))
     left = _checked_text_endpoint(before)
     if left is not None:
         right = _checked_text_endpoint(after)

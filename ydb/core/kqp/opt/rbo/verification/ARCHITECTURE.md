@@ -108,6 +108,26 @@ a fresh check. Diagnostic probes drop the record. Lowered IR fingerprints
 help compare reports, while the native archive hashes identify the source
 bytes. The solver has no path for importing a JSON derivation as a proof.
 
+Two common child checks describe equality at a particular part of the plan.
+
+* `equal_result_signatures` compares the complete [logical result](rbo_verifier/logical_terms.py)
+  under one symbol table. It reports the strategy that succeeded and the
+  number of row factors, predicates, output terms and scalar errors at
+  that level. For example, `reject_outer_join_padding` means the checked
+  filters exclude the relevant NULL-extended rows. The comparison uses
+  the terms themselves, including output position, ordering and the slice.
+  The reported counts alone could never establish equality.
+* `equal_consumer_signatures` compares the [operator sites](rbo_verifier/projection_congruence.py),
+  streams, output values and observable join traversals after resolving
+  projections. It also says whether the column layout changed and whether
+  the matcher expanded a TopSort into separate ordering and selection.
+
+A child proving bag equality can feed a `common_order_and_slice` step.
+Its sort keys use zero-based result positions. The interval starts at
+`start` and stops before `exclusive_end`, or continues to the end of the
+result for `unbounded`. Both sides must have the same ordering, NULL
+placement and slice. A different comparator cannot inherit this proof.
+
 In a [buffered result](rbo_verifier/bundle.py) some slots can be checked
 structurally while others need rows. A certified slot that can fail may
 still appear in `symbolic_slots` because its error hides the other results.
