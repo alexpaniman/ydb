@@ -52,6 +52,91 @@ def anti_instead_of_semi(raw):
     return join["id"]
 
 
+def _column_names(raw):
+    # Correlated subplans can bind a.id more than once. Start from the
+    # actual IU in each predicate, never from an arbitrary alias match.
+    return {item["id"]: (unhex(item["alias_hex"]), unhex(item["column_hex"])) for item in raw["registry"]}
+
+
+def _args(expr, name, size):
+    require(expr["kind"] == "Callable" and unhex(expr["content_hex"]) == name
+            and len(expr["children"]) == size, f"expected {name} with {size} arguments")
+    return expr["children"]
+
+
+def _body(exprs, root):
+    function = exprs[root]
+    require(function["kind"] == "Lambda" and len(function["children"]) == 2, "expected a lambda")
+    return exprs[function["children"][1]]
+
+
+def _member(exprs, root):
+    _, name = _args(exprs[root], "Member", 2)
+    require(exprs[name]["kind"] == "Atom", "expected a column name")
+    return unhex(exprs[name]["content_hex"])
+
+
+def change_join_filter(raw, *, kind):
+    """Keep the equijoin. Remove its residual or negate it inside the anti join."""
+    join = _join(raw, kind)
+    require(len(join["fields"]["keys"]) == 1, "expected one equality before the join filter")
+    root = _one(join["fields"]["predicates"], "residual predicate")
+    exprs = {e["id"]: e for e in raw["expressions"]}
+    comparison = _body(exprs, root)
+    args = _args(comparison, ">", 2)
+    names = _column_names(raw)
+    require([names[_member(exprs, arg)] for arg in args] == [("a", "id"), ("b", "id")],
+            "expected the residual a.id > b.id")
+    if kind == "LeftOnly":
+        # Both operands are required Int32, so <= is precisely NOT (>).
+        comparison["content_hex"] = b"<=".hex()
+    else:
+        require(kind in ("Left", "LeftSemi"), "unrecognized residual test")
+        join["fields"]["predicates"] = []
+    return join["id"]
+
+
+def assume_lossless_conversion(raw):
+    """Infer c.id = a.k through b.k, silently removing a binary64 conversion."""
+    joins = [op for op in raw["operators"] if op["kind"] == "Join"]
+    require(len(joins) == 2, "expected two joins for transitive closure")
+    top = _one((op for op in joins if any(j["id"] in op["children"] for j in joins)), "upper join")
+    exprs = {e["id"]: e for e in raw["expressions"]}
+    predicate = _one(top["fields"]["predicates"], "mixed integer and Double equality")
+    comparison = _body(exprs, predicate)
+    left, right = _args(comparison, "==", 2)
+    source, _ = _args(exprs[right], "SafeCast", 2)
+    names = _column_names(raw)
+    require(exprs[right]["type"]["text"] == "Double" and names[_member(exprs, left)] == ("c", "id")
+            and names[_member(exprs, source)] == ("b", "k"), "expected c.id = CAST(b.k AS Double)")
+    # Keep the upper lambda's argument. Borrow just a.k's field name.
+    lower = _one((op for op in joins if op is not top), "lower join")
+    predicate = _one(lower["fields"]["predicates"], "first mixed equality")
+    member, via = _args(_body(exprs, predicate), "==", 2)
+    key, _ = _args(exprs[via], "SafeCast", 2)
+    require(names[_member(exprs, member)] == ("a", "k") and _member(exprs, key) == _member(exprs, source)
+            and exprs[via]["type"]["text"] == "Double", "expected a.k = CAST(b.k AS Double)")
+    exprs[source]["children"][1] = exprs[member]["children"][1]
+    comparison["children"][1] = source
+    return top["id"]
+
+
+def lose_coalesced_key(raw):
+    """Use only the left copy of a FULL JOIN key, even for right-only rows."""
+    join = _join(raw, "Full")
+    key = _one(join["fields"]["keys"], "FULL JOIN key")
+    project = _one((op for op in raw["operators"] if op["kind"] == "Map" and op["children"] == [join["id"]]),
+                   "projected FULL JOIN")
+    definition = _one(project["fields"]["definitions"], "merged key")
+    exprs = {e["id"]: e for e in raw["expressions"]}
+    root = definition["expression"]
+    left, right = _args(_body(exprs, root), "Coalesce", 2)
+    require((_member(exprs, left), _member(exprs, right)) == (key["left"], key["right"]),
+            "expected both sides of the FULL JOIN key")
+    exprs[root]["children"][1] = left
+    return project["id"]
+
+
 def both_descending(raw):
     tops = [op for op in raw["operators"] if op["kind"] == "TopSort"]
     require(len(tops) == 2, "expected one TopSort per arm")
@@ -60,14 +145,45 @@ def both_descending(raw):
     return low["id"]
 
 
-def bypass_distinct(raw):
+def _bypass(raw, node):
     ops = raw["operators"]
-    group = _one((op for op in ops if op["kind"] == "Aggregate" and op["fields"]["keys"]
+    parent = _one((op for op in ops if node["id"] in op["children"]), "consumer to reconnect")
+    require(len(node["children"]) == len(parent["children"]) == 1, "expected private unary operators")
+    parent["children"] = node["children"]
+    ops.remove(node)
+    return node["id"]
+
+
+def bypass_distinct(raw):
+    group = _one((op for op in raw["operators"] if op["kind"] == "Aggregate" and op["fields"]["keys"]
                   and not op["fields"]["traits"]), "key-only aggregate")
-    parent = _one((op for op in ops if op["children"] == [group["id"]]), "DISTINCT consumer")
-    parent["children"] = group["children"]
-    ops.remove(group)
-    return group["id"]
+    return _bypass(raw, group)
+
+
+def lose_grouped_equality(raw):
+    """Find MIN(b.c) = c.id as a join key or as a residual after reordering."""
+    ops = raw["operators"]
+    outputs = {trait["output"] for op in ops if op["kind"] == "Aggregate"
+               for trait in op["fields"]["traits"] if trait["function"] == "min"}
+    fields = _column_names(raw)
+    targets = [{out, field} for out in outputs for field, name in fields.items() if name == ("c", "id")]
+    keys = [(op, key) for op in ops if op["kind"] == "Join" for key in op["fields"]["keys"]
+            if {key["left"], key["right"]} in targets]
+    filters = [op for op in ops if op["kind"] == "Filter"]
+    if not filters:
+        join, key = _one(keys, "grouped join key")
+        require(len(join["fields"]["keys"]) == 2, "expected another equality on the join")
+        join["fields"]["keys"].remove(key)
+        return join["id"]
+
+    predicate = _one(filters, "residual above the reordered LEFT")
+    require(not keys and predicate["children"] == [_join(raw, "Left")["id"]], "ambiguous grouped equality")
+    exprs = {e["id"]: e for e in raw["expressions"]}
+    expression = _one(predicate["expressions"], "residual equality")
+    require(expression["role"] == "predicate", "expected the filter predicate")
+    args = _args(_body(exprs, expression["root"]), "==", 2)
+    require({_member(exprs, arg) for arg in args} in targets, "unexpected residual equality")
+    return _bypass(raw, predicate)
 
 
 def _route(raw, predicate):

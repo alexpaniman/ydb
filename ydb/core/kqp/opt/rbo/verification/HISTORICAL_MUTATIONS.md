@@ -11,6 +11,12 @@ separate ways to check the evidence.
   the unchanged SQL with each optimizer. These can expose execution failures
   for which the verifier lacks a complete model.
 
+On the main fixture, 40 of 40 injected archive changes produced replayed
+differences. The 40 unchanged controls passed. Separately, seven of the
+32 unmodified database inputs differed from the SQL expectation in New RBO.
+Four had semantic counterexamples, one had a schema mismatch and two
+exposed modeling gaps. These experiments overlap the report sample.
+
 The unit of testing is a **change to a pair of typed plans**. A case starts
 with a reference plan and changes a specific join, predicate, evaluation site,
 grouping, ordering or stage connection. It runs offline. No production C++
@@ -59,7 +65,7 @@ coefficients of `1` and `1.0` reach different tasks with two outputs.
 
 ## Inject before native lowering
 
-The [22 SQL queries](tools/fixtures/optimizer-history.sql) include alternatives
+The [31 SQL queries](tools/fixtures/optimizer-history.sql) include alternatives
 for sharding, key conversion and large limits. Use an existing capture binary
 to prepare them once. Run these commands from the verification directory.
 The capture process writes temporary files, so run it in the new directory.
@@ -98,8 +104,8 @@ admitted plan. Each injected case compares Initial with the unchanged
 candidate first. Both evaluation modes must prove that control. A detection
 then needs the same two independent input checks as the typed cases.
 
-On the main `32979253d20` fixture, all **24 edits and 24 controls** passed.
-This tests twelve faults at up to three stages. Repeated stage checks of
+On the main `32979253d20` fixture, all **40 edits and 40 controls** passed.
+This tests eighteen faults at up to three stages. Repeated stage checks of
 one fault do not count as additional bugs.
 
 | Injected change | Logical | CBO | Final |
@@ -110,11 +116,16 @@ one fault do not count as additional bugs.
 | Use the same Top direction in both arms | 1 | 1 | |
 | Drop a DISTINCT grouping | 1 | 1 | |
 | Swap semi and anti join | 1 | 1 | 1 |
+| Lose a range predicate on LEFT or semi join | 2 | 2 | 2 |
+| Negate a range predicate inside anti join | 1 | 1 | 1 |
+| Omit the equality on a grouped input | 1 | 1 | 1 |
+| Infer exact integer equality through Double | 1 | 1 | 1 |
+| Return just the left copy of a merged FULL JOIN key | 1 | | |
 | Remove regrouping after FULL JOIN | | | 1 |
 | Reverse the keys of one exchange | | | 1 |
 | Shuffle before converting an implicit or explicit integer key | | | 2 |
 | Shuffle before aligning Decimal scales | | | 1 |
-| Total | 7 | 7 | 10 |
+| Total | 13 | 12 | 15 |
 
 The [experiment definitions](offline/history/native_cases.py) give the row
 bounds and restrict the cast tests to finite values. The late-cast mutations
@@ -122,22 +133,53 @@ move a projection to the receiving side. They keep the SQL equality and
 change which representation determines task placement. The verifier
 models possible routing. It does not execute this fabricated plan in YDB.
 
-There are **eleven more comparisons with no edits**. Four found semantic
+There are **fourteen more comparisons with no edits**. Four found semantic
 differences on the original endpoints (scalar demand, ROLLUP, Decimal NaN
 and empty correlated SUM). One found changed right-key nullability.
-The three wide-limit cases and two safe distribution controls proved
-equivalent at two rows. The remaining case, `storage-shuffle`, fails
-export of execution evidence with a specific co-partitioning error. The
-database lost a matching row on this input. The missing evidence prevents
-claiming a verifier detection.
+Seven proved equivalent at two rows. These cover three wide limits, two
+safe distributions, the optional scalar COUNT and filtering NULL before Top.
+Two cases record specific gaps. Neither counts as a detection.
+
+* `storage-shuffle` fails export of execution evidence with a specific
+  co-partitioning error. The database lost a matching row on this input.
+* `unwrap-top` reaches both solvers. Both prove equivalence inside the
+  modeled domain and report `UNKNOWN` because a required UNWRAP may see
+  NULL. The suite records `DOMAIN_EXCLUSION` only for this exact diagnostic.
+  The unrestricted query can fail while processing a discarded row.
 
 Every confirmed difference also tests the structural prover at three
 and 10¹⁸ rows per table. Both domains contain the counterexample. An
-equivalence proof at either bound would contradict it. All 69 pairs
-(41 typed and 28 native) declined a direct proof at both bounds. The
-25 staged pairs also declined the separate bundle proof at both bounds.
+equivalence proof at either bound would contradict it. All 85 pairs
+(41 typed and 44 native) declined a direct proof at both bounds. The
+30 staged pairs also declined the separate bundle proof at both bounds.
 The report keeps these checks in `structural_checks` and fails the run
 on a contradiction or an incomplete check. No large table is instantiated.
+
+### Reading the CBO experiments
+
+* In `grouped-equality`, the result depends on `MIN(b.c) = c.id`.
+  The saved logical plan carries it in a join key. CBO joins A and C
+  first, then restores this test in a Filter above LEFT. The Final plan
+  carries it in a key again. A test that examines only join keys would
+  miss the intermediate guard. Deleting the guard admits a row where
+  the grouped value is 9 and the requested id is 5. This is a related
+  test for [#64256](https://github.com/ydb-platform/ydb/pull/64256).
+  The SQL translator rejects `JOIN ANY` in forced YqlSelect. MIN supplies
+  one representative and the witness has a single row in that group.
+  The test makes no claim about selecting among multiple ANY candidates.
+* In `lossy-closure`, both `a.k` and `c.id` compare equal to
+  `CAST(b.k AS Double)`. The edit substitutes `c.id = a.k` for the
+  second comparison. Both tables are limited to one row, and their keys
+  range from 2⁵³ to 2⁵³ + 1. Both integers round to the same binary64
+  value. [Ground replay](TRUSTED_CORE.md#checking-a-witness-with-abstract-functions)
+  confirms the difference. The unrestricted search was inconclusive.
+* `anti-negated-filter` tests the sign error from [#38462](https://github.com/ydb-platform/ydb/pull/38462).
+  With the same equal keys and a false range test, `left-residual`
+  and `semi-residual` check two other ways of mishandling a join filter.
+  `full-using-coalesce` uses an explicit COALESCE to exercise the effect
+  of [#62267](https://github.com/ydb-platform/ydb/pull/62267). Its injection
+  is logical only. YqlSelect rejects USING with star projection.
+  These experiments overlap the [fix history](#more-faults-from-fix-history).
 
 ## Applying generic changes to benchmark plans
 

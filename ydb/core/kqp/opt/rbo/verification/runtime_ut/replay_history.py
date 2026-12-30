@@ -32,7 +32,11 @@ EXPECTED = {
     "Scale-01": [[1]], "Required-01": [[1, 2]], "DecimalNan-01": [], "EmptySum-01": [[1, 0]],
     **{f"Width-{i:02}": [[1], [4]] for i in range(1, 4)},
     **{f"Sharding-{i:02}": [[2, 1], [4, 2]] for i in range(1, 4)},
+    "LeftFilter-01": [[1, None]], "ExistsFilter-01": [], "ExistsFilter-02": [[1]],
+    "GroupedKey-01": [], "FloatClosure-01": [[2**53, 2**53 + 1]], "Coalesced-01": [[7]],
+    "Unwrap-01": [["present"]], "Unwrap-02": [["present"]], "ScalarType-01": [[1, 0]],
 }
+OPTIONAL_RESULTS = {"Required-01": "b", "ScalarType-01": "n"}
 DECIMALS = {("D", "b"): (10, 0), ("E", "b"): (12, 1), ("Decs", "k"): (22, 2)}
 
 
@@ -49,18 +53,26 @@ def database(test):
                 "Decs": [{"id": i, "k": i * 100} for i in range(1, 17)]}
     if test.query == "Required-01":
         return {"A": [{"id": 1}], "B": [{"id": 2, "b": 1}]}
+    if test.query == "ScalarType-01":
+        return {"A": [{"id": 1}], "B": []}
+    if test.query.startswith("Unwrap"):
+        return {"Payload": [{"id": 1, "s": "present"}, {"id": 2, "s": None}]}
     return DATABASES[test.name]
 
 
 def literal(table, key, value):
     if value is None:
         return "NULL"
+    if table == "Payload" and key == "s":
+        if not isinstance(value, str) or not value.isascii() or not value.isalpha():
+            raise ValueError(f"expected a plain ASCII payload, got {value!r}")
+        return f"'{value}'"
     if (table, key) in DECIMALS:
         precision, scale = DECIMALS[table, key]
         text = "nan" if value == NAN else format(Decimal(value).scaleb(-scale), "f")
         cast = f"CAST('{text}' AS Decimal({precision},{scale}))"
         return f"Unwrap({cast})" if table == "Decs" else cast
-    return str(value) + ("l" if table in ("Nums", "Decs") else "")
+    return str(value) + ("l" if table in ("Nums", "Decs", "Payload") else "")
 
 
 def seed(data):
@@ -74,10 +86,13 @@ def seed(data):
         yield f"UPSERT INTO `/Root/{table}` ({', '.join(columns)}) VALUES {', '.join(values)};"
 
 
-def integer(cell):
+def result_value(cell):
     (key, value), = cell.items()
     if key == "null_flag_value":
         return None
+    if key == "bytes_value" and isinstance(value, str):
+        # kqprun --result-format full-json emits the literal String.
+        return value
     if key not in {"int32_value", "int64_value", "uint64_value"} or type(value) is not int:
         raise ValueError(f"unexpected result cell {cell}")
     return value
@@ -90,18 +105,19 @@ def replay(work, binary, new, query, files):
     try:
         result = json.loads(run_kqprun(work, binary=binary))
     except subprocess.CalledProcessError:
-        message = "Scalar subquery returned more than one row"
-        if query != "Scalar-01" or message not in (work / "run.log").read_text(errors="replace"):
+        message = {"Scalar-01": "Scalar subquery returned more than one row",
+                   "Unwrap-01": "Failed to unwrap empty optional"}.get(query)
+        if not message or message not in (work / "run.log").read_text(errors="replace"):
             raise
         return {"error": message}
-    rows = [[integer(c) for c in r["items"]] for r in result.get("rows", [])]
+    rows = [[result_value(c) for c in r["items"]] for r in result.get("rows", [])]
     if query == "Rollup-01":
         # No ORDER BY in the grouping sets example.
         rows.sort(key=lambda row: (row[0] is not None, row[0]))
     answer = {"rows": rows}
-    if query == "Required-01":
-        column, = (c for c in result["columns"] if c["name"] == "b")
-        answer["b_nullable"] = "optional_type" in column["type"]
+    if key := OPTIONAL_RESULTS.get(query):
+        column, = (c for c in result["columns"] if c["name"] == key)
+        answer[key + "_nullable"] = "optional_type" in column["type"]
     return answer
 
 
@@ -123,8 +139,8 @@ def main():
         files = {"schema.yql": "\n".join(tables[t] for t in data), "seed.yql": "\n".join(seed(data)),
                  "query.yql": queries[test.query + ".sql"]}
         expected = {"rows": EXPECTED[test.query]}
-        if test.query == "Required-01":
-            expected["b_nullable"] = True
+        if key := OPTIONAL_RESULTS.get(test.query):
+            expected[key + "_nullable"] = True
         entry = {"query": test.query, "expected": expected}
         for mode in ("legacy", "new"):
             work = args.work / f"{test.name}-{mode}"

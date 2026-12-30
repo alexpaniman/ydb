@@ -15,6 +15,8 @@ CREATE TABLE `/Root/Uni` (a Int32 NOT NULL, PRIMARY KEY (a))
 PARTITION BY HASH(a) WITH (STORE=COLUMN, PARTITION_COUNT=2);
 CREATE TABLE `/Root/Matches` (a Int32 NOT NULL, b Int32 NOT NULL, PRIMARY KEY (a))
 PARTITION BY HASH(a) WITH (STORE=COLUMN, PARTITION_COUNT=2);
+CREATE TABLE `/Root/Payload` (id Int64 NOT NULL, s String, PRIMARY KEY (id))
+PARTITION BY HASH(id) WITH (STORE=COLUMN, PARTITION_COUNT=16);
 
 -- Hyperedge-01
 PRAGMA YqlSelect='force';
@@ -155,3 +157,45 @@ PRAGMA ydb.CostBasedOptimizationLevel='4';
 PRAGMA ydb.OptShuffleElimination='true';
 PRAGMA ydb.OptimizerHints='JoinType(x y Shuffle) JoinOrder(x y)';
 SELECT x.a AS k, y.a AS v FROM `/Root/Uni` AS x JOIN `/Root/Matches` AS y ON x.a=y.b ORDER BY k;
+
+-- LeftFilter-01
+PRAGMA YqlSelect='force';
+SELECT a.id AS a, b.id AS b FROM `/Root/A` AS a
+LEFT JOIN `/Root/B` AS b ON a.c=b.c AND a.id>b.id ORDER BY a, b;
+
+-- ExistsFilter-01
+PRAGMA YqlSelect='force';
+SELECT a.id AS a FROM `/Root/A` AS a
+WHERE EXISTS (SELECT 1 FROM `/Root/B` AS b WHERE a.c=b.c AND a.id>b.id) ORDER BY a;
+
+-- ExistsFilter-02
+PRAGMA YqlSelect='force';
+SELECT a.id AS a FROM `/Root/A` AS a
+WHERE NOT EXISTS (SELECT 1 FROM `/Root/B` AS b WHERE a.c=b.c AND a.id>b.id) ORDER BY a;
+
+-- GroupedKey-01
+PRAGMA YqlSelect='force';
+SELECT a.id AS a, COUNT(*) AS n FROM `/Root/A` AS a
+LEFT JOIN (SELECT b, MIN(c) AS c FROM `/Root/B` GROUP BY b) AS b ON a.id=b.b
+JOIN `/Root/C` AS c ON a.id=c.b AND b.c=c.id GROUP BY a.id ORDER BY a;
+
+-- FloatClosure-01
+PRAGMA YqlSelect='force';
+SELECT a.k AS a, c.id AS c FROM `/Root/Nums` AS a
+JOIN `/Root/Nums` AS b ON a.k=CAST(b.k AS Double)
+JOIN `/Root/Decs` AS c ON c.id=CAST(b.k AS Double) ORDER BY a, c;
+
+-- Coalesced-01
+PRAGMA YqlSelect='force';
+SELECT COALESCE(a.b,b.b) AS k FROM `/Root/A` AS a
+FULL JOIN `/Root/B` AS b ON a.b=b.b ORDER BY k;
+
+-- Unwrap-01
+SELECT UNWRAP(s) AS value FROM `/Root/Payload` ORDER BY id LIMIT 1;
+
+-- Unwrap-02
+SELECT UNWRAP(s) AS value FROM `/Root/Payload` WHERE s IS NOT NULL ORDER BY id LIMIT 1;
+
+-- ScalarType-01
+PRAGMA YqlSelect='force';
+SELECT a.id AS a, (SELECT COUNT(*) FROM `/Root/B`) AS n FROM `/Root/A` AS a ORDER BY a;

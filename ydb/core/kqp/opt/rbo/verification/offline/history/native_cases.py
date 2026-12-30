@@ -47,6 +47,18 @@ EXPERIMENTS = (
     Experiment("late-key-cast", "LateCast-01", FINAL, "move the generated cast after the shuffle", edits.late_cast, rows=1),
     Experiment("late-explicit-cast", "LateCast-02", FINAL, "move the SQL cast after the shuffle", edits.late_cast, rows=1),
     Experiment("different-scales", "Scale-01", FINAL, "shuffle Decimal keys before rescaling", edits.late_cast, rows=1),
+    Experiment("left-residual", "LeftFilter-01", ALL, "omit the range predicate on a LEFT join",
+               partial(edits.change_join_filter, kind="Left"), rows=1),
+    Experiment("semi-residual", "ExistsFilter-01", ALL, "omit the range predicate on a semi join",
+               partial(edits.change_join_filter, kind="LeftSemi"), rows=1),
+    Experiment("anti-negated-filter", "ExistsFilter-02", ALL, "negate the range predicate inside an anti join",
+               partial(edits.change_join_filter, kind="LeftOnly"), rows=1),
+    Experiment("grouped-equality", "GroupedKey-01", ALL, "omit equality on the grouped input above LEFT",
+               edits.lose_grouped_equality, rows=1),
+    Experiment("lossy-closure", "FloatClosure-01", ALL, "infer exact equality through two Double comparisons",
+               edits.assume_lossless_conversion, rows=1),
+    Experiment("full-using-coalesce", "Coalesced-01", ("logical",), "use only the left copy of the merged key",
+               edits.lose_coalesced_key, rows=1),
 
     # The following are comparisons with no injected changes.
     Experiment("empty-consumer", "Scalar-01", FINAL, "scalar over an empty input", error_side="after"),
@@ -60,12 +72,16 @@ EXPERIMENTS = (
     Experiment("storage-shuffle", "Sharding-01", FINAL, "MODULO_N without a second shuffle", expected="OUTSIDE"),
     Experiment("two-shuffles", "Sharding-02", FINAL, "both shuffles on MODULO_N", expected="EQUIVALENT"),
     Experiment("uniform", "Sharding-03", FINAL, "shuffle elimination on uniform shards", expected="EQUIVALENT"),
+    Experiment("optional-scalar-count", "ScalarType-01", FINAL, "optional result of global COUNT", expected="EQUIVALENT"),
+    Experiment("unwrap-top", "Unwrap-01", FINAL, "UNWRAP between local and global Top", expected="DOMAIN_EXCLUSION"),
+    Experiment("filtered-top", "Unwrap-02", FINAL, "reject NULL before UNWRAP and Top", expected="EQUIVALENT"),
 )
 
 
 _TWO = {"A": [{"id": 1}, {"id": 4}]}
 _PAIR = {"A": [{"id": 1, "b": 2, "c": 3}], "B": [{"id": 1, "b": 2, "c": 3}]}
 _CAST = {"Nums": [{"k": 1}], "Decs": [{"id": 1, "k": 100}]}
+_REJECTED_MATCH = {"A": [{"id": 1, "c": 3}], "B": [{"id": 2, "c": 3}]}
 DATABASES = {
     "drop-xz": {"A": [{"id": 1, "b": 1, "c": 1}], "B": [{"id": 1, "c": 4}], "C": [{"id": 2, "b": 4}]},
     "drop-yz": {"A": [{"id": 1, "b": 1, "c": 1}], "B": [], "C": [{"id": 1, "b": 2}]},
@@ -84,6 +100,12 @@ DATABASES = {
     "rollup-grand-total": {"A": [{"id": 1, "b": 1, "c": 3}, {"id": 2, "b": 2, "c": 3}]},
     "nan-packed": {"D": [{"id": 1, "b": NAN}]},
     "empty-sum": {"A": [{"id": 1, "b": 1}], "B": []},
+    "left-residual": _REJECTED_MATCH,
+    "semi-residual": _REJECTED_MATCH,
+    "anti-negated-filter": _REJECTED_MATCH,
+    "grouped-equality": {"A": [{"id": 1}], "B": [{"id": 2, "b": 1, "c": 9}], "C": [{"id": 5, "b": 1}]},
+    "lossy-closure": {"Nums": [{"k": 2**53}], "Decs": [{"id": 2**53 + 1, "k": 0}]},
+    "full-using-coalesce": {"A": [], "B": [{"id": 1, "b": 7}]},
 }
 
 
@@ -112,4 +134,8 @@ def inputs(test, before):
     if test.edit == edits.late_cast and "Nums" in names:
         bound = TableRowBounds(bound, {}, integer_ranges={(names["Nums"], "k"): (1, 16)},
                                decimal_abs_sums={(names["Decs"], "k"): 1600})
+    if test.name == "lossy-closure":
+        # A SAT model outside the exact ground replay table can be spurious.
+        pair = (2**53, 2**53 + 1)
+        bound = TableRowBounds(bound, {}, integer_ranges={(names["Nums"], "k"): pair, (names["Decs"], "id"): pair})
     return bound, data

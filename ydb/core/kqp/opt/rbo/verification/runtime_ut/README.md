@@ -8,7 +8,7 @@ described below.
 ## Historical optimizer queries
 
 Use an existing `kqprun` and start in the verifier directory. Omit the
-`--case` options to run all 23 inputs for the 22 queries. Two inputs
+`--case` options to run all 32 inputs for the 31 queries. Two inputs
 exercise different equalities of the same three-table query.
 
 ```bash
@@ -34,6 +34,15 @@ The table gives the differences observed on the main `32979253d20` build.
 | `required-right-output`, type of b | Nullable | Required | Nullable |
 | `nan-packed` | `(1)` | `(1)` | No rows |
 | `empty-sum` | `(1,NULL)` | `(1,NULL)` | `(1,0)` |
+| `unwrap-top`, 16 shards | `("present")` | Failed to unwrap empty optional | `("present")` |
+
+The two UNWRAP queries leave SQL frontend selection at its default.
+On this fixture the first row is `(1, "present")` and the discarded row
+is `(2, NULL)`. Forcing `PRAGMA YqlSelect='force'` made **both** optimizers
+raise on 16 shards. On two shards both returned `present` with either
+frontend setting. The separate `filtered-top` control removes NULL before
+sorting. The [verifier](../HISTORICAL_MUTATIONS.md#inject-before-native-lowering)
+reports the UNWRAP exclusion on the first input and proves the control.
 
 For [#64058](https://github.com/ydb-platform/ydb/issues/64058), `Mod` stores
 keys 2 and 4 across two MODULO_N shards. The other table stores `(1,2)` and
@@ -43,8 +52,8 @@ failing plan uses a single `ColumnShardHashV1`. The two controls return
 both rows. One uses two `HashV2` exchanges and the other uses a single
 `ColumnShardHashV1` with uniform shards.
 This is a runtime reproduction. The [offline experiment](../HISTORICAL_MUTATIONS.md#inject-before-native-lowering)
-reports the missing co-partitioning evidence. The two cases where both
-engines agree on the wrong answer illustrate why the verifier compares the
+reports the missing co-partitioning evidence. In `nan-packed` and `empty-sum`
+both engines agree on the wrong answer. This is why the verifier compares the
 original logical semantics to the optimized plan.
 
 ## Decimal joins

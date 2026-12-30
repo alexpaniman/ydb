@@ -13,7 +13,7 @@ from native_adapter.tests.test_adapter import Fixture, hx
 from offline.corpus import OfflineError, digest, read_json
 from offline.history import native, native_edits
 from offline.history.native_cases import DATABASES, EXPERIMENTS, STAGES, Experiment
-from offline.history.outcome import with_control
+from offline.history.outcome import comparison_outcome, with_control
 from offline.history.runner import run_history
 
 
@@ -57,9 +57,10 @@ class NativeHistoryTest(unittest.TestCase):
         names = {t.name for t in EXPERIMENTS}
         self.assertEqual(len(names), len(EXPERIMENTS))
         self.assertEqual(DATABASES.keys(), {t.name for t in EXPERIMENTS if t.expected == "DETECTED"})
-        self.assertEqual(sum(len(t.stages) for t in EXPERIMENTS if t.edit), 24)
+        stages = Counter(stage for test in EXPERIMENTS if test.edit for stage in test.stages)
+        self.assertEqual(stages, {"logical": 13, "cbo": 12, "final": 15})
         self.assertEqual(Counter(t.expected for t in EXPERIMENTS if not t.edit),
-                         {"DETECTED": 4, "EQUIVALENT": 5, "SCHEMA_MISMATCH": 1, "OUTSIDE": 1})
+                         {"DETECTED": 4, "EQUIVALENT": 7, "SCHEMA_MISMATCH": 1, "OUTSIDE": 1, "DOMAIN_EXCLUSION": 1})
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             prepare(root, "optimizer-history")
@@ -73,6 +74,17 @@ class NativeHistoryTest(unittest.TestCase):
             for side in ("verdict", "explicit"):
                 control = {s: {"status": status if s == side else "VERIFIED_BOUNDED"} for s in ("verdict", "explicit")}
                 self.assertEqual(with_control("DETECTED", control), "CONTROL_FAILED")
+
+    def test_domain_gap_must_be_the_same_unwrap_exclusion_in_both_runs(self):
+        gap = {"status": "UNKNOWN", "in_domain_proof_method": "smt",
+               "reason": "a model-domain exclusion is reachable within the bound (a required unwrap may receive NULL)"}
+        evidence = {"verdict": gap, "explicit": gap}
+        self.assertEqual(comparison_outcome(evidence, None), "DOMAIN_EXCLUSION")
+        for side in evidence:
+            for other in (dict(gap, reason="timeout"), dict(gap, in_domain_proof_method=None),
+                          {"status": "VERIFIED_BOUNDED"}, {"status": "UNSUPPORTED"}):
+                result = {**evidence, side: other}
+                self.assertNotEqual(comparison_outcome(result, None), "DOMAIN_EXCLUSION")
 
     def test_input_identity_and_stage_are_checked(self):
         with tempfile.TemporaryDirectory() as work:
@@ -105,6 +117,31 @@ class NativeHistoryTest(unittest.TestCase):
         raw = {"operators": [{"kind": "Join", "fields": {"join_kind": "Left"}}] * 2}
         with self.assertRaisesRegex(AdapterError, "exactly one"):
             native_edits.null_rejecting(raw)
+
+    def test_reordered_join_needs_the_filter_on_the_grouped_column(self):
+        expressions = [
+            dict(id="test", kind="Lambda", children=["args", "eq"]),
+            dict(id="eq", kind="Callable", content_hex=hx("=="), children=["l", "r"]),
+            dict(id="l", kind="Callable", content_hex=hx("Member"), children=["row", "x"]),
+            dict(id="r", kind="Callable", content_hex=hx("Member"), children=["row", "y"]),
+            dict(id="x", kind="Atom", content_hex=hx("minimum")),
+            dict(id="y", kind="Atom", content_hex=hx("third")),
+        ]
+        parent = dict(id="parent", kind="Map", children=["test_rows"])
+        predicate = dict(id="test_rows", kind="Filter", children=["join"],
+                         expressions=[dict(role="predicate", root="test")])
+        join = dict(id="join", kind="Join", fields=dict(join_kind="Left", keys=[]), children=["other", "agg"])
+        group = dict(id="agg", kind="Aggregate", fields=dict(traits=[dict(function="min", output="minimum")]),
+                     children=["source"])
+        raw = dict(operators=[parent, predicate, join, group], expressions=expressions,
+                   registry=[dict(id="third", alias_hex=hx("c"), column_hex=hx("id"))])
+        expressions[-1]["content_hex"] = hx("unrelated")
+        with self.assertRaisesRegex(AdapterError, "unexpected residual"):
+            native_edits.lose_grouped_equality(raw)
+        expressions[-1]["content_hex"] = hx("third")
+        self.assertEqual(native_edits.lose_grouped_equality(raw), "test_rows")
+        self.assertEqual(parent["children"], ["join"])
+        self.assertEqual(raw["operators"], [parent, join, group])
 
     def test_late_cast_updates_both_copies_of_the_route(self):
         graph = {"stages": [

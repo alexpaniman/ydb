@@ -54,6 +54,12 @@ def comparison_outcome(result, error_side):
     primary, raw = result["verdict"], result["explicit"]
     if primary["status"] == raw["status"] == "SCHEMA_MISMATCH":
         return "SCHEMA_MISMATCH"
+    # The Top/UNWRAP regression is a known gap. A timeout, a proof or a
+    # veto on a different operation must fail that regression.
+    unwrap = "a model-domain exclusion is reachable within the bound (a required unwrap may receive NULL)"
+    if all(r["status"] == "UNKNOWN" and r.get("reason") == unwrap and r.get("in_domain_proof_method")
+           for r in (primary, raw)):
+        return "DOMAIN_EXCLUSION"
     outcome = _outcome(result)
     if outcome != "DETECTED":
         return outcome
