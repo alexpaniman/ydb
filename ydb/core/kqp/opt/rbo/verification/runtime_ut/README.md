@@ -5,6 +5,17 @@ bounded semantic verifier. Run one diagnostic by test name; running the whole
 manual target still fails deliberately on the unresolved Decimal witness
 described below.
 
+## Minimal comparison cases
+
+The following inputs ran on main `32979253d20` with optimizer fallback disabled.
+Each file includes the schema, seed, SQL and separate expected, legacy and
+new RBO results.
+
+* [NaN in correlated EXISTS and NOT EXISTS](nan-exists.md)
+* [Rounded integer keys in floating joins](rounded-join-keys.md)
+* [NaN in IN and NOT IN](nan-membership.md)
+* [Decimal NaN in scalar subqueries](nan-scalar.md)
+
 ## Historical optimizer queries
 
 Use an existing `kqprun` and start in the verifier directory. Omit the
