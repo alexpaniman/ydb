@@ -1257,9 +1257,18 @@ below its sort, but the proof still records the original observation.
 An internal order used to evaluate a window cannot impose a result order.
 
 An empty result has exactly one possible ordering. The [empty-result
-proof](rbo_verifier/logical_congruence.py) follows only projections,
-filters, sorts and limits to a literal false filter or zero cap. It stops
-at a global aggregate, which could create a row on empty input. Even
+proof](rbo_verifier/logical_empty.py) follows only inputs required by
+every output row. Both inputs of an inner join qualify. An outer join
+can introduce padding, so only an input required even on a miss qualifies.
+Grouping with keys needs input, while a global aggregate can create a
+row on empty input. A literal false filter or a zero cap prevents output.
+
+An equality on a UNION ALL column also excludes every arm if each arm
+projects a different literal from the required one. Check each arm's
+actual port and require identical integer, Boolean or string types.
+One possible match leaves the proof open. The
+[tests](ut/test_logical_selection.py) include a swapped port, a matching
+tag, a padded output and an unproved assertion on a discarded row. Even
 when both results must be empty on success, require a total signature of
 each original plan at the full bound. In particular LIMIT 0 does not
 discharge a possible scalar cardinality error. The CLI separately warns

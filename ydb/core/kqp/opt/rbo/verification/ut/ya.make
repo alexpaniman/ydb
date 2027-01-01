@@ -32,6 +32,7 @@ TEST_SRCS(
     test_membership_support.py
     test_key_average.py
     test_logical_congruence.py
+    test_logical_selection.py
     test_nested_lookup.py
     test_outer_parameters.py
     test_peer_selection.py
