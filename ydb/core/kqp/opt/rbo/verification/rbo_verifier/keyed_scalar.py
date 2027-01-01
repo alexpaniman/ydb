@@ -24,7 +24,7 @@ from .logical_scalar import (
     unordered_inputs,
 )
 from .outcomes import GuardKind, ScalarGuard, Side
-from .scalar_coverage import all_groups_probed
+from .scalar_coverage import all_groups_probed, failing_groups_match
 from .scalar_decision import ReadConditions
 from .scalar_inputs import counted_scalar, guarded_columns, has_only_blocking_limits, input_subtree
 from .subquery_rules import bag_consumer, copy_column, counted_minimum, fresh_names, subquery_form
@@ -93,18 +93,20 @@ class _Obligations:
             return
         # Eager checks visit each produced group once. Matching a group
         # repeatedly or adding NULL padding preserves the disjunction of
-        # failures if every group is represented at least once. An input
+        # failures if each failing group is represented once or more. An input
         # before a pushed filter can supply this coverage even when the
         # actual consumer skips some groups. Keep the values unchanged.
         snapshot = self.values.snapshot
-        count, = self.counts.snapshot.plan.output
+        counts = self.counts.snapshot.plan
+        count, = counts.output
+        group = counts.node_map()[counts.root]
         source = input_subtree(snapshot, snapshot.plan.node_map(), self.producer_join.id, (count,))
         matched = ValidatedPlan(source)
         for view in (matched, _counts_before_filter(matched)):
             if view is not None:
                 root = view.snapshot.plan.root
                 join = view.snapshot.plan.node_map()[root]
-                if all_groups_probed(view, join, ()):
+                if failing_groups_match(view, join, group):
                     yield view
 
 
@@ -250,7 +252,7 @@ def _lookup(validated, checked, column, bound, timing, raw_guard):
     if timing == "independent":
         # The consumer hypothesis reads every match before any test
         # of the scalar. Only here can we drop the read conditions.
-        if not all_groups_probed(form, join, ()):
+        if not failing_groups_match(form, join, counted[0]):
             return None
     if timing is None:
         if not all_groups_probed(form, join, site.conditions):
@@ -265,7 +267,10 @@ def _lookup(validated, checked, column, bound, timing, raw_guard):
             plan = form.snapshot.plan
             updated = replace(plan, nodes=tuple(join if n.id == join.id else n for n in plan.nodes))
             form = ValidatedPlan(replace(form.snapshot, plan=updated))
-    return _obligations(form, join, counted[0], column.require_at_most_one, bound, producer=timing == "producer")
+    # For independent placement the actual matches just established
+    # that the producer and consumer have the same failure predicate.
+    return _obligations(form, join, counted[0], column.require_at_most_one, bound,
+                        producer=timing in {"producer", "independent"})
 
 
 def _split(validated, other, bound, timing, *, raw_guard=None):

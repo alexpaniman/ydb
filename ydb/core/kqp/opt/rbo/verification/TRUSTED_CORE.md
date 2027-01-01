@@ -2011,12 +2011,26 @@ The successful rows and Uint64 count headroom are separate obligations.
 For a grouped scalar, the [per-key argument](rbo_verifier/keyed_scalar.py)
 may compare producer counts after matching them to a covering input.
 Duplicating a count or adding NULL padding preserves the existence of
-a count above one if every group is represented at least once. For a
+a count above one if every failing group is represented at least once. For a
 producer check, the covering input can be the probes before a filter
 moved by the optimizer. The successful lookup values always use the real
 filter. For independent placement, first require coverage by the actual
 consumer. A contributing row proves coverage on a self-read only if its
 key fields match on every link, including the NULL policy.
+
+The [coverage check](rbo_verifier/scalar_coverage.py) can follow a distinct
+parameter tuple through a separate scan of the same table. An inner join
+may discard some tuples. Every surviving tuple must still have a matching
+probe. On a filtered self-read, a second argument uses the two contributors
+required by a failing count. Above a single scan, filters, projections
+and key-only grouping cannot increase the row count. The contributors
+therefore need different source rows. When a comparison on a required
+unique integer key can remove at most one such row, one must survive.
+For example, `0 < id AND id < 3` permits 1 and 2. A probe requiring
+`id > 1` can miss only 1. Removing uniqueness, changing the test to
+`id > 2`, or admitting duplicate NULLs invalidates the argument.
+[Negative controls](native_adapter/tests/test_scalar_coverage.py) compare
+the proof against complete row-level error and value checks.
 
 Both hypotheses evaluate the result expressions on the complete input
 to a blocking terminal sort, including rows later skipped by the page.
