@@ -5546,6 +5546,17 @@ unrequested groups. No operator can mix them with a requested group,
 no additional group can fail and the probe must discard them all.
 The [tests](ut/test_dependent_domain.py) change each of these premises.
 
+For one-to-one bindings by ordinary equality, substitution leaves a
+test `x = x` on each inner key. On [reflexive types](rbo_verifier/types.py),
+including Bool, this has the same positive filter effect as `x IS NOT NULL`.
+A Decimal key needs the full test because NaN is present. If the entire
+filter consists of these equalities, an alternative proof transfers them
+to the corresponding probe keys. Ordinary equality at those links rejects
+every NULL or NaN group, even after grouping. All other keys retain their
+original comparison. Only groups separated by the complete tuple can be
+added, and their computations are checked for errors before comparison.
+Residuals, NULL-safe bindings and a changed attachment block the transfer.
+
 For a scalar aggregate a plain left join supplies NULL on a miss. The
 prover checks the entire scalar result on empty input before allowing
 this form. SUM, AVG, MIN and MAX return NULL, while COUNT returns zero.

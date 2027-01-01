@@ -23,7 +23,7 @@ from .row_cardinality import RowCardinality
 from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
 from .text_bounds import TextBounds
 from .types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, STRING_TYPES, UNICODE_CASE, VOID, integer_bounds,
+    DATE_TIME_BOUNDS, INTEGER_TYPES, MAX_STORED_TEXT_BYTES, REFLEXIVE_TYPES, STRING_TYPES, UNICODE_CASE, VOID, integer_bounds,
 )
 
 
@@ -34,7 +34,6 @@ class OutsideAlgebra(Exception):
 TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 VOID_LITERAL = Expr("void", result_type=VOID, nullable=False)
 FALSE = replace(TRUE, value=False)
-TRANSITIVE_TYPES = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys()
 
 
 @dataclass(frozen=True)
@@ -290,7 +289,7 @@ class LogicalTerms:
                             self.conditions.equality_types[field], expr.kind, self.conditions.literals[literal].value,
                             reverse=reverse)
                         self.conditions.integer_ranges[key] = field, low, high
-        if expr.result_type in TRANSITIVE_TYPES:
+        if expr.result_type in REFLEXIVE_TYPES:
             self.conditions.equality_types[key] = expr.result_type
         kind = decimal.parse_type(expr.result_type) if expr.result_type is not None else None
         if kind is not None:
@@ -371,7 +370,7 @@ class LogicalTerms:
                     kind = self.conditions.equality_types.get(field)
                     literal_type = self.conditions.literals[literal].result_type
                     if (kind in INTEGER_TYPES and literal_type in INTEGER_TYPES
-                            or kind in TRANSITIVE_TYPES and literal_type == kind):
+                            or kind in REFLEXIVE_TYPES and literal_type == kind):
                         self.counts.finite_key_domains[key] = (field, 1)
                         if kind in INTEGER_TYPES and field not in self.conditions.literals:
                             value = self.conditions.literals[literal].value
@@ -414,10 +413,10 @@ class LogicalTerms:
             left, right = expr.args
             if (left.kind == right.kind == "column" and args[0] == args[1]
                     and args[0] in self.counts.required_values
-                    and self.conditions.equality_types.get(args[0]) in TRANSITIVE_TYPES):
+                    and self.conditions.equality_types.get(args[0]) in REFLEXIVE_TYPES):
                 return self.call(TRUE, ())
             if (left.kind == "opaque" and left == right and args[0] == args[1] and left.nullable is False
-                    and left.result_type in TRANSITIVE_TYPES):
+                    and left.result_type in REFLEXIVE_TYPES):
                 return self.call(TRUE, ())
         if expr.kind == "exists" and args[0] in self.markers:
             return self.markers[args[0]]
@@ -453,7 +452,7 @@ class LogicalTerms:
         rows. In a projection or under NOT, FALSE and UNKNOWN can be
         distinguished. A present Decimal NaN does not equal itself.
         """
-        if self.conditions.equality_types.get(field) in TRANSITIVE_TYPES:
+        if self.conditions.equality_types.get(field) in REFLEXIVE_TYPES:
             return self.call(Expr("eq"), (field, field))
         return self.call(Expr("exists"), (field,))
 

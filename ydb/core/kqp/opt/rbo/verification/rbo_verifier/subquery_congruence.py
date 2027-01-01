@@ -21,7 +21,7 @@ from .ir import (
 )
 from .nested_lookup import nested_lookups
 from .scalar_inputs import closed_lookup, counted_scalar, has_only_blocking_limits
-from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
+from .types import INTEGER_TYPES, REFLEXIVE_TYPES, STRING_TYPES
 from .logical_congruence import input_cardinality_bound, proven_observation, required_filter_columns, signature_match
 from .shared_subtrees import order_independent_groups
 from .group_cardinality import singleton_numbered_group
@@ -232,7 +232,7 @@ def _boolean_body(validated):
         return None
     # Scalars at these binds must be plain typed values. An intermediate
     # aggregate state can carry more information than a query parameter.
-    if any(b.type not in INTEGER_TYPES and b.type not in STRING_TYPES and b.type not in DATE_TIME_BOUNDS and b.type != BOOL
+    if any(b.type not in REFLEXIVE_TYPES
            for b in context.subplan_outer_binds[owner.binding]):
         return None
     if not all(_closed_probe_input(k, nodes, context.subplans_by_consumer) for k in context.subplan_closed_inputs[owner.binding]):
@@ -652,8 +652,7 @@ def scalar_domain_lookups(before, after, row_bound):
             or not _singleton_scalar_body(context, sub, stable_group)):
         return
     outer = context.schemas[consumer.input]
-    param_types = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL}
-    if any(outer[k].type not in param_types or outer[k].integral_avg_rank for k in sub.dependencies):
+    if any(outer[k].type not in REFLEXIVE_TYPES or outer[k].integral_avg_rank for k in sub.dependencies):
         return
     inner = right.plan.node_map()
     tried = set()
@@ -844,8 +843,7 @@ def _grouped_lateral_lookup(apply, nodes, schemas, fresh, stable_group, attach=N
             and not outer.aggregates and set(params) == set(outer.keys)) and not _closed_probe_input(outer.id, nodes, {}):
         return None
     outer_schema, inner_schema = schemas[outer.id], schemas[inner.id]
-    compares = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL}
-    if any(outer_schema[d].type not in compares or outer_schema[d].integral_avg_rank for d in params):
+    if any(outer_schema[d].type not in REFLEXIVE_TYPES or outer_schema[d].integral_avg_rank for d in params):
         return None
     source_keys = tuple(inner_group_key(where.predicate, name, inner_schema, outer_schema[d].type, allow_null_safe=True)
                         for name, d in local.items())

@@ -13,10 +13,7 @@ from .ir import Aggregate, BINARY64_SEMANTIC_MODE, ExistsSubplan, Filter, InSubp
 from .logical_congruence import moment_summary, proven_observation
 from .subquery_congruence import correlated_bag_observation
 from .subquery_rules import copy_column, copy_origins, is_key_only_group
-from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, VOID
-
-
-_EXACT_KEYS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL}
+from .types import INTEGER_TYPES, REFLEXIVE_TYPES, VOID
 
 
 def _key_group(side):
@@ -40,7 +37,7 @@ def _key_group(side):
     # Group equality must imply identical argument bits, including NULLs.
     # In particular, do not identify the two floating zero signs.
     types = tuple(schema[k].value_type for k in group.keys)
-    if any(schema[k].type not in _EXACT_KEYS for k in group.keys):
+    if any(schema[k].type not in REFLEXIVE_TYPES for k in group.keys):
         return None
     fields = {k: i for i, k in enumerate(group.keys)}
     outputs = dict(fields)

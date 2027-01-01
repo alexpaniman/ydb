@@ -171,6 +171,11 @@ def sum_result_type(input_type: str) -> str | None:
     return decimal.sum_type(input_type)
 
 
+# For each of these slots ordinary equality on present values coincides
+# with identity. NULL still needs a separate presence check. Decimal and
+# floating NaNs rule out this law even for required inputs.
+REFLEXIVE_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, *DATE_TIME_BOUNDS}
+
 # Separate allowlists for two independent runtime implementations.
 # Decimal also requires validation of its precision and scale.
 NULL_EQUAL_JOIN_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, *TEMPORAL_LAYOUTS}
@@ -290,10 +295,7 @@ def key_matches_itself(scalar_type: str, nullable: bool, *, equal_nulls: bool) -
     """Can a validated join always reattach a key to its exact copy?"""
     # Grouping equality includes NULL and Decimal NaN. Ordinary equality
     # misses either value, even when the Decimal column is required.
-    return equal_nulls or (not nullable and (
-        scalar_type in INTEGER_TYPES or scalar_type in STRING_TYPES
-        or scalar_type in DATE_TIME_BOUNDS or scalar_type == BOOL
-    ))
+    return equal_nulls or (not nullable and scalar_type in REFLEXIVE_TYPES)
 
 
 def is_scalar_type(scalar_type: str) -> bool:

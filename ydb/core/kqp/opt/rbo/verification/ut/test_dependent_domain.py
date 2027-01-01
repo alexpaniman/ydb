@@ -83,6 +83,25 @@ def pair(**kwargs):
     return lookup(**kwargs), lookup(expanded=True, **kwargs)
 
 
+def typed_domain(dtype, *, expanded=False, composite=False, present=False, residual=False,
+                 null_safe=False, safe_attachment=False):
+    source = lookup(expanded=expanded, composite=composite)
+    tables = tuple(replace(t, columns=(replace(t.columns[0], type=dtype, nullable=dtype == "Bool"), t.columns[1]))
+                   for t in source.tables)
+    *body, selected, probe = source.plan.nodes
+    tests = tuple(replace(e, null_safe=null_safe) for e in selected.predicate.args[:-1])
+    if expanded:
+        predicate = Expr("exists", (col("x"),)) if present else TRUE
+    elif residual:
+        predicate = selected.predicate
+    else:
+        predicate = tests[0] if len(tests) == 1 else Expr("and", tests)
+    selected = replace(selected, predicate=predicate)
+    keys = tuple(replace(k, equal_nulls=not expanded or safe_attachment) for k in probe.keys)
+    nodes = (*body, selected, replace(probe, keys=keys))
+    return replace(source, tables=tables, plan=replace(source.plan, nodes=nodes))
+
+
 def numbered(snap, predicate, *, partition=("d",), function="window_row_number"):
     position = Expr(function, result_type="Uint64", nullable=False, partition_by=partition,
                     order_by=(SortOrder("y", True, True),), window_name="order", execution_order=0,
@@ -134,6 +153,36 @@ def explicit(before, after, bound=2):
 
 
 class DependentDomainTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_only_a_reflexive_key_can_use_a_presence_filter(self):
+        for dtype in ("Bool", "Decimal(8,2)"):
+            before = typed_domain(dtype)
+            present = typed_domain(dtype, expanded=True, present=True, safe_attachment=True)
+            self.assertEqual(certificate(before, present), dtype == "Bool")
+            self.assertEqual(explicit(before, present), "VERIFIED_BOUNDED" if dtype == "Bool" else "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_strict_filter_can_move_only_to_the_actual_probe_keys(self):
+        for dtype in ("Bool", "Decimal(8,2)"):
+            for composite in (False, True):
+                with self.subTest(dtype=dtype, composite=composite):
+                    before = typed_domain(dtype, composite=composite)
+                    after = typed_domain(dtype, composite=composite, expanded=True)
+                    self.assertTrue(certificate(before, after))
+                    self.assertEqual(explicit(before, after), "VERIFIED_BOUNDED")
+                    # The Decimal key is required. Only a NaN can explain
+                    # the difference in the one-column Decimal case.
+                    wrong = typed_domain(dtype, composite=composite, expanded=True, safe_attachment=True)
+                    self.assertFalse(certificate(before, wrong))
+                    self.assertEqual(explicit(before, wrong), "COUNTEREXAMPLE")
+                    safe = typed_domain(dtype, composite=composite, null_safe=True)
+                    self.assertFalse(certificate(safe, after))
+                    self.assertEqual(explicit(safe, after), "COUNTEREXAMPLE")
+            residual = typed_domain(dtype, residual=True)
+            lost = typed_domain(dtype, expanded=True)
+            self.assertFalse(certificate(residual, lost))
+            self.assertEqual(explicit(residual, lost), "COUNTEREXAMPLE")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_domain_elimination_preserves_integer_sum_per_key(self):
         def reduced(snapshot, function="sum"):

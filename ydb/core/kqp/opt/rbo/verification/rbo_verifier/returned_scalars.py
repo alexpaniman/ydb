@@ -22,11 +22,10 @@ from .outcomes import GuardKind, ScalarGuard
 from .family_comparison import successful_family_reachable
 from .scalar_inputs import counted_scalar
 from .subquery_rules import copy_column, copy_origins, is_key_only_group
-from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
+from .types import REFLEXIVE_TYPES
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
-_EXACT = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL}
 
 
 def _calls(side):
@@ -53,7 +52,7 @@ def _calls(side):
     if not subs.keys() <= set(origins.values()) or not _closed_probe_input(node.input, nodes, {}):
         return None
     ordinary = set(origins.values()) - subs.keys()
-    if any(side.schemas[node.input][v].type not in _EXACT for v in ordinary):
+    if any(side.schemas[node.input][v].type not in REFLEXIVE_TYPES for v in ordinary):
         return None
     dependencies = {k for s in subs.values() for k in s.dependencies}
     if not dependencies <= ordinary:
@@ -101,7 +100,7 @@ def _attached(nodes, schemas, join):
             return None
         for key in join.keys:
             dtype = schemas[join.left][key.left].type
-            if dtype not in _EXACT or dtype != schemas[join.right][key.right].type:
+            if dtype not in REFLEXIVE_TYPES or dtype != schemas[join.right][key.right].type:
                 return None
     elif join.kind != "cross" or join.keys:
         return None

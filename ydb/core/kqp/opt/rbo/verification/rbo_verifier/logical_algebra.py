@@ -31,11 +31,11 @@ from .join import Payload, Retain, shape
 from .logical_premises import GroupPremises, InitialInputs, RecordedInputs
 from .logical_reductions import GroupKind, GroupReductions, MomentSummary, ReductionScope, ScheduledReductions
 from .logical_terms import (
-    FALSE, LogicalRows, LogicalTerms, OutsideAlgebra, ResultSignature, TRANSITIVE_TYPES, TRUE, UNFILTERED_TEXT,
+    FALSE, LogicalRows, LogicalTerms, OutsideAlgebra, ResultSignature, TRUE, UNFILTERED_TEXT,
     VOID_LITERAL,
 )
 from .row_cardinality import grouping_subset
-from .types import DOUBLE, FLOAT_TYPES, INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_exact_group_type
+from .types import DOUBLE, FLOAT_TYPES, INTEGER_TYPES, REFLEXIVE_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_exact_group_type
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -469,7 +469,7 @@ class _Algebra:
         if self.schemas is not None:
             self.conditions.equality_types.update({
                 value: self.schemas[node.id][name].type for name, value in rows.columns.items()
-                if self.schemas[node.id][name].type in TRANSITIVE_TYPES
+                if self.schemas[node.id][name].type in REFLEXIVE_TYPES
             })
 
     def scan_rows(self, node: Scan) -> LogicalRows:
@@ -520,7 +520,7 @@ class _Algebra:
         self.counts.required_values.update(
             value for name, value in available.items() if not declared[name].nullable or requires_value(self.row_bound, table, name)
         )
-        fields = {name: value for name, value in available.items() if declared[name].type in TRANSITIVE_TYPES}
+        fields = {name: value for name, value in available.items() if declared[name].type in REFLEXIVE_TYPES}
         integer_fields = {name: field for name, field in fields.items() if declared[name].type in INTEGER_TYPES}
         for name, value in integer_fields.items():
             low, high = integer_bounds(declared[name].type)
@@ -551,7 +551,7 @@ class _Algebra:
             "formal scalar argument", self.formal_bindings[node.dependency], node.type, node.nullable,
         ))
         self.formal_values.add(value)
-        if node.type in TRANSITIVE_TYPES:
+        if node.type in REFLEXIVE_TYPES:
             self.conditions.equality_types[value] = node.type
         if not node.nullable:
             self.counts.required_values.add(value)
@@ -735,7 +735,7 @@ class _Algebra:
         matched, present = set(), set()
         for key in node.keys:
             lcol, rcol = self.schemas[node.left][key.left], self.schemas[node.right][key.right]
-            if lcol.type != rcol.type or lcol.type not in TRANSITIVE_TYPES:
+            if lcol.type != rcol.type or lcol.type not in REFLEXIVE_TYPES:
                 continue
             column = lcol if lookup_left else rcol
             value = lookup.columns[column.name]
@@ -744,7 +744,7 @@ class _Algebra:
                 # One encoding determines its source, including a possible
                 # NULL. This cannot use a NULL-distinct nullable unique key.
                 dtype, source = self.terms.packed_sources[value]
-                if dtype in TRANSITIVE_TYPES:
+                if dtype in REFLEXIVE_TYPES:
                     matched.add(source)
             if not key.equal_nulls or not column.nullable:
                 present.add(value)
@@ -848,7 +848,7 @@ class _Algebra:
                 # inputs of this join, before either side is padded.
                 if self.before_evaluation and self.schemas is not None:
                     a, b = self.schemas[node.left][k.left], self.schemas[node.right][k.right]
-                    if (a.type == b.type and a.type in TRANSITIVE_TYPES
+                    if (a.type == b.type and a.type in REFLEXIVE_TYPES
                             and (not a.nullable or not b.nullable or pair[0] in present or pair[1] in present)):
                         return self.terms.call(Expr("eq"), pair)
                 # Like a null-safe filter, this fixes one side given

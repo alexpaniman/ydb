@@ -16,20 +16,19 @@ projection-layout match would not prove cardinality guards total.
 """
 
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import (
-    Aggregate, Expr, Filter, Join, Project, Projection, SnapshotError,
+    Aggregate, Expr, Filter, Join, JoinKey, Project, Projection, SnapshotError,
     _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .logical_congruence import proven_observation
 from .subquery_rules import bag_observed_nodes, copy_origins, repeatable_lookup_group
-from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES
+from .types import is_exact_group_type
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
-_EXACT_KEYS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL}
 
 
 def _domain_keys(probe, cross, nodes, schemas):
@@ -60,9 +59,33 @@ def _bindings(predicate, aliases, domain, inner):
         key, value = (aliases.get(a.column) for a in term.args)
         if value in domain:
             key, value = value, key
-        if key in domain and value in inner and domain[key].type == inner[value].type in _EXACT_KEYS:
+        # A true equality determines the exact same typed value. This
+        # does not assume reflexivity. Reapply the full predicate after
+        # substitution so ordinary equality still rejects Decimal NaN.
+        if (key in domain and value in inner and domain[key].type == inner[value].type
+                and is_exact_group_type(domain[key].type)):
             bindings[key] = value
     return bindings if bindings.keys() == domain.keys() else None
+
+
+@dataclass(frozen=True)
+class _BindingTrace:
+    columns: dict[str, str]
+    strict_filter: Filter | None
+    aligned: frozenset[JoinKey]
+
+    def alternatives(self, probe):
+        # Always try the full substituted filter, including its NULL
+        # and NaN semantics.
+        yield {}
+        if self.strict_filter is not None:
+            # Each key now holds a copy of S.x. The substituted test is
+            # x = x on every component. Enforce that test directly at
+            # the matching links. No newly computed NULL or NaN group
+            # can pass, and on every other group the links are unchanged.
+            keys = tuple(JoinKey(k.left, k.right) if k in self.aligned else k for k in probe.keys)
+            yield {self.strict_filter.id: replace(self.strict_filter, predicate=_TRUE),
+                   probe.id: replace(probe, keys=keys)}
 
 
 def _trace(path, cross, probe, nodes, schemas):
@@ -74,6 +97,7 @@ def _trace(path, cross, probe, nodes, schemas):
     domain = schemas[cross.left]
     aliases = {name: name for name in schemas[cross.id]}
     bindings = None
+    strict_filter = None
 
     def covers(columns):
         return domain.keys() <= {aliases.get(k) for k in columns}
@@ -86,6 +110,11 @@ def _trace(path, cross, probe, nodes, schemas):
                 bindings = _bindings(node.predicate, aliases, domain, schemas[cross.right])
                 if bindings is None:
                     return None
+                # Each term binds at most one domain field. Equal counts
+                # exclude residual conditions and duplicate key tests.
+                terms = _conjuncts(node.predicate)
+                if len(terms) == len(bindings) and all(t.kind == "eq" and not t.null_safe for t in terms):
+                    strict_filter = node
         elif isinstance(node, Aggregate):
             if bindings is None or not covers(node.keys) or not repeatable_lookup_group(node):
                 return None
@@ -109,12 +138,13 @@ def _trace(path, cross, probe, nodes, schemas):
 
     # Mere equality to an arbitrary left field is insufficient. Every
     # component of the probed tuple must originate from that very L row.
-    aligned = {aliases.get(k.right) for k in probe.keys
-               if origins.get(aliases.get(k.right)) == left[k.left]}
-    return bindings if domain.keys() <= aligned else None
+    aligned = frozenset(k for k in probe.keys if origins.get(aliases.get(k.right)) == left[k.left])
+    if domain.keys() <= {aliases.get(k.right) for k in aligned}:
+        return _BindingTrace(bindings, strict_filter, aligned)
+    return None
 
 
-def _substitute(validated, probe, nodes, uses):
+def _substitutions(validated, probe, nodes, uses):
     # A second consumer of any changed relation could see the extra keys.
     path = []
     node = nodes[probe.right]
@@ -123,22 +153,22 @@ def _substitute(validated, probe, nodes, uses):
         node = nodes[node.input]
     if (uses[node.id] != 1 or not isinstance(node, Join) or node.kind != "cross"
             or node.keys or node.predicate != _TRUE):
-        return None
+        return
 
-    bindings = _trace(path, node, probe, nodes, validated.schemas)
-    if bindings is None:
-        return None
-    copies = tuple(Projection(name, Expr("column", column=bindings.get(name, name)))
+    trace = _trace(path, node, probe, nodes, validated.schemas)
+    if trace is None:
+        return
+    copies = tuple(Projection(name, Expr("column", column=trace.columns.get(name, name)))
                    for name in validated.schemas[node.id])
     revised = nodes.copy()
     revised[node.id] = Project(node.id, node.right, copies, False)
     snapshot = validated.snapshot
     keep = _plan_descendants(revised, snapshot.plan.root)
-    plan = replace(snapshot.plan, nodes=tuple(n for n in revised.values() if n.id in keep))
-    result = ValidatedPlan(replace(snapshot, plan=plan))
-    if result.schemas[probe.id] == validated.schemas[probe.id]:
-        return result
-    return None
+    for edits in trace.alternatives(probe):
+        plan = replace(snapshot.plan, nodes=tuple(edits.get(n.id, n) for n in revised.values() if n.id in keep))
+        result = ValidatedPlan(replace(snapshot, plan=plan))
+        if result.schemas[probe.id] == validated.schemas[probe.id]:
+            yield result
 
 
 def proves_domain_elimination(before, after, row_bound):
@@ -158,22 +188,20 @@ def proves_domain_elimination(before, after, row_bound):
                 or not probe.keys or not safe[probe.id] or not _total_probe_expression(probe.predicate)):
             continue
         try:
-            candidate = _substitute(before, probe, nodes, uses)
-            if candidate is None:
-                continue
-            # The removed domain can itself read parameters from an
-            # enclosing invocation. Expand only after proving the local
-            # substitution, when the lookup no longer needs those bindings.
-            candidate = expand_lateral_joins(candidate, row_bound=row_bound)
-            target = expand_lateral_joins(after, row_bound=row_bound)
-            # The algebra checks all COUNT guards at their producers,
-            # including groups outside D. If one could fail, even an exact
-            # match of the two layouts is insufficient.
-            if proven_observation(candidate.snapshot, target.snapshot, before_evaluation=True, row_bound=row_bound,
-                                  schemas=(candidate.schemas, target.schemas), preserve_scan_order=False) == "bag":
-                analyze_validated(before)
-                analyze_validated(after)
-                return True
+            for candidate in _substitutions(before, probe, nodes, uses):
+                # The removed domain can itself read parameters from an
+                # enclosing invocation. Expand only after proving the local
+                # substitution, when the lookup no longer needs those bindings.
+                candidate = expand_lateral_joins(candidate, row_bound=row_bound)
+                target = expand_lateral_joins(after, row_bound=row_bound)
+                # The algebra checks all COUNT guards at their producers,
+                # including groups outside D. If one could fail, even an exact
+                # match of the two layouts is insufficient.
+                if proven_observation(candidate.snapshot, target.snapshot, before_evaluation=True, row_bound=row_bound,
+                                      schemas=(candidate.schemas, target.schemas), preserve_scan_order=False) == "bag":
+                    analyze_validated(before)
+                    analyze_validated(after)
+                    return True
         except (SnapshotError, AnalysisError):
             continue
     return False
