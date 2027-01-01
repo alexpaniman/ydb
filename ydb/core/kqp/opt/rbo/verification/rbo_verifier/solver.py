@@ -152,7 +152,8 @@ class _ComparisonSolver:
             return None
         problem = self.problem
         if problem.witness_check is WitnessCheck.DISJOINT:
-            hints = [witness_search.nan_membership(problem), *witness_search.precision_collisions(problem)]
+            hints = [witness_search.nan_membership(problem), *witness_search.precision_collisions(problem),
+                     witness_search.separated_numeric_rows(problem)]
             if {"div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys():
                 # One contributing row can expose a changed AVG argument.
                 hints.append(witness_search.single_floating(problem))
@@ -163,7 +164,10 @@ class _ComparisonSolver:
                 if witness is not None:
                     return witness
         hints = tuple(witness_search.exact_hints(problem))
-        if hints and (budget := self.budget.share(5, 500)):
+        # A window followed by a sort can enumerate two independent
+        # orderings. Reserve time to render the full witness query.
+        limit = 2000 if problem.observation_kind == "sequence" else 500
+        if hints and (budget := self.budget.share(5, limit)):
             for name, hint in hints:
                 if budget.remaining_ms() == 0:
                     break

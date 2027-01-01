@@ -4950,15 +4950,22 @@ retry. Arithmetic limits use the separate cap check above.
 
 The same small-input search can handle a logical pair that exhausted
 its row construction budget after structural checks. Keep every input
-restriction and cap each table at two rows. If the requested domain
-already fits, solve the full problem. Otherwise return only a concrete
-counterexample from this attempt. Agreement, a model exclusion or a
-missing witness cannot justify a result on the larger domain. The
+restriction and normally cap each table at two rows. For unbranched
+scans, compose literal skips and limits to reach the first differing
+boundary or the first row of a common page, up to 16 rows. The
 [prefix test](native_adapter/tests/test_window_context.py) compares
-LIMIT 2 with LIMIT 3. They agree on all two-row inputs, which leaves
-their larger comparison open.
+`LIMIT 2` with `LIMIT 3`. They agree on all two-row inputs. Three rows
+that pass the filter distinguish them. A second test compares limits of
+100 and 101 and checks that the larger claim remains open.
 
-A direct pair sweep containing two rows skips duplicate probes on larger
+[Input suggestions](rbo_verifier/witness_search.py) can give successive
+rows distinct numeric keys, leaving each integer column's starting
+value free. All filters, input constraints and ordering choices still
+apply. If the requested domain already fits, solve the full problem.
+Otherwise only a concrete counterexample carries over. Agreement, a
+model exclusion or a missing witness leaves the larger claim open.
+
+A direct pair sweep containing the sample size skips duplicate probes on larger
 domains. It propagates a witness only after checking the archive digests
 and input restrictions. Intermediate comparisons with `--via` can differ
 between bounds, so each link keeps its own search.

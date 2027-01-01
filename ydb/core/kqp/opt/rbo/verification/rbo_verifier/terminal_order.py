@@ -237,7 +237,7 @@ def certify(before: ValidatedPlan, after: ValidatedPlan) -> Certificate | None:
     return Certificate(before.snapshot, after.snapshot, left_bag, right_bag, left.visible_order)
 
 
-def _through_slice(start, stop, count, skip=0):
+def through_slice(start, stop, count, skip=0):
     """Translate a requested half-open interval back through one Skip/Take."""
     return skip + min(start, count), skip + (count if stop is None else min(stop, count))
 
@@ -275,7 +275,7 @@ def unordered_page(validated: ValidatedPlan, *, exhaust_at=None) -> UnorderedPag
                     or node.count.kind != "literal" or node.count.value <= 0
                     or node.offset is not None and node.offset.kind != "literal"):
                 return None
-            start, stop = _through_slice(start, stop, node.count.value, node.offset.value if node.offset else 0)
+            start, stop = through_slice(start, stop, node.count.value, node.offset.value if node.offset else 0)
             updates[node.id] = _identity_map(node, validated)
         node = nodes[node.input]
     if (not updates or any(suffix.intersection(plan_node_inputs(n)) for n in nodes.values() if n.id not in suffix)
@@ -441,7 +441,7 @@ def _terminal_parts(validated: ValidatedPlan, *, stable_avg_union=False, allow_o
                 skip = current.offset.value
             # Walk from the output toward the sort. Translate the requested
             # interval back through each Skip/Take, clamping both endpoints.
-            start, limit = _through_slice(start, limit, current.count.value, skip)
+            start, limit = through_slice(start, limit, current.count.value, skip)
             replaced.append(current)
         current = nodes[current.input]
     if not isinstance(current, Sort) or current.phase != "undefined" or not current.order:
@@ -449,7 +449,7 @@ def _terminal_parts(validated: ValidatedPlan, *, stable_avg_union=False, allow_o
     if current.limit is not None:
         if current.limit.kind != "literal" or current.limit.result_type != "Uint64":
             return None
-        start, limit = _through_slice(start, limit, current.limit.value)
+        start, limit = through_slice(start, limit, current.limit.value)
     replaced.append(current)
     suffix.add(current.id)
     if any(s.root in suffix or suffix.intersection(s.consumers) for s in snap.plan.subplans):

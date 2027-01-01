@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from .bounds import at_most_rows, table_rows
 from .ir import (
-    Aggregate, Join, NativeContextBoundary, NativeWindowProgram, Project, ResultObservation, Snapshot,
-    SnapshotError,
+    Aggregate, Filter, Join, Limit, NativeContextBoundary, NativeWindowProgram, Project, ResultObservation,
+    Scan, Snapshot, SnapshotError, Sort,
 )
+from .terminal_order import through_slice
 from .verify import VerificationError, WindowBoundError, build_transformation_pair_problem
+from .witness_search import MAX_PAGE_SAMPLE
 
 
 def _pinned_window(path, native_loader, expected_digest):
@@ -86,6 +88,45 @@ def replay_windows(options, native_loader, digests, observation, bound, solver_m
     return build_transformation_pair_problem(left, right, bound, solver_ms, observation_snapshot=observation)
 
 
+def _page_interval(snapshot):
+    """Estimate the prefix needed to reach a page on one unbranched scan.
+
+    Ignoring filters is safe only as a search hint. The explicit comparison
+    still evaluates every operator including all filters and ordering keys.
+    """
+    if snapshot.plan.subplans:
+        return None
+    nodes = snapshot.plan.node_map()
+    node = nodes[snapshot.plan.root]
+    start, stop = 0, None
+    while isinstance(node, (Project, Filter, Sort, Limit, Scan)):
+        if isinstance(node, Limit):
+            if node.count.kind != "literal" or node.offset is not None and node.offset.kind != "literal":
+                return None
+            start, stop = through_slice(start, stop, node.count.value, node.offset.value if node.offset else 0)
+        elif isinstance(node, (Sort, Scan)):
+            count = node.limit if isinstance(node, Sort) else node.pushed_limit
+            if count is not None:
+                if count.kind != "literal":
+                    return None
+                start, stop = through_slice(start, stop, count.value)
+            if isinstance(node, Scan):
+                return start, stop
+        node = nodes[node.input]
+    return None
+
+
+def _sample_rows(snapshots):
+    """Reach a differing page boundary, or the first row of a common page."""
+    left, right = map(_page_interval, snapshots)
+    if left is None or right is None:
+        return 2
+    skip = min(left[0], right[0])
+    if left[0] == right[0] and left[1] != right[1]:
+        skip = min(end for end in (left[1], right[1]) if end is not None)
+    return max(2, skip + 1) if skip < MAX_PAGE_SAMPLE else 2
+
+
 def explicit_pair(inputs, options, native_loader, digests, observation, bound, solver_ms, failure):
     """Keep the original comparison. Only a witness can escape a reduced domain."""
     snapshots = []
@@ -103,15 +144,16 @@ def explicit_pair(inputs, options, native_loader, digests, observation, bound, s
             raise failure
         snapshots.append(snapshot)
     sample = bound
-    if options.rows > 2 and any(table_rows(bound, t) > 2 for s in snapshots for t in s.tables):
-        # A sweep checks this pair at two rows separately and lifts witnesses
+    size = _sample_rows(snapshots)
+    if options.rows > size and any(table_rows(bound, t) > size for s in snapshots for t in s.tables):
+        # A sweep can check this same pair separately and lift witnesses
         # after comparing the input digests and limits. A chain may check
         # different intermediate pairs at each bound.
-        if not options.via and 2 in (options.row_bounds or ()):
+        if not options.via and size in (options.row_bounds or ()):
             raise failure
         # Keep all value and per-table restrictions. TableRowBounds clips
         # explicit table caps when the default is reduced.
-        sample = at_most_rows(bound, 2)
+        sample = at_most_rows(bound, size)
     try:
         problem = build_transformation_pair_problem(
             *snapshots, sample, solver_ms, observation_snapshot=observation, explicit_rows=True)

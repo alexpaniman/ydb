@@ -1023,10 +1023,22 @@ class WindowContextTest(unittest.TestCase):
             self.assertEqual((code, result["status"]), (0, "VERIFIED_BOUNDED"))
             self.assertNotIn("witness", result)
 
-            # LIMIT 2 agrees with LIMIT 3 on every two-row input.
+            # LIMIT 2 agrees with LIMIT 3 on every two-row input. The first
+            # differing prefix needs three rows that all pass the filter.
             right.write_text(json.dumps(filtered_top(pipeline(), fused=True, count=2)))
             code, result = check(2)
             self.assertEqual((code, result["status"], result["proof_method"]), (0, "VERIFIED_BOUNDED", "smt"))
+            code, result = check(10**18, "--timeout-ms=20000")
+            self.assertEqual((code, result["status"]), (1, "COUNTEREXAMPLE"))
+            self.assertEqual(result["witness_row_bound"], 3)
+            rows = result["witness"]["T"]
+            self.assertEqual(len(rows), 3)
+            self.assertTrue(all(r["x"] > 10 for r in rows))
+
+            # Beyond the search budget, a successful comparison of the
+            # smaller sample cannot certify the requested bound.
+            left.write_text(json.dumps(filtered_top(pipeline(), count=100)))
+            right.write_text(json.dumps(filtered_top(pipeline(), fused=True, count=101)))
             code, result = check(10**18)
             self.assertEqual(code, 2)
             self.assertNotIn("proof_method", result)

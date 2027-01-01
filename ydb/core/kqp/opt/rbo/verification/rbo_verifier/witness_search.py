@@ -15,6 +15,10 @@ from .problem import Problem
 from .types import FLOAT_TYPES, INTEGER_TYPES, STRING_TYPES, TEMPORAL_LAYOUTS, integer_bounds
 
 
+# A search budget only. Larger sequences still use the ordinary solver.
+MAX_PAGE_SAMPLE = 16
+
+
 def shard_samples(problem: Problem, routes: tuple[column_shard.Routes, ...]):
     """Try a conflicting pair of keys. A single key can always be relabeled."""
     for slots in dict.fromkeys(route.slots for route in routes):
@@ -116,6 +120,31 @@ def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
 
 def _quiet_nan(dtype: str) -> smt.Term:
     return smt.int_value(0x7FC00000 if dtype == "Float" else 0x7FF8000000000000)
+
+
+def separated_numeric_rows(problem: Problem) -> smt.Term | None:
+    """Try distinct sort keys and distinct visible values on the same input.
+
+    With ties, even opposite orders can have a common result. Leave all
+    ordering choices free, including the ordinals required by a window.
+    """
+    if problem.observation_kind != "sequence" or len(problem.witness) != 1:
+        return None
+    rows, = problem.witness.values()
+    if not 2 <= len(rows) <= MAX_PAGE_SAMPLE:
+        return None
+    pins = []
+    for i, row in enumerate(rows):
+        for key, cell in row.cells.items():
+            if cell.type in FLOAT_TYPES:
+                value = floating.exact_bits(i + 1, cell.type)
+            elif cell.type in INTEGER_TYPES:
+                # Leave the first value free to satisfy range filters.
+                value = smt.add(rows[0].cells[key].value, smt.int_value(i))
+            else:
+                continue
+            pins.extend((smt.not_(cell.is_null), smt.eq(cell.value, value)))
+    return smt.and_(*pins, *(r.present for r in rows)) if pins else None
 
 
 def floating_join_inputs(problem: Problem) -> Iterator[tuple[str, smt.Term]]:
@@ -365,6 +394,8 @@ def single_row(problem: Problem) -> smt.Term | None:
 
 def exact_hints(problem: Problem) -> Iterator[tuple[str, smt.Term]]:
     """Small restrictions worth trying before the full exact comparison."""
+    if _can_sample_rows(problem) and (hint := separated_numeric_rows(problem)) is not None:
+        yield "ordered_input", hint
     for mask in _bit_masks(problem):
         yield "bit_input", mask
     if (hint := single_row(problem)) is not None:

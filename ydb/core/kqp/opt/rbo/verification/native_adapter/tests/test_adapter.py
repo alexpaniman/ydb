@@ -2884,6 +2884,48 @@ class SolverTest(unittest.TestCase):
             self.assertNotEqual(check("--integer-range=T.x=11..16")[0], 1)
             self.assertEqual(check("--explicit-rows")[1]["status"], "UNSUPPORTED")
 
+    def test_floating_page_order_search_reaches_the_first_visible_row(self):
+        f = Fixture(nullable=True)
+        f.raw = f.drop_filter()
+        f.expressions = f.raw["expressions"]
+        f.scope["1"] = ("Float", True)
+        f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Float"
+        root, scan = f.raw["operators"]
+        scan["type"] = row_type(f.scope)
+        # Only the integer key survives. The selected occurrence depends
+        # on the hidden floating column, including all possible ties.
+        root["fields"]["columns"].pop()
+        order = {"column": "1", "ascending": True, "nulls_first": True}
+        f.wrap("Sort", f.scope, {"phase": "Undefined", "order": [order]}, [{"role": "limit", "root": None}])
+
+        def amount(n):
+            return f.lambda_(lambda _: f.call("Uint64", [f.expr("Atom", str(n))], None), None)
+
+        f.wrap("Limit", f.scope, {"phase": "Undefined"},
+               [{"role": "count", "root": amount(1)}, {"role": "offset", "root": amount(2)}])
+        with tempfile.TemporaryDirectory() as tmp:
+            left, right = (Path(tmp) / s for s in ("before", "after"))
+            left.write_text(json.dumps(f.raw))
+            order.update(ascending=False, nulls_first=False)
+            right.write_text(json.dumps(f.raw))
+
+            def compare(*args):
+                stream = io.StringIO()
+                with redirect_stdout(stream), redirect_stderr(stream):
+                    main(["verify", str(left), str(right), "--observation", str(left), "--solver", SOLVER,
+                          "--integer-range=T.k=10..16", *args])
+                return json.loads(stream.getvalue())
+
+            small, large = compare("--row-bounds", "2", str(10**18))["results"]
+            self.assertEqual(small["status"], "VERIFIED_BOUNDED")
+            self.assertEqual((large["status"], large["witness_row_bound"]), ("COUNTEREXAMPLE", 3))
+            rows = large["witness"]["T"]
+            self.assertEqual(len(rows), 3)
+            self.assertTrue(all(10 <= r["k"] <= 16 for r in rows))
+            self.assertEqual(len({r["x"]["bits"] for r in rows}), 3)
+            limited = compare("--rows", str(10**18), "--table-rows=T=2")
+            self.assertNotEqual(limited["status"], "COUNTEREXAMPLE")
+
     def test_is_distinct_from_is_a_total_comparison(self):
         def filtered(name, lhs, rhs, *, nullable=False, negate=False):
             f = Fixture(nullable=True)
