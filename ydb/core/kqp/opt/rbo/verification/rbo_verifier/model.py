@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence, TypeAlias
 from . import decimal, join
 from .list_parameters import LIST_TYPES
 from .types import (
-    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TZ_TIMESTAMP,
+    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, FLOAT, FLOAT_TYPES, FLOAT_WIDTHS,
+    INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TZ_TIMESTAMP,
     integer_bounds, is_scalar_type, key_matches_itself, partition_reduction_type,
     scalar_kind, supports_parameter,
 )
@@ -440,9 +441,10 @@ class AggregateTrait:
                 and self.state.kind == "binary64_average_v1")
 
     @property
-    def binary64_reduction(self) -> bool:
-        """A reduction of raw Double payloads, excluding Welford states."""
-        return self.binary64_average or (self.function in {"sum", "min", "max"} and self.output_type == DOUBLE)
+    def floating_reduction(self) -> bool:
+        """A reduction of IEEE payloads, excluding Welford states."""
+        return (self.binary64_average or self.function == "sum" and self.output_type == DOUBLE
+                or self.function in {"min", "max"} and self.output_type in FLOAT_TYPES)
 
     @property
     def interval_sum(self) -> bool:
@@ -450,7 +452,7 @@ class AggregateTrait:
 
     @property
     def uses_floating_schedule(self) -> bool:
-        return self.binary64_reduction or self.function == "stddev_samp"
+        return self.floating_reduction or self.function == "stddev_samp"
 
 
 @dataclass(frozen=True, slots=True)
@@ -813,9 +815,10 @@ def _unique(values: Sequence[str], path: str) -> None:
 
 def _validate_literal(value: Any, scalar_type: str, path: str) -> None:
     """Check decoded values too. Dataclass constructors can bypass the JSON reader."""
-    if scalar_type == DOUBLE:
-        if type(value) is not int or not 0 <= value < 1 << 64:
-            _fail(path, "Double literal requires an unsigned 64-bit payload")
+    if scalar_type in FLOAT_WIDTHS:
+        width = FLOAT_WIDTHS[scalar_type]
+        if type(value) is not int or not 0 <= value < 1 << width:
+            _fail(path, f"{scalar_type} literal requires an unsigned {width}-bit payload")
         return
     if decimal.is_type(scalar_type):
         if not isinstance(value, decimal.Literal):
@@ -1293,6 +1296,8 @@ def _validate_stored_column(table: str, column: Column, binary64_mode: bool) -> 
         _fail(path, f"{column.type} is a derived value and cannot be stored")
     if column.type == DOUBLE and not binary64_mode:
         _fail(path, "base-table Double needs explicit binary64 semantics; the default mode admits only a derived passive carrier")
+    if column.type == FLOAT and not binary64_mode:
+        _fail(path, "base-table Float needs explicit binary64 semantics")
 
 
 def validate_catalog(catalog: tuple[Table, ...], *, binary64_mode: bool) -> dict[str, Table]:
@@ -1314,7 +1319,7 @@ def validate_catalog(catalog: tuple[Table, ...], *, binary64_mode: bool) -> dict
                 if column not in table_columns:
                     _fail(f"table {table.name!r}", f"unique key references unknown column {column!r}")
                 key_type = table_columns[column].type
-                if key_type == DOUBLE or key_type in OPAQUE_INPUT_TYPES:
+                if key_type in FLOAT_TYPES or key_type in OPAQUE_INPUT_TYPES:
                     _fail(f"table {table.name!r}", f"storage uniqueness over {key_type} keys is not modeled")
         if table.primary_key is not None:
             if not isinstance(table.primary_key, tuple) or not table.primary_key:

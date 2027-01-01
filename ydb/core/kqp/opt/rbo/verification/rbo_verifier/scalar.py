@@ -25,7 +25,7 @@ from .types import (
     narrows_time,
     temporal_int_fits,
     MAX_FORMATTED_INTEGER_BYTES,
-    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, VOID,
+    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, FLOAT, FLOAT_FORMATS, FLOAT_TYPES, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, VOID,
     ScalarKind, integer_bounds, integer_width, is_scalar_type, scalar_kind, smt_sort, supports_parameter,
 )
 
@@ -50,6 +50,8 @@ def integer_domain(value: smt.Term, scalar_type: str) -> smt.Term:
 
 
 def _numeric_domain(value: smt.Term, dtype: str, kind: ScalarKind) -> smt.Term | None:
+    if kind is ScalarKind.FLOAT:
+        return floating.domain(floating.Binary32(value))
     if kind is ScalarKind.INTEGER:
         return integer_domain(value, dtype)
     if kind is ScalarKind.TEMPORAL:
@@ -816,6 +818,9 @@ class Encoder:
         if name == "FormatInteger":
             text = text_facts.format_integer(self.script, self.text_functions, args[0].value, args[0].is_null)
             return Value(expression.result_type, args[0].is_null, text, max_text_bytes=MAX_FORMATTED_INTEGER_BYTES)
+        if name in FLOAT_FORMATS:
+            text = text_facts.format_floating(self.script, self.text_functions, args[0].type, args[0].value)
+            return Value(expression.result_type, args[0].is_null, text)
         if name in UTC_FORMAT_BYTES:
             arg, = args
             text = text_facts.format_utc(self.script, self.text_functions, arg.type, arg.value, arg.is_null)
@@ -1005,8 +1010,8 @@ class Encoder:
         """
 
         assert left.type == right.type
-        if left.type == DOUBLE:
-            return floating.aggregate_equal(floating.Binary64(left.value), floating.Binary64(right.value))
+        if left.type in FLOAT_TYPES:
+            return floating.aggregate_equal(floating.operand(left.type, left.value), floating.operand(right.type, right.value))
         return smt.eq(left.value, right.value)
 
     @classmethod
@@ -1091,6 +1096,10 @@ class Encoder:
             if self.binary64 is None:
                 raise smt.SmtError("Double literal requires explicit binary64 semantic mode")
             return floating.literal_bits(value).bits
+        if scalar_type == FLOAT:
+            if self.binary64 is None or type(value) is not int or not 0 <= value < 1 << 32:
+                raise smt.SmtError("Float literal requires explicit binary64 mode and a 32-bit payload")
+            return smt.int_value(value)
         if scalar_type == "Date" and len(self.date_literals) < 6:
             # Seed concrete parser inputs only if this comparison also
             # contains a byte-to-Date conversion.
@@ -1133,10 +1142,12 @@ class Encoder:
         right: Value,
         null_safe: bool,
     ) -> Value:
-        if self.binary64 is not None and DOUBLE in {left.type, right.type}:
+        if self.binary64 is not None and left.type in FLOAT_TYPES and right.type in FLOAT_TYPES:
+            lhs, rhs = floating.comparison_pair(self._floating_operand(left), self._floating_operand(right))
             if null_safe:
-                return Value(BOOL, smt.FALSE, self.same_group(left, right))
-            lhs, rhs = self._binary64_value(left), self._binary64_value(right)
+                same = smt.ite(left.is_null, right.is_null,
+                               smt.and_(smt.not_(right.is_null), floating.aggregate_equal(lhs, rhs)))
+                return Value(BOOL, smt.FALSE, same)
             equal = floating.equal(lhs, rhs)
             if kind == "eq":
                 compared = equal
@@ -1204,6 +1215,11 @@ class Encoder:
             assert kind == "gte"
             comparison = smt.not_(smt.lt(left_value, right_value))
         return Value(BOOL, smt.or_(left.is_null, right.is_null), comparison)
+
+    def _floating_operand(self, value: Value) -> floating.Operand:
+        if value.type == FLOAT:
+            return floating.Binary32(value.value)
+        return self._binary64_value(value)
 
     def _binary64_value(self, value: Value) -> floating.Binary64:
         if self.binary64 is None or value.type != DOUBLE:

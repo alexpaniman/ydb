@@ -79,7 +79,7 @@ class AggregateEvaluator:
     def _double_outcome(self, node: Aggregate, outcome: Outcome, original: Relation | None = None) -> Outcome:
         """Allocate shared reduction trees and independent tied-payload choices."""
         size = len(outcome.relation.rows)
-        totals = [t for t in node.aggregates if t.binary64_reduction and t.function in {"sum", "avg"}]
+        totals = [t for t in node.aggregates if t.floating_reduction and t.function in {"sum", "avg"}]
         groups = 1 if node.at_most_one_row_per_task else size
         construction.require_row_pairs(groups * len(totals) * construction.unordered_pairs(size), "Double reduction tree")
         script = self.scalar.script
@@ -498,7 +498,7 @@ class AggregateEvaluator:
                     node, trait, visit.source, guards, guards, visit.schedule)
                 continue
             ordered = (trait.function == "stddev_samp" or
-                       trait.binary64_reduction and trait.function in {"sum", "avg"})
+                       trait.floating_reduction and trait.function in {"sum", "avg"})
             signature = replace(trait, output="") if ordered and not trait.distinct else None
             if signature is not None and signature in floating_values:
                 values[trait.output] = floating_values[signature]
@@ -536,11 +536,11 @@ class AggregateEvaluator:
             if trait.function == "stddev_samp":
                 return aggregate_kernel.variance_value(trait, node.phase, values, non_null, self.scalar.binary64)
             final_mean = node.phase == "final" and trait.binary64_average
-            if schedule is None or any(v.type != DOUBLE or v.average_metadata is not None
+            if schedule is None or any(v.type != trait.output_type or v.average_metadata is not None
                                        or (v.binary64_state is not None and not final_mean) for v in values):
-                raise RelationError("Double reduction requires scheduled Double inputs")
+                raise RelationError("floating reduction requires scheduled inputs of the same type")
             if trait.function in {"min", "max"}:
-                return aggregate_kernel.binary64_extremum(trait, values, non_null, schedule.choose_peer())
+                return aggregate_kernel.floating_extremum(trait, values, non_null, schedule.choose_peer())
             reverse = schedule.reverse_sum if trait.function == "sum" else ()
             return aggregate_kernel.binary64_total(trait, values, non_null, self.scalar.binary64, schedule.merges,
                                                    reverse, phase=node.phase)

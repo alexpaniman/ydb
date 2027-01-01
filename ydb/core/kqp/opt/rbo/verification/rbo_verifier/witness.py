@@ -6,14 +6,14 @@ from typing import Any, Mapping
 
 from . import smt
 from .errors import SolverError, VerificationError
-from .snapshot_reader import binary64_literal_bits
+from .snapshot_reader import floating_literal_bits
 from .ir import BINARY64_SEMANTIC_MODE, SnapshotError
 from .list_parameters import decode_lists
 from .problem import Problem
 from .database import WitnessRow
 from .scalar import Value
 from .string_order import MAX_STRING_BYTES
-from .types import BOOL, DOUBLE, STRING_TYPES, valid_numeric_payload
+from .types import BOOL, FLOAT_WIDTHS, STRING_TYPES, valid_numeric_payload
 
 
 def _checked_payload(cell: Value, value: Any, label: str, *, binary64: bool) -> str | int | bool | None:
@@ -32,9 +32,9 @@ def _checked_payload(cell: Value, value: Any, label: str, *, binary64: bool) -> 
         if size > MAX_STRING_BYTES:
             raise VerificationError(f"{label} exceeds the witness cell-size audit cap")
         return value
-    if cell.type == DOUBLE and binary64:
+    if cell.type in FLOAT_WIDTHS and binary64:
         try:
-            return binary64_literal_bits(value, label)
+            return floating_literal_bits(value, label, cell.type)
         except SnapshotError as error:
             raise VerificationError(str(error)) from error
     if valid_numeric_payload(cell.type, value):
@@ -157,10 +157,11 @@ def _decode_cell(cell: Value, values: Mapping[str, bool | int | str],
     raw = term_value(cell.value, values)
     if cell.type in STRING_TYPES:
         return decode_string_atom(raw, literals)
-    if cell.type == DOUBLE:
-        if type(raw) is not int or not 0 <= raw < 1 << 64:
-            raise SolverError("expected an unsigned 64-bit Double payload")
-        return {"bits": f"{raw:016x}"} if binary64_bits else raw
+    if cell.type in FLOAT_WIDTHS:
+        width = FLOAT_WIDTHS[cell.type]
+        if type(raw) is not int or not 0 <= raw < 1 << width:
+            raise SolverError(f"expected an unsigned {width}-bit {cell.type} payload")
+        return {"bits": f"{raw:0{width // 4}x}"} if binary64_bits else raw
     if (cell.type == BOOL and type(raw) is bool) or valid_numeric_payload(cell.type, raw):
         return raw
     raise SolverError(f"solver returned an invalid or opaque {cell.type} input")

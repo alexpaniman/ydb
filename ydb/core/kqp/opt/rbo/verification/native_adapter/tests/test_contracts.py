@@ -164,13 +164,15 @@ class CastTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "can return NULL"):
             abstract_cast(Scalar(arg.expression, "Double", False), ("Bool", False))
 
-    def test_passive_float_cannot_be_used_as_widened_arithmetic(self):
+    def test_float_comparison_does_not_enable_widened_arithmetic(self):
         source = Scalar({"kind": "column", "column": "x"}, "Int32", False)
         value = abstract_cast(source, ("Float", False))
         for operand in (value, Scalar(source.expression, "Float", False)):
-            for name in ("==", "+"):
-                with self.subTest(name=name, operand=operand), self.assertRaises(AdapterError):
-                    DEFAULT_SCALAR_HANDLERS[name](name, [operand, operand])
+            with self.subTest(operand=operand):
+                comparison = DEFAULT_SCALAR_HANDLERS["=="]("==", [operand, operand])
+                self.assertEqual(comparison.expression["left"], operand.expression)
+                with self.assertRaises(AdapterError):
+                    DEFAULT_SCALAR_HANDLERS["+"]("+", [operand, operand])
 
 
 class ContractTest(unittest.TestCase):

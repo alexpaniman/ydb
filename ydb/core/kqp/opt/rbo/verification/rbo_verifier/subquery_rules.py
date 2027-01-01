@@ -122,7 +122,7 @@ def repeatable_lookup_group(group: Aggregate) -> bool:
     Decimal SUM and rounded reductions need separate arithmetic proofs.
     """
     return (group.phase == "undefined" and not group.distinct_all
-            and all(not t.unwrap and t.state is None and not t.binary64_reduction
+            and all(not t.unwrap and t.state is None and not t.floating_reduction
                     and (t.function in {"count", "min", "max"}
                          or t.function == "sum" and t.output_type in INTEGER_TYPES)
                     for t in group.aggregates))
@@ -130,7 +130,7 @@ def repeatable_lookup_group(group: Aggregate) -> bool:
 
 def is_scalar_group(group):
     return (isinstance(group, Aggregate) and not group.keys and group.phase == "undefined" and not group.distinct_all
-            and all(not t.unwrap and not t.binary64_reduction and t.function in {"count", "sum", "avg", "min", "max"}
+            and all(not t.unwrap and not t.floating_reduction and t.function in {"count", "sum", "avg", "min", "max"}
                     and (t.function == "count" or t.output_nullable) for t in group.aggregates))
 
 
@@ -209,7 +209,7 @@ def bag_consumer(node, *, checked_counts=False, total=_total_probe_expression):
         return node.phase == "undefined" and node.limit is None
     if isinstance(node, Aggregate):
         return node.phase == "undefined" and all(t.function in {"count", "min", "max", "distinct"} and not t.unwrap
-                                                 and t.state is None and not t.binary64_reduction for t in node.aggregates)
+                                                 and t.state is None and not t.floating_reduction for t in node.aggregates)
     return isinstance(node, UnionAll)
 
 

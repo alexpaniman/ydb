@@ -49,7 +49,7 @@ def fold_argument_deduplication(node: Aggregate, nodes, *, recheck_average=False
     trait, = node.aggregates
     if trait.distinct or trait.unwrap:
         return node
-    if trait.binary64_reduction:
+    if trait.floating_reduction:
         # This exposes the input set only. The split proof checks every
         # lane for stability before comparing the reconstructed operators.
         if not split_double or node.phase != "intermediate":

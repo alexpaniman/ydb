@@ -12,7 +12,7 @@ import re
 from typing import TYPE_CHECKING, Mapping
 
 from . import decimal
-from .types import BOOL, DOUBLE, INTEGER_TYPES, VOID
+from .types import BOOL, FLOAT_TYPES, INTEGER_TYPES, VOID
 from .expression_types import validate_order_column
 from .model import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, HASH_FUNCTIONS, Join, MarkJoin, Plan, PointLookup,
@@ -507,9 +507,9 @@ def validate_stage_graph(
                     edge_path,
                     "intermediate avg state may only be transported as payload",
                 )
-            if columns[column].type == DOUBLE and (snapshot.semantic_mode != BINARY64_SEMANTIC_MODE
-                                                   or edge.hash_function != "HashV2"):
-                _fail(f"{edge_path}.keys", "hash routing may not consume Double without binary64 HashV2")
+            if columns[column].type in FLOAT_TYPES and (snapshot.semantic_mode != BINARY64_SEMANTIC_MODE
+                                                        or edge.hash_function != "HashV2"):
+                _fail(f"{edge_path}.keys", f"hash routing may not consume {columns[column].type} without binary64 HashV2")
             if columns[column].type == VOID:
                 _fail(
                     f"{edge_path}.keys",

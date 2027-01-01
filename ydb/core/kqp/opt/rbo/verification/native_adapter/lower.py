@@ -321,7 +321,7 @@ class Lowerer:
         children = node["children"]
         member = self.atom(children[1]) if name == "Member" and len(children) == 2 else None
         # A widened binary32 literal or operation is an intermediate
-        # operand only. SafeCast can instead return a passive Float slot.
+        # operand only. A member or a SafeCast has a 32-bit Float slot.
         raw = node["type"]
         arithmetic = name in {"+", "-", "*", "/", "%"}
         if allow_float and (arithmetic or name == "Float") and raw and raw["text"] in ("Float", "Float?", "Optional<Float>"):
@@ -333,7 +333,7 @@ class Lowerer:
         else:
             annotated = column_type(raw, member, self.carriers) if raw is not None else None
             if annotated and annotated[0] == "Float":
-                require(name in {"SafeCast", "Member"}, "expected a passive Float result")
+                require(name in {"SafeCast", "Member"}, "expected a stored or cast Float result")
         if annotated is None:
             if name in SCALARS or name == "Void":
                 annotated = (name, False)
@@ -435,8 +435,8 @@ class Lowerer:
         elif name == "ToString":
             require(len(children) == 1, "ToString needs one argument")
             value = operand(children[0])
-            require(value.type in STRING_TYPES | INTEGER_TYPES | UTC_TYPES.keys(),
-                    "ToString requires String, Utf8, an integer or a UTC instant")
+            require(value.type in STRING_TYPES | INTEGER_TYPES | UTC_TYPES.keys() | {"Float", "Double"},
+                    "ToString requires String, Utf8, a number or a UTC instant")
             result = numeric_cast(name, value, ("String", value.nullable))
         elif (name in {"Map", "IfPresent"} and len(children) == (3 if name == "IfPresent" else 2)
               and self.udfs.calendar_source(children[0], kernel=bool(column_arguments))):
@@ -780,7 +780,7 @@ class Lowerer:
                 # Non-block implementations may compare raw bytes, e.g.
                 # distinguishing -0.0 from +0.0 in a Grace join.
                 require(fields.get("use_block_hash_join") is True,
-                        "Double keys require captured BlockHashJoin selection")
+                        "floating keys require captured BlockHashJoin selection")
         if node["id"] in self.unstaged_joins:
             obligation = cbo.check_join(node, left, right, self.raw.get("join_settings", {}), key_pairs)
             if obligation:
@@ -1433,7 +1433,7 @@ class Lowerer:
                                  not self.raw.get("unordered_result", False), parameters, mode)
 
     def semantic_mode(self):
-        if self.uses_binary64 or any(column["type"] == "Double"
+        if self.uses_binary64 or any(column["type"] in ("Float", "Double")
                                      for table in self.input_catalog()["tables"] for column in table["columns"]):
             return BINARY64_SEMANTIC_MODE
         return None

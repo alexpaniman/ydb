@@ -529,7 +529,7 @@ class _Signature:
             # therefore produces the same bits at both output aliases.
             reusable = (not self.preserve_traits and node.phase == "undefined" and not node.distinct_all
                         and not trait.distinct and not trait.unwrap and argument not in self.terms.partial
-                        and not (trait.binary64_reduction and trait.function in {"min", "max"})
+                        and not (trait.floating_reduction and trait.function in {"min", "max"})
                         and trait.function in {"count", "min", "max", "sum", "avg", "stddev_samp"})
             index = reductions.get(descriptor) if reusable else None
             if index is None:

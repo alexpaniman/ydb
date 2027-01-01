@@ -427,6 +427,26 @@ selected by the captured `CaseSensitive` option.
 
 ### Mixed floating predicates
 
+The floating input mode keeps the exact IEEE bits of a stored `Float`
+or `Double`, including signed zeros and NaN payloads. Witnesses use
+eight or sixteen lowercase hex digits respectively. A result comparison
+observes the bits. Ordinary equality rejects every NaN and equates the
+two zeros. Group equality also treats all NaNs as peers.
+
+The [comparison kernel](rbo_verifier/floating.py) compares mixed widths
+using an exact widening for finite values, including all 23 possible
+leading bits of a binary32 subnormal. Infinities keep their signs.
+For NaNs only the classification matters. The temporary comparison
+value cannot be projected or sent through a shuffle. The
+[binary32 tests](ut/test_binary32.py) check every exponent boundary,
+extremum winners and the routing equivalence classes.
+
+Logical `MIN` and `MAX` may return any original payload in the winning
+peer class, with NaNs last. A structural match must preserve the entire
+reduction and its choices. Independent schedules can still disagree on
+the exact bits. This does not certify storage pushdown, staged `Float`
+aggregates or a particular tie choice in a database execution.
+
 The [scalar adapter](native_adapter/scalars.py) admits a Float literal
 only when its decimal spelling is exactly representable in binary32.
 It stores the exact binary64 widening and retains the Float slot while
@@ -464,12 +484,14 @@ slot always return a present value for the admitted numeric inputs.
 No inverse, injectivity, arithmetic or ordering property follows from
 these contracts. A proof must hold for every allowed function.
 
-A projected Float from SafeCast is an opaque token. The verifier can
-transport that token and test presence. It rejects arithmetic and value
-comparisons on it, including attempts to use it as an already widened
-Float. The [tests](native_adapter/tests/test_contracts.py) also change
-the source column and check that an ambiguous mismatch yields
-`UNKNOWN` without a fabricated witness.
+A projected Float from SafeCast has an abstract 32-bit result. It can
+participate in comparisons without assuming the conversion was exact.
+The [tests](native_adapter/tests/test_contracts.py) change the source
+column and check that an ambiguous mismatch yields `UNKNOWN`.
+[Formatting](rbo_verifier/text_facts.py) uses a separate function for
+each floating width on the original bits. It fixes only the spellings
+`-2`, `-1`, `-0.5`, `-0`, `0`, `0.5`, `1`, `2` and `4` for the corresponding
+exact inputs. No assumption of injectivity is needed.
 
 ### Filter initialization and YQL versions
 
@@ -2741,11 +2763,12 @@ within its own sign half is NaN. A [solver check](ut/test_schedule_proofs.py)
 compares both tests against extracting the magnitude with a remainder
 for all 64-bit patterns.
 
-A staged shuffle of Double keys requires HashV2. The symbolic router
+A staged shuffle of Float or Double keys requires HashV2. The symbolic router
 receives a [class identifier](rbo_verifier/floating.py) that merges both
 zeros and puts all NaNs in one class, following `GetFloatHash` in row and
-block execution. Different classes can still collide. The payload passed
-to the consumer keeps the original bits.
+block execution. Each width has its own hash identity. Mixed widths
+can compare equal without routing alike. Different classes can still
+collide. The payload passed to the consumer keeps the original bits.
 
 The [row evaluator](rbo_verifier/aggregate_evaluation.py) emits one row per group.
 NULLs form one class. The first matching slot establishes group presence.

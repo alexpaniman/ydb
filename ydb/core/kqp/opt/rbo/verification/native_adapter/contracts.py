@@ -133,7 +133,7 @@ def abstract_cast(source: Scalar, target) -> Scalar | None:
             if is_decimal_type(dst) or dst == "Datetime" and DATE_ONLY.fullmatch(source.expression["value"]):
                 return None  # Preserve the checked literal folds.
         fallible = True
-    elif src == "Double" and dst in STRING_TYPES | {"Bool", "Float"}:
+    elif src == "Double" and dst in {"Bool", "Float"}:
         fallible = dst == "Bool"
     elif is_decimal_type(src) and dst in STRING_TYPES | {"Double", "Float"}:
         fallible = False

@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Mapping
 
 from .effects import closed_probe_input, total_probe_expression
-from .types import BOOL, DOUBLE, equality_comparison_compatible, string_comparison_compatible
+from .types import BOOL, FLOAT_TYPES, equality_comparison_compatible, string_comparison_compatible
 from .expression_types import infer_expression
 from .model import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, InSubplan, LateralApply, Limit,
@@ -140,12 +140,10 @@ def subplan_columns(
     virtual_columns: dict[str, dict[str, Column]] = {}
     for index, subplan in enumerate(snapshot.plan.subplans):
         path = f"snapshot.plan.subplans[{index}]"
-        if isinstance(subplan, ScalarSubplan) and subplan.output.type == DOUBLE:
-            _fail(path, "subplans may not transport Double")
-        if isinstance(subplan, InSubplan) and (
-            subplan.lookup.type == DOUBLE or subplan.output.type == DOUBLE
-        ):
-            _fail(path, "subplans may not transport Double")
+        if isinstance(subplan, (ScalarSubplan, InSubplan)) and subplan.output.type in FLOAT_TYPES:
+            _fail(path, f"subplans may not transport {subplan.output.type}")
+        if isinstance(subplan, InSubplan) and subplan.lookup.type in FLOAT_TYPES:
+            _fail(path, f"subplans may not transport {subplan.lookup.type}")
         if subplan.root not in nodes:
             _fail(f"{path}.root", f"unknown node {subplan.root!r}")
         if not subplan.consumers:

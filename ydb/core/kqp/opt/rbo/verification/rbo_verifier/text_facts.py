@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from itertools import islice
 from typing import Mapping
 
-from . import regexp, smt
+from . import floating, regexp, smt
 from .types import ASCII_CASE, MAX_DATE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT, is_ascii_needle
 
 
@@ -57,6 +57,22 @@ def integer_parts(script: smt.Script, functions: dict[str, smt.Function],
             name = "Integer:" + field
             functions[name] = script.fresh_function(name, [smt.INT], sort)
     return (functions["Integer:value"](text), functions["Integer:valid"](text), functions["Integer:minus"](text))
+
+
+def format_floating(script: smt.Script, functions: dict[str, smt.Function], dtype: str, bits: smt.Term) -> smt.Term:
+    """Keep distinct overloads and original bits. No general injectivity or rounding premise."""
+    name = "Format" + dtype
+    if name not in functions:
+        render = script.fresh_function(name, [smt.INT], smt.INT)
+        functions[name] = render
+        # Exact spellings of a few simple inputs suffice for replay.
+        # Every other bit pattern may map to any string, including a tie.
+        for text in ("-2", "-1", "-0.5", "-0", "0", "0.5", "1", "2", "4"):
+            sample = floating.exact_bits(float(text), dtype)
+            script.assert_global(smt.eq(render(sample), script.string_atom(text)))
+    result = functions[name](bits)
+    script.register_string_term(result)
+    return result
 
 
 def format_integer(script: smt.Script, functions: dict[str, smt.Function], value: smt.Term,

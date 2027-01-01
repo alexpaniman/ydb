@@ -133,12 +133,13 @@ A model suggesting a difference must satisfy the input domain. Missing replay ev
 
 ## Scalar types
 
-NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Double storage requires explicit binary64 semantics and Double ordering needs a checked comparison tag. Opaque values support transport only.
+NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Float and Double storage require explicit binary64 semantics and Double ordering needs a checked comparison tag. Opaque values support transport only.
 
 | Type | Meaning | SMT | Stored | Parameter | Sort | NULL-equal join | StablePickle |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `Bool` | Boolean | Bool | yes | yes | no | yes | yes |
 | `Double` | Double | Int | yes | no | no | no | no |
+| `Float` | Float | Int | yes | no | no | no | no |
 | `String` | byte string | Int | yes | yes | yes | yes | yes |
 | `Utf8` | byte string | Int | yes | yes | yes | yes | yes |
 | `Date` | date, time or interval | Int | yes | yes | yes | yes | yes |
@@ -159,7 +160,6 @@ NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Double storage 
 | `Uint64` | fixed-width integer | Int | yes | yes | yes | yes | yes |
 | `Uint8` | fixed-width integer | Int | yes | yes | yes | yes | yes |
 | `DyNumber` | opaque input | Int | yes | no | no | no | no |
-| `Float` | opaque input | Int | yes | no | no | no | no |
 | `JsonDocument` | opaque input | Int | yes | no | no | no | no |
 | `Decimal(p,s)` | scaled Decimal | Int | yes | yes | yes | yes | yes |
 | `Tuple, Struct, inner Optional` | derived product | Int | no | no | no | yes | no |
@@ -175,6 +175,7 @@ Type identity matters even when two payloads have the same SMT sort.
 | `Products` | Derived values with 1..32 integer or Bool fields. A missing field and a missing product differ. Physical key packing is unsupported. |
 | `List<Optional<String>>, List<String>` | External IN membership only. A list is never a stored scalar. |
 | `Double` | Derived passive carrier in default mode. Explicit binary64 mode checks its own arithmetic contract. |
+| `Float` | 32-bit IEEE storage in explicit binary64 mode. Extrema choose an original peer payload. |
 | `String, Utf8` | Integer ranks encode byte order. Some operations also track lengths or abstract functions. |
 
 ## Canonical expression kinds
@@ -240,11 +241,11 @@ Each rule checks an expression before symbolic execution. A window value comes f
 
 ## Named text calls
 
-32 operations use text_call. A recognized name alone cannot authorize an arbitrary signature. See [rbo_verifier/operations.py](../rbo_verifier/operations.py) and [rbo_verifier/scalar.py](../rbo_verifier/scalar.py).
+34 operations use text_call. A recognized name alone cannot authorize an arbitrary signature. See [rbo_verifier/operations.py](../rbo_verifier/operations.py) and [rbo_verifier/scalar.py](../rbo_verifier/scalar.py).
 
 | Arity | Names |
 | --- | --- |
-| `1` | FormatDate, FormatDatetime, FormatInteger, FormatTimestamp, ParseDate, ParseInteger, ParseTimestamp, Size, String.AsciiToLower, String.AsciiToTitle, String.AsciiToUpper, Unicode.GetLength, Unicode.Strip, Unicode.ToLower, Unicode.ToTitle, Unicode.ToUpper, ValidateUtf8 |
+| `1` | FormatDate, FormatDatetime, FormatDouble, FormatFloat, FormatInteger, FormatTimestamp, ParseDate, ParseInteger, ParseTimestamp, Size, String.AsciiToLower, String.AsciiToTitle, String.AsciiToUpper, Unicode.GetLength, Unicode.Strip, Unicode.ToLower, Unicode.ToTitle, Unicode.ToUpper, ValidateUtf8 |
 | `2` | Concat, EndsWith, EndsWithIgnoreCase, EqualsIgnoreCase, ILike, Like, Re2.Grep, Re2.Match, StartsWith, StartsWithIgnoreCase, StringContains, StringContainsIgnoreCase |
 | `3` | Substring, Unicode.ReplaceAll, Unicode.Substring |
 
@@ -277,7 +278,7 @@ Read each row after type checking. Effects describe a single operation. Reusing 
 | `typed call` | call signature | call contract | same function and inputs | reviewed total UDF | no | opaque |
 | `typed call` | call signature | call contract | same function and inputs | decline | yes | opaque_double |
 | `typed call` | call signature | byte bound | preserve evaluation site | decline | no | checked_concat |
-| `typed call` | propagate | no local error | same inputs | admit | no | EndsWith, FormatDate, FormatDatetime, FormatInteger, FormatTimestamp, StartsWith, String.AsciiToLower, String.AsciiToTitle, String.AsciiToUpper, StringContains, Unicode.GetLength, Unicode.ReplaceAll, Unicode.Strip, Unicode.Substring |
+| `typed call` | propagate | no local error | same inputs | admit | no | EndsWith, FormatDate, FormatDatetime, FormatDouble, FormatFloat, FormatInteger, FormatTimestamp, StartsWith, String.AsciiToLower, String.AsciiToTitle, String.AsciiToUpper, StringContains, Unicode.GetLength, Unicode.ReplaceAll, Unicode.Strip, Unicode.Substring |
 | `typed call` | required | no local error | same inputs | admit | no | EndsWithIgnoreCase, EqualsIgnoreCase, ILike, Like, Re2.Grep, Re2.Match, StartsWithIgnoreCase, StringContainsIgnoreCase |
 | `typed call` | may return NULL | no local error | same inputs | admit | no | ParseDate, ParseInteger, ParseTimestamp |
 | `typed call` | may return NULL | no local error | same inputs | decline | no | ValidateUtf8 |

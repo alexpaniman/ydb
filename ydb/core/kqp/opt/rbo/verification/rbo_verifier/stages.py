@@ -30,7 +30,7 @@ from .rows import (
 from .sorting import merge_family
 from .scalar import Encoder as ScalarEncoder, Value
 from .stage_validation import local_hash_routes
-from .types import DOUBLE, shuffle_payload_type
+from .types import DOUBLE, FLOAT_TYPES, shuffle_payload_type
 from .value_transport import ValueTransportError, merge_exclusive_values
 
 
@@ -79,7 +79,7 @@ class Router:
         arguments = tuple(
             term
             for value in values
-            for term in (value.is_null, _canonical(value))
+            for term in (value.is_null, _canonical(value, hash_function))
         )
         if function is None:
             function = self.script.fresh_function(
@@ -481,9 +481,9 @@ def _pad_merge_alternatives(family: RelationFamily, scalar: ScalarEncoder) -> Re
     return map_family(family, pad)
 
 
-def _canonical(value: Value) -> smt.Term:
-    if value.type == DOUBLE:
-        return smt.ite(value.is_null, smt.ZERO, floating.hash_key(floating.Binary64(value.value)))
+def _canonical(value: Value, hash_function: str) -> smt.Term:
+    if hash_function == "HashV2" and value.type in FLOAT_TYPES:
+        return smt.ite(value.is_null, smt.ZERO, floating.hash_key(floating.operand(value.type, value.value)))
     default = smt.FALSE if value.value.sort == smt.BOOL else smt.ZERO
     return smt.ite(value.is_null, default, value.value)
 

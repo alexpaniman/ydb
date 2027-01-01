@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from . import decimal
 from .group_cardinality import exact_constant_variance
 from .integral_average import rounded_integer
-from .types import DOUBLE, INTEGER_TYPES, integer_bounds
+from .types import FLOAT_TYPES, INTEGER_TYPES, integer_bounds
 
 
 def power_of_two_divisor(value):
@@ -138,7 +138,7 @@ def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts):
     if trait.unwrap:
         return False
     if trait.function in {"min", "max", "distinct"} and trait.state is None:
-        return trait.output_type != DOUBLE and (not trait.distinct or trait.output_type in INTEGER_TYPES)
+        return trait.output_type not in FLOAT_TYPES and (not trait.distinct or trait.output_type in INTEGER_TYPES)
     if trait.function == "count":
         # MiniKQL accumulates non-NULL indicators and combines partial counts
         # with Uint64 addition. Both compute the same residue modulo 2**64.

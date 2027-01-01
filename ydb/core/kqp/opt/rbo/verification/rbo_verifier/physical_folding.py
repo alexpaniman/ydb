@@ -30,7 +30,7 @@ def _combined_group(partial, final):
     # different bits inside a peer class. Leave both phases to the
     # schedule-aware SMT evaluator, even for one surviving partial.
     # Interval AggrAdd may overflow before the final conversion.
-    if any(t.binary64_reduction or t.interval_sum for t in (*partial.aggregates, *final.aggregates)):
+    if any(t.floating_reduction or t.interval_sum for t in (*partial.aggregates, *final.aggregates)):
         return None
     # Every partial is consumed once. Grouped partials cover disjoint input
     # subbags. The final groups must merge precisely the same grouping keys.

@@ -1042,7 +1042,7 @@ def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_
     # payload survives. Keep both stages in the schedule-aware evaluator.
     for node in after.snapshot.plan.nodes:
         if isinstance(node, Aggregate) and (
-            any(t.binary64_reduction or t.interval_sum for t in node.aggregates)
+            any(t.floating_reduction or t.interval_sum for t in node.aggregates)
             or any(after.schemas[node.input][k].type == DOUBLE for k in node.keys)
         ):
             return None

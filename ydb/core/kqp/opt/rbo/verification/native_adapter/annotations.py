@@ -8,7 +8,7 @@ from .archive import require, unhex
 
 
 # TzTimestamp is derived from a checked UTC boundary. Float has its own
-# explicitly audited descriptor paths and is opaque in the row model.
+# explicitly audited descriptor paths and 32-bit storage in floating mode.
 SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool", "Double", "JsonDocument", "DyNumber"}
 
 

@@ -148,7 +148,7 @@ class DoubleReductionTest(unittest.TestCase):
                 expected = {struct.pack(">d", x).hex() for x in present if rank(x) == best}
                 actual = set()
                 for i in range(len(values)):
-                    result = aggregate.binary64_extremum(trait, values, guards, smt.int_value(i))
+                    result = aggregate.floating_extremum(trait, values, guards, smt.int_value(i))
                     self.assertEqual(result.is_null, smt.bool_value(not present))
                     if present:
                         actual.add(f"{result.value.atom:016x}")

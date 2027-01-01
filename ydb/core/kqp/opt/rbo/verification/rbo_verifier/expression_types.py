@@ -13,7 +13,7 @@ from . import decimal, products, regexp
 from .list_parameters import LIST_TYPES
 from .operations import COMPARISONS, Rule, bind_handlers, check_shape
 from .types import (
-    ASCII_CASE, ASCII_PREDICATES, BOOL, DOUBLE, FROM_UNITS, INTEGER_TYPES, OPAQUE_INPUT_TYPES,
+    ASCII_CASE, ASCII_PREDICATES, BOOL, DOUBLE, FLOAT, FLOAT_FORMATS, FLOAT_TYPES, FROM_UNITS, INTEGER_TYPES, OPAQUE_INPUT_TYPES,
     STRING_TYPES, TEMPORAL_LAYOUTS, TZ_TIMESTAMP, UNICODE_CASE, UNICODE_TEXT,
     UTC_FORMAT_BYTES, UTC_START, UTC_TYPES, VOID, bit_result, equality_comparison_compatible,
     integer_arithmetic_type, integer_bounds, integer_cast_is_complete, integer_comparison_compatible, integer_fits_utc,
@@ -98,6 +98,8 @@ class _Scope(NamedTuple):
 
         if expr.result_type == TZ_TIMESTAMP and expr.kind != "null":
             _fail(path, "TzTimestamp requires a checked UTC period boundary")
+        if expr.result_type == FLOAT and expr.kind == "literal" and not self.binary64_mode:
+            _fail(path, "Float literal requires explicit binary64 mode")
         if expr.kind == "literal":
             # A typed rewrite may retain the optional slot when it folds
             # a computation to a present value. Its payload must still fit.
@@ -133,9 +135,9 @@ class _Scope(NamedTuple):
     def _check_comparison(self, expr: Expr, path: str) -> ValueType:
         left = self.infer(expr.args[0], f"{path}.left")
         right = self.infer(expr.args[1], f"{path}.right")
-        if DOUBLE in {left.name, right.name}:
-            if not self.binary64_mode or left.name != DOUBLE or right.name != DOUBLE:
-                _fail(path, "binary64 comparison requires two Double operands and explicit binary64 mode")
+        if FLOAT_TYPES.intersection((left.name, right.name)):
+            if not self.binary64_mode or not {left.name, right.name} <= FLOAT_TYPES:
+                _fail(path, "floating comparison requires Float or Double operands and explicit binary64 mode")
             return ValueType(BOOL, False if expr.null_safe else left.nullable or right.nullable)
         if not equality_comparison_compatible(left.name, right.name):
             label = "equality" if expr.kind == "eq" else "comparison"
@@ -472,6 +474,11 @@ class _Scope(NamedTuple):
             if args[0].name not in INTEGER_TYPES or expr.result_type not in STRING_TYPES:
                 _fail(path, "integer formatting requires an integer and a String or Utf8 target")
             expected = ValueType(expr.result_type, args[0].nullable)
+        elif expr.fingerprint in FLOAT_FORMATS:
+            if (not self.binary64_mode or args[0].name != expr.fingerprint.removeprefix("Format")
+                    or expr.result_type not in STRING_TYPES):
+                _fail(path, "floating formatting requires the corresponding IEEE slot and a String or Utf8 target")
+            expected = ValueType(expr.result_type, args[0].nullable)
         elif expr.fingerprint in UTC_FORMAT_BYTES:
             if args[0].name != expr.fingerprint.removeprefix("Format") or expr.result_type not in STRING_TYPES:
                 _fail(path, "UTC formatting requires the corresponding instant type and a String or Utf8 target")
@@ -538,7 +545,7 @@ class _Scope(NamedTuple):
                 partition = self.columns.get(name)
                 if partition is None:
                     _fail(path, f"window partition column {name!r} is not available")
-                if not is_scalar_type(partition.type) or partition.type == DOUBLE or partition.type in OPAQUE_INPUT_TYPES:
+                if not is_scalar_type(partition.type) or partition.type in FLOAT_TYPES or partition.type in OPAQUE_INPUT_TYPES:
                     _fail(path, f"{expr.kind} partition key type {partition.type!r} is unsupported")
             return expected
 
@@ -555,7 +562,7 @@ class _Scope(NamedTuple):
             partition = self.columns.get(partition_name)
             if partition is None:
                 _fail(path, f"window partition column {partition_name!r} is not available")
-            if not is_scalar_type(partition.type) or partition.type == DOUBLE or partition.type in OPAQUE_INPUT_TYPES:
+            if not is_scalar_type(partition.type) or partition.type in FLOAT_TYPES or partition.type in OPAQUE_INPUT_TYPES:
                 _fail(path, f"{expr.kind} partition key type {partition.type!r} is unsupported")
             order = expr.order_by[0]
             key = self.columns.get(order.column)
@@ -590,7 +597,7 @@ class _Scope(NamedTuple):
                 column = self.columns.get(partition)
                 if column is None:
                     _fail(path, f"window rank partition column {partition!r} is not available")
-                if not is_scalar_type(column.type) or column.type == DOUBLE or column.type in OPAQUE_INPUT_TYPES:
+                if not is_scalar_type(column.type) or column.type in FLOAT_TYPES or column.type in OPAQUE_INPUT_TYPES:
                     _fail(path, f"window rank partition type {column.type!r} is unsupported")
             return ValueType(expr.result_type, expr.nullable)
         _fail(path, f"unsupported expression kind {expr.kind!r}")

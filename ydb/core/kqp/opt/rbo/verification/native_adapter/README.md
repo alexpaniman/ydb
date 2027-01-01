@@ -408,8 +408,11 @@ covers 112 conversions in projections and filters. Integer to UTC casts
 check the original value before narrowing. Integer to Bool tests for a
 nonzero value. Some other conversions use [typed functions](../TRUSTED_CORE.md#scalar-cast-contracts)
 so the verifier can check that a rewrite preserves a call on the same
-input. This includes Float outputs that can be projected or tested for
-NULL. Comparing those Float values or computing with them is unsupported.
+input. A `Float` output retains its 32-bit payload for projections,
+NULL tests, comparisons with `Float` or `Double`, and logical `MIN` and
+`MAX`. See [floating predicates](../TRUSTED_CORE.md#mixed-floating-predicates)
+for the arithmetic limits and the distinction between ordinary equality,
+join peers and observable bits.
 
 The [integer and text suite](../BENCHMARK_COVERAGE.md#integer-casts-and-ascii-case)
 covers `SafeCast` between every fixed-width integer type and `String` or

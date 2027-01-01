@@ -1,7 +1,7 @@
 """Logical operators whose implementations reuse semantic projections."""
 
 from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, WINDOW_PARTITION_KINDS, WindowFrame
-from rbo_verifier.types import INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type
+from rbo_verifier.types import FLOAT_TYPES, INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
 from .scalars import Scalar, _comparison, _exists, _just, numeric_cast
@@ -27,20 +27,22 @@ def split_join_keys(node, left, right):
         require(lkey in left and rkey in right, "join key missing from its input")
         null_safe = boolean(key["equal_nulls"])
         lhs, rhs = left[lkey][0], right[rkey][0]
-        if "Double" not in (lhs, rhs):
+        if not FLOAT_TYPES.intersection((lhs, rhs)):
             exact.append(key)
             continue
         require(not null_safe or lhs == rhs, "mixed null-equal join keys are unsupported")
         require(left.keys().isdisjoint(right), "ambiguous column in promoted join comparison")
         # GetJoinKeyTypes chooses the retained side's type on a sided join.
         # A Double -> integer StrictCast has a different failure condition.
-        require((not kind.startswith("Left") or lhs == "Double")
+        require(lhs == rhs or (not kind.startswith("Left") or lhs == "Double")
                 and (not kind.startswith("Right") or rhs == "Double"),
-                "join would narrow a Double to the preserved integer key")
-        require(lhs == rhs or lhs in INTEGER_TYPES or rhs in INTEGER_TYPES, "unsupported Double join conversion")
+                "join would narrow a Double to the preserved key")
         args = [Scalar({"kind": "column", "column": name}, *schema[name])
                 for name, schema in ((lkey, left), (rkey, right))]
-        args = [numeric_cast("Convert", arg, ("Double", arg.nullable)) for arg in args]
+        if not {lhs, rhs} <= FLOAT_TYPES:
+            require("Double" in (lhs, rhs), "unsupported Float join conversion")
+            require(lhs in INTEGER_TYPES or rhs in INTEGER_TYPES, "unsupported Double join conversion")
+            args = [numeric_cast("Convert", arg, ("Double", arg.nullable)) for arg in args]
         # YQL JOIN groups NaNs together. BlockHashJoin canonicalizes NaNs
         # and both zeros while returning the original payload bits. Use
         # group equality and exclude the two-NULL case for ordinary keys.

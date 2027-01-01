@@ -37,7 +37,7 @@ def _stable_split(original, collapsed, bound):
         for trait in group.aggregates:
             if trait.function == "count" or trait.output_type in INTEGER_TYPES:
                 continue
-            if not (trait.binary64_reduction or integral_average_input(trait, allow_distinct=True)):
+            if not (trait.floating_reduction or integral_average_input(trait, allow_distinct=True)):
                 return False
             if not inputs.stable(trait):
                 return False

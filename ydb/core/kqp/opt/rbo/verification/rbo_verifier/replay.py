@@ -18,7 +18,7 @@ from .outcomes import MismatchBranch, Side
 from .problem import Problem
 from .rows import BoundedChoice
 from .smt_process import QueryPhase, RequestedValues, SolverBudget, SolverQuery
-from .types import DOUBLE, OPAQUE_INPUT_TYPES, STRING_TYPES, supports_parameter
+from .types import FLOAT_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, supports_parameter
 from .witness import term_value, text_witness_error
 from .witness_policy import WitnessCheck
 
@@ -153,7 +153,7 @@ def _decodable_mismatch(problem: Problem) -> smt.Term | None:
     binary64 = problem.witness_check is WitnessCheck.DISJOINT
 
     def concrete(cell):
-        return supports_parameter(cell.type) or (binary64 and cell.type == DOUBLE)
+        return supports_parameter(cell.type) or (binary64 and cell.type in FLOAT_TYPES)
 
     if not all(concrete(p) for p in problem.parameters.values()):
         return None

@@ -1,4 +1,4 @@
-"""Binary64 payloads and literal variance state transitions.
+"""IEEE comparisons, binary64 arithmetic and literal variance state transitions.
 
 Arithmetic primitives are shared deterministic UFs over unsigned IEEE bit
 patterns, not real arithmetic and not aggregate-sized black boxes. Bounded
@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import struct
 
 from . import smt
-from .types import integer_bounds
+from .types import DOUBLE, FLOAT, integer_bounds
 
 
 _SIGN = 1 << 63
@@ -36,12 +36,40 @@ Primitives = tuple[tuple[str, smt.Function], ...]
 @dataclass(frozen=True, slots=True)
 class Binary64:
     bits: smt.Term
+    sign = _SIGN
+    infinity = _INFINITY
 
     def __post_init__(self) -> None:
         if not isinstance(self.bits, smt.Term) or self.bits.sort != smt.INT:
             raise smt.SmtError("binary64 payload must have integer sort")
         if self.bits.operation == "int" and not 0 <= self.bits.atom < _LIMIT:
             raise smt.SmtError("binary64 payload must be an unsigned 64-bit pattern")
+
+
+@dataclass(frozen=True, slots=True)
+class Binary32:
+    """Keep the original payload for results, including the sign of zero and NaN bits."""
+
+    bits: smt.Term
+    sign = 1 << 31
+    infinity = 0x7F800000
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.bits, smt.Term) or self.bits.sort != smt.INT:
+            raise smt.SmtError("binary32 payload must have integer sort")
+        if self.bits.operation == "int" and not 0 <= self.bits.atom < 1 << 32:
+            raise smt.SmtError("binary32 payload must be an unsigned 32-bit pattern")
+
+
+Operand = Binary32 | Binary64
+
+
+def operand(dtype: str, bits: smt.Term) -> Operand:
+    if dtype == FLOAT:
+        return Binary32(bits)
+    if dtype == DOUBLE:
+        return Binary64(bits)
+    raise smt.SmtError(f"{dtype} is not a floating operand")
 
 
 def literal_bits(bits: int) -> Binary64:
@@ -54,16 +82,16 @@ ZERO = literal_bits(0)
 ONE = literal_bits(0x3FF0000000000000)
 
 
-def domain(value: Binary64) -> smt.Term:
-    return smt.and_(smt.not_(smt.lt(value.bits, smt.ZERO)), smt.lt(value.bits, smt.int_value(_LIMIT)))
+def domain(value: Operand) -> smt.Term:
+    return smt.and_(smt.not_(smt.lt(value.bits, smt.ZERO)), smt.lt(value.bits, smt.int_value(2 * value.sign)))
 
 
-def is_nan(value: Binary64) -> smt.Term:
+def is_nan(value: Operand) -> smt.Term:
     # Within either sign half, precisely the payloads above that
     # sign's infinity have a nonzero fraction and an all-ones exponent.
-    return smt.ite(smt.lt(value.bits, smt.int_value(_SIGN)),
-                   smt.lt(smt.int_value(_INFINITY), value.bits),
-                   smt.lt(smt.int_value(_SIGN + _INFINITY), value.bits))
+    return smt.ite(smt.lt(value.bits, smt.int_value(value.sign)),
+                   smt.lt(smt.int_value(value.infinity), value.bits),
+                   smt.lt(smt.int_value(value.sign + value.infinity), value.bits))
 
 
 def absolute(value: Binary64) -> Binary64:
@@ -86,9 +114,10 @@ def is_finite(value: Binary64) -> smt.Term:
     return smt.lt(absolute(value).bits, smt.int_value(_INFINITY))
 
 
-def exact_bits(value: int | float) -> smt.Term:
+def exact_bits(value: int | float, dtype: str = DOUBLE) -> smt.Term:
     """Encode an exactly representable replay constant as unsigned bits."""
-    return smt.int_value(struct.unpack(">Q", struct.pack(">d", value))[0])
+    layout = {DOUBLE: ">d", FLOAT: ">f"}[dtype]
+    return smt.int_value(int.from_bytes(struct.pack(layout, value), "big"))
 
 
 def to_integer(value: Binary64, target: str) -> tuple[smt.Term, smt.Term]:
@@ -196,38 +225,74 @@ def replay_facts(primitives: Primitives) -> smt.Term:
     return smt.and_(*facts)
 
 
-def _order_key(value: Binary64) -> smt.Term:
+def _order_key(value: Operand) -> smt.Term:
     # An admitted negative payload is sign + magnitude. Subtraction
     # reverses the magnitude order and maps both signed zeros to zero.
-    sign = smt.int_value(_SIGN)
+    sign = smt.int_value(value.sign)
     return smt.ite(smt.lt(value.bits, sign), value.bits, smt.sub(sign, value.bits))
 
 
-def hash_key(value: Binary64) -> smt.Term:
+def hash_key(value: Operand) -> smt.Term:
     """Identity of a HashV2 input class, preserving the original row's bits."""
     # Row and block DQ both use NUdf::GetFloatHash. NaNs share a
-    # sentinel, and std::hash<double> agrees on the two signs of zero.
+    # sentinel, and std::hash<T> agrees on the two signs of zero.
     # A symbolic router can still collide on any two different keys.
-    return smt.ite(is_nan(value), smt.int_value(_LIMIT), _order_key(value))
+    return smt.ite(is_nan(value), smt.int_value(2 * value.sign), _order_key(value))
 
 
-def equal(left: Binary64, right: Binary64) -> smt.Term:
+def _widen_for_comparison(value: Binary32) -> Binary64:
+    """Map all Float values to their exact Double comparison class.
+
+    The result is private to comparison. The conversion of a signaling
+    NaN can change its payload, so do not project or hash these bits.
+    """
+    negative = smt.not_(smt.lt(value.bits, smt.int_value(value.sign)))
+    raw = smt.ite(negative, smt.sub(value.bits, smt.int_value(value.sign)), value.bits)
+    # Normal numbers need the bias adjustment and 29 extra fraction bits.
+    normal = smt.mul(smt.add(raw, smt.int_value((1023 - 127) << 23)), smt.int_value(1 << 29))
+    special = smt.add(smt.int_value(_INFINITY), smt.sub(raw, smt.int_value(value.infinity)))
+    # A subnormal m * 2^-149 with leading bit j is normal in Double.
+    # Its biased exponent is 1023 + j - 149. Remove the implicit one.
+    small = smt.ZERO
+    for j in range(23):
+        magnitude = smt.add(smt.int_value((1023 + j - 149 - 1) << 52), smt.mul(raw, smt.int_value(1 << (52 - j))))
+        small = smt.ite(smt.lt(raw, smt.int_value(1 << j)), small, magnitude)
+    large = smt.ite(smt.lt(raw, smt.int_value(value.infinity)), normal, special)
+    magnitude = smt.ite(smt.lt(raw, smt.int_value(1 << 23)), small, large)
+    return Binary64(smt.ite(negative, smt.add(magnitude, smt.int_value(_SIGN)), magnitude))
+
+
+def comparison_pair(left: Operand, right: Operand) -> tuple[Operand, Operand]:
+    if type(left) is type(right):
+        return left, right
+    if isinstance(left, Binary32):
+        return _widen_for_comparison(left), right
+    return left, _widen_for_comparison(right)
+
+
+def equal(left: Operand, right: Operand) -> smt.Term:
     """Ordinary SQL equality: NaNs differ, signed zeros compare equal."""
+    if type(left) is not type(right):
+        raise smt.SmtError("mixed IEEE comparison requires explicit alignment")
     return smt.and_(smt.not_(is_nan(left)), smt.not_(is_nan(right)), smt.eq(_order_key(left), _order_key(right)))
 
 
-def aggregate_equal(left: Binary64, right: Binary64) -> smt.Term:
+def aggregate_equal(left: Operand, right: Operand) -> smt.Term:
     """MiniKQL AggrEquals groups both signs of zero and all NaN payloads."""
+    if type(left) is not type(right):
+        raise smt.SmtError("mixed IEEE comparison requires explicit alignment")
     if left.bits == right.bits:
         return smt.TRUE
     return smt.or_(smt.eq(_order_key(left), _order_key(right)), smt.and_(is_nan(left), is_nan(right)))
 
 
-def less(left: Binary64, right: Binary64) -> smt.Term:
+def less(left: Operand, right: Operand) -> smt.Term:
+    if type(left) is not type(right):
+        raise smt.SmtError("mixed IEEE comparison requires explicit alignment")
     return smt.and_(smt.not_(is_nan(left)), smt.not_(is_nan(right)), smt.lt(_order_key(left), _order_key(right)))
 
 
-def aggregate_less(left: Binary64, right: Binary64) -> smt.Term:
+def aggregate_less(left: Operand, right: Operand) -> smt.Term:
     """MiniKQL AggrLess: every NaN is a peer, after every non-NaN."""
     return smt.and_(smt.not_(is_nan(left)), smt.or_(is_nan(right), less(left, right)))
 

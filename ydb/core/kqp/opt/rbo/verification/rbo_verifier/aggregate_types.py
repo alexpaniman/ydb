@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Mapping
 
 from . import decimal, products
 from .types import (
-    DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, VOID, integer_bounds, is_exact_group_type, sum_result_type,
+    DOUBLE, FLOAT, INTEGER_TYPES, OPAQUE_INPUT_TYPES, VOID, integer_bounds, is_exact_group_type, sum_result_type,
 )
 from .model import (
     AGGREGATE_FUNCTIONS, AGGREGATE_STATES,
@@ -67,7 +67,7 @@ def infer_aggregate_schema(
         if key not in input_schema:
             _fail(f"node {node.id!r}.keys", f"column {key!r} is not available")
         key_type = input_schema[key].type
-        if key_type in OPAQUE_INPUT_TYPES or key_type == DOUBLE and not double_keys:
+        if key_type in OPAQUE_INPUT_TYPES or key_type == FLOAT or key_type == DOUBLE and not double_keys:
             _fail(f"node {node.id!r}.keys", f"aggregate keys may not consume {key_type}")
     if not node.aggregates:
         if node.distinct_all:
@@ -136,7 +136,10 @@ def _result_column(
     """Check one reduction's input, state and output contract."""
     logical_double = binary64_mode and not staged and node.phase == "undefined"
     integral_average = trait.integral_average
-    double_reduction = trait.binary64_reduction
+    double_reduction = trait.floating_reduction and trait.output_type == DOUBLE
+    float_extremum = trait.floating_reduction and trait.output_type == FLOAT
+    if float_extremum and (not logical_double or trait.distinct or trait.unwrap or node.distinct_all):
+        _fail(trait_path, "Float extrema require a plain logical reduction in explicit binary64 mode")
     if double_reduction and (not binary64_mode or (staged and node.phase not in {"intermediate", "final"})
                              or trait.unwrap or node.distinct_all):
         _fail(trait_path, f"Double {trait.function} requires binary64 mode and a checked reduction phase")
@@ -251,11 +254,12 @@ def _result_column(
     elif trait.function == "count":
         if trait.output_type != "Uint64" or trait.output_nullable:
             _fail(trait_path, "count output must be non-nullable Uint64")
-    elif double_reduction:
-        if input_column.type != DOUBLE or trait.output_type != DOUBLE:
-            _fail(trait_path, f"Double {trait.function} requires Double input and output")
+    elif double_reduction or float_extremum:
+        dtype = trait.output_type
+        if input_column.type != dtype:
+            _fail(trait_path, f"{dtype} {trait.function} requires {dtype} input and output")
         if trait.output_nullable != (input_column.nullable or not node.keys and node.phase != "intermediate"):
-            _fail(trait_path, f"Double {trait.function} output must match its input and group nullability")
+            _fail(trait_path, f"{dtype} {trait.function} output must match its input and group nullability")
         if trait.binary64_average:
             # Padding in a UNION ALL may make the final argument
             # optional even for a required source. Dataflow below

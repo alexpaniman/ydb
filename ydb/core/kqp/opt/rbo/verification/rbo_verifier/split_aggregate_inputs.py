@@ -36,7 +36,7 @@ def _combined_trait(start, end, grouped):
             raise _OutsideSplit
     elif (start.function not in {"count", "min", "max", "sum"} or start.state or end.state
           or (count and start.output_type != "Uint64")
-          or (start.distinct and not count and start.output_type not in INTEGER_TYPES and not start.binary64_reduction)):
+          or (start.distinct and not count and start.output_type not in INTEGER_TYPES and not start.floating_reduction)):
         raise _OutsideSplit
     return replace(start, output=end.output, output_nullable=start.output_nullable or (not grouped and not count))
 

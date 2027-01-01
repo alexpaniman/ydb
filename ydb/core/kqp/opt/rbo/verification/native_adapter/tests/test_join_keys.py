@@ -130,6 +130,20 @@ class JoinKeyTest(unittest.TestCase):
                     result = encoder.evaluate(test, {"1": cell(x), "3": cell(y)})
                     self.assertEqual(encoder.is_true(result), smt.bool_value(expected))
 
+    def test_float_joins_align_only_the_comparison(self):
+        for rhs in ("Float", "Double"):
+            raw, _, _, _ = join_plan("Float", rhs)
+            snapshot = Lowerer(raw).run(parsed=True)
+            join = snapshot.plan.node_map()["o1"]
+            self.assertEqual([(k.left, k.right) for k in join.keys], [("0", "2")])
+            encoder = Encoder(smt.Script(), semantic_mode=snapshot.semantic_mode)
+            next_one = 1 + 2.0 ** (-23 if rhs == "Float" else -52)
+            for a, b, same in ((-0., 0., True), (float("nan"), float("nan"), True), (1., next_one, False)):
+                with self.subTest(rhs=rhs, a=a, b=b):
+                    pair = {"1": Value("Float", smt.FALSE, floating.exact_bits(a, "Float")),
+                            "3": Value(rhs, smt.FALSE, floating.exact_bits(b, rhs))}
+                    self.assertEqual(encoder.is_true(encoder.evaluate(join.predicate, pair)), smt.bool_value(same))
+
     def test_unstaged_broadcast_needs_block_selection_and_bag_observation(self):
         raw, join, _, _ = join_plan()
         assign(raw, join, 3)

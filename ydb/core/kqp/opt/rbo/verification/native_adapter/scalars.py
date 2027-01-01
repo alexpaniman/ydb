@@ -10,7 +10,7 @@ import struct
 from rbo_verifier import decimal, products
 from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import (
-    ASCII_PREDICATES,
+    ASCII_PREDICATES, FLOAT_TYPES,
     DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, bit_result, equality_comparison_compatible, integer_bounds,
     integer_arithmetic_type, integer_cast_is_complete, integer_fits_utc, is_ascii_needle, is_decimal_type,
     ordering_comparison_compatible,
@@ -64,12 +64,12 @@ def _comparison(name, args):
         common = "Interval64" if args[0].type in INTERVALS else "Timestamp64"
         args = [numeric_cast("SafeCast", arg, (common, arg.nullable)) for arg in args]
     if any(arg.type == "Float" for arg in args):
-        require(not null_safe and all(arg.type in ("Float", "Double") for arg in args),
+        require(all(arg.type in FLOAT_TYPES for arg in args),
                 "expected floating operands for a Float comparison")
-        # Widening a binary32 value preserves equality and order, including
-        # signed zeros and unordered comparisons. Arithmetic is separate.
-        args = [_widen_float(arg) for arg in args]
-    if any(arg.type == "Double" for arg in args):
+        # A Float literal or arithmetic intermediary may already be carried
+        # as an exact widening. Stored payloads retain the Float type.
+        args = [_widen_float(arg) if arg.expression.get("type") == "Double" else arg for arg in args]
+    elif any(arg.type == "Double" for arg in args):
         require(all(arg.type == "Double" or (not null_safe and arg.type in INTEGER_TYPES) for arg in args),
                 "unsupported binary64 comparison operands")
         args = [numeric_cast("Convert", arg, ("Double", arg.nullable)) for arg in args]
@@ -598,8 +598,9 @@ def numeric_cast(callable_name, source, target):
         result = Scalar({"kind": "to_" + name.lower(), "arg": source.expression, "type": name,
                          "nullable": optional}, name, optional)
         return _just("Just", [result]) if nullable and not result.nullable else result
-    if callable_name in {"SafeCast", "ToString"} and source.type in UTC_TYPES and name in STRING_TYPES:
-        require(nullable == source.nullable, "UTC formatting must preserve nullability")
+    if (callable_name in {"SafeCast", "ToString"} and (source.type in UTC_TYPES or source.type in {"Float", "Double"})
+            and name in STRING_TYPES):
+        require(nullable == source.nullable, "formatting must preserve nullability")
         return Scalar({"kind": "text_call", "name": "Format" + source.type, "args": [source.expression],
                        "type": name, "nullable": nullable}, *target)
     if callable_name == "SafeCast" and source.type in UTC_TYPES and name == "Double":

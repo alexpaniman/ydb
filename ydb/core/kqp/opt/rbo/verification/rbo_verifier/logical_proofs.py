@@ -19,7 +19,7 @@ from . import smt
 from .analysis import ValidatedPlan, analyze_validated
 from .bounds import RowBound
 from .evidence import Step, step
-from .ir import BINARY64_SEMANTIC_MODE
+from .ir import Aggregate, BINARY64_SEMANTIC_MODE
 from .methods import Method
 from .terminal_order import LogicalTerminal, logical_terminal
 
@@ -229,7 +229,13 @@ class LogicalComparison:
         """Check whole-plan transformations, then try independent aggregate arms."""
         from .projection_congruence import projection_match, reassociated_union_observation
         roots, bound = self.roots, self.row_bound
-        match = projection_match(*roots)
+        # A floating reduction can have several possible results even
+        # when both plans are identical. Its full signature preserves
+        # the visit, peer and merge choices. Match those choices even
+        # with an unchanged layout before trying independent schedules.
+        has_schedule = any(isinstance(n, Aggregate) and n.uses_floating_schedule
+                           for n in roots[0].snapshot.plan.nodes)
+        match = projection_match(*roots, require_layout_change=not has_schedule)
         if match is not None:
             return self._root_proof(Method.PROJECTION, match.observation, match.check)
         match = projection_match(*roots, require_layout_change=False, expand_top_sort=True)

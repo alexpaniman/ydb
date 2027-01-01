@@ -24,6 +24,9 @@ integer_width = integer.integer_width
 BOOL = "Bool"
 DATE = "Date"
 DOUBLE = "Double"
+FLOAT = "Float"
+FLOAT_WIDTHS = MappingProxyType({FLOAT: 32, DOUBLE: 64})
+FLOAT_TYPES = frozenset(FLOAT_WIDTHS)
 VOID = "Void"
 # DataShard cells are capped at 16 MiB. ColumnShard Arrow binary offsets
 # are nonnegative signed 32-bit integers. This bound holds for either store.
@@ -157,7 +160,8 @@ UNICODE_CASE = ("Unicode.ToLower", "Unicode.ToUpper", "Unicode.ToTitle")
 # to non-growing replacements by the expression validator.
 UNICODE_TEXT = {"Unicode.GetLength": 1, "Unicode.Strip": 1, "Unicode.Substring": 3, "Unicode.ReplaceAll": 3}
 UTC_FORMAT_BYTES = {"FormatDate": 10, "FormatDatetime": 20, "FormatTimestamp": 27}
-TEXT_CONVERSIONS = frozenset({"ParseInteger", "FormatInteger", *ASCII_CASE, *UTC_FORMAT_BYTES})
+FLOAT_FORMATS = frozenset("Format" + t for t in FLOAT_TYPES)
+TEXT_CONVERSIONS = frozenset({"ParseInteger", "FormatInteger", *ASCII_CASE, *UTC_FORMAT_BYTES, *FLOAT_FORMATS})
 
 
 def sum_result_type(input_type: str) -> str | None:
@@ -173,7 +177,7 @@ NULL_EQUAL_JOIN_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", 
 STABLE_PICKLE_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "Timestamp"}
 # Opaque input tokens support identity and transport only. Their arbitrary
 # SMT representatives cannot be decoded into concrete database witnesses.
-OPAQUE_INPUT_TYPES = frozenset({"JsonDocument", "DyNumber", "Float"})
+OPAQUE_INPUT_TYPES = frozenset({"JsonDocument", "DyNumber"})
 
 
 @unique
@@ -186,6 +190,7 @@ class ScalarKind(Enum):
     TEMPORAL = ("date, time or interval", smt.INT)
     DECIMAL = ("scaled Decimal", smt.INT)
     DOUBLE = ("Double", smt.INT)
+    FLOAT = ("Float", smt.INT)
     OPAQUE = ("opaque input", smt.INT)
     ZONED_TIME = ("derived UTC timestamp", smt.INT)
     PRODUCT = ("derived product", smt.INT)
@@ -202,7 +207,7 @@ class ScalarKind(Enum):
     @property
     def stored(self) -> bool:
         return self in (ScalarKind.BOOLEAN, ScalarKind.INTEGER, ScalarKind.TEXT, ScalarKind.TEMPORAL,
-                        ScalarKind.DECIMAL, ScalarKind.DOUBLE, ScalarKind.OPAQUE)
+                        ScalarKind.DECIMAL, ScalarKind.DOUBLE, ScalarKind.FLOAT, ScalarKind.OPAQUE)
 
     @property
     def parameter(self) -> bool:
@@ -217,6 +222,7 @@ class ScalarKind(Enum):
 _FIXED_KINDS = MappingProxyType({
     BOOL: ScalarKind.BOOLEAN,
     DOUBLE: ScalarKind.DOUBLE,
+    FLOAT: ScalarKind.FLOAT,
     TZ_TIMESTAMP: ScalarKind.ZONED_TIME,
     **dict.fromkeys(INTEGER_TYPES, ScalarKind.INTEGER),
     **dict.fromkeys(STRING_TYPES, ScalarKind.TEXT),
@@ -319,7 +325,7 @@ def partition_reduction_type(function: str, dtype: str, nullable: bool, *, expli
 def equality_comparison_compatible(left: str, right: str) -> bool:
     """Whether ordinary equality compares both scalar values without loss."""
 
-    if DOUBLE in {left, right} or OPAQUE_INPUT_TYPES.intersection((left, right)):
+    if FLOAT_TYPES.intersection((left, right)) or OPAQUE_INPUT_TYPES.intersection((left, right)):
         return False
     return (
         left == right
@@ -332,7 +338,8 @@ def equality_comparison_compatible(left: str, right: str) -> bool:
 def static_in_comparison_compatible(left: str, right: str) -> bool:
     """Static IN admits lossless integers and raw-byte String/Utf8 equality."""
 
-    if DOUBLE in {left, right} or OPAQUE_INPUT_TYPES.intersection((left, right)) or products.parse_type(left):
+    if (FLOAT_TYPES.intersection((left, right)) or OPAQUE_INPUT_TYPES.intersection((left, right))
+            or products.parse_type(left)):
         return False
     return (
         left == right

@@ -11,7 +11,7 @@ from typing import Any, Mapping, Sequence
 
 from . import decimal
 from .list_parameters import LIST_TYPES
-from .types import BOOL, DOUBLE, VOID, integer_bounds, is_scalar_type, supports_parameter, supports_stable_pickle
+from .types import BOOL, DOUBLE, FLOAT_WIDTHS, VOID, integer_bounds, is_scalar_type, supports_parameter, supports_stable_pickle
 from .operations import COMPARISONS, OPAQUE_CALLS, SOURCE_TYPED, TYPED_BINARY, TYPED_UNARY, check_shape, check_text_call
 from .snapshot import Snapshot
 from .model import (
@@ -142,19 +142,20 @@ def _parse_variance_state(value: Any, path: str) -> VarianceStateType:
     return expected
 
 
-def binary64_literal_bits(value: Any, path: str) -> int:
+def floating_literal_bits(value: Any, path: str, dtype: str) -> int:
     """Read the exact payload format shared by plan literals and replay inputs."""
     obj = _object(value, path)
     _keys(obj, {"bits"}, path)
     bits = _string(obj["bits"], f"{path}.bits")
-    if len(bits) != 16 or any(char not in "0123456789abcdef" for char in bits):
-        _fail(path, "Double literal requires exactly 16 lowercase hexadecimal bit digits")
+    digits = FLOAT_WIDTHS[dtype] // 4
+    if len(bits) != digits or any(char not in "0123456789abcdef" for char in bits):
+        _fail(path, f"{dtype} literal requires exactly {digits} lowercase hexadecimal bit digits")
     return int(bits, 16)
 
 
 def _literal(value: Any, scalar_type: str, path: str) -> bool | int | str | decimal.Literal:
-    if scalar_type == DOUBLE:
-        return binary64_literal_bits(value, path)
+    if scalar_type in FLOAT_WIDTHS:
+        return floating_literal_bits(value, path, scalar_type)
     if decimal.is_type(scalar_type):
         return _decimal_literal(value, scalar_type, path)
     _validate_literal(value, scalar_type, path)

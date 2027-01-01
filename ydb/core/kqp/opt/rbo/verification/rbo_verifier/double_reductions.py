@@ -70,7 +70,7 @@ def _direct_group(original: ValidatedPlan, bound: RowBound) -> DoubleGroup | Non
         # DISTINCT expansion. No claim about merging partial states.
         deviation = t.function == "stddev_samp" and t.distinct and len(group.aggregates) == 1
         integer_mean = integral_average_input(t, allow_distinct=True)
-        if not integer_mean and (schema[t.input].type != DOUBLE or not (t.binary64_reduction or deviation)):
+        if not integer_mean and (schema[t.input].type != DOUBLE or not (t.floating_reduction or deviation)):
             return None
         has_reduction = True
         # A wrapped count can change AVG presence. Do not silently use

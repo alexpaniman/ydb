@@ -217,7 +217,8 @@ class ReferenceTest(unittest.TestCase):
             self.assertIn(name, reference.describe(name))
         self.assertIn("-9999999..9999999", reference.describe("Decimal(7,2)"))
         self.assertIn("0..255", reference.describe("Uint8"))
-        self.assertIn("opaque input", reference.describe("Float"))
+        self.assertIn("opaque input", reference.describe("DyNumber"))
+        self.assertIn("binary32", reference.describe("Float"))
         self.assertIn("binary64", reference.describe("Double"))
         for name, signature in operations.OPERATIONS.items():
             self.assertIn(f"arity {signature.arity}", reference.describe(name))

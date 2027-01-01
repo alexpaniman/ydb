@@ -34,7 +34,7 @@ from .logical_terms import (
     VOID_LITERAL,
 )
 from .row_cardinality import grouping_subset
-from .types import DOUBLE, INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_exact_group_type
+from .types import DOUBLE, FLOAT_TYPES, INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_exact_group_type
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -159,7 +159,7 @@ def _union_columns(node, sources, intern, layouts):
     return union, columns
 
 
-def _passive_storage_double(nodes, schemas):
+def _passive_floating_storage(nodes, schemas):
     """This fragment can copy stored IEEE payloads but never interprets them."""
     if schemas is None:
         return False
@@ -169,13 +169,14 @@ def _passive_storage_double(nodes, schemas):
                 return False
         elif isinstance(node, Project):
             if any(c.expression.kind != "column" and not (
-                    c.expression.kind in {"void", "literal"} and c.expression.result_type != DOUBLE) for c in node.columns):
+                    c.expression.kind in {"void", "literal"} and c.expression.result_type not in FLOAT_TYPES)
+                   for c in node.columns):
                 return False
         elif isinstance(node, Aggregate):
             operands = (*node.keys, *(t.input for t in node.aggregates))
             # A Double result from integer arguments does not inspect a
             # stored Double. It still needs the ordinary stability proof.
-            if any(schemas[node.input][k].type == DOUBLE for k in operands):
+            if any(schemas[node.input][k].type in FLOAT_TYPES for k in operands):
                 return False
         elif not isinstance(node, (EmptySource, Limit)):
             return False
@@ -360,15 +361,15 @@ class _Algebra:
     def _check_scalar_mode(self):
         if self.snapshot.semantic_mode is not None:
             if not self.before_evaluation or (
-                    any(c.type == DOUBLE for t in self.snapshot.tables for c in t.columns)
-                    and not _passive_storage_double(self.nodes, self.schemas)):
+                    any(c.type in FLOAT_TYPES for t in self.snapshot.tables for c in t.columns)
+                    and not _passive_floating_storage(self.nodes, self.schemas)):
                 raise OutsideAlgebra
             # A computed Double can occur even with an all-integer catalog.
             # Grouping may choose different payloads for the same key. The
             # exact-value bag algebra cannot substitute one for another.
             if self.schemas is not None and any(
                     isinstance(n, Aggregate) and any(
-                        self.schemas[n.input][k].type == DOUBLE
+                        self.schemas[n.input][k].type in FLOAT_TYPES
                         for k in (*n.keys, *(t.input for t in n.aggregates if t.distinct)))
                     for n in self.nodes.values()):
                 raise OutsideAlgebra
@@ -851,7 +852,7 @@ class _Algebra:
             pairs = tuple((left.columns[k.left], right.columns[k.right]) for k in node.mark_keys)
             operands = [self.schemas[side][name] for k in node.mark_keys
                         for side, name in ((node.left, k.left), (node.right, k.right))]
-            if any(decimal.is_type(c.type) or c.type == DOUBLE for c in operands):
+            if any(decimal.is_type(c.type) or c.type in FLOAT_TYPES for c in operands):
                 raise OutsideAlgebra
             nullable = any(c.nullable or products.has_nullable_field(c.type) for c in operands)
             value = self.terms.membership(right, keys, pairs, nullable)
@@ -1050,7 +1051,7 @@ class _Algebra:
                 assert isinstance(sub, InSubplan)
                 # Only a positive Filter conjunct can identify SQL UNKNOWN with FALSE.
                 # Preserve all three outcomes wherever membership itself is observed.
-                if any(decimal.is_type(t) or t == DOUBLE for t in (sub.lookup.type, sub.output.type)):
+                if any(decimal.is_type(t) or t in FLOAT_TYPES for t in (sub.lookup.type, sub.output.type)):
                     raise OutsideAlgebra
                 deps = {k: columns[k] for k in sub.dependencies}
                 scope = deps | inner.columns

@@ -19,7 +19,8 @@ class TypeCatalogTest(unittest.TestCase):
             types.ScalarKind.TEMPORAL: {"Date", "Datetime", "Timestamp", "Interval",
                                         "Date32", "Datetime64", "Timestamp64", "Interval64"},
             types.ScalarKind.TEXT: {"String", "Utf8"},
-            types.ScalarKind.OPAQUE: {"Float", "DyNumber", "JsonDocument"},
+            types.ScalarKind.OPAQUE: {"DyNumber", "JsonDocument"},
+            types.ScalarKind.FLOAT: {"Float"},
             types.ScalarKind.DOUBLE: {"Double"},
             types.ScalarKind.ZONED_TIME: {"TzTimestamp"},
         }

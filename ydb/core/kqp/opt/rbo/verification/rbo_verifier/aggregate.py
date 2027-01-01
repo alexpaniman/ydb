@@ -148,7 +148,7 @@ def some(
     return Value(trait.output_type, missing, payload, decimal_finite_abs_bound=bound, max_text_bytes=length)
 
 
-def binary64_extremum(
+def floating_extremum(
     trait: AggregateTrait,
     values: tuple[Value, ...],
     guards: tuple[smt.Term, ...],
@@ -164,14 +164,14 @@ def binary64_extremum(
     for index, (guard, value) in enumerate(zip(guards, values, strict=True)):
         if guard == smt.FALSE:
             continue
-        x, y = floating.Binary64(value.value), floating.Binary64(best)
+        x, y = floating.operand(value.type, value.value), floating.operand(trait.output_type, best)
         smaller, larger = floating.aggregate_less(x, y), floating.aggregate_less(y, x)
         better, worse = (smaller, larger) if trait.function == "min" else (larger, smaller)
         chosen = smt.and_(smt.eq(preferred, smt.int_value(index)), smt.not_(worse))
         take = smt.and_(guard, smt.or_(smt.not_(seen), better, chosen))
         best = smt.ite(take, value.value, best)
         seen = smt.or_(seen, guard)
-    return Value("Double", smt.not_(seen) if trait.output_nullable else smt.FALSE, best)
+    return Value(trait.output_type, smt.not_(seen) if trait.output_nullable else smt.FALSE, best)
 
 
 def binary64_total(
@@ -290,7 +290,7 @@ def reduce(
 ) -> Value:
     """Reduce one selected group; phase describes physical AVG state lanes."""
 
-    if trait.binary64_reduction:
+    if trait.floating_reduction:
         raise RelationError("Double reduction requires its floating schedule")
     if trait.function == "count":
         return count(guards)

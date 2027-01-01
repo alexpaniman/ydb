@@ -15,6 +15,7 @@ from typing import TypeVar
 from ..rbo_verifier import decimal, ir, operations
 from ..rbo_verifier.list_parameters import LIST_TYPES
 from ..rbo_verifier.stage_validation import validate_edge
+from ..rbo_verifier.types import FLOAT_WIDTHS
 
 
 T = TypeVar("T")
@@ -119,10 +120,11 @@ def render_expression(expression: ir.Expr) -> str:
         value = _required(expression.value, "value")
         if isinstance(value, decimal.Literal):
             value = decimal.literal_json(value)
-        elif scalar_type == ir.DOUBLE:
-            if type(value) is not int or not 0 <= value < 2**64:
-                raise InspectionError("Double literal must contain 64-bit IEEE bits")
-            value = {"bits": f"{value:016x}"}
+        elif scalar_type in FLOAT_WIDTHS:
+            width = FLOAT_WIDTHS[scalar_type]
+            if type(value) is not int or not 0 <= value < 1 << width:
+                raise InspectionError(f"{scalar_type} literal must contain {width}-bit IEEE bits")
+            value = {"bits": f"{value:0{width // 4}x}"}
         optional = ", nullable=true" if expression.nullable else ""
         return f"literal(type={_quote(scalar_type)}, value={json.dumps(value, ensure_ascii=True)}{optional})"
     if kind == "null":

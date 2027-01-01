@@ -25,6 +25,12 @@ def _u64(value):
 
 
 class ExpressionRendererTest(unittest.TestCase):
+    def test_ieee_width_and_raw_payload_survive_rendering(self):
+        for kind, bits in (("Float", "00000001"), ("Double", "7ff8000000000032")):
+            self.assertIn(f'"bits": "{bits}"', render_expression(_literal(int(bits, 16), kind)))
+            with self.assertRaises(InspectionError):
+                render_expression(_literal(1 << (4 * len(bits)), kind))
+
     def test_every_expression_variant_has_explicit_stable_text(self):
         one = _literal()
         two = _literal(2)

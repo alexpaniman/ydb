@@ -493,7 +493,7 @@ class LogicalSumTest(unittest.TestCase):
                     trait["function"] = operation
                     plan = parse_snapshot(lower(f.raw))
                     result, = plan.plan.node_map()[group["id"]].aggregates
-                    self.assertTrue(result.binary64_reduction)
+                    self.assertTrue(result.floating_reduction)
                     self.assertEqual((result.output_type, result.output_nullable), ("Double", nullable or not keyed))
                     trait["distinct"] = True
                     changed, = parse_snapshot(lower(f.raw)).plan.node_map()[group["id"]].aggregates

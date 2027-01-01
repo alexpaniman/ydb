@@ -114,6 +114,10 @@ cross-result relational bindings are outside this manifest contract.
 ### Reading a binary64 verdict
 
 The binary64 input mode selects how the verifier interprets values.
+It also admits [binary32 inputs](../TRUSTED_CORE.md#mixed-floating-predicates).
+Stored `Float` and `Double` values retain all 32 and 64 bits respectively.
+Mixed comparisons widen the numeric value without exposing the widened
+NaN payload. The observation of an original value uses its original bits.
 The proof obligation depends on whether the proof uses a structural
 correspondence or compares executions directly.
 

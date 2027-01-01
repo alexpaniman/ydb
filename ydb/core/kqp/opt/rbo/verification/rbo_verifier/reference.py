@@ -197,7 +197,7 @@ def _types():
     product_row = ("Tuple, Struct, inner Optional", *_type_row("Tuple<Bool>")[1:])
     yield Table(
         "Scalar types",
-        "NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Double storage requires explicit "
+        "NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Float and Double storage require explicit "
         "binary64 semantics and Double ordering needs a checked comparison tag. Opaque values support transport only.",
         ("Type", "Meaning", "SMT", "Stored", "Parameter", "Sort", "NULL-equal join", "StablePickle"),
         (*map(_type_row, fixed), decimal_row, product_row, _type_row(types.VOID)),
@@ -212,6 +212,7 @@ def _types():
           "A missing field and a missing product differ. Physical key packing is unsupported."),
          (_names(LIST_TYPES), "External IN membership only. A list is never a stored scalar."),
          ("Double", "Derived passive carrier in default mode. Explicit binary64 mode checks its own arithmetic contract."),
+         ("Float", "32-bit IEEE storage in explicit binary64 mode. Extrema choose an original peer payload."),
          ("String, Utf8", "Integer ranks encode byte order. Some operations also track lengths or abstract functions.")),
     )
 
@@ -452,6 +453,8 @@ def _describe_type(name: str) -> str:
         lines.append("Special values  NaN, positive infinity and negative infinity")
     if name == types.DOUBLE:
         lines.append("Stored Double requires explicit binary64 semantics. ORDER BY requires a checked comparison tag.")
+    if name == types.FLOAT:
+        lines.append("Stored Float uses a binary32 payload in explicit binary64 mode.")
     if types.scalar_kind(name) is types.ScalarKind.OPAQUE:
         lines.append("Opaque token. The row model can transport it without interpreting its payload.")
     if fields := products.parse_type(name):

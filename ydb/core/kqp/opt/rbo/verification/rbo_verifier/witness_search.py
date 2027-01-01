@@ -12,7 +12,7 @@ from typing import Iterator, Mapping
 
 from . import floating, smt
 from .problem import Problem
-from .types import INTEGER_TYPES, STRING_TYPES, integer_bounds
+from .types import FLOAT_TYPES, INTEGER_TYPES, STRING_TYPES, integer_bounds
 
 
 def literal_text(problem: Problem) -> smt.Term | None:
@@ -48,13 +48,13 @@ def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
     # when both operands are zero. Constants can still force zero.
     sample = tuple(x for x in floating.REPLAY_INTEGERS if include_zero or x > 0)
     numbers = tuple(map(smt.int_value, sample))
-    bits = tuple(map(floating.exact_bits, sample))
+    bits = {t: tuple(floating.exact_bits(n, t) for n in sample) for t in FLOAT_TYPES}
     # Floor, ceil and truncation agree on every integral sample.
     if any(name == "round" or name in floating.ROUNDING_RESULTS for name, _ in problem.model.binary64_primitives):
-        bits += tuple(map(floating.exact_bits, floating.REPLAY_FRACTIONS))
+        bits["Double"] += tuple(map(floating.exact_bits, floating.REPLAY_FRACTIONS))
 
     def small(cell):
-        domain = bits if cell.type == "Double" else numbers if cell.type in INTEGER_TYPES else ()
+        domain = bits.get(cell.type, numbers if cell.type in INTEGER_TYPES else ())
         return smt.or_(*(smt.eq(cell.value, value) for value in domain)) if domain else smt.TRUE
 
     return smt.and_(*(small(c) for rows in problem.witness.values() for row in rows for c in row.cells.values()),
@@ -88,7 +88,7 @@ def finite_input(problem: Problem) -> smt.Term | None:
     """Prefer finite bits if MIN or MAX could share a signed zero or NaN."""
     if problem.model.binary64_primitives:
         return None
-    if any(c.type == "Double" for rows in problem.witness.values() for row in rows for c in row.cells.values()):
+    if any(c.type in FLOAT_TYPES for rows in problem.witness.values() for row in rows for c in row.cells.values()):
         return small_numeric(problem, include_zero=False)
     return None
 
@@ -121,7 +121,7 @@ def double_pair(problem: Problem) -> smt.Term | None:
     if len(problem.witness) != 1:
         return None
     rows, = problem.witness.values()
-    if len(rows) < 2 or not any(c.type == "Double" for c in rows[0].cells.values()):
+    if len(rows) < 2 or not any(c.type in FLOAT_TYPES for c in rows[0].cells.values()):
         return None
     # 1+1 exposes lost multiplicity. For 1+0 both the sum and the
     # mean (1/2) are covered by replay_facts. Integer keys may differ.
@@ -129,10 +129,10 @@ def double_pair(problem: Problem) -> smt.Term | None:
     for index, row in enumerate(rows[:2]):
         hints.append(row.present)
         for cell in row.cells.values():
-            if cell.type != "Double" and cell.type not in INTEGER_TYPES:
+            if cell.type not in FLOAT_TYPES and cell.type not in INTEGER_TYPES:
                 continue
             hints.append(smt.not_(cell.is_null))
-            one = smt.eq(cell.value, floating.ONE.bits if cell.type == "Double" else smt.ONE)
+            one = smt.eq(cell.value, floating.exact_bits(1, cell.type) if cell.type in FLOAT_TYPES else smt.ONE)
             hints.append(one if index == 0 else smt.or_(one, smt.eq(cell.value, smt.ZERO)))
     return smt.and_(*hints)
 
