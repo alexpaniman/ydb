@@ -419,6 +419,11 @@ def lt(left: Term, right: Term) -> Term:
     if left.operation == "int" and right.operation == "int":
         assert isinstance(left.atom, int) and isinstance(right.atom, int)
         return bool_value(left.atom < right.atom)
+    if left.operation == "int":
+        # Use the same cut for n < x and x >= n + 1. SMT Int has no
+        # wraparound, even at the edge of a YQL column's value range.
+        assert isinstance(left.atom, int)
+        return not_(Term(BOOL, "<", (right, int_value(left.atom + 1))))
     return Term(BOOL, "<", (left, right))
 
 

@@ -1320,6 +1320,13 @@ class SmtTest(unittest.TestCase):
         with self.assertRaises(smt.SmtError):
             smt.lt(smt.TRUE, right)
 
+    def test_integer_thresholds_use_one_cut_without_wrapping(self):
+        x = smt.symbol("x", smt.INT)
+        for n in (-(1 << 63), -1, 0, 1, (1 << 64) - 1):
+            above = smt.lt(smt.int_value(n), x)
+            self.assertEqual(above, smt.not_(smt.lt(x, smt.int_value(n + 1))))
+            self.assertNotEqual(above, smt.not_(smt.lt(x, smt.int_value(n))))
+
     def test_equality_is_typed_and_constant_folded(self):
         value = smt.symbol("value", smt.INT)
         self.assertEqual(smt.eq(value, smt.int_value(1)).render(), "(= value 1)")
