@@ -224,12 +224,13 @@ class ScalarTimingTests(unittest.TestCase):
         self.assertEqual(proof["status"], "VERIFIED_BOUNDED_CONDITIONAL")
         self.assertEqual(proof["sufficient_check"], "paired_timing_rows")
 
-        # Forgetting integer addition permits a different divisor. Only
-        # the ordinary comparison can prove that adding zero is harmless.
+        # Forgetting integer addition permits a different divisor. One
+        # row suffices to exercise exact fallback without cross-products
+        # between divisions with unrelated symbolic denominators.
         shifted = Expr("add", (col("p"), zero), result_type="Int64", nullable=False)
         with mock.patch.object(verify, "query_diagnostic_obligations", wraps=verify.query_diagnostic_obligations) as probes:
-            exact = self.check(left, prices(after, shifted), "consumer")
-        self.assertEqual(exact["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+            exact = self.check(left, prices(after, shifted), "consumer", bound=1)
+        self.assertEqual(exact["status"], "VERIFIED_BOUNDED_CONDITIONAL", exact)
         self.assertNotIn("sufficient_check", exact)
         self.assertIn("paired_timing_rows", [b.name for call in probes.call_args_list for b in call.args[1]])
 
