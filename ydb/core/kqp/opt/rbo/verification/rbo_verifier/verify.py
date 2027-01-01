@@ -359,21 +359,23 @@ def _row_reduction(request: _Request, inputs: _Inputs) -> _Reduction | None:
     maximum = default_rows(request.bound)
     if not request.can_reduce or maximum <= 1:
         return None
-    if inputs.logical is not None:
+    if request.transformation:
         # Check the original roots. Terminal stripping alone can hide a
-        # changed comparator, offset or top count.
+        # changed comparator, offset or top count. Fallible reads have
+        # no algebraic inputs. The singleton still checks the original
+        # scan with and without a row, including its exact error trigger.
         before, after = request.originals
         allow_bag = inputs.terminals is None and inputs.ordered is not True
         shape = single_row_shape(before, allow_bag=allow_bag)
         if shape is not None and shape == single_row_shape(after):
             return _Singleton(shape.method)
-        if maximum > 2:
+        if maximum > 2 and inputs.logical is not None:
             if allow_bag and (support := join_lifting.certify(request.roots)) is not None:
                 return support
             guard = inputs.logical.guard_reduction()
             if guard is not None and guard.rows < maximum:
                 return guard
-    elif request.physical and not inputs.endpoint_terminal and inputs.ordered is not True:
+    if request.physical and inputs.logical is None and not inputs.endpoint_terminal and inputs.ordered is not True:
         from .physical_congruence import single_row_endpoint
         singleton = single_row_endpoint(*inputs.plans, request.bound)
         if singleton is not None:

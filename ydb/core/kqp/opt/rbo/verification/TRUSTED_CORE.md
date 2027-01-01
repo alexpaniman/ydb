@@ -595,6 +595,12 @@ inputs cannot establish that the reader will deliver them. The
 [regressions](ut/test_scan_effects.py) exercise both failure times,
 both sides and multiple result slots. The single-row SMT check retains
 the actual scan and includes the possibility of an empty table.
+[Validation](rbo_verifier/plan_schema.py) limits fallible reads to one
+unconditional scan with filters, maps and full sorts. On the nonempty
+branch the opening and first-batch triggers have the same values for
+each singleton as for the whole table, even when all rows are filtered
+out. The [row reduction](rbo_verifier/verify.py) checks the original
+roots under the usual single-row and comparator constraints.
 
 ### Regular expressions
 

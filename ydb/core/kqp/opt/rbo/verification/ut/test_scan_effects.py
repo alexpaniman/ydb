@@ -87,6 +87,30 @@ class ScanEffectsTest(unittest.TestCase):
                     self.assertIsNone(comparison.prove_layout())
                     self.assertIsNone(comparison.prove_algebra())
 
+    @unittest.skipUnless(SOLVER, "set RBO_Z3 for witness replay")
+    def test_singleton_compares_both_failure_times_before_an_always_false_filter(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Filter, Sort, SortOrder
+
+        def query(scan):
+            rejected = Filter("f", scan.id, replace(TRUE, value=False))
+            ordered = Sort("o", rejected.id, (SortOrder("last", True, True),), None, "undefined")
+            return Snapshot((TABLE,), Plan((scan, rejected, ordered), ordered.id, ("last",), ()))
+
+        for a in READS:
+            for b in (*READS, SCAN):
+                left, right = query(a), query(replace(b, columns=b.columns[::-1]))
+                problem = verify.build_transformation_pair_problem(left, right, 10**18, observation_snapshot=left)
+                self.assertEqual(problem.solver_row_bound, 1)
+                result = verify.solve(problem, SOLVER, 10**18, 5000)
+                if a == b:
+                    self.assertEqual(result.status, "VERIFIED_BOUNDED", result.reason)
+                else:
+                    self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+                    if b.can_fail:
+                        self.assertEqual(result.witness, {TABLE.name: []})
+                    if a.error_on_nonempty and not b.can_fail:
+                        self.assertEqual(len(result.witness[TABLE.name]), 1)
+
     def test_input_conditions_cannot_discharge_a_scan_error(self):
         # The byte limit holds even on the longest allowed row. A group,
         # schedule or scalar bound cannot prevent a failing reader either.
