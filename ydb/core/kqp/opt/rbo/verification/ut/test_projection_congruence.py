@@ -98,6 +98,37 @@ class ProjectionCongruenceTest(unittest.TestCase):
         second = self.plan((self.scan, drop, changed, join, alias, both), ("v", "second"))
         self.assertIsNone(proof(first, second))
 
+    def test_unused_reductions_can_disappear_only_after_checking_every_use(self):
+        mean = AggregateTrait("v", "avg", "a", "Double", False, False, False,
+                              AverageStateType("Double", "Uint64", False, "integral_double_v1", "Uint64", 2))
+        total = AggregateTrait("n", "count", "c", "Uint64", False, False, False)
+        high = AggregateTrait("n", "max", "hi", "Uint64", False, False, False)
+        full = Aggregate("g", self.scan.id, ("m",), (total, high, mean), "undefined", False)
+        reduced = replace(full, aggregates=(high,))
+        aliases = project("p", "g", ("key", "m"), ("value", "hi"), ("unused", "a"), ("copies", "c"))
+        pruned = replace(aliases, columns=aliases.columns[:2])
+
+        def result(group, forwarding, *suffix):
+            return replace(self.plan((self.scan, group, forwarding, *suffix), ("key", "value")),
+                           semantic_mode=BINARY64_SEMANTIC_MODE)
+
+        a, b = result(full, aliases), result(reduced, pruned)
+        for x, y in ((a, b), (b, a)):
+            self.assertEqual(proof(x, y), "bag")
+            self.assertIsNone(projected_observation(ValidatedPlan(x), ValidatedPlan(y), preserve_traits=True))
+        # Two uses of the same stream. The count is observable through
+        # one filter, even though neither union arm returns the count.
+        keep = Filter("selected", "p", Expr("gt", (col("copies"), literal("Uint64", 1))))
+        arms = tuple(UnionInput(source, ("key", "value")) for source in ("p", keep.id))
+        union = UnionAll("both", arms, ("key", "value"), False)
+        left = result(full, aliases, keep, union)
+        right = result(reduced, pruned, replace(keep, predicate=literal("Bool", True)), union)
+        self.assertIsNone(proof(left, right))
+        if SOLVER:
+            for x, y, expected in ((a, b, "VERIFIED_BOUNDED"), (left, right, "COUNTEREXAMPLE")):
+                problem = build_logical_kernel_problem_for_tests(x, y, 2, 5000)
+                self.assertEqual(solve(problem, SOLVER, 2, 5000).status, expected)
+
     def test_duplicate_reductions_share_one_group_visitation(self):
         table = Table("t", tuple(Column(k, "Int64", True) for k in ("v", "m")), ())
         read = Scan("s", table.name, tuple(ScanColumn(k, k) for k in ("v", "m")), None, None)

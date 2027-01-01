@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 
 from .aggregate_inputs import fold_double_deduplication
+from .aggregate_types import stable_companion
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated, closed_single_pick
 from .effects import STRUCTURAL_TERMS, preserve_demand
 from .evidence import ObservationMatch, step
@@ -504,6 +505,14 @@ class _Signature:
                         and not trait.distinct and not trait.unwrap and argument not in self.terms.partial
                         and not (trait.floating_reduction and trait.function in {"min", "max"})
                         and trait.function in {"count", "min", "max", "sum", "avg", "stddev_samp"})
+            if (reusable and (stable_companion(trait) or trait.integral_average)
+                    and trait.output not in self.live_fields(node.id)):
+                # This lane is total and does not select a visit, flush
+                # or representative. Keep a distinct term for aliases
+                # forwarded through dead columns. All other uses, even
+                # a sort key on a second branch, keep the full reduction.
+                columns[trait.output] = self.terms.field(("unused accumulator", site, descriptor))
+                continue
             index = reductions.get(descriptor) if reusable else None
             if index is None:
                 index = len(traits)

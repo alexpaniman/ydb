@@ -37,6 +37,15 @@ occurrences can make different choices. Removing an alias still has to
 preserve the demand on every partial computation. Final checks cover
 subplan bindings and any observable changes to join traversal order.
 
+An unobserved, single-phase COUNT, integer SUM, exact extremum or
+integer AVG may disappear. The [demand analysis](rbo_verifier/dataflow.py)
+follows every direct copy through every consumer. A predicate, computed
+expression, checked copy or sort key keeps its inputs live. The argument
+must be total, without an unwrap, and the accumulator cannot introduce
+a visitation or representative choice. The complete input and group
+keys stay in the proof. Checks that explicitly pair all traits keep
+even the unused accumulators.
+
 ### Reviewing an endpoint reduction
 
 Follow [physical folding](rbo_verifier/physical_folding.py) through
