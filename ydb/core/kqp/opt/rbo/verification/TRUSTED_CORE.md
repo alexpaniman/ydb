@@ -1994,6 +1994,20 @@ the other returned fields to determine all scalar invocations. Swapping
 two returned values or attaching a count on the wrong key invalidates the
 proof even when the number of returned rows is unchanged.
 
+For a global scalar, the [timing proof](native_adapter/scalar_timing.py)
+compares the two sets of lookup bags. Repeating the same check cannot
+change the disjunction of errors. Under producer timing, an original
+scalar call still requires a row at its consumer. To match it against an
+eager check, show that a failing lookup forces such a row. A full scan
+of the same table suffices, even if a DISTINCT removed duplicates inside
+the lookup. A keyless aggregate also supplies one row over empty input.
+An independent table or a filter that can reject all contributing rows
+blocks this argument. Under consumer timing, a comparison moved into an
+inner join key tests demand on the candidate product before matching.
+Either the probes have equal bags or each probe must reach every failure.
+Independent placement needs the latter implication on every checked side.
+The successful rows and Uint64 count headroom are separate obligations.
+
 Both hypotheses evaluate the result expressions on the complete input
 to a blocking terminal sort, including rows later skipped by the page.
 This extra premise matters for a returned scalar. The ordinary proof

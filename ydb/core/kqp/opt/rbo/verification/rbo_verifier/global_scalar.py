@@ -13,7 +13,7 @@ from functools import cache
 
 from .analysis import ValidatedPlan
 from .ir import (
-    Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, ScalarSubplan, Scan,
+    Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, Join, Limit, Project, ScalarSubplan, Scan,
     Snapshot, SnapshotError, Sort, UnionAll, _plan_descendants, _total_probe_expression,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
@@ -21,9 +21,10 @@ from .logical_scalar import GuardReduction, _plain_projection, comparison_input,
 from .outcomes import GuardKind, ScalarGuard
 from .scalar_decision import ReadConditions
 from .scalar_inputs import (
-    bounded_page, closed_lookup, counted_scalar, guarded_columns, has_only_blocking_limits, lookup_survives_probe,
+    bounded_page, closed_lookup, counted_scalar, deduplicates, guarded_columns, has_only_blocking_limits,
+    lookup_survives_probe,
 )
-from .subquery_rules import copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
+from .subquery_rules import copy_column, copy_origins, counted_minimum, fresh_names, is_scalar_group, subquery_form
 from .types import is_exact_group_type
 
 
@@ -95,16 +96,6 @@ def _checked_use(nodes, schemas, site, visible, checked, column):
     return None
 
 
-def _deduplicates(node: PlanNode) -> bool:
-    """A validated key-only group emits each present key exactly once.
-
-    DistinctAll traits only rename keys. A keyless aggregate can create
-    a row on empty input, and a reduction can change when a row is deleted.
-    """
-    return (isinstance(node, Aggregate) and node.phase == "undefined" and bool(node.keys)
-            and (node.distinct_all or not node.aggregates))
-
-
 def _sorted_offset(snapshot: Snapshot) -> int | None:
     """One positive literal page over a sort which can reach the first requested row."""
     nodes = snapshot.plan.node_map()
@@ -146,7 +137,7 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
         if _plain_projection(site):
             visible = {c.expression.column for c in site.columns
                        if c.output in visible and c.expression.kind == "column"}
-        elif _deduplicates(site):
+        elif deduplicates(site):
             if skip:
                 return None
             # Removing duplicates preserves nonemptiness. A visible
@@ -208,7 +199,7 @@ def lookup_forces_probe(lookup: Snapshot, probe_input: Snapshot, schemas, bound)
     while isinstance(probe, Project):
         probe = nodes[probe.input]
     # EmptySource denotes the single empty tuple, e.g. SELECT 1.
-    return isinstance(probe, EmptySource) or (
+    return isinstance(probe, EmptySource) or (is_scalar_group(probe) and bool(probe.aggregates)) or (
         isinstance(probe, Scan) and lookup_survives_probe(lookup, probe, (), schemas, bound))
 
 
@@ -375,7 +366,7 @@ def row_support(fragment: Snapshot, root: str) -> Counter[str] | None:
         if isinstance(node, Scan) and node.pushed_limit is None:
             table = tables[node.table]
             return Counter({table.derived_from or table.name: 1})
-        if isinstance(node, (Project, Filter)) or _deduplicates(node):
+        if isinstance(node, (Project, Filter)) or deduplicates(node):
             # One representative suffices for a key-only group.
             return support(node.input)
         if isinstance(node, Join) and node.kind in {"inner", "cross"}:

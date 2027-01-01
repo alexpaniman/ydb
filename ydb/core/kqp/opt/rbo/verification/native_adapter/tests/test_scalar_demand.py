@@ -196,6 +196,53 @@ class ScalarTimingTests(unittest.TestCase):
         return verify_timing(before, after, before, bound, SOLVER, 5000, 5000, timing)
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_self_read_can_force_raw_call_before_a_pushed_filter(self):
+        a, b = map(GlobalScalarTests.same_table, pushed_filter())
+        for left, right, side in ((a, b, "before"), (b, a, "after")):
+            proof = self.check(left, right, "producer", 10**18)
+            self.assertEqual(proof["proof_method"], "scalar_demand_congruence")
+            with mock.patch("native_adapter.scalar_timing._structural", return_value=False):
+                self.assertEqual(self.check(left, right, "producer")["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+            for mode in ("consumer", "independent"):
+                result = self.check(left, right, mode, 10**18)
+                self.assertEqual(result["status"], "COUNTEREXAMPLE_CONDITIONAL")
+                self.assertEqual(result["witness_error_side"], side)
+        # A separate table can be empty, so this time an eager check
+        # on the very same lookup can fail without a raw invocation.
+        original, candidate = pushed_filter()
+        early = self.check(original, candidate, "producer", 10**18)
+        self.assertEqual(early["witness_error_side"], "after")
+        self.assertEqual(early["witness"]["P"], [])
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_global_join_key_is_checked_on_candidates_before_matching(self):
+        raw, expanded = pair()
+        *prefix, cross, _ = expanded.plan.nodes
+        join = replace(cross, kind="inner", keys=(JoinKey("p", "s"),))
+        after = replace(expanded, plan=replace(expanded.plan, nodes=(*prefix, join), root=join.id))
+        result = self.check(raw, after, "consumer", 10**18)
+        self.assertEqual(result["proof_method"], "scalar_demand_congruence")
+        self.assertEqual(self.check(raw, after, "independent")["witness_error_side"], "after")
+        lookup, probe, *rest = after.plan.nodes
+        empty = replace(probe, predicate=replace(TRUE, value=False))
+        lost = replace(after, plan=replace(after.plan, nodes=(lookup, empty, *rest)))
+        self.assertEqual(self.check(raw, lost, "consumer")["witness_error_side"], "before")
+
+    def test_distinct_lookup_needs_a_contributor_on_the_probe_table(self):
+        def distinct(s):
+            lookup, probe, *rest = s.plan.nodes
+            group = Aggregate(lookup.id, "raw", ("v",), (), "undefined", False)
+            return replace(s, plan=replace(s.plan, nodes=(replace(lookup, id="raw"), group, probe, *rest)))
+
+        for same_table in (True, False):
+            a, b = [distinct(GlobalScalarTests.same_table(s) if same_table else s) for s in pair()]
+            proof = verify_timing(a, b, a, 10**18, SOLVER, 5000, 5000, "independent", structural_only=True)
+            if same_table:
+                self.assertEqual(proof["proof_method"], "scalar_demand_congruence")
+            else:
+                self.assertIsNone(proof)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_uniform_timing_cannot_certify_independent_placements(self):
         before, after = self.joined_pair()
         for timing in ("producer", "consumer"):

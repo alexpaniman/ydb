@@ -9,7 +9,7 @@ from dataclasses import replace
 
 from .analysis import ValidatedPlan
 from .ir import (
-    Aggregate, EmptySource, Expr, Filter, Join, Limit, Project, Scan, SnapshotError, Sort, UnionAll,
+    Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, Scan, SnapshotError, Sort, UnionAll,
     _plan_descendants, snapshot_expressions, stage_task_counts,
 )
 from .logical_congruence import proven_observation
@@ -80,11 +80,22 @@ def closed_lookup(snapshot, nodes, root, column=None, *, allow_branches=False):
     return fragment
 
 
+def deduplicates(node: PlanNode) -> bool:
+    """A validated key-only group emits each present key exactly once.
+
+    DistinctAll traits only rename keys. A keyless aggregate can create
+    a row on empty input, and a reduction can change when a row is deleted.
+    """
+    return (isinstance(node, Aggregate) and node.phase == "undefined" and bool(node.keys)
+            and (node.distinct_all or not node.aggregates))
+
+
 def lookup_survives_probe(lookup, probe, conditions, schemas, row_bound):
     """Prove that a nonempty scalar input implies an eligible row of the probe scan."""
     nodes = lookup.plan.node_map()
     base = nodes[lookup.plan.root]
-    while isinstance(base, (Project, Filter)):
+    # A nonempty grouping key needs at least one contributor.
+    while isinstance(base, (Project, Filter)) or deduplicates(base):
         base = nodes[base.input]
     if (not isinstance(base, Scan) or base.table != probe.table
             or not base.can_summarize_as_bag or not probe.can_summarize_as_bag):

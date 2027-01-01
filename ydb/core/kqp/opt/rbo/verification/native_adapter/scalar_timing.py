@@ -1,6 +1,6 @@
 """Compare complete logical results under a specified scalar demand hypothesis."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import analyze_validated
@@ -11,7 +11,7 @@ from rbo_verifier.problem import diagnostic_problem
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
 from rbo_verifier.global_scalar import global_use, guarded_logical_bags, lookup_forces_probe
 from rbo_verifier.ir import (
-    Aggregate, Expr, Filter, Join, Project, ScalarSubplan, _plan_descendants, query_parameters,
+    Expr, Filter, Join, LateralApply, Project, ScalarSubplan, Snapshot, _plan_descendants, query_parameters,
 )
 from rbo_verifier.keyed_scalar import filter_after_attachment, keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound, proven_observation
@@ -22,6 +22,7 @@ from rbo_verifier.relation import Database, MismatchBranch, bag_equal
 from rbo_verifier.returned_scalars import compare_returned
 from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import TASKS
+from rbo_verifier.subquery_rules import is_scalar_group
 
 from .scalar_demand import (
     RESULT_DEMAND, _bounded, _consumer_inputs, _evaluate, _example, _lookup_tables, _sites,
@@ -44,19 +45,18 @@ _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 
 def _probe(snapshot, nodes, site):
-    """Keep enough input to decide whether a filter or join sees any candidate."""
+    """Keep enough input to decide whether a consumer sees any candidate."""
     def singleton(node):
         while isinstance(node, Project):
             node = nodes[node.input]
-        return (isinstance(node, Aggregate) and node.phase == "undefined" and not node.keys
-                and not node.distinct_all and node.aggregates)
+        return is_scalar_group(node) and bool(node.aggregates)
 
     consumer = nodes[site]
-    if isinstance(consumer, Filter):
+    if isinstance(consumer, (Filter, Project)):
         node = nodes[consumer.input]
-    elif isinstance(consumer, Join) and consumer.kind == "inner" and not consumer.keys:
-        # A predicate moved from a filter into a cross product still sees
-        # one candidate per probe when the other input is a global scalar.
+    elif isinstance(consumer, Join) and consumer.kind == "inner":
+        # Demand in this diagnostic is defined before testing the join
+        # keys or predicate. A global scalar contributes one candidate.
         if singleton(nodes[consumer.right]):
             node = nodes[consumer.left]
         elif singleton(nodes[consumer.left]):
@@ -88,6 +88,12 @@ def _probe(snapshot, nodes, site):
     return input_subtree(closed, nodes, node.id, ())
 
 
+@dataclass(frozen=True)
+class _Demand:
+    lookups: tuple[Snapshot, ...]
+    probe: Snapshot | None
+
+
 def _demands(plan, sites, timing, bound):
     """Return all potentially failing lookups and their common demand condition."""
     snapshot = plan.snapshot
@@ -97,48 +103,53 @@ def _demands(plan, sites, timing, bound):
             maximum = input_cardinality_bound(use.lookup, use.lookup.plan.root, bound, plan.schemas)
             if maximum is None or maximum >= 1 << 64:
                 return None
-            return [use.lookup], use.probe
+            return _Demand((use.lookup,), use.probe)
     nodes = snapshot.plan.node_map()
     main = _plan_descendants(nodes, snapshot.plan.root)
-    filters = set()
+    if any(isinstance(nodes[k], LateralApply) for k in main):
+        return None  # The right input could be skipped on an empty left input.
+    consumers = set()
     lookups = []
     for node, column in guarded_columns(snapshot.plan):
         if node.id not in main or sites[node.id].grouped:
             return None
         group, value = counted_scalar(nodes, node, column, plan.schemas)
-        lookups.append((group.input, value.input))
+        lookups.append((group.input, value.input, None))
         if timing == "consumer":
             uses = sites[node.id].uses
             if not uses:
                 return None
-            filters.update(uses)
+            consumers.update(uses)
     for sub in snapshot.plan.subplans:
         if not isinstance(sub, ScalarSubplan) or sub.dependencies:
             continue
-        # Original scalar calls always check cardinality at their consumer.
-        if timing == "producer":
-            return None
-        filters.update(sub.consumers)
-        lookups.append((sub.root, sub.output.column))
+        consumers.update(sub.consumers)
+        lookups.append((sub.root, sub.output.column, sub.consumers))
     if not lookups:
         return None
     probe = None
     if timing == "consumer":
-        if len(filters) != 1 or not filters <= main:
+        if len(consumers) != 1 or not consumers <= main:
             return None
-        probe = _probe(snapshot, nodes, next(iter(filters)))
+        probe = _probe(snapshot, nodes, next(iter(consumers)))
         if probe is None:
             return None
     closed = []
-    for root, name in lookups:
-        lookup = closed_lookup(snapshot, nodes, root, name)
+    for root, name, calls in lookups:
+        lookup = closed_lookup(snapshot, nodes, root, name, allow_branches=True)
         if lookup is None:
             return None
         maximum = input_cardinality_bound(lookup, root, bound, plan.schemas)
         if maximum is None or maximum >= 1 << 64:
             return None
+        # A raw scalar still fails only on invocation. It can stand in for
+        # an eager producer if some original call is forced on every failure.
+        if timing == "producer" and calls is not None and not any(
+                k in main and (source := _probe(snapshot, nodes, k)) is not None
+                and lookup_forces_probe(lookup, source, plan.schemas, bound) for k in calls):
+            return None
         closed.append(lookup)
-    return closed, probe
+    return _Demand(tuple(closed), probe)
 
 
 def _returned_consumers(left, right, bound):
@@ -175,24 +186,25 @@ def _global_demands(plans, sites, timing, bound):
         return proven_observation(x, y, before_evaluation=True, row_bound=bound,
                                   schemas=(left.schemas, right.schemas), preserve_scan_order=False) == "bag"
 
-    if demand == "consumer" and not equal(a[1], b[1]):
-        return False
-    if timing == "independent":
-        # A guard's producer and consumer can disagree only if the
-        # producer has many rows but the common probe has none.
-        for (side, plan), (lookups, probe) in zip(plans.items(), (a, b), strict=True):
-            if sites[side] and not all(lookup_forces_probe(x, probe, plan.schemas, bound) for x in lookups):
+    if demand == "consumer":
+        # If both probes reach every failing lookup, they need not be
+        # equal. Independent placement also requires this implication
+        # on each checked side, even when the probe bags agree.
+        common = equal(a.probe, b.probe)
+        for (side, plan), view in zip(plans.items(), (a, b), strict=True):
+            required = not common or (timing == "independent" and bool(sites[side]))
+            if required and not all(lookup_forces_probe(x, view.probe, plan.schemas, bound) for x in view.lookups):
                 return False
     # A duplicate check at the same demand site cannot change the OR of
     # cardinality failures. Cover every lookup in both directions.
-    if (not all(any(equal(x, y) for y in b[0]) for x in a[0])
-            or not all(any(equal(x, y) for x in a[0]) for y in b[0])):
+    if (not all(any(equal(x, y) for y in b.lookups) for x in a.lookups)
+            or not all(any(equal(x, y) for x in a.lookups) for y in b.lookups)):
         return False
     # Equal failures are now established. On success a demanded scalar is
     # empty or singleton. When the common probe is empty, the filter sees
     # no rows, so replacing its unused scalar by MIN is also harmless.
     guards = {(side, node) for side in sites for node in sites[side]}
-    return guarded_logical_bags(left, right, bound, guards)
+    return guarded_logical_bags(left, right, bound, guards, allow_branches=True)
 
 
 def _problem(plans, sites, bound, timing, timeout_ms, *, errors_only):
