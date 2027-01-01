@@ -320,7 +320,8 @@ python3 -m native_adapter verify before.json after.json --observation initial.js
 ```
 
 To audit a physical rewrite, pass the Initial and routed Final archives
-or the complete capture. Both commands keep the actual two-task routing.
+or the complete capture. Both commands use the captured connections and
+model two tasks with [symbolic routing](TRUSTED_CORE.md#comparing-shuffle-keys).
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification

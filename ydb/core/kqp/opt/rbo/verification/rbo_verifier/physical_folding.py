@@ -21,8 +21,8 @@ from .ir import (
 )
 from .join import Payload, shape
 from .logical_congruence import input_cardinality_bound
-from .stage_validation import replicate_input
-from .types import INTEGER_TYPES, STRING_TYPES, is_decimal_type, shuffle_key_type
+from .stage_validation import local_hash_routes, replicate_input
+from .types import INTEGER_TYPES, STRING_TYPES, shuffle_key_type
 
 
 def _combined_group(partial, final):
@@ -222,6 +222,7 @@ class _Placement:
         self.merged_sources = {}
         self.routes = {}
         self.shard_routes = column_shard_routes(snapshot, schemas) if schemas is not None else {}
+        self.local_routes = local_hash_routes(self.graph, schemas) if schemas is not None else frozenset()
         self.forwarded = {}
 
     def total_projection(self, node):
@@ -331,6 +332,8 @@ class _Placement:
         right = self.hash_partition(edges[1], self.nodes[node.right], edges[0])
         if self.schemas is None or left is None or right is None:
             return None
+        if left.id in self.local_routes or right.id in self.local_routes:
+            return None
         if left.hash_function != right.hash_function or len(left.keys) != len(right.keys) or not left.keys:
             return None
         # Matching rows hash to one task when the complete routing vectors
@@ -339,11 +342,10 @@ class _Placement:
         key_types = []
         for lkey, rkey in zip(left.keys, right.keys):
             ltype, rtype = self.schemas[node.left][lkey].type, self.schemas[node.right][rkey].type
-            decimal_key = left.hash_function == "HashV2" and is_decimal_type(ltype)
-            if (lkey, rkey) not in matches or not (ltype in INTEGER_TYPES | STRING_TYPES or decimal_key):
+            if (lkey, rkey) not in matches:
                 return None
             key_type = shuffle_key_type(left.hash_function, ltype)
-            if key_type != shuffle_key_type(right.hash_function, rtype):
+            if key_type is None or key_type != shuffle_key_type(right.hash_function, rtype):
                 return None
             key_types.append(key_type)
 

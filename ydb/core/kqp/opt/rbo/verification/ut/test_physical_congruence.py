@@ -1361,6 +1361,15 @@ class EndpointCongruenceTest(unittest.TestCase):
         self.compare(joined("inner", ("hash_shuffle", "hash_shuffle"), ("HashV1", "HashV2")),
                      "COUNTEREXAMPLE", proved=False)
 
+    def test_hash_v2_agrees_for_equal_boolean_and_temporal_keys(self):
+        before, after = joined("inner", ("hash_shuffle", "hash_shuffle"), ("HashV2", "HashV2"))
+        for dtype in ("Bool", "Date", "Datetime", "Timestamp", "Interval",
+                      "Date32", "Datetime64", "Timestamp64", "Interval64"):
+            with self.subTest(dtype=dtype):
+                tables = tuple(replace(t, columns=(replace(t.columns[0], type=dtype),)) for t in before.tables)
+                self.compare((replace(before, tables=tables), replace(after, tables=tables)),
+                             "VERIFIED_BOUNDED", proved=True)
+
     def test_packed_decimal_nan_is_distinct_from_sql_equality_and_null_matching(self):
         types = ("Decimal(10,0)",) * 2
         for kind in ("inner", "left", "left_semi", "left_anti", "mark"):
@@ -1437,6 +1446,22 @@ class EndpointCongruenceTest(unittest.TestCase):
                                              use_physical_congruence=True, structural_only=True)
                 self.assertEqual(proof is not None, fits)
 
+    def test_same_stored_decimal_cannot_split_just_because_scales_differ(self):
+        pair = decimal_join("left_semi", ("Decimal(10,0)", "Decimal(12,1)"),
+                            ("hash_shuffle", "hash_shuffle"), nullable=False)
+        # A nonzero finite match has different coefficients. On zero
+        # and either infinity, the hash sees identical bits. The lossy
+        # conversion on the right rejects NaN, as does SQL equality.
+        for coefficient in (0, decimal.INF, -decimal.INF):
+            with self.subTest(coefficient=coefficient):
+                problem = verify.build_problem(*pair, 1, use_physical_congruence=False)
+                for table in ("L", "R"):
+                    row, = problem.witness[table]
+                    problem.script.assert_global(row.present)
+                    problem.script.assert_global(smt.eq(row.cells["k"].value, smt.int_value(coefficient)))
+                self.assertEqual(verify.query_solver(problem, SOLVER, timeout_ms=4000).status, "unsat")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_decimal_shuffle_precedes_join_conversion(self):
         low, high = "Decimal(10,0)", "Decimal(12,1)"
 
@@ -1673,14 +1698,18 @@ class EndpointCongruenceTest(unittest.TestCase):
                       stage("third", [third.id], storage="column"), stage("root", [probe.id], ["carry", third.id]))
             edges = tuple(replace(e, consumer="first") for e in physical.stage_graph.edges)
             mapped = StageEdge("mapped", "first", "root", 0, 0, 0, "map")
-            for key, version, expected in (("L.k", "HashV1", True), ("L.v", "HashV1", False), ("L.k", "HashV2", False)):
-                with self.subTest(mark=mark, key=key, version=version):
+            # The first stage has two HashV1 inputs and therefore uses
+            # row hashing. A single later HashV1 may use tagged blocks.
+            for key, version, nullable, expected in (("L.k", "HashV1", False, True), ("L.v", "HashV1", False, False),
+                                                     ("L.k", "HashV2", False, False), ("L.k", "HashV1", True, False)):
+                with self.subTest(mark=mark, key=key, version=version, nullable=nullable):
                     columns = (Projection("alias", Expr("column", column=key)),)
                     if mark:
                         columns += (Projection("seen", Expr("column", column="hit")),)
                     carry = Project("carry", first.id, columns, False)
                     plan = Plan((a, b, first, carry, third, probe), probe.id, tuple(c.output for c in columns), ())
-                    before = Snapshot(tables, plan, unordered_result=True)
+                    t = replace(tables[2], columns=(Column("k", "Int64", nullable),))
+                    before = Snapshot((*tables[:2], t), plan, unordered_result=True)
                     routed = replace(edges[1], id="last", producer="third", consumer="root", keys=("T.k",), hash_function=version)
                     after = replace(before, stage_graph=StageGraph("root", stages, (*edges, mapped, routed)))
                     self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 10**18),

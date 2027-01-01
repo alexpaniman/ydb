@@ -338,20 +338,33 @@ def static_in_comparison_compatible(left: str, right: str) -> bool:
     )
 
 
-def shuffle_key_type(hash_function: str, scalar_type: str) -> str:
-    """Identity of the per-key runtime hash used in a DQ partition vector."""
+def shuffle_payload_type(hash_function: str, scalar_type: str) -> str:
+    """Which stored codes use the same per-key DQ hash implementation?"""
     if scalar_type in STRING_TYPES:
         return "String/Utf8"
     if hash_function == "HashV2" and scalar_type in INTEGER_TYPES:
         # Row and block V2 hash the unwrapped DataType. Both reach
         # GetIntegerHash<T>, whose integral std::hash is a cast to size_t.
         return "integer"
-    if hash_function == "HashV2" and (dtype := decimal.parse_type(scalar_type)):
-        # DQ hashes the two halves of the stored coefficient before the
-        # join converts keys to a common scale. Equal values share a code
-        # across precision changes but can be routed apart across scales.
-        return f"Decimal(scale={dtype.scale})"
+    if hash_function == "HashV2" and is_decimal_type(scalar_type):
+        # DQ hashes the two halves of the coefficient. Zero, the special
+        # codes and any other identical coefficients share a destination.
+        return "Decimal"
     return scalar_type
+
+
+def shuffle_key_type(hash_function: str, scalar_type: str) -> str | None:
+    """When does key equality imply equal hash inputs before conversion?"""
+    if hash_function == "HashV2" and (dtype := decimal.parse_type(scalar_type)):
+        # 1 and 1.0 may compare equal but their stored codes are 1 and 10.
+        return f"Decimal(scale={dtype.scale})"
+    if scalar_type in INTEGER_TYPES or scalar_type in STRING_TYPES:
+        return shuffle_payload_type(hash_function, scalar_type)
+    if hash_function == "HashV2" and (scalar_type == BOOL or scalar_type in DATE_TIME_BOUNDS):
+        # Bool and temporal slots each have a single exact encoding per
+        # value. A different unit or epoch must keep its own identity.
+        return scalar_type
+    return None
 
 
 def string_comparison_compatible(left: str, right: str) -> bool:

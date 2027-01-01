@@ -841,6 +841,7 @@ class StageCompactionTest(unittest.TestCase):
         evaluator = object.__new__(stages.Evaluator)
         evaluator.choice_scope = ""
         evaluator.router = stages.Router(smt.Script())
+        evaluator.shuffle_routers = {}
 
         self.assertEqual(
             len(stages._gather(source.relations).certain().rows),

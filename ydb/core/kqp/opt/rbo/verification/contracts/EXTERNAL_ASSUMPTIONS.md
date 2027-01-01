@@ -326,8 +326,11 @@ the SMT obligation itself:
 - each accepted Decimal `Abs` propagates NULL and applies the MiniKQL Decimal
   builtin's raw signed-`TInt128` rule: `SafeNeg` exactly for a negative code,
   leaving positive infinity and the positive NaN sentinel unchanged;
-- runtime HashV2 routes equal nullable keys, including two NULL keys, to the
-  same task; a nonparallel `UnionAll` consumer has one task, and no later
+- runtime HashV2 routes equal stored hash inputs, including two NULL keys,
+  to the same task. Equal Decimal values at different scales can have
+  different inputs. HashV1 uses row encoding when multiple HashV1 edges
+  enter the same stage. See the [shuffle contract](../TRUSTED_CORE.md#comparing-shuffle-keys).
+  A nonparallel `UnionAll` consumer has one task, and no later
   physical rule erases or bypasses the explicit Aggregate-to-window stage
   boundary installed by `70ab3d3631c`;
 - each exported catalog unique key denotes the runtime at-most-one constraint

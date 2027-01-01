@@ -29,7 +29,8 @@ from .rows import (
 )
 from .sorting import merge_family
 from .scalar import Encoder as ScalarEncoder, Value
-from .types import DOUBLE, shuffle_key_type
+from .stage_validation import local_hash_routes
+from .types import DOUBLE, shuffle_payload_type
 from .value_transport import ValueTransportError, merge_exclusive_values
 
 
@@ -72,7 +73,7 @@ class Router:
 
     def key_task(self, hash_function: str, keys: tuple[str, ...], row: Row) -> smt.Term:
         values = tuple(row.values[key] for key in keys)
-        key_types = tuple(shuffle_key_type(hash_function, value.type) for value in values)
+        key_types = tuple(shuffle_payload_type(hash_function, value.type) for value in values)
         key = (hash_function, key_types)
         function = self._hashes.get(key)
         arguments = tuple(
@@ -129,6 +130,10 @@ class Evaluator:
         # shuffle inherits its mapping through the driving input.
         self.shard_routers = {source: Router(router.script) for source, _ in routes.values()}
         self.shuffle_routers = {edge: self.shard_routers[source] for edge, (source, _) in routes.items()}
+        # A local route is still deterministic for every key on this
+        # edge. Its unknown block encoding supplies no cross-edge facts.
+        for edge in local_hash_routes(self.graph, self.schemas):
+            self.shuffle_routers[edge] = Router(router.script)
         self.task_counts = stage_task_counts(self.snapshot)
         self.stages = self.graph.stage_map()
         self.nodes = _context.nodes
@@ -357,7 +362,7 @@ class Evaluator:
                 return Partitions((family,))
             if tasks != TASKS:
                 raise StageError("hash shuffle exceeds the two-task bound")
-            router = self.shuffle_routers[edge.id] if edge.hash_function == "ColumnShardHashV1" else self.router
+            router = self.shuffle_routers.get(edge.id, self.router)
 
             def hash_partition(relation: Relation, task_index: int) -> Relation:
                 rows = []

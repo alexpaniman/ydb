@@ -6,6 +6,7 @@ A physical comparison consumes the same task bounds as this pass.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 import re
 from typing import TYPE_CHECKING, Mapping
@@ -68,6 +69,27 @@ def split_fused_inputs(plan: Plan, graph: StageGraph, markers: Mapping[int, str]
         edges[incoming[0]] = replace(sibling, consumer_input=1 - side)
         edges.append(StageEdge(f"{stage.id}/map", source, stage.id, 0, 0, side, "map"))
     return replace(graph, stages=tuple(stages), edges=tuple(edges))
+
+
+def local_hash_routes(graph: StageGraph, schemas) -> frozenset[str]:
+    """HashV1 routes whose optional encoding cannot be shared across edges.
+
+    TPhysicalQueryBuilder disables block propagation when a stage has
+    multiple HashV1 inputs. With one such input the capture leaves the
+    choice open. TBlockHashV1 hashes OriginalType, so a present Optional
+    carries a tag. THashV1 and both HashV2 paths use the unwrapped type.
+    """
+    routes = [e for e in graph.edges if e.hash_function == "HashV1"]
+    receivers = Counter(e.consumer for e in routes)
+    stages = graph.stage_map()
+    local = set()
+    for edge in routes:
+        if receivers[edge.consumer] != 1:
+            continue
+        source = stages[edge.consumer].inputs[edge.consumer_input]
+        if any(schemas[source][key].nullable for key in edge.keys):
+            local.add(edge.id)
+    return frozenset(local)
 
 
 def validate_edge(edge: StageEdge, path: str) -> None:

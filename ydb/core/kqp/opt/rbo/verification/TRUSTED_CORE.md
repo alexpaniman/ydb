@@ -1222,19 +1222,41 @@ The storage interpreter checks the column named
 by the captured unary predicate. In `kqp_olap_compiler.cpp`, CompileExists
 emits IS_NULL for `empty` and inverts the result for `exists`.
 
+#### Comparing shuffle keys
+
+The [symbolic router](rbo_verifier/stages.py) shares a function of the
+stored codes. The [join proof](rbo_verifier/physical_folding.py) needs
+a stronger fact. Every matching pair must have equal codes in every
+position of the routing vector. Both checks use the
+[type rules](rbo_verifier/types.py). The router allows collisions.
+A counterexample using a particular task assignment still needs runtime
+confirmation.
+
 DQ HashV2 uses the same partition function for equal mathematical integers
 across supported widths on the 64-bit YDB runtime built with bundled libc++.
 Both row and block paths hash the unwrapped DataType. Integer hashing converts
 the value to `size_t` before the common hash combination and spreading steps.
 ColumnShardHashV1 retains its separate key representation. The native reader
 uses this rule both in the row evaluator and in partitioned join proofs.
+Bool and temporal slots each use their own exact representation.
 
 For Decimal, the row and block HashV2 implementations combine the two halves
 of the stored coefficient. Precision is absent from both halves. At a fixed
 scale, equal keys have identical codes, including null-equal NaN. Across
-scales, numerical equality does not imply co-location. The row encoder uses
-separate functions by scale and the physical join proof requires the same
-scale for corresponding shuffle keys. See [the two-task check](FINDINGS.md#equal-decimal-values-can-reach-different-tasks-before-a-semi-join).
+scales, numerical equality does not imply co-location. The row encoder
+still routes identical codes such as zero or infinity together. The
+physical join proof requires the same scale for corresponding shuffle
+keys. See [the two-task check](FINDINGS.md#equal-decimal-values-can-reach-different-tasks-before-a-semi-join).
+
+For HashV1, [row and block senders](../../../../../library/yql/dq/runtime/dq_output_consumer.cpp)
+differ on present Optional values. The block sender
+[combines a tag with the value hash](../../../../../../yql/essentials/public/udf/arrow/block_item_hasher.h).
+The [query builder](../physical_conversion/kqp_rbo_physical_query_builder.cpp)
+disables block propagation into a stage with multiple HashV1 inputs.
+For a lone HashV1 input with an optional key the capture leaves this
+choice open. The verifier keeps a deterministic route within that edge
+and cannot use it to establish agreement with a different edge. This
+also applies to a route inherited through a Map or a previous join.
 
 
 ## Symbolic query inputs
