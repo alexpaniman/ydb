@@ -303,6 +303,34 @@ def _distinct_strategies(before, after, before_evaluation):
                 return
 
 
+def partition_lookup_match(before, after, schemas, row_bound, *, match_scalar_errors=False):
+    """Match complete result signatures after checking the row's own partition."""
+    def has_window_lookup(window_plan, join_plan):
+        groups = {n.id for n in join_plan.nodes if isinstance(n, Aggregate) and n.phase == "undefined"}
+        return (groups and any(isinstance(n, Join) and (n.left in groups or n.right in groups) for n in join_plan.nodes)
+                and any(isinstance(n, Project) and any(c.expression.kind in WINDOW_PARTITION_KINDS for c in n.columns)
+                        for n in window_plan.nodes))
+
+    if (before.semantic_mode != after.semantic_mode or any(s is None for s in schemas)
+            or not (has_window_lookup(before.plan, after.plan) or has_window_lookup(after.plan, before.plan))):
+        return None
+
+    identifiers = {}
+
+    def intern(key):
+        return identifiers.setdefault(key, len(identifiers))
+
+    rules = RewriteRules(fold_distinct=True, fold_partition_joins=True, match_scalar_errors=match_scalar_errors)
+    try:
+        left, right = (
+            result_signature(snapshot, intern, before_evaluation=True, row_bound=row_bound, schemas=schema, rules=rules)
+            for snapshot, schema in zip((before, after), schemas)
+        )
+    except OutsideAlgebra:
+        return None
+    return _agreement(left, "partition_window_and_grouped_lookup") if left == right else None
+
+
 def proven_observation(before, after, **options) -> str | None:
     """Use only the observation kind where the enclosing rule supplies the rest of the proof."""
     match = signature_match(before, after, **options)
@@ -386,26 +414,9 @@ def signature_match(
         except OutsideAlgebra:
             pass
 
-    def has_window_lookup(window_plan, join_plan):
-        groups = {n.id for n in join_plan.nodes if isinstance(n, Aggregate) and n.phase == "undefined"}
-        return (groups and any(isinstance(n, Join) and (n.left in groups or n.right in groups) for n in join_plan.nodes)
-                and any(isinstance(n, Project) and any(c.expression.kind in WINDOW_PARTITION_KINDS for c in n.columns)
-                        for n in window_plan.nodes))
-
-    if (before_evaluation and all(s is not None for s in schemas)
-            and (has_window_lookup(before.plan, after.plan) or has_window_lookup(after.plan, before.plan))):
-        # A grouped lookup and a Window have different operator trees. Try
-        # their shared bag interpretation only after the ordinary proof.
-        try:
-            rules = RewriteRules(fold_distinct=True, fold_partition_joins=True, match_scalar_errors=match_scalar_errors)
-            left, right = (
-                result_signature(snapshot, intern, before_evaluation=True, row_bound=row_bound, schemas=schema, rules=rules)
-                for snapshot, schema in zip((before, after), schemas)
-            )
-            if left == right:
-                return _agreement(left, "partition_window_and_grouped_lookup")
-        except OutsideAlgebra:
-            pass
+    if before_evaluation and (match := partition_lookup_match(
+            before, after, schemas, row_bound, match_scalar_errors=match_scalar_errors)):
+        return match
     if before_evaluation and all(s is not None for s in schemas):
         return _match_filtered_joins((before, after), schemas, intern, row_bound, match_scalar_errors)
     return None

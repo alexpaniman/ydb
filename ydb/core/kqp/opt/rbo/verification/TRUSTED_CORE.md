@@ -476,7 +476,9 @@ the exact bits. The [aggregate contracts](rbo_verifier/aggregate_types.py)
 admit both widths for key selection, `SOME`, counting and extrema, including
 their checked intermediate and final phases. Only Double has an arithmetic
 schedule for SUM and AVG. A staged floating grouping key requires key-only
-deduplication, DISTINCT aliases or counts. These checks do not certify
+deduplication, DISTINCT aliases or simple reductions whose values are
+independent of the chosen tuple. These include counts, modular integer
+sums and exact extrema. These checks do not certify
 storage pushdown or a particular tie choice in a database execution.
 
 The [scalar adapter](native_adapter/scalars.py) reads ASCII decimal
@@ -2524,7 +2526,11 @@ Only the detail input supplies observable floating values. A shared
 aggregate with any other surviving use still undergoes all ordinary
 grouping checks. The [controls](native_adapter/tests/test_window_context.py)
 replace the original key by the representative and replay pairs of
-signed zeros and distinct NaNs.
+signed zeros and distinct NaNs. A [staged expansion](rbo_verifier/peer_selection.py)
+must also prove that every partition meets in one final task, that the
+join reattaches each row exactly once and that the terminal order
+survives the merge. Only then can it use the same result comparison
+as the logical proof.
 
 A global group attaches
 through a cross join. With a required argument, each detail row contributes

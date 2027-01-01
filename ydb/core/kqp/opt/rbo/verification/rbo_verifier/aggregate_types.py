@@ -44,6 +44,19 @@ def validate_aggregate_options(node: Aggregate, path: str) -> None:
             _bool(trait.state.nullable, f"{location}.state.nullable")
 
 
+def stable_companion(trait: AggregateTrait) -> bool:
+    """This lane is independent of every choice of representative and visit.
+
+    Counts and integer sums use modular addition. Exact extrema cannot
+    observe a different payload from an equally ranked occurrence.
+    """
+    if trait.distinct or trait.unwrap or trait.state is not None:
+        return False
+    return (trait.function == "count" and trait.output_type == "Uint64"
+            or trait.function in {"min", "max"} and is_exact_group_type(trait.output_type)
+            or trait.function == "sum" and trait.output_type in INTEGER_TYPES)
+
+
 def infer_aggregate_schema(
     node: Aggregate,
     input_schema: Mapping[str, Column],
@@ -53,15 +66,12 @@ def infer_aggregate_schema(
     """Check grouping and combinations of reductions before each individual result."""
     binary64_mode = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
     _unique(node.keys, f"node {node.id!r}.keys")
-    # DISTINCT arguments can be grouped locally and after the hash
-    # exchange. A plain count or sum of counts also ignores the choice
-    # of representative among zeros or NaNs.
+    # Keep one representative choice for the entire tuple of zeros or
+    # NaNs. Other reduction lanes must not depend on which one won.
     logical_group = snapshot.stage_graph is None and node.phase == "undefined"
-    count_op = {"intermediate": "count", "final": "sum"}.get(node.phase)
-    counts = all(t.function == count_op and t.output_type == "Uint64" and not t.distinct
-                 and not t.unwrap and t.state is None for t in node.aggregates)
     # DistinctAll returns aliases of the chosen tuple, validated below.
-    staged_keys = snapshot.stage_graph is not None and count_op is not None and (node.distinct_all or counts)
+    staged_keys = (snapshot.stage_graph is not None and node.phase in {"intermediate", "final"}
+                   and (node.distinct_all or all(map(stable_companion, node.aggregates))))
     floating_keys = binary64_mode and (logical_group or staged_keys)
     for key in node.keys:
         if key not in input_schema:
@@ -96,10 +106,7 @@ def infer_aggregate_schema(
         for t in node.aggregates:
             if t.function == "some":
                 continue
-            stable = (t.function == "count"
-                      or t.function in {"min", "max"} and is_exact_group_type(t.output_type)
-                      or t.function == "sum" and t.output_type in INTEGER_TYPES)
-            if t.distinct or t.unwrap or not stable:
+            if not stable_companion(t):
                 _fail(f"node {node.id!r}.aggregates", "unsupported reduction alongside some")
 
     output_names = (() if node.distinct_all else node.keys) + tuple(

@@ -17,7 +17,7 @@ from native_adapter.lower import Lowerer, lower
 from native_adapter.window_context import read_program
 from rbo_verifier.ir import Snapshot, SnapshotError, parse_snapshot
 from rbo_verifier.verify import (
-    VerificationError, build_transformation_pair_problem, native_context_requirement, replay_input, solve,
+    VerificationError, build_problem, build_transformation_pair_problem, native_context_requirement, replay_input, solve,
 )
 
 from .test_adapter import Fixture, SOLVER, data_type, hx, row_type
@@ -204,6 +204,38 @@ def private_scans(raw):
     return raw
 
 
+def staged_partition(dtype, function):
+    """Two reads and a split reduction reattached by a floating peer comparison."""
+    from rbo_verifier.ir import Stage, StageEdge, StageGraph, StageOutput
+
+    def stage(name, ids, inputs=(), storage=None):
+        return Stage(name, tuple(ids), tuple(inputs), (StageOutput(0, ids[-1]),), storage)
+
+    initial, expanded = (Lowerer(raw).run(parsed=True) for raw in floating_partition_pair(dtype, function))
+    scan, rows, copy, group, join, sort, root = expanded.plan.nodes
+    partial = replace(group, id="partial", phase="intermediate",
+                      aggregates=tuple(replace(t, output=t.output + "p") for t in group.aggregates))
+    final = replace(group, phase="final", input=partial.id,
+                    aggregates=tuple(replace(t, input=t.output + "p") for t in group.aggregates))
+    scan = replace(scan, storage="column")
+    initial = replace(initial, plan=replace(initial.plan, nodes=(scan, *initial.plan.nodes[1:])))
+    second = replace(scan, id="second")
+    copy = replace(copy, input=second.id)
+    sort = replace(sort, phase="intermediate")
+    stages = (stage("input", (second.id, copy.id, partial.id), storage="column"),
+              stage("groups", (final.id,), (partial.id,)),
+              stage("read", (scan.id, rows.id), storage="column"),
+              stage("attach", (join.id, sort.id), (rows.id, group.id)),
+              stage("result", (root.id,), (sort.id,)))
+    edges = (StageEdge("key", "input", "groups", 0, 0, 0, "hash_shuffle", group.keys, "HashV2", False),
+             StageEdge("probe", "read", "attach", 0, 0, 0, "map"),
+             StageEdge("matches", "groups", "attach", 0, 0, 1, "broadcast"),
+             StageEdge("ordered", "attach", "result", 0, 0, 0, "merge", order=sort.order))
+    plan = replace(expanded.plan, nodes=(second, copy, partial, final, scan, rows, join, sort, root))
+    graph = StageGraph("result", stages, edges, native_block_joins=frozenset({join.id}))
+    return initial, replace(expanded, plan=plan, stage_graph=graph)
+
+
 class FloatingPartitionTest(unittest.TestCase):
     @staticmethod
     def check(left, right, bound=10**18, **options):
@@ -244,6 +276,37 @@ class FloatingPartitionTest(unittest.TestCase):
         self.assertIsNotNone(self.check(before, after, structural_only=True))
         after["operators"][-1]["fields"]["order"][0]["column"] = "8"
         self.assertIsNone(self.check(before, after, structural_only=True))
+
+    def test_partial_reductions_keep_the_complete_partition_and_hidden_representative(self):
+        for dtype in ("Float", "Double"):
+            for fn in ("sum", "min", "max"):
+                with self.subTest(dtype=dtype, fn=fn):
+                    left, right = staged_partition(dtype, fn)
+
+                    def check(after):
+                        return build_problem(left, after, 10**18, 5000, use_physical_congruence=True, structural_only=True)
+
+                    self.assertEqual(check(right).proof_method, "physical_plan_congruence")
+                    nodes = right.plan.nodes
+                    join = nodes[-3]
+                    broken = replace(join, predicate=replace(join.predicate, null_safe=False))
+                    self.assertIsNone(check(replace(right, plan=replace(
+                        right.plan, nodes=(*nodes[:-3], broken, *nodes[-2:])))))
+                    graph = right.stage_graph
+                    # Routing the incoming partial by its sum can split a partition.
+                    key = replace(graph.edges[0], keys=("2p",))
+                    self.assertIsNone(check(replace(right, stage_graph=replace(graph, edges=(key, *graph.edges[1:])))))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_null_partition_survives_the_staged_lookup(self):
+        left, right = staged_partition("Float", "sum")
+        nodes = right.plan.nodes
+        join = nodes[-3]
+        broken = replace(join, predicate=replace(join.predicate, null_safe=False))
+        bad = replace(right, plan=replace(right.plan, nodes=(*nodes[:-3], broken, *nodes[-2:])))
+        problem = build_problem(left, bad, 1, 5000, explicit_rows=True)
+        seed = {"T": [{"k": 10, "x": 5, "y": None}]}
+        self.assertEqual(replay_input(problem, SOLVER, seed, timeout_ms=5000).status, "COUNTEREXAMPLE")
 
 
 class GroupedJoinReplayTest(unittest.TestCase):
