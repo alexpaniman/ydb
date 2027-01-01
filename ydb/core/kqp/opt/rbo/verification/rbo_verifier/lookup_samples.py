@@ -53,7 +53,9 @@ def _groups(table, tests):
 
     If one branch admits every value of a field and another branch
     admits only its low endpoint, try two rows in the broad branch
-    and a pair straddling the cutoff in the narrow branch.
+    and a pair straddling the cutoff in the narrow branch. Two
+    adjacent values in the broad branch also exercise self-joins
+    on a predecessor or successor with a missing neighbor.
     """
     if not 3 <= len(tests) <= _MAX_ROWS:
         return
@@ -82,6 +84,7 @@ def _groups(table, tests):
             else:
                 continue
             yield [*pair, row, {**row, key: other}]
+        yield [pair[0], {**partial, key: lo + 1}]
 
 
 def _unit(field):
@@ -177,7 +180,7 @@ def _suggest(snapshot, bound):
 
 def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
     """Offer a few complete inputs under the caller's original restrictions."""
-    if default_rows(bound) < 3 or any(
+    if default_rows(bound) < 2 or any(
         not isinstance(s, Snapshot) or s.stage_graph is not None or s.plan.subplans
         or any(t.derived_from is not None for t in s.tables) for s in pair
     ):
@@ -196,7 +199,7 @@ def lookup_difference(pair, bound, solver, observation, budget_ms: int) -> Resul
     """Spend a bounded fraction of the comparison budget on concrete probes."""
     from .verify import replay_transformation_input
 
-    if budget_ms < 100 or default_rows(bound) < 3:
+    if budget_ms < 100 or default_rows(bound) < 2:
         return None
     deadline = time.monotonic() + budget_ms / 1000
     try:

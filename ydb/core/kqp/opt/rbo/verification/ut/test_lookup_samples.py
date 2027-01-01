@@ -57,10 +57,16 @@ def _pair(*, partial=False):
 class LookupSamplesTest(unittest.TestCase):
     def test_partial_alternatives_visit_a_boundary(self):
         pair = _pair(partial=True)
-        a, b = lookup_samples(pair, 4)
+        a, b, adjacent = lookup_samples(pair, 4)
         self.assertIn({"id": 4, "zone": 8, "band": None}, a.tables["regions"] + b.tables["regions"])
         self.assertIn({"id": 4, "zone": 2, "band": 16}, a.tables["regions"] + b.tables["regions"])
-        self.assertFalse(list(lookup_samples(pair, 3)))
+        self.assertEqual(adjacent.tables["regions"], [
+            {"id": 1, "zone": 4, "band": 5}, {"id": 2, "zone": 4, "band": 6},
+        ])
+        for rows in (2, 3):
+            self.assertEqual(list(lookup_samples(pair, rows)), [adjacent])
+        self.assertFalse(list(lookup_samples(pair, 1)))
+        self.assertFalse(list(lookup_samples(pair, TableRowBounds(4, {"quotes": 1}))))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_replay_preserves_limits_and_the_exact_input(self):

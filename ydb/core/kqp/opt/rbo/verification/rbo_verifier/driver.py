@@ -451,7 +451,7 @@ def _early_difference(request: _Comparison, sample: RowBound, construction_ms: i
     """
     budget = max(1, construction_ms // 3) if construction_ms is not None else solver_ms // 3
     solver = request.options.solver
-    if request.pair_diagnostics and default_rows(request.bound) >= 3:
+    if request.pair_diagnostics and default_rows(request.bound) >= 2:
         from .lookup_samples import lookup_difference
 
         started = time.monotonic()

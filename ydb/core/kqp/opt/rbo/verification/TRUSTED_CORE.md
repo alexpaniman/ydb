@@ -5624,7 +5624,9 @@ fields remain free to satisfy the original storage keys.
 [Repeated lookups](rbo_verifier/lookup_samples.py) can require different
 groups on several branches of the same comparison. Equalities with
 integer literals suggest lookup rows. A partial key and two complete
-keys can also suggest adjacent rows on opposite sides of a cutoff.
+keys can also suggest rows on opposite sides of a cutoff. Two adjacent
+values under the partial key test predecessor and successor lookups
+even at a bound of two.
 The search fills a referencing table with one row per lookup, varying
 one aggregate input at a time. It tries up to four databases of at
 most six rows per table. Inferred source names, key relationships and
