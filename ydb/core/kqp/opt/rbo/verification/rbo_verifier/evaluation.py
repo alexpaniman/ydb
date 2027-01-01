@@ -245,8 +245,7 @@ class Evaluation:
         if abstract is not None:
             proof = ScheduleProof((MismatchBranch("shared_arithmetic_calls", abstract),))
             mismatch = replace(mismatch, sufficient_proofs=(proof, *mismatch.sufficient_proofs))
-        if scalar.text_functions:
-            scalar.text_literals.constrain(scalar.script, scalar.text_functions, self.database.witness, scalar.parameters)
+        scalar.constrain_text_inputs(self.database.witness)
         return assemble_problem(
             scalar.script, self.database.witness, mismatch, self.domain_exclusions(),
             row_bound=row_bound, method=method, solver_row_bound=solver_row_bound,

@@ -316,9 +316,11 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
     searches = [(bound, False)]
     if any(table_rows(bound, t) > 2 for t in before.tables if not t.derived_from):
         searches.insert(0, (at_most_rows(bound, 2), inputs.proof_only))
-    if timing == "producer" and not all(sites.values()):
-        # A newly eager guard often differs on the lookup alone. Elide
-        # unrelated probe tables before allocating their join products.
+    if timing == "producer" or all(sites.values()):
+        # A changed lookup can trip just one guard, including when both
+        # plans check a count and the consumer reads the lookup table
+        # again. Keep the whole plans but start with other tables empty.
+        # Only a difference in errors can complete this sample.
         tables = _lookup_tables(plans)
         small, _ = searches[0]
         empty = {t.name: 0 for t in before.tables if not t.derived_from and t.name not in tables

@@ -275,6 +275,11 @@ class Encoder:
         self.list_parameters: dict[str, ListParameter] = {}
         self._parameter_types: dict[str, ValueType] = {}
 
+    def constrain_text_inputs(self, tables) -> None:
+        """Close shared text facts after evaluating every consumer of this input."""
+        if self.text_functions:
+            self.text_literals.constrain(self.script, self.text_functions, tables, self.parameters)
+
     def register_parameters(self, declarations: Mapping[str, ValueType]) -> None:
         for name, declared in declarations.items():
             if not isinstance(name, str) or len(name) < 2 or not name.startswith("$"):

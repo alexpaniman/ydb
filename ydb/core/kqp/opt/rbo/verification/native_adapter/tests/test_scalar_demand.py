@@ -306,13 +306,42 @@ class ScalarTimingTests(unittest.TestCase):
         hit = self.check(before, after, "independent")
         self.assertEqual((hit["witness_method"], hit["witness_error_side"]), ("function_independent", "after"))
         self.assertEqual(hit["guards"][0]["timing"], "producer")
-        # Both plans can succeed. An arbitrary TRUE from EndsWith cannot
-        # establish an actual difference from an always-false result.
+        # Both plans can succeed. The literal suffix is a known TRUE.
         false = Expr("literal", result_type="Bool", nullable=False, value=False)
         changed = label(b, Expr("and", (ends, false)))
         report = self.check(before, changed, "consumer")
+        self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertTrue(report["parameters"]["$s"].endswith("!@"))
+        self.assertEqual(report["outcomes"], {"before": "success", "after": "success"})
+        # Even with a plausible string, an unconstrained TRUE cannot
+        # establish a difference. Replay must reject that model.
+        with mock.patch("rbo_verifier.scalar.Encoder.constrain_text_inputs", return_value=None):
+            report = self.check(before, changed, "consumer")
         self.assertEqual(report["status"], "UNKNOWN")
         self.assertNotIn("witness", report)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_two_checked_counts_can_differ_on_a_shared_parsed_date(self):
+        base = GlobalScalarTests.same_table(pair()[1])
+        lookup, probe, group, *tail = base.plan.nodes
+        text = Expr("parameter", parameter="$day", result_type="String", nullable=False)
+        parsed = Expr("text_call", (text,), result_type="Date", nullable=True, fingerprint="ParseDate")
+        target = Expr("literal", result_type="Date", nullable=False, value=10276)
+
+        def plan(condition):
+            keep = Filter("filter", lookup.id, condition)
+            nodes = (lookup, probe, keep, replace(group, input=keep.id), *tail)
+            return replace(base, plan=replace(base.plan, nodes=nodes))
+
+        before = plan(Expr("eq", (parsed, target)))
+        after = plan(Expr("literal", result_type="Bool", nullable=False, value=False))
+        for mode in ("producer", "consumer", "independent"):
+            result = self.check(before, after, mode)
+            self.assertEqual(result["status"], "COUNTEREXAMPLE_CONDITIONAL")
+            self.assertEqual(result["parameters"], {"$day": "1998-02-19"})
+            self.assertEqual(result["witness_error_side"], "before")
+            self.assertEqual(result["witness_method"], "function_independent")
+            self.assertEqual(result["sample_bounds"]["table_row_bounds"], {"P": 0, "A": 0})
 
     def test_matching_probe_and_lookup_avoid_row_expansion_in_both_directions(self):
         a, b = pair()

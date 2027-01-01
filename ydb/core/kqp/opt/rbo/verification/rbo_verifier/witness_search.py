@@ -69,12 +69,13 @@ def shuffle_sample(problem: Problem) -> tuple[smt.Term, tuple[tuple[str, dq_hash
     return smt.and_(*hints), inputs
 
 
-def literal_text(problem: Problem) -> Iterator[tuple[str, smt.Term]]:
+def literal_text(problem: Problem, *, require_present: bool = True) -> Iterator[tuple[str, smt.Term]]:
     """Try concrete short strings before arbitrary order representatives.
 
     An absent input slot has no pinned payload during replay. Make the
     string-bearing rows present so speculative size checks see concrete
-    strings too. This is a search hint, never a premise for a verdict.
+    strings too. A demand diagnostic can leave presence free to allow
+    empty probes. This is a search hint, never a premise for a verdict.
     """
     if not problem.model.abstract_text:
         return
@@ -96,8 +97,9 @@ def literal_text(problem: Problem) -> Iterator[tuple[str, smt.Term]]:
             strings = [c for c in row.cells.values() if c.type in STRING_TYPES]
             if not strings:
                 continue
-            sample.append(row.present)
-            pins.append(row.present)
+            if require_present:
+                sample.append(row.present)
+                pins.append(row.present)
             for cell in strings:
                 hint = suggest(cell)
                 pins.append(hint)

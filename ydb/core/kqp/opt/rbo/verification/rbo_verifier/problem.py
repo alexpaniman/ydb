@@ -486,6 +486,7 @@ def diagnostic_problem(database: Database, scalar: Encoder, branch: MismatchBran
         raise VerificationError("database and scalar encoder must share one script")
     if not isinstance(branch, MismatchBranch):
         raise VerificationError("a diagnostic needs one predicate")
+    scalar.constrain_text_inputs(database.witness)
     scalar.script.assert_obligation(branch.predicate)
     return Problem(_scope=_ProofScope(
         scalar.script, database.witness, database.row_bound, branch, model=ModelSemantics.encoded(database, scalar),

@@ -333,8 +333,7 @@ def query_diagnostic_obligations(
     def requested(remaining):
         return (problem.witness_values(remaining) if include_inputs else ()) + extra_values
 
-    budget = SolverBudget.start(timeout_ms)
-    for branch in branches:
+    def check(branch, budget):
         diagnostic = problem.probe(branch)
         answer = smt_process.query_obligation(diagnostic, solver, requested if include_inputs or extra_values else (), budget, branch)
         if confirm_input is not None and answer.status == "sat":
@@ -342,7 +341,23 @@ def query_diagnostic_obligations(
             if text_witness_error(problem, values) or not replay.forced_on_input(
                     problem, solver, budget, replay.input_constraints(problem, values), confirm_input(values)):
                 answer = SolverQuery("unknown", {}, "diagnostic is not established on the decoded input")
-        yield answer
+        return answer
+
+    budget = SolverBudget.start(timeout_ms)
+    sample = None
+    if confirm_input is not None and problem.model.abstract_text:
+        sample = next(witness_search.literal_text(problem, require_present=False), None)
+    for branch in branches:
+        if sample is not None and (part := budget.share(3, 1500)) is not None:
+            # A canonical text often fixes an otherwise uninterpreted
+            # parser. Replay the caller's full claim with only the inputs
+            # fixed. A failed trial cannot rule out the original branch.
+            name, hint = sample
+            answer = check(MismatchBranch(name, smt.and_(branch.predicate, hint)), part)
+            if answer.status == "sat":
+                yield answer
+                continue
+        yield check(branch, budget)
 
 
 def solve(

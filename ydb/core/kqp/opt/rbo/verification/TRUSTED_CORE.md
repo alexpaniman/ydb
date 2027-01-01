@@ -4699,6 +4699,14 @@ function results free. For a full conditional counterexample it must
 also refute agreement of the original results. An arbitrary answer from
 a text function is insufficient to show a difference.
 
+The timing check uses the same literal and storage facts as an ordinary
+comparison. It tries short text inputs while allowing an empty probe.
+For example, `ParseDate` has an exact result on an ISO day literal.
+This hint only proposes an input. An inconclusive replay or UNSAT on
+the hinted branch leaves the complete query outstanding. The checker
+may also try the lookup tables alone when both plans have checks. Only
+a confirmed difference in errors can complete this smaller search.
+
 For a keyed lookup, consumer timing considers exactly the matched groups.
 The solver tests presence, a non-NULL count and a count above one on the
 **same joined row**. A probe that matched a good group cannot trigger the
