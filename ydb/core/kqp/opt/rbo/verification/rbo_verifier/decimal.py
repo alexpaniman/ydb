@@ -567,7 +567,7 @@ def multiply(
 
     product = smt.mul(left, right)
     if right_is_decimal and decimal_type.scale:
-        product = _round_divide(product, 10**decimal_type.scale)
+        product = smt.round_divide(product, 10**decimal_type.scale)
     finite_product = _saturate_finite(product, decimal_type.precision)
 
     left_is_inf = _is_inf(left)
@@ -775,7 +775,7 @@ def _cast_decimal(value: smt.Term, source: Type, target: Type) -> smt.Term:
     if source.scale > target.scale:
         scaled = smt.ite(
             _normal(value, MAX_PRECISION),
-            _round_divide(value, 10**(source.scale - target.scale)),
+            smt.round_divide(value, 10**(source.scale - target.scale)),
             value,
         )
         return _check_bounds(scaled, target.precision)
@@ -878,24 +878,6 @@ def _add_or_subtract(
     return smt.ite(all_normal, raw, overflow)
 
 
-def _round_divide(value: smt.Term, divisor: int) -> smt.Term:
-    """Divide by a positive constant, rounding to nearest with even ties.
-
-    SMT div floors for either sign of the dividend. Adding half a divisor
-    before flooring rounds to nearest with ties toward positive infinity.
-    For even d, exactly the inputs 2*k*d + d/2 tie with an even lower
-    neighbor. SMT mod returns d/2 on these inputs even for negative k.
-    """
-    if divisor == 1:
-        return smt.div(value, divisor)
-    half = smt.int_value(divisor // 2)
-    nearest = smt.div(smt.add(value, half), divisor)
-    if divisor % 2:
-        return nearest
-    lower_even_tie = smt.eq(smt.mod(value, 2 * divisor), half)
-    return smt.sub(nearest, smt.ite(lower_even_tie, smt.ONE, smt.ZERO))
-
-
 def _round_ratio(numerator: smt.Term, denominator: smt.Term) -> smt.Term:
     """Reproduce ``NDecimal::Div``'s exact signed integer rounding.
 
@@ -911,7 +893,7 @@ def _round_ratio(numerator: smt.Term, denominator: smt.Term) -> smt.Term:
     if denominator.operation == "int":
         assert isinstance(denominator.atom, int)
         if denominator.atom > 0:
-            return _round_divide(numerator, denominator.atom)
+            return smt.round_divide(numerator, denominator.atom)
 
     numerator_negative = smt.lt(numerator, smt.ZERO)
     denominator_negative = smt.lt(denominator, smt.ZERO)

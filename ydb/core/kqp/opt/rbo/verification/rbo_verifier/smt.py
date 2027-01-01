@@ -609,6 +609,24 @@ def mod(term: Term, modulus: int) -> Term:
     return Term(INT, "mod", (term, int_value(modulus)))
 
 
+def round_divide(value: Term, divisor: int) -> Term:
+    """Divide by a positive constant, rounding to nearest with even ties.
+
+    SMT div floors for either sign of the dividend. Adding half a divisor
+    before flooring rounds to nearest with ties toward positive infinity.
+    For even d, exactly the inputs 2*k*d + d/2 tie with an even lower
+    neighbor. SMT mod returns d/2 on these inputs even for negative k.
+    """
+    if divisor == 1:
+        return div(value, divisor)
+    half = int_value(divisor // 2)
+    nearest = div(add(value, half), divisor)
+    if divisor % 2:
+        return nearest
+    lower_even_tie = eq(mod(value, 2 * divisor), half)
+    return sub(nearest, ite(lower_even_tie, ONE, ZERO))
+
+
 def _require(term: Term, sort: str) -> None:
     if not isinstance(term, Term):
         raise SmtError(f"expected an SMT term, got {type(term).__name__}")

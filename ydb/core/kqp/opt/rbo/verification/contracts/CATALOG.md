@@ -180,7 +180,7 @@ Type identity matters even when two payloads have the same SMT sort.
 
 ## Canonical expression kinds
 
-119 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/operations.py](../rbo_verifier/operations.py).
+120 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/operations.py](../rbo_verifier/operations.py).
 
 | Group | Rule | Arity | Result | Kinds |
 | --- | --- | --- | --- | --- |
@@ -201,7 +201,7 @@ Type identity matters even when two payloads have the same SMT sort.
 | `Conversions` | conversion | 1 | declared | cast_decimal, cast_integral, decimal_to_int, utf8_bytes, widen_integral, wrap_integral |
 | `Stable serialization` | pickle | 1 | declared | stable_pickle |
 | `Product constructor` | product | 1..32 | declared | product |
-| `Double conversions` | binary64 | 1 | declared | cast_double, double_to_int |
+| `Floating conversions` | binary64 | 1 | declared | cast_double, cast_float, double_to_int |
 | `Double operations` | binary64 | 1 | declared | abs_double, ceil_double, floor_double, is_finite_double, is_inf_double, is_nan_double, negate_double, sqrt_double, trunc_double |
 | `Double rounding` | binary64 | 2 | declared | round_double |
 | `Time operations` | temporal | 1 | declared | int_to_utc, interval_from_days, interval_from_hours, interval_from_microseconds, interval_from_milliseconds, interval_from_minutes, interval_from_seconds, temporal_to_int, timestamp_from_microseconds, timestamp_from_milliseconds, timestamp_from_seconds, to_date, to_date32, to_datetime, to_datetime64, to_days, to_hours, to_interval, to_interval64, to_microseconds, to_milliseconds, to_minutes, to_seconds, to_timestamp, to_timestamp64, utc_day, utc_hour, utc_iso_week, utc_microsecond, utc_millisecond, utc_minute, utc_month, utc_ordinal, utc_second, utc_start_day, utc_start_month, utc_start_quarter, utc_start_week, utc_start_year, utc_week, utc_weekday, utc_year |
@@ -259,7 +259,7 @@ Read each row after type checking. Effects describe a single operation. Reusing 
 | `binding or value` | input declaration | no local error | same inputs | admit | no | column |
 | `binding or value` | input declaration | no local error | same inputs | admit | yes | bound, literal, null, parameter, void |
 | `three-valued fold` | three-valued logic | no local error | same inputs | admit | yes | and, or |
-| `row expression` | propagate | no local error | same inputs | admit | yes | cast_decimal, cast_double, in, not, utf8_bytes |
+| `row expression` | propagate | no local error | same inputs | admit | yes | cast_decimal, cast_double, cast_float, in, not, utf8_bytes |
 | `row expression` | required | no local error | same inputs | admit | no | decimal_column_lt, decimal_row_lt |
 | `row expression` | required if null-safe | no local error | same inputs | admit | yes | eq, gt, gte, lt, lte |
 | `row expression` | lookup and list mode | no local error | same inputs | decline | no | in_parameter |

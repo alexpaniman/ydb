@@ -477,9 +477,21 @@ aggregates or a particular tie choice in a database execution.
 
 The [scalar adapter](native_adapter/scalars.py) admits a Float literal
 only when its decimal spelling is exactly representable in binary32.
-It stores the exact binary64 widening and retains the Float slot while
-checking operators. A mixed comparison with Double can use that widening
-directly. The same holds for arithmetic whose result is Double.
+Its native slot and its IR payload both have 32 bits. A materialized
+conversion to Double widens finite values exactly. Conversion to Float
+has separate normal and subnormal rounding paths, preserves the sign
+of zero and overflows to signed infinity. Both conversions preserve
+the NaN class and leave the exact NaN bits to a shared function.
+
+The [explicit conversion kernel](rbo_verifier/floating_casts.py)
+normalizes a present integer in six fixed shifts. The leading bit ends
+at position 63. It then rounds once to 24 or 53 significant bits,
+breaking ties to even. This matters for `Uint64` to `Float`, where
+going through `Double` could round twice. The
+[conversion tests](ut/test_floating_casts.py) compare integer distances
+to neighboring binary32 values and check both sides of each floating
+exponent boundary. The reduction kernel can still abstract a conversion
+inside a large arithmetic tree.
 
 For arithmetic producing Float, computing in binary64 could miss
 rounding. The adapter handles one exact case. For integer zero and a
@@ -489,10 +501,9 @@ All these results are representable without rounding. The rule excludes
 signed zero and subnormal literals.
 
 Otherwise a distinct deterministic function of the original operands
-for each operation and pair of input types can return any binary64
-payload. This includes every widened Float result. The adapter checks
-NULL propagation independently. This path accepts plain
-integer inputs and Float literals, with a nonzero constant divisor for
+for each operation and pair of input types can return any binary32
+payload. The adapter checks NULL propagation independently. This path
+accepts integer and Float inputs, with a nonzero constant divisor for
 division and remainder. A proof must hold for all interpretations and a candidate
 difference still needs [witness replay](#checking-a-witness-with-abstract-functions).
 
@@ -512,10 +523,9 @@ slot always return a present value for the admitted numeric inputs.
 No inverse, injectivity, arithmetic or ordering property follows from
 these contracts. A proof must hold for every allowed function.
 
-A projected Float from SafeCast has an abstract 32-bit result. It can
-participate in comparisons without assuming the conversion was exact.
-The [tests](native_adapter/tests/test_contracts.py) change the source
-column and check that an ambiguous mismatch yields `UNKNOWN`.
+For an explicit integer-to-Float cast the
+[tests](native_adapter/tests/test_contracts.py) change the source column
+and check the witness by independently rounding the projected inputs.
 [Formatting](rbo_verifier/text_facts.py) uses a separate function for
 each floating width on the original bits. It fixes only the spellings
 `-2`, `-1`, `-0.5`, `-0`, `0`, `0.5`, `1`, `2` and `4` for the corresponding
@@ -5339,16 +5349,17 @@ would additionally require the partitioning of its producer.
 [Stage assignment](../rules/assign_stages.cpp) and
 [hash propagation](../rules/propagate_hash_func_stage.cpp)
 
-For [Double join keys](native_adapter/relational.py) the adapter emits
+For [floating join keys](native_adapter/relational.py) the adapter emits
 a scalar condition inside the join. The [IR](rbo_verifier/plan_schema.py)
-still forbids Double in the list of exact keys. In particular, if two
-integers compare equal to a common Double, no rule can use those
+keeps floating slots out of the list of exact keys. If two
+integers compare equal to a common floating value, no rule can use those
 comparisons to substitute one original integer for the other.
 
 * [GetJoinKeyTypes](../kqp_rbo_utils.cpp) selects the common type for
-  symmetric joins and the retained type for sided joins. The adapter
-  accepts integer promotion to Double and declines a required narrowing
-  from Double. A materialized integer StrictCast has the same value.
+  symmetric joins and the retained type for sided joins. A logical key
+  uses the promoted comparison. Once an implementation has been selected,
+  a partial conversion must be visible. A materialized strict integer to
+  floating cast has the same value as the promoted operand.
   [ExpandOptionalDataCast](../physical_conversion/kqp_rbo_physical_strict_cast.cpp)
   tests the original integer against its converted value by promoting it
   again. This succeeds even when the conversion rounded the integer.

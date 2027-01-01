@@ -247,7 +247,7 @@ class PredicateTest(unittest.TestCase):
         narrow = reader.scalar(single, row, f.scope).expression["left"]
         self.assertEqual(narrow["kind"], "if")
         self.assertIn("Float.sub(Int32,Float)", narrow["then"]["else"]["fingerprint"])
-        self.assertEqual(narrow["then"]["then"]["value"], {"bits": "c000000000000000"})
+        self.assertEqual(narrow["then"]["then"]["value"], {"bits": "c0000000"})
         for expr in abstract:
             self.assertEqual(reader.scalar(expr, row, f.scope).expression["left"]["then"]["kind"], "opaque")
         self.assertEqual(reader.scalar(wide, row, f.scope).expression["left"]["kind"], "sub")

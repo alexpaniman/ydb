@@ -130,7 +130,7 @@ EFFECTS = _registry(OPERATIONS, (
     # the same input cannot change whether a correlated probe succeeds.
     (TEMPORAL_CASTS.keys(), Effects(Nulls.OVERLOAD, probe=Probe.ALWAYS)),
     (TEMPORAL_UNARY - {"int_to_utc", "temporal_to_int", *TEMPORAL_CASTS}, Effects(Nulls.OVERLOAD)),
-    ({"utf8_bytes", "cast_double"}, Effects(Nulls.PROPAGATE, probe=Probe.ALWAYS)),
+    ({"utf8_bytes", "cast_double", "cast_float"}, Effects(Nulls.PROPAGATE, probe=Probe.ALWAYS)),
     ({"integer_abs", "decimal_abs", *DOUBLE_UNARY}, Effects(Nulls.PROPAGATE)),
     ({"double_to_int"}, Effects(Nulls.PARTIAL)),
     ({"round_double", *SCALAR_EXTREMA, *BIT_OPERATIONS}, Effects(Nulls.OVERLOAD)),

@@ -409,13 +409,17 @@ class _Scope(NamedTuple):
         if not self.binary64_mode:
             _fail(path, "active Double expressions require explicit binary64 semantics")
         argument = self.infer(expr.args[0], f"{path}.arg")
+        if expr.kind in {"cast_double", "cast_float"}:
+            target, other = (DOUBLE, FLOAT) if expr.kind == "cast_double" else (FLOAT, DOUBLE)
+            if expr.source_type != argument.name or argument.name not in INTEGER_TYPES | {other}:
+                _fail(path, f"{expr.kind} requires the exact source slot of an integer or {other}")
+            if expr.result_type != target or expr.nullable != argument.nullable:
+                _fail(path, f"{expr.kind} must return {target} with the source nullability")
+            return ValueType(target, argument.nullable)
         expected_type = BOOL if expr.kind in DOUBLE_TESTS else DOUBLE
         if expr.result_type != expected_type or expr.nullable != argument.nullable:
             _fail(path, "binary64 unary result type and source nullability must match exactly")
-        if expr.kind == "cast_double":
-            if expr.source_type != argument.name or integer_bounds(argument.name) is None:
-                _fail(path, "cast_double requires its exact integral source type")
-        elif argument.name != DOUBLE:
+        if argument.name != DOUBLE:
             _fail(path, f"{expr.kind} requires a Double argument")
         return ValueType(expected_type, argument.nullable)
 

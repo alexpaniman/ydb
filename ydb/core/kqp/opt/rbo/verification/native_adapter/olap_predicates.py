@@ -6,7 +6,7 @@ a YQL lambda. Both paths check types before admitting a predicate.
 
 from rbo_verifier.ir import DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import (
-    DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, TEMPORAL_CASTS, TOTAL_TEXT_PREDICATES, UNICODE_TEXT, temporal_peers,
+    DATE_TIME_BOUNDS, FLOAT_TYPES, INTEGER_TYPES, STRING_TYPES, TEMPORAL_CASTS, TOTAL_TEXT_PREDICATES, UNICODE_TEXT, temporal_peers,
 )
 
 from .archive import require, unhex
@@ -21,9 +21,7 @@ _ASCII_KERNELS = {
 }
 
 
-_TYPES = STRING_TYPES | INTEGER_TYPES | {"Bool", "Double", *DATE_TIME_BOUNDS}
-_FLOATS = {"Float", "Double"}
-_LITERAL_TYPES = _TYPES | _FLOATS
+_TYPES = STRING_TYPES | INTEGER_TYPES | FLOAT_TYPES | {"Bool", *DATE_TIME_BOUNDS}
 _COMPARISONS = {"eq": "==", "neq": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
 _TEXT = {"string_contains": "StringContains", "starts_with": "StartsWith", "ends_with": "EndsWith"}
 _UNARY = {"minus": "Minus", "abs": "Abs", "just": "Just", "size": "Size"}
@@ -41,9 +39,8 @@ def _binary(name, left, right):
     if name in _COMPARISONS:
         # MiniKQL uses sign-aware comparisons even for mixed Int/Uint.
         # Arithmetic instead converts to the registered result slot.
-        mixed_double = "Double" in types and types <= INTEGER_TYPES | {"Double"}
-        require(len(types) == 1 or types <= STRING_TYPES or types <= _FLOATS or temporal_peers(left.type, right.type)
-                or mixed_double or types <= INTEGER_TYPES,
+        require(len(types) == 1 or types <= STRING_TYPES or temporal_peers(left.type, right.type)
+                or types <= INTEGER_TYPES | FLOAT_TYPES,
                 "unsupported OLAP comparison types")
         return _call(_COMPARISONS[name], left, right)
     if name in _TEXT:
@@ -55,10 +52,9 @@ def _binary(name, left, right):
         return _call("Coalesce", left, right)
     # AddYqlKernelBinaryFunc selects the ordinary MiniKQL overload.
     # Check its result descriptor, including optional integer remainders.
-    floating = types <= INTEGER_TYPES | _FLOATS and not types.isdisjoint(_FLOATS)
     if name in {"+", "-"} and types <= DATE_TIME_BOUNDS.keys():
         return _call(name, left, right)  # The scalar handler checks the temporal overload.
-    require(name in {"+", "-", "*", "/", "%"} and (types <= INTEGER_TYPES or floating), "unsupported OLAP binary predicate")
+    require(name in {"+", "-", "*", "/", "%"} and types <= INTEGER_TYPES | FLOAT_TYPES, "unsupported OLAP binary predicate")
     return _call(name, left, right)
 
 
@@ -77,7 +73,8 @@ def _total(expr):
         temporal = kind in {"add", "sub"} and expr["type"] in DATE_TIME_BOUNDS
         if not temporal and expr["type"] not in INTEGER_TYPES | {"Double"}:
             return False
-    elif kind not in {"null", "column", "bound", "utf8_bytes", "if_present", "if", "cast_double", *DOUBLE_UNARY, *TEMPORAL_CASTS,
+    elif kind not in {"null", "column", "bound", "utf8_bytes", "if_present", "if", "cast_double", "cast_float",
+                      *DOUBLE_UNARY, *TEMPORAL_CASTS,
                       "eq", "lt", "gt", "lte", "gte", "and", "or", "not", "exists"}:
         return False
     return all(_total(value) for value in expr.values() if isinstance(value, dict)) and all(
@@ -153,9 +150,9 @@ def olap_predicates(reader, node, schema, row, body, flow_type):
 
     def literal(root):
         term = nodes[root]
-        require(term["kind"] == "Callable" and unhex(term["content_hex"]) in _LITERAL_TYPES,
+        require(term["kind"] == "Callable" and unhex(term["content_hex"]) in _TYPES,
                 "expected OLAP scalar literal")
-        scalar = reader.scalar(root, None, {}, allow_float=True)
+        scalar = reader.scalar(root, None, {})
         require(scalar.expression["kind"] == "literal" and not scalar.nullable, "expected OLAP scalar literal")
         return scalar
 
@@ -189,7 +186,7 @@ def olap_predicates(reader, node, schema, row, body, flow_type):
             result = _call("If", *args)
         else:
             result = _binary(name, *args)
-        require(reader.descriptor(parts[-1], allow_float=True) == result.signature,
+        require(reader.descriptor(parts[-1]) == result.signature,
                 "OLAP predicate result descriptor disagrees")
         return result
 
@@ -205,7 +202,7 @@ def olap_predicates(reader, node, schema, row, body, flow_type):
         if term["kind"] == "Atom":
             return column(root)
         name = unhex(term["content_hex"])
-        if name in _LITERAL_TYPES:
+        if name in _TYPES:
             return literal(root)
         if name == "KqpOlapUdf":
             return ascii_kernel(root)

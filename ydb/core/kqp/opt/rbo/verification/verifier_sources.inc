@@ -39,6 +39,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/expression_types.py
     rbo_verifier/family_comparison.py
     rbo_verifier/floating.py
+    rbo_verifier/floating_casts.py
     rbo_verifier/full_join.py
     rbo_verifier/global_scalar.py
     rbo_verifier/group_cardinality.py

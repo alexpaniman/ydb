@@ -102,7 +102,7 @@ class Lowerer:
         require(node["kind"] == "Atom" and not node["children"], "expected direct Atom")
         return unhex(node["content_hex"])
 
-    def descriptor(self, node_id, *, allow_optional=True, require_annotation=False, allow_float=False):
+    def descriptor(self, node_id, *, allow_optional=True, require_annotation=False):
         node = self.archive.expressions[node_id]
         self.safe(node)
         require(node["kind"] == "Callable", "expected a type descriptor")
@@ -110,8 +110,7 @@ class Lowerer:
         children = node["children"]
         if name == "OptionalType":
             require(allow_optional and len(children) == 1, "invalid OptionalType descriptor")
-            type_name, _ = self.descriptor(children[0], allow_optional=False, require_annotation=require_annotation,
-                                           allow_float=allow_float)
+            type_name, _ = self.descriptor(children[0], allow_optional=False, require_annotation=require_annotation)
             nullable = True
         else:
             require(name == "DataType" and len(children) in (1, 3), "invalid DataType descriptor")
@@ -122,7 +121,7 @@ class Lowerer:
                 require(is_decimal_type(type_name), "invalid Decimal descriptor")
             else:
                 type_name = atoms[0]
-                require(type_name in SCALARS or allow_float and type_name == "Float", "unsupported DataType descriptor")
+                require(type_name in SCALARS, "unsupported DataType descriptor")
             nullable = False
         annotation = node["type"]
         if require_annotation or annotation is not None:
@@ -301,7 +300,7 @@ class Lowerer:
         value = Scalar({"kind": "product", "type": name, "args": [a.expression for a in args]}, name, False)
         return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [value]) if nullable else value
 
-    def scalar(self, node_id, row_argument, scope, depth=0, bindings=(), column_arguments=None, *, allow_float=False):
+    def scalar(self, node_id, row_argument, scope, depth=0, bindings=(), column_arguments=None):
         self.scalar_budget += 1
         require(depth <= 64 and self.scalar_budget <= 4096, "scalar lowering budget exceeded")
         node = self.archive.expressions[node_id]
@@ -320,20 +319,8 @@ class Lowerer:
         self.safe(node, unordered=name in EQUALITY_CALLS or name in {"And", "Or", "Min", "Max"})
         children = node["children"]
         member = self.atom(children[1]) if name == "Member" and len(children) == 2 else None
-        # A widened binary32 literal or operation is an intermediate
-        # operand only. A member or a SafeCast has a 32-bit Float slot.
         raw = node["type"]
-        arithmetic = name in {"+", "-", "*", "/", "%"}
-        if allow_float and (arithmetic or name == "Float") and raw and raw["text"] in ("Float", "Float?", "Optional<Float>"):
-            optional = raw["text"] != "Float"
-            require(not optional or raw["kind"] == 8, "invalid optional Float annotation")
-            slot = raw["item"] if optional else raw
-            require(slot["kind"] == 6 and slot["text"] == "Float", "invalid Float annotation")
-            annotated = ("Float", optional)
-        else:
-            annotated = column_type(raw, member, self.carriers) if raw is not None else None
-            if annotated and annotated[0] == "Float":
-                require(name in {"SafeCast", "Member"}, "expected a stored or cast Float result")
+        annotated = column_type(raw, member, self.carriers) if raw is not None else None
         if annotated is None:
             if name in SCALARS or name == "Void":
                 annotated = (name, False)
@@ -351,8 +338,7 @@ class Lowerer:
                         or (name == "ToString" and column_arguments), f"untyped {name} has no independent inference rule")
 
         def operand(child):
-            return self.scalar(child, row_argument, scope, depth + 1, bindings, column_arguments,
-                               allow_float=arithmetic or name in COMPARISON_CALLS)
+            return self.scalar(child, row_argument, scope, depth + 1, bindings, column_arguments)
 
         if (node["kind"] == "List" or name == "AsStruct"
                 or name == "Just" and annotated and annotated[0].startswith("Optional<")):
@@ -399,7 +385,7 @@ class Lowerer:
             if name == "Convert" and target["kind"] == "Atom":
                 require(self.atom(children[1]) == annotated[0], "Convert target differs from its result")
             else:
-                descriptor = self.descriptor(children[1], require_annotation=True, allow_float=name == "SafeCast")
+                descriptor = self.descriptor(children[1], require_annotation=True)
                 # Convert can carry a bare DataType under optional propagation.
                 propagated = (name == "Convert" and source.type in INTEGER_TYPES and annotated[0] in INTEGER_TYPES
                               and source.nullable and annotated[1] and descriptor == (annotated[0], False))
@@ -485,7 +471,7 @@ class Lowerer:
             else:
                 result = Scalar({"kind": "if_present", "optional": optional.expression, "present": present.expression,
                                  "missing": missing.expression, "type": annotated[0], "nullable": annotated[1]}, *annotated)
-        elif name == "Float" and allow_float:
+        elif name == "Float":
             require(len(children) == 1 and annotated == ("Float", False), "invalid Float literal")
             result = float_literal(self.atom(children[0]))
         elif name == "Decimal":
@@ -846,7 +832,7 @@ class Lowerer:
                 local, outer = string(item["local"]), string(item["outer"])
                 require(local in self.archive.registry and outer in self.archive.registry and local not in scope,
                         "invalid AddDependencies binding")
-                name, nullable = scalar_type(item["type"], allow_float=True)
+                name, nullable = scalar_type(item["type"])
                 scope[local] = name, nullable
                 binding = {"op": "outer_bind", "input": input_id, "dependency": outer, "output": local,
                            "type": name, "nullable": nullable}

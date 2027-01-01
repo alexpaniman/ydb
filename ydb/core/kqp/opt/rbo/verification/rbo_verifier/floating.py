@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import struct
 
-from . import smt
+from . import floating_casts, smt
 from .types import DOUBLE, FLOAT, integer_bounds
 
 
@@ -377,9 +377,31 @@ class Kernel:
         return Binary64(bits)
 
     def from_integer(self, value: smt.Term, scalar_type: str) -> Binary64:
+        """Shared abstraction for arithmetic inside reduction trees."""
         if integer_bounds(scalar_type) is None:
             raise smt.SmtError("binary64 conversion requires an admitted integer type")
         return self._apply(f"from_{scalar_type}", value)
+
+    def convert_width(self, value: Operand) -> Operand:
+        """Convert stored bits, leaving only the new NaN payload unspecified."""
+        if isinstance(value, Binary32):
+            target = Binary64
+            converted = _widen_for_comparison(value)
+        else:
+            target = Binary32
+            magnitude = floating_casts.narrow_magnitude(absolute(value).bits)
+            sign = smt.ite(smt.lt(value.bits, smt.int_value(value.sign)), smt.ZERO, smt.int_value(target.sign))
+            converted = Binary32(smt.add(magnitude, sign))
+        nan = is_nan(value)
+        if nan == smt.FALSE:
+            return converted
+        # A signaling NaN may be quieted. Range over both signs and all
+        # nonzero fractions without choosing a target-specific convention.
+        choice = self._apply(f"nan_payload_{target.__name__}", value.bits).bits
+        count = target.sign - target.infinity - 1
+        payload = smt.add(smt.int_value(target.infinity + 1), smt.mod(choice, count),
+                          smt.ite(smt.lt(choice, smt.int_value(count)), smt.ZERO, smt.int_value(target.sign)))
+        return target(smt.ite(nan, payload, converted.bits))
 
     def add(self, left: Binary64, right: Binary64) -> Binary64:
         return self._apply("add", left.bits, right.bits)

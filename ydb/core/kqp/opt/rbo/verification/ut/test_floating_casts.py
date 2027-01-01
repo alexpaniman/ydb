@@ -1,0 +1,95 @@
+"""Cross-check exact integer and floating slot conversions at rounding boundaries."""
+
+from dataclasses import replace
+import math
+import struct
+import unittest
+
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, floating_casts, smt, smt_process
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import infer_expression
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SnapshotError, ValueType
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import INTEGER_TYPES, integer_bounds
+from .test_integral_average import SOLVER
+
+
+def _float(bits):
+    return struct.unpack(">f", bits.to_bytes(4, "big"))[0]
+
+
+def _narrow(value):
+    try:
+        return int.from_bytes(struct.pack(">f", value), "big")
+    except OverflowError:
+        return 0x7f800000 if value > 0 else 0xff800000
+
+
+class FloatingCastTest(unittest.TestCase):
+    def test_explicit_cast_slots_and_optionality_are_checked_before_evaluation(self):
+        x = Expr("column", column="x")
+        for target, other in (("Float", "Double"), ("Double", "Float")):
+            for source in (*INTEGER_TYPES, other):
+                for optional in (False, True):
+                    schema = {"x": Column("x", source, optional)}
+                    cast = Expr("cast_" + target.lower(), (x,), source_type=source,
+                                result_type=target, nullable=optional)
+                    result = infer_expression(cast, schema, "cast", binary64_mode=True)
+                    self.assertEqual(result, ValueType(target, optional))
+                    with self.assertRaises(SnapshotError):
+                        infer_expression(cast, schema, "cast")
+                    for bad in (replace(cast, source_type=target), replace(cast, result_type=other),
+                                replace(cast, nullable=not optional), replace(cast, source_type=None)):
+                        with self.assertRaises(SnapshotError):
+                            infer_expression(bad, schema, "cast", binary64_mode=True)
+
+    def test_integer_rounds_directly_at_all_precisions(self):
+        for source in INTEGER_TYPES:
+            low, limit = integer_bounds(source)
+            examples = {low, limit - 1, 0, 1, -1}
+            for exponent in range(64):
+                for precision in (24, 53):
+                    gap = 1 << max(0, exponent + 1 - precision)
+                    for mult in range(4):
+                        mid = (1 << exponent) + mult * gap // 2
+                        examples.update(sign * (mid + delta) for sign in (-1, 1) for delta in (-1, 0, 1))
+            for x in sorted(n for n in examples if low <= n < limit):
+                value = smt.int_value(x)
+                actual = floating_casts.from_integer(value, source, "Double")
+                self.assertEqual(actual, floating.exact_bits(x), (source, x))
+                # Python converts via Double. Choose the closest binary32
+                # neighbor by *integer* distance instead, including ties.
+                near = _narrow(abs(x))
+                candidates = [b for b in (near - 1, near, near + 1) if b >= 0 and _float(b).is_integer()]
+                best = min(candidates, key=lambda b: (abs(int(_float(b)) - abs(x)), b & 1))
+                bits = floating_casts.from_integer(value, source, "Float")
+                self.assertEqual(bits.atom, best | ((x < 0) << 31), (source, x))
+
+    def test_width_change_around_subnormal_normal_and_overflow_boundaries(self):
+        kernel = floating.Kernel(smt.Script())
+        examples = {0., 2.**-1074, 2.**-150, 2.**-126, (2.**128 - 2.**103), 2.**128, math.inf}
+        # Every binary32 exponent boundary and both parities of a halfway tie.
+        for center in [*(1 << k for k in range(23)), *(n << 23 for n in range(1, 256))]:
+            for bits in (center - 1, center, center + 1):
+                if bits < 0x7f7fffff:
+                    examples.add(_float(bits))
+                    examples.add((_float(bits) + _float(bits + 1)) / 2)
+        for x in examples:
+            for v in (x, math.nextafter(x, 0), math.nextafter(x, math.inf)):
+                for number in (v, -v):
+                    shrunk = kernel.convert_width(floating.Binary64(floating.exact_bits(number)))
+                    self.assertIsInstance(shrunk, floating.Binary32)
+                    self.assertEqual(shrunk.bits.atom, _narrow(number), number.hex())
+                    back = kernel.convert_width(shrunk)
+                    self.assertIsInstance(back, floating.Binary64)
+                    self.assertEqual(back.bits, floating.exact_bits(_float(_narrow(number))))
+        self.assertFalse(kernel.primitives)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_nan_class_survives_either_width_change_with_unspecified_payload(self):
+        for src in (floating.Binary32, floating.Binary64):
+            script = smt.Script()
+            key = src(script.fresh_constant("key", smt.INT))
+            value = floating.Kernel(script).convert_width(key)
+            script.assert_term(smt.and_(floating.domain(key), floating.is_nan(key)))
+            script.assert_obligation(smt.not_(smt.and_(floating.domain(value), floating.is_nan(value))))
+            answer = smt_process.run_solver(SOLVER, script.render(timeout_ms=5000), 10)
+            self.assertEqual(answer.stdout.strip(), "unsat", answer.stderr)

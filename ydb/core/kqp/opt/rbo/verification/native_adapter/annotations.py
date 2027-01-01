@@ -1,22 +1,21 @@
 """Decode native type annotations, including checked Decimal AVG carriers."""
 
 from rbo_verifier import products
-from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, TZ_TIMESTAMP, is_decimal_type
+from rbo_verifier.types import DATE_TIME_BOUNDS, FLOAT_TYPES, INTEGER_TYPES, STRING_TYPES, TZ_TIMESTAMP, is_decimal_type
 
 from . import decimal_states
 from .archive import require, unhex
 
 
-# TzTimestamp is derived from a checked UTC boundary. Float has its own
-# explicitly audited descriptor paths and 32-bit storage in floating mode.
-SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {"Bool", "Double", "JsonDocument", "DyNumber"}
+# TzTimestamp is derived from a checked UTC boundary.
+SCALARS = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | FLOAT_TYPES | {"Bool", "JsonDocument", "DyNumber"}
 
 
 def supported_type(name):
     return name in SCALARS or is_decimal_type(name)
 
 
-def scalar_type(raw, *, allow_float=False):
+def scalar_type(raw):
     require(raw is not None, "missing scalar annotation")
     if raw["kind"] == 11 and raw["text"] == "Void":
         return "Void", False
@@ -47,8 +46,7 @@ def scalar_type(raw, *, allow_float=False):
             f"{dtype}??", f"Optional<{dtype}?>", f"Optional<{box}>", f"{box}?",
         }, "unreviewed nested optional type")
         return box, True
-    require(item["kind"] == 6 and (supported_type(item["text"]) or item["text"] == TZ_TIMESTAMP
-                                   or allow_float and item["text"] == "Float"),
+    require(item["kind"] == 6 and (supported_type(item["text"]) or item["text"] == TZ_TIMESTAMP),
             "unreviewed scalar type")
     if nullable:
         require(raw["text"] in {f"Optional<{item['text']}>", f"{item['text']}?"},
@@ -63,7 +61,7 @@ def column_type(raw, name, carriers):
         require(decimal_states.tuple_item(raw) == item and raw["text"] in {f"Optional<{item}>", f"{item}?"},
                 "AVG tuple annotation differs from its producer")
         return logical, True
-    return scalar_type(raw, allow_float=True)
+    return scalar_type(raw)
 
 
 def row_type(raw, carriers=None, repeated=()):

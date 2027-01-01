@@ -25,12 +25,12 @@ from .types import (
 
 COMPARISONS = frozenset({"eq", "lt", "lte", "gt", "gte"})
 ARITHMETIC = frozenset({"add", "sub", "mul", "div", "rem"})
-DOUBLE_CONVERSIONS = frozenset({"cast_double", "double_to_int"})
-CONVERSIONS = DOUBLE_CONVERSIONS | frozenset({
+FLOATING_CONVERSIONS = frozenset({"cast_double", "cast_float", "double_to_int"})
+CONVERSIONS = FLOATING_CONVERSIONS | frozenset({
     "cast_integral", "widen_integral", "wrap_integral", "cast_decimal",
     "decimal_to_int", "utf8_bytes",
 })
-SOURCE_TYPED = frozenset({"cast_decimal", "cast_double", "stable_pickle"})
+SOURCE_TYPED = frozenset({"cast_decimal", "cast_double", "cast_float", "stable_pickle"})
 ABSOLUTE = frozenset({"integer_abs", "decimal_abs"})
 OPAQUE_CALLS = frozenset({"opaque", "opaque_double", "checked_concat"})
 
@@ -99,10 +99,10 @@ SIGNATURES = (
     Signature(Rule.EXTREMUM, "Extrema", SCALAR_EXTREMA, 2, 2),
     Signature(Rule.BITWISE, "Bit operations", BIT_BINARY, 2, 2),
     Signature(Rule.BITWISE, "Bit complement", frozenset({"bit_not"}), 1, 1),
-    Signature(Rule.CONVERSION, "Conversions", CONVERSIONS - DOUBLE_CONVERSIONS, 1, 1),
+    Signature(Rule.CONVERSION, "Conversions", CONVERSIONS - FLOATING_CONVERSIONS, 1, 1),
     Signature(Rule.PICKLE, "Stable serialization", frozenset({"stable_pickle"}), 1, 1),
     Signature(Rule.PRODUCT, "Product constructor", frozenset({"product"}), 1, products.MAX_FIELDS),
-    Signature(Rule.BINARY64, "Double conversions", DOUBLE_CONVERSIONS, 1, 1),
+    Signature(Rule.BINARY64, "Floating conversions", FLOATING_CONVERSIONS, 1, 1),
     Signature(Rule.BINARY64, "Double operations", DOUBLE_UNARY, 1, 1),
     Signature(Rule.BINARY64, "Double rounding", frozenset({"round_double"}), 2, 2),
     Signature(Rule.TEMPORAL, "Time operations", TEMPORAL_UNARY, 1, 1),

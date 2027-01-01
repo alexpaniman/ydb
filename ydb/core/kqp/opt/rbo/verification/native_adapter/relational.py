@@ -4,7 +4,7 @@ from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, WINDOW_PARTITION_KINDS, W
 from rbo_verifier.types import FLOAT_TYPES, INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type, temporal_peers
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
-from .scalars import Scalar, _comparison, _exists, _just, numeric_cast
+from .scalars import Scalar, _comparison, _exists, _just, floating_operands
 
 
 def column(output, source):
@@ -14,7 +14,7 @@ def column(output, source):
 def split_join_keys(node, left, right, *, logical):
     """Keep lossy conversions out of the IR's exact key equalities.
 
-    SQL compares an integer with a Double *after* rounding. It is unsafe to
+    SQL compares an integer with a floating value after rounding. It is unsafe to
     infer equality, uniqueness or co-location of the original integers.
     A scalar ON condition keeps this test inside the join, including for
     outer and existence joins. Physical exchange keys are left untouched.
@@ -42,16 +42,16 @@ def split_join_keys(node, left, right, *, logical):
             comparisons.append(_comparison("IsNotDistinctFrom" if null_safe else "==", args).expression)
             continue
         floating = True
-        require(not null_safe or lhs == rhs, "mixed null-equal join keys are unsupported")
-        # GetJoinKeyTypes chooses the retained side's type on a sided join.
-        # A Double -> integer StrictCast has a different failure condition.
-        require(lhs == rhs or (not kind.startswith("Left") or lhs == "Double")
-                and (not kind.startswith("Right") or rhs == "Double"),
-                "join would narrow a Double to the preserved key")
-        if not {lhs, rhs} <= FLOAT_TYPES:
-            require("Double" in (lhs, rhs), "unsupported Float join conversion")
-            require(lhs in INTEGER_TYPES or rhs in INTEGER_TYPES, "unsupported Double join conversion")
-            args = [numeric_cast("Convert", arg, ("Double", arg.nullable)) for arg in args]
+        # A logical key compares promoted values. After implementation
+        # selection a sided join can instead narrow to the preserved
+        # slot. Require the actual map for any such partial conversion.
+        if not logical and lhs != rhs:
+            require(not null_safe, "mixed null-equal join keys require an explicit conversion")
+            promoted = "Double" if "Double" in (lhs, rhs) else "Float"
+            require((not kind.startswith("Left") or lhs == promoted)
+                    and (not kind.startswith("Right") or rhs == promoted),
+                    f"join would narrow a {promoted} to the preserved key")
+        args = floating_operands(args)
         # YQL JOIN groups NaNs together. BlockHashJoin canonicalizes NaNs
         # and both zeros while returning the original payload bits. Use
         # group equality and exclude the two-NULL case for ordinary keys.

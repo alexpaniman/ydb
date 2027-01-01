@@ -192,6 +192,32 @@ class JoinKeyTest(unittest.TestCase):
             with self.assertRaises(AdapterError):
                 numeric_cast("StrictCast", source, (rhs, False))
 
+    def test_strict_cast_round_trip_is_sensitive_to_the_comparison_slot(self):
+        enc = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
+        for src, dst, a, expected in (
+            ("Int32", "Float", 2**24 + 1, 2**24),
+            ("Int64", "Double", 2**53 + 1, 2**53),
+            ("Double", "Float", 2**24 + 1, None),
+            ("Double", "Float", 2**24, 2**24),
+            ("Double", "Float", -0., -0.),
+            ("Double", "Float", float("inf"), float("inf")),
+            ("Double", "Float", float("nan"), None),
+            ("Double", "Int64", 1.5, None),
+            ("Double", "Int64", -2.0, -2),
+            ("Float", "Double", 2.**-149, 2.**-149),
+        ):
+            source = Scalar({"kind": "column", "column": "k"}, src, True)
+            cast = parse_expression(numeric_cast("StrictCast", source, (dst, True)).expression, "cast")
+            bits = smt.int_value(a) if src in INTEGER_TYPES else floating.exact_bits(a, src)
+            for missing in (False, True):
+                with self.subTest(src=src, dst=dst, input=a, missing=missing):
+                    value = enc.evaluate(cast, {"k": Value(src, smt.bool_value(missing), bits)})
+                    self.assertEqual(value.type, dst)
+                    self.assertEqual(value.is_null, smt.bool_value(missing or expected is None))
+                    if not missing and expected is not None:
+                        result = smt.int_value(expected) if dst in INTEGER_TYPES else floating.exact_bits(expected, dst)
+                        self.assertEqual(value.value, result)
+
     def test_distinct_uses_ordinary_equality_only_for_different_slots(self):
         enc = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
         p, q = "Decimal(10,0)", "Decimal(12,1)"
@@ -346,7 +372,7 @@ class JoinKeyTest(unittest.TestCase):
             bad["fields"]["keys"][1].update(change)
             with self.assertRaises(AdapterError):
                 reader.join(bad, left, right)
-        with self.assertRaisesRegex(AdapterError, "Double join conversion"):
+        with self.assertRaisesRegex(AdapterError, "Double comparison operands"):
             reader.join(node, {**left, "1": ("String", True)}, right)
 
     def test_strict_cast_for_materialized_shuffle_preserves_optional_input(self):

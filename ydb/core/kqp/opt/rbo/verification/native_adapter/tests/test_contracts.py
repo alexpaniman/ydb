@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 
@@ -164,15 +165,18 @@ class CastTest(unittest.TestCase):
         with self.assertRaisesRegex(AdapterError, "can return NULL"):
             abstract_cast(Scalar(arg.expression, "Double", False), ("Bool", False))
 
-    def test_float_comparison_does_not_enable_widened_arithmetic(self):
+    def test_float_arithmetic_keeps_its_width_on_both_casts_and_columns(self):
         source = Scalar({"kind": "column", "column": "x"}, "Int32", False)
-        value = abstract_cast(source, ("Float", False))
+        self.assertIsNone(abstract_cast(source, ("Float", False)))
+        value = numeric_cast("SafeCast", source, ("Float", False))
         for operand in (value, Scalar(source.expression, "Float", False)):
             with self.subTest(operand=operand):
                 comparison = DEFAULT_SCALAR_HANDLERS["=="]("==", [operand, operand])
                 self.assertEqual(comparison.expression["left"], operand.expression)
-                with self.assertRaises(AdapterError):
-                    DEFAULT_SCALAR_HANDLERS["+"]("+", [operand, operand])
+                total = DEFAULT_SCALAR_HANDLERS["+"]("+", [operand, operand])
+                self.assertEqual(total.signature, ("Float", False))
+                self.assertEqual(total.expression["type"], "Float")
+                self.assertTrue(total.expression["fingerprint"].endswith("Float.add(Float,Float)"))
 
 
 class ContractTest(unittest.TestCase):
@@ -313,7 +317,7 @@ class ContractTest(unittest.TestCase):
                         lower(raw)
 
     @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
-    def test_float_projection_cannot_hide_a_changed_input_or_invent_a_witness(self):
+    def test_changed_integer_to_float_projection_returns_a_replayable_witness(self):
         def projection(key):
             f = fixtures.Fixture()
             u = Calls(f)
@@ -327,8 +331,13 @@ class ContractTest(unittest.TestCase):
         original = projection("0")
         self.assertEqual(self.verify(original, original)["status"], "VERIFIED_BOUNDED")
         mismatch = self.verify(original, projection("1"))
-        self.assertEqual(mismatch["status"], "UNKNOWN", mismatch)
-        self.assertNotIn("witness", mismatch)
+        self.assertEqual(mismatch["status"], "COUNTEREXAMPLE", mismatch)
+        projected = [row for row in mismatch["witness"]["T"] if row["x"] > 10]
+
+        def result(column):
+            return sorted(struct.pack(">f", row[column]) for row in projected)
+
+        self.assertNotEqual(result("x"), result("k"))
 
     @unittest.skipUnless(fixtures.SOLVER, "requires Z3")
     def test_contracts_do_not_leak_between_checks_or_invent_witnesses(self):

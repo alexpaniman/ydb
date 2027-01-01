@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Callable, Mapping, NamedTuple, TypeAlias
 
-from . import decimal, floating, products, smt, stable_pickle, temporal, text_facts
+from . import decimal, floating, floating_casts, products, smt, stable_pickle, temporal, text_facts
 from .arithmetic_proof import ArithmeticProof
 from .ir import Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
@@ -742,8 +742,13 @@ class Encoder:
         if self.binary64 is None:
             raise smt.SmtError("floating scalar requires explicit binary64 semantic mode")
         argument = self._evaluate(expression.args[0], row, bindings)
-        if expression.kind == "cast_double":
-            value = self.binary64.from_integer(argument.value, argument.type)
+        if expression.kind in {"cast_double", "cast_float"}:
+            target = DOUBLE if expression.kind == "cast_double" else FLOAT
+            if argument.type in FLOAT_TYPES:
+                bits = self.binary64.convert_width(self._floating_operand(argument)).bits
+            else:
+                bits = floating_casts.from_integer(argument.value, argument.type, target)
+            return Value(target, argument.is_null, bits)
         else:
             number = self._binary64_value(argument)
             if expression.kind == "is_nan_double":

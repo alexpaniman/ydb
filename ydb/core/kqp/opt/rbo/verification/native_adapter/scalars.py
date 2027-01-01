@@ -65,6 +65,19 @@ def _mixed_distinct(name, args):
     return same if name == "IsNotDistinctFrom" else _boolean_call("Not", [same])
 
 
+def floating_operands(args):
+    """Promote only an integer operand, using the other operand's slot.
+
+    The encoder aligns two floating widths for comparison without a
+    materialized cast. Neither original payload is replaced.
+    """
+    slots = {arg.type for arg in args}
+    target = "Double" if "Double" in slots else "Float"
+    require(target in slots and slots <= FLOAT_TYPES | INTEGER_TYPES, f"unsupported {target} comparison operands")
+    return [numeric_cast("Convert", arg, (target, arg.nullable)) if arg.type in INTEGER_TYPES else arg
+            for arg in args]
+
+
 def _comparison(name, args):
     equality = name in EQUALITY_CALLS
     null_safe = name in NULL_SAFE_EQUALITY
@@ -80,16 +93,8 @@ def _comparison(name, args):
         # raw comparisons between different temporal slots.
         common = "Interval64" if args[0].type in INTERVALS else "Timestamp64"
         args = [numeric_cast("SafeCast", arg, (common, arg.nullable)) for arg in args]
-    if any(arg.type == "Float" for arg in args):
-        require(all(arg.type in FLOAT_TYPES for arg in args),
-                "expected floating operands for a Float comparison")
-        # A Float literal or arithmetic intermediary may already be carried
-        # as an exact widening. Stored payloads retain the Float type.
-        args = [_widen_float(arg) if arg.expression.get("type") == "Double" else arg for arg in args]
-    elif any(arg.type == "Double" for arg in args):
-        require(all(arg.type == "Double" or (not null_safe and arg.type in INTEGER_TYPES) for arg in args),
-                "unsupported binary64 comparison operands")
-        args = [numeric_cast("Convert", arg, ("Double", arg.nullable)) for arg in args]
+    if any(arg.type in FLOAT_TYPES for arg in args):
+        args = floating_operands(args)
     else:
         require(compatible(args[0].type, args[1].type), "unsupported comparison operands")
     expression = {"kind": "eq" if equality else {"<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}[name],
@@ -300,9 +305,9 @@ def _integer_operand(arg, target):
 
 
 def float_literal(text):
-    """Keep the YQL Float slot, storing its exact widening in the binary64 IR."""
+    """Keep the original binary32 payload, including negative zero."""
     require(len(text) <= 128, "Float literal exceeds the length limit")
-    bits = double_literal(text)
+    double_literal(text)
     number = float(text)
     try:
         exact = Decimal(text) == Decimal.from_float(number)
@@ -311,14 +316,8 @@ def float_literal(text):
     require(exact and abs(number) <= float.fromhex("0x1.fffffep127")
             and struct.unpack(">f", struct.pack(">f", number))[0] == number,
             "expected an exactly representable Float literal")
-    return Scalar({"kind": "literal", "type": "Double", "value": bits}, "Float", False)
-
-
-def _widen_float(arg):
-    if arg.type != "Float":
-        return arg
-    require(arg.expression.get("type") == "Double", "cannot widen a passive Float result")
-    return Scalar(arg.expression, "Double", arg.nullable)
+    bits = {"bits": struct.pack(">f", number).hex()}
+    return Scalar({"kind": "literal", "type": "Float", "value": bits}, "Float", False)
 
 
 def _at_integer_zero(operation, args, otherwise):
@@ -327,14 +326,15 @@ def _at_integer_zero(operation, args, otherwise):
         return otherwise
     index = 0 if args[0].type == "Float" else 1
     literal, integer = args[index], args[1 - index]
+    if literal.expression["kind"] != "literal":
+        return otherwise
     bits = int(literal.expression["value"]["bits"], 16)
-    # The widened exponent uses binary64 bias. Leave signed zero and
-    # subnormals abstract so we need no assumption on flushing to zero.
-    if ((bits >> 52) & 0x7ff) < 1023 - 126:
+    # Leave zero, subnormals and non-finite arithmetic abstract.
+    if ((bits >> 23) & 0xff) in (0, 0xff):
         return otherwise
     if operation == "sub" and index == 1:
-        bits ^= 1 << 63
-    exact = Scalar({"kind": "literal", "type": "Double", "value": {"bits": f"{bits:016x}"}}, "Double", False)
+        bits ^= 1 << 31
+    exact = Scalar({"kind": "literal", "type": "Float", "value": {"bits": f"{bits:08x}"}}, "Float", False)
     zero = Scalar({"kind": "literal", "type": integer.type, "value": 0}, integer.type, False)
     guard = _comparison("IsNotDistinctFrom", [integer, zero])
     return _conditional("If", [guard, exact, otherwise])
@@ -343,30 +343,26 @@ def _at_integer_zero(operation, args, otherwise):
 def _single_precision(operation, args):
     """A distinct total function for each binary32 operator and operand pair.
 
-    An arbitrary binary64 result includes every widened Float result. The
-    inputs keep their original slots so rounding the integer *before* a
-    subtraction cannot be confused with rounding a Double difference.
+    The arguments keep their original slots. The function returns an
+    arbitrary 32-bit pattern and propagates NULL from either operand.
     """
-    require(all(a.type in INTEGER_TYPES and a.expression["kind"] in {"column", "literal"}
-                or a.type == "Float" and a.expression["kind"] == "literal" for a in args),
-            "expected plain integers and Float literals for single-precision arithmetic")
+    require(all(a.type == "Float" or a.type in INTEGER_TYPES for a in args),
+            "expected integers or Float values for single-precision arithmetic")
     if operation in ("div", "rem"):
         require(args[1].expression["kind"] == "literal", "expected a constant divisor for Float arithmetic")
         divisor = args[1].expression["value"]
         if args[1].type == "Float":
-            divisor = int(divisor["bits"], 16) & ((1 << 63) - 1)  # Reject both signs of zero.
+            divisor = int(divisor["bits"], 16) & ((1 << 31) - 1)  # Reject both signs of zero.
         require(divisor != 0, "expected a nonzero divisor for Float arithmetic")
     identity = f"builtin:Float.{operation}({args[0].type},{args[1].type})"
     value = Scalar({"kind": "opaque", "fingerprint": NATIVE_UDF_FINGERPRINT_PREFIX + identity,
-                    "args": [arg.expression for arg in args], "type": "Double", "nullable": False}, "Double", False)
+                    "args": [arg.expression for arg in args], "type": "Float", "nullable": False}, "Float", False)
     value = _at_integer_zero(operation, args, value)
-    # Only the integer operand can be nullable. The arithmetic result
-    # is unknown but its presence is determined by the inputs.
     for arg in args:
         if arg.nullable:
-            missing = Scalar({"kind": "null", "type": "Double"}, "Double", True)
+            missing = Scalar({"kind": "null", "type": "Float"}, "Float", True)
             value = _conditional("If", [_exists("Exists", [arg]), value, missing])
-    return Scalar(value.expression, "Float", value.nullable)
+    return value
 
 
 def _literal_shift(operation, args, result_type):
@@ -395,7 +391,7 @@ def _arithmetic(name, args):
         require(name in {"+", "-", "*", "/", "%"}, "invalid Float operator")
         if not any(arg.type == "Double" for arg in args):
             return _single_precision(operation, args)
-        args = [_widen_float(arg) for arg in args]
+        args = [numeric_cast("Convert", arg, ("Double", arg.nullable)) for arg in args]
     if name == "/" and all(arg.signature == ("Double", False) and arg.expression["kind"] == "literal" for arg in args):
         value = _normal_double_quotient(*(arg.expression["value"] for arg in args))
         if value is not None:
@@ -525,11 +521,17 @@ def _strict_cast(source, target):
     """Check YQL CastResult for non-integral pairs before applying the weak cast."""
     name, nullable = target
     require(nullable or not source.nullable, "StrictCast cannot remove NULL")
-    if name == "Double" and source.type in INTEGER_TYPES:
+    if name in FLOAT_TYPES and source.type in INTEGER_TYPES:
         # Comparing the integer to its cast promotes it again. Even a
         # rounded value passes, e.g. an Int64 just beyond 2**53.
         value = numeric_cast("Convert", source, (name, source.nullable))
         return _strict_result(source, value, target, may_lose=False)
+    if name in FLOAT_TYPES and source.type in FLOAT_TYPES:
+        value = numeric_cast("SafeCast", source, target)
+        return _strict_result(source, value, target, may_lose=source.type == "Double" and name == "Float")
+    if source.type == "Double" and name in INTEGER_TYPES:
+        require(nullable, "Double to integer StrictCast requires an optional result")
+        return _strict_result(source, numeric_cast("SafeCast", source, target), target, may_lose=True)
     if source.type in STRING_TYPES and name in STRING_TYPES:
         # String -> Utf8 can fail validation. It never replaces bytes.
         return numeric_cast("SafeCast", source, target)
@@ -651,9 +653,12 @@ def numeric_cast(callable_name, source, target):
         require(nullable or not source.nullable and integer_fits_utc(source.type, name),
                 "integer to UTC conversion can return NULL")
         return Scalar({"kind": "int_to_utc", "arg": source.expression, "type": name, "nullable": nullable}, *target)
-    if name == "Double" and source.type in INTEGER_TYPES and nullable == source.nullable:
-        return Scalar({"kind": "cast_double", "arg": source.expression, "source_type": source.type,
-                       "type": name, "nullable": nullable}, *target)
+    if name in FLOAT_TYPES and source.type in INTEGER_TYPES | FLOAT_TYPES:
+        require(callable_name in {"Convert", "SafeCast"} and (nullable or not source.nullable),
+                "floating conversion cannot remove NULL")
+        value = Scalar({"kind": "cast_" + name.lower(), "arg": source.expression, "source_type": source.type,
+                        "type": name, "nullable": source.nullable}, name, source.nullable)
+        return _just("Just", [value]) if nullable and not value.nullable else value
     if callable_name == "SafeCast" and source.type in {"String", "Utf8"} and nullable and source.expression["kind"] == "literal":
         text = source.expression["value"]
         if name in ("Datetime", "Datetime64") and DATE_ONLY.fullmatch(text):

@@ -186,7 +186,7 @@ def _logical_bindings(reader, fields, *, allow_computed):
             unbound.add(item["id"])
             continue
         column = catalog_columns[name]
-        require((supported_type(column["type"]) or column["type"] == "Float") and type(column["nullable"]) is bool,
+        require(supported_type(column["type"]) and type(column["nullable"]) is bool,
                 "unreviewed read column type")
         schema[item["id"]] = column["type"], column["nullable"]
     return table, columns, schema, unbound
