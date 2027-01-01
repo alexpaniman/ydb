@@ -2767,6 +2767,16 @@ same bytes. Two left inverses recover both arguments from each observed
 encoding, including after rebinding a row choice. Equal bytes therefore
 imply equal arguments within one type. This adds two constraints per use.
 
+For fixed-width inputs the [logical comparison](rbo_verifier/logical_terms.py)
+uses this inverse to replace equality of two encodings of the same type
+with NULL-safe equality of the arguments. Encoding a Nullable key produces
+required bytes even on NULL. A match fixes the key but does not prove its
+presence. In particular a nullable UNIQUE index permitting repeated NULLs
+can still yield multiple matches. [Lookup regressions](ut/test_outer_parameters.py)
+cover that distinction and an unrelated column substituted for the argument.
+This inference leaves observed bytes and physical routing intact. It does
+not apply across types or to an encoded field padded by a later outer join.
+
 For Decimal, MiniKQL passes the scaled integer code to
 [`NDecimal::Serialize`](../../../../../../yql/essentials/public/decimal/yql_decimal_serialize.cpp).
 The finite encoding retains the significant bytes with a sign and length

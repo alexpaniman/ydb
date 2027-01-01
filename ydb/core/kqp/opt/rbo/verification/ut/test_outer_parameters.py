@@ -6,7 +6,7 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, OuterBind, Plan,
-    Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput, Table,
+    Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, SubplanOutput, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import grouped_scalar_lookups
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -60,6 +60,26 @@ def forms(snapshot):
     return list(grouped_scalar_lookups(ValidatedPlan(snapshot), 10**18))
 
 
+def packed(name, key):
+    value = Expr("stable_pickle", (field(name),), result_type="String", nullable=False, source_type="Int32")
+    return Projection(key, value)
+
+
+def pack_attach(after, *, wrong):
+    context = ValidatedPlan(after)
+    join = after.plan.node_map()[after.plan.node_map()["use"].input]
+    key, = join.keys
+
+    def add(source, name, arg):
+        fields = tuple(Projection(n, field(n)) for n in context.schemas[source])
+        return Project(name, source, (*fields, packed(arg, name)), False)
+
+    x = add(join.left, "px", "x" if wrong else key.left)
+    y = add(join.right, "py", key.right)
+    attached = edit(after, join.id, left=x.id, right=y.id, keys=(JoinKey("px", "py"),))
+    return replace(attached, plan=replace(attached.plan, nodes=(*attached.plan.nodes, x, y)))
+
+
 def prove(left, right):
     return build_transformation_pair_problem(left, right, 10**18, observation_snapshot=left, structural_only=True)
 
@@ -87,6 +107,29 @@ class OuterParameterTest(unittest.TestCase):
                           edit(after, "padded", kind="inner")):
                 self.assertIsNone(prove(before, wrong))
                 self.assertEqual(self.explicit(before, wrong, rows), "COUNTEREXAMPLE")
+
+    def test_packed_lookup_recovers_the_actual_nullable_key(self):
+        before = lookup()
+        direct, _ = forms(before)
+        for wrong in (False, True):
+            after = pack_attach(direct, wrong=wrong)
+            self.assertEqual(prove(before, after) is None, wrong)
+            self.assertEqual(self.explicit(before, after), "COUNTEREXAMPLE" if wrong else "VERIFIED_BOUNDED")
+
+    def test_required_bytes_do_not_make_the_source_non_null(self):
+        key = Column("k", "Int32", True)
+        a = Scan("a", "A", (ScanColumn("k", "x"),), None, None)
+        b = Scan("b", "B", (ScanColumn("k", "y"),), None, None)
+        x = Project("left", a.id, (Projection("x", field("x")), packed("x", "px")), False)
+        y = Project("right", b.id, (packed("y", "py"),), False)
+        join = Join("join", x.id, y.id, "left", (JoinKey("px", "py"),), TRUE)
+        p = Plan((a, b, x, y, join), join.id, ("x",), ())
+        for distinct in (False, True):
+            tables = Table("A", (key,), ()), Table("B", (key,), (UniqueKey(("k",), distinct),))
+            before = Snapshot(tables, p, unordered_result=True)
+            after = replace(before, plan=replace(p, nodes=(a,), root=a.id))
+            self.assertEqual(prove(before, after) is None, distinct)
+            self.assertEqual(self.explicit(before, after), "COUNTEREXAMPLE" if distinct else "VERIFIED_BOUNDED")
 
     def test_domain_filter_must_test_the_actual_parameter(self):
         before = lookup()

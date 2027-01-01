@@ -14,7 +14,9 @@ except ImportError:
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.stable_pickle import Kernel, TYPES
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_logical_kernel_problem_for_tests, solve
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
+    build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
+)
 
 SOLVER = (yatest_common.binary_path("contrib/tools/z3/z3")
           if yatest_common is not None else os.environ.get("RBO_Z3"))
@@ -50,6 +52,23 @@ def snapshot(source_type="Int32", nullable=(True, True), *, encoded=False,
 
 
 class StablePickleTest(unittest.TestCase):
+    def test_logical_comparison_recovers_only_equal_fixed_width_source_types(self):
+        for kind in ("Int32", "Bool", "Date", "Decimal(15,4)", "String", "Utf8"):
+            initial, encoded = (parse_snapshot(snapshot(kind, encoded=p, kind="left")) for p in (False, True))
+            proof = build_transformation_pair_problem(
+                initial, encoded, 10**18, observation_snapshot=initial, structural_only=True)
+            self.assertEqual(proof is not None, kind not in {"String", "Utf8"})
+
+        mixed = []
+        for encoded in (False, True):
+            raw = snapshot(encoded=encoded)
+            raw["schema"]["tables"][1]["columns"][0]["type"] = "Uint32"
+            if encoded:
+                raw["plan"]["nodes"][-1]["predicate"]["right"]["source_type"] = "Uint32"
+            mixed.append(parse_snapshot(raw))
+        self.assertIsNone(build_transformation_pair_problem(
+            *mixed, 10**18, observation_snapshot=mixed[0], structural_only=True))
+
     def test_parser_accepts_only_reviewed_exact_source_and_result_types(self):
         for source_type in (*TYPES, "Decimal(1,0)", "Decimal(15,4)", "Decimal(35,35)"):
             for optional in (False, True):

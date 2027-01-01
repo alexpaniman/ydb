@@ -739,6 +739,12 @@ class _Algebra:
             column = lcol if lookup_left else rcol
             value = lookup.columns[column.name]
             matched.add(value)
+            if value in self.terms.packed_sources:
+                # One encoding determines its source, including a possible
+                # NULL. This cannot use a NULL-distinct nullable unique key.
+                dtype, source = self.terms.packed_sources[value]
+                if dtype in TRANSITIVE_TYPES:
+                    matched.add(source)
             if not key.equal_nulls or not column.nullable:
                 present.add(value)
         # A nullable UNIQUE key permitting repeated NULLs is sufficient only
@@ -846,10 +852,7 @@ class _Algebra:
                         return self.terms.call(Expr("eq"), pair)
                 # Like a null-safe filter, this fixes one side given
                 # the other without proving that either is non-NULL.
-                pair = self.terms.comparison_pair(pair)
-                key = self.intern(("not distinct", *sorted(pair)))
-                self.counts.null_safe_equalities[key] = pair
-                return key
+                return self.terms.call(Expr("eq", null_safe=True), pair)
             return self.terms.call(Expr("eq"), pair)
         keys = frozenset(term for k in node.keys if (term := join_key(k)) is not None)
         if isinstance(node, MarkJoin):

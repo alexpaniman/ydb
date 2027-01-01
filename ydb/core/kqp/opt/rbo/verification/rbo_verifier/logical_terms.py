@@ -110,6 +110,7 @@ class LogicalTerms:
         self.converted_constants: dict[int, int] = {}
         self.predicate_divisors: dict[int, tuple[int, int]] = {}
         self.group_key_choices: dict[int, set[int]] = {}
+        self.packed_sources: dict[int, tuple[str, int]] = {}
 
         # Exact presence tests for marked lookups and counted prefixes.
         self.markers: dict[int, int] = {}
@@ -197,6 +198,12 @@ class LogicalTerms:
         return args
 
     def call(self, expr, args, input_schema=None):
+        if expr.kind == "eq" and self.packed_sources and all(a in self.packed_sources for a in args):
+            # StablePickle records presence. Equal bytes recover equal
+            # arguments (including two NULLs) within one exact source type.
+            (left, x), (right, y) = (self.packed_sources[a] for a in args)
+            if left == right:
+                expr, args = Expr("eq", null_safe=True), (x, y)
         if self.before_evaluation and expr.kind in {"eq", "lt", "lte", "gt", "gte"}:
             args = self.comparison_pair(args)
         if expr.kind == "not" and args[0] in self.empty_count_tests:
@@ -246,6 +253,10 @@ class LogicalTerms:
         key = self.intern(("call", head, args))
         if self.before_evaluation and expr.kind == "widen_integral":
             self.integer_widenings[key] = self.integer_widenings.get(args[0], args[0])
+        if self.before_evaluation and expr.kind == "stable_pickle" and expr.source_type not in STRING_TYPES:
+            # Keep visible bytes and routing unchanged. A padded projection
+            # has a fresh term and cannot inherit this inverse.
+            self.packed_sources[key] = expr.source_type, args[0]
         self.conditions.record_test(key, expr, args)
         if expr.kind in {"add", "sub", "mul"} and expr.result_type in INTEGER_TYPES:
             left, right = (self.integral_divisors.get(a, 1) for a in args)
