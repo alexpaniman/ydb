@@ -690,7 +690,7 @@ class TextFunctionTest(unittest.TestCase):
 
     def test_fixed_text_inputs_still_need_independent_confirmation(self):
         from unittest import mock
-        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import verify
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import text_predicates, verify
 
         table = Table("T", (Column("x", "Utf8", False),), ())
         scan = Scan("s", "T", (ScanColumn("x", "x"),), None, None)
@@ -714,8 +714,43 @@ class TextFunctionTest(unittest.TestCase):
         self.assertIn("agreement_on_candidate", queries)
         self.assertNotIn("literal_input", queries)
         self.assertEqual(check("").status, "WITNESS_NOT_REPRODUCED")
-        # A fresh string has a rank, but no ground fact about this call.
-        self.assertEqual(check("not-a-literal").status, "UNKNOWN")
+        # A supplied string can participate in the ordinary ground
+        # evaluations even if neither plan contains that literal.
+        self.assertEqual(check("not-a-literal").status, "WITNESS_NOT_REPRODUCED")
+        self.assertEqual(check("a-new-value").status, "COUNTEREXAMPLE")
+        # Having a rank still gives no answer for calls outside the
+        # sampled alphabet. A favorable interpretation cannot suffice.
+        with mock.patch.object(text_predicates, "_MAX_SAMPLES", 1):
+            self.assertEqual(check("not-a-literal").status, "UNKNOWN")
+            self.assertEqual(check("a-new-value").status, "UNKNOWN")
+
+    def test_input_text_uses_literal_order_and_preserves_nulls(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import verify
+
+        table = Table("T", (Column("x", "Utf8", True), Column("y", "Utf8", True)), ())
+        scan = Scan("s", "T", tuple(ScanColumn(c, c) for c in ("x", "y")), None, None)
+
+        def plan(test):
+            return Snapshot((table,), Plan((scan, Filter("f", "s", test)), "f", ("x", "y"), ()))
+
+        left = plan(Expr("lt", (Expr("column", column="x"), Expr("column", column="y"))))
+        right = plan(_literal(False, "Bool"))
+        for x, y in (("x", "x"), ("x", "a"), ("a", "x"), ("e\u0301", "é"), ("", "\0"), (None, "z"), ("", None)):
+            with self.subTest(x=x, y=y):
+                data = {"T": [{"x": x, "y": y}]}
+                # The reference evaluator sees fresh column variables.
+                # Add the supplied values only after building both plans.
+                raw = verify.build_transformation_pair_problem(
+                    left, right, 1, 5000, observation_snapshot=left, explicit_rows=True)
+                reference = verify.replay_input(raw, SOLVER, data, timeout_ms=5000)
+                fixed = verify.replay_transformation_input(
+                    left, right, 1, SOLVER, data, observation_snapshot=left, timeout_ms=5000)
+                self.assertEqual(fixed.status, reference.status)
+                if x is not None and y is not None and x.encode() < y.encode():
+                    self.assertEqual(fixed.status, "COUNTEREXAMPLE")
+                    self.assertEqual(fixed.witness, data)
+                else:
+                    self.assertEqual(fixed.status, "WITNESS_NOT_REPRODUCED")
 
     def test_unknown_byte_content_cannot_witness_a_difference(self):
         x = Expr("column", column="x")

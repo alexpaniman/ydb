@@ -65,9 +65,12 @@ def _cell(cell, raw, label, binary64):
             yield cell.value, smt.int_value(value)
 
 
+def _term(script, value: smt.Term | str) -> smt.Term:
+    return script.string_atom(value) if isinstance(value, str) else value
+
+
 def _assertion(script, symbol, value):
-    if isinstance(value, str):
-        value = script.string_atom(value)
+    value = _term(script, value)
     if value == smt.TRUE:
         return symbol
     if value == smt.FALSE:
@@ -110,11 +113,14 @@ class TablePins:
         return cls(witness, tuple(assignments), normalized)
 
     def specialize(self, database: Database) -> None:
-        """Propagate only direct scalar assignments. Leave text ranks symbolic."""
+        """Substitute exactly the terms that bind() will assert on the inputs.
+
+        Equal text reuses a single deferred literal. The script still
+        determines its order relative to every other text value.
+        """
         if self.witness is not database.witness:
             raise VerificationError("fixed rows belong to a different database")
-        known = {key: value for key, value in self.assignments
-                 if key.operation == "symbol" and not isinstance(value, str)}
+        known = {key: _term(database.script, value) for key, value in self.assignments if key.operation == "symbol"}
 
         def specialize_row(row: Row) -> Row:
             fields = {

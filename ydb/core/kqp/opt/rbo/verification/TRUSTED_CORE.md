@@ -1004,6 +1004,16 @@ set of strings. The ordinary function-independent replay still has
 to refute agreement. A feasible interpretation alone cannot confirm
 a difference.
 
+[Input binding](rbo_verifier/input_binding.py) substitutes exactly the
+terms asserted on the original input symbols. A supplied text value
+uses the script's deferred literal for those bytes, so equal strings
+can share an expression before building joins. The script still assigns
+ranks after collecting all literals. A fixed value can participate in
+ordinary ground evaluations. Calls outside the checked alphabet still
+need independent confirmation. The [text tests](ut/test_string_proof.py)
+compare this substitution with pinning the input after evaluation,
+including NULL, embedded zero, and distinct Unicode spellings.
+
 After the small binary64 probes, the verifier can sometimes rule out
 every disjoint witness with one SMT query. Replay requires that no
 choice of schedules permits either an empty execution language or a
