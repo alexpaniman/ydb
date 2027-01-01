@@ -495,7 +495,7 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
     if paired:
         report["scope"] = "logical_scalar_demand_pair"
     with construction_deadline(construction_ms):
-        if any(s.stage_graph for s in (before, after, observation)):
+        if any(s.stage_graph is not None for s in (before, after)):
             raise ValueError("scalar timing requires logical plans")
         left, right, _ = validate_transformation(before, after, observation, bound)
         guards = [(v, guarded_columns(v.snapshot.plan)) for v in (left, right)]

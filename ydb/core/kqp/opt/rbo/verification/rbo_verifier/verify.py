@@ -249,18 +249,16 @@ def build_transformation_pair_problem(
     # A thin interface fixes the observation. A full initial plan can
     # supply it during execution if it is already the left comparison root.
     anchor = None
-    if isinstance(observation_snapshot, ResultObservation):
-        roots = admission.admit_pair(before, after, row_bound, observation_snapshot)
-        ordered = observation_snapshot.ordered
+    left, right, original = admission.validate_transformation(before, after, observation_snapshot, row_bound)
+    roots = left, right
+    if isinstance(original, ResultObservation):
+        ordered = original.ordered
+    elif original is left:
+        ordered = False if before.unordered_result else None
+    elif bag_shape(original.snapshot, plain_only=True) is not None:
+        ordered = False
     else:
-        left, right, original = admission.validate_transformation(before, after, observation_snapshot, row_bound)
-        roots = left, right
-        if original is left:
-            ordered = False if before.unordered_result else None
-        elif bag_shape(observation_snapshot, plain_only=True) is not None:
-            ordered = False
-        else:
-            anchor, ordered = original, None
+        anchor, ordered = original, None
 
     if required_native_context is not None or (native_context_prover is not None and anchor is not None):
         # Contextual equality proves both observations. Try it before computing

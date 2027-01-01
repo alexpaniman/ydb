@@ -176,8 +176,6 @@ def _load(options, metadata, native_loader, capture_loader, observation_loader, 
             options.before, options.after, options.diagnostic_observation_snapshot, native_loader, observation_loader)
         if isinstance(observation, NativeContextBoundary):
             raise VerificationError("a context-only boundary cannot establish the original observation")
-        if isinstance(observation, NativeWindowProgram):
-            observation = observation.observation
         if isinstance(observation, ResultObservation):
             metadata["observation_source"] = "native_terminal_sort"
         metadata["native_structure_sha256"] = digests

@@ -50,6 +50,8 @@ def load_native_pair(before, after, observation, native_loader, observation_load
     definition = None
     if observation is not None:
         definition = snapshots[before if digests["before"] == digests["observation"] else observation][0]
+        if isinstance(definition, NativeWindowProgram):
+            definition = definition.observation
     return snapshots[before][0], snapshots[after][0], definition, digests
 
 

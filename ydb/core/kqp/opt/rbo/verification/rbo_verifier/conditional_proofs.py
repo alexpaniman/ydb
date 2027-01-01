@@ -12,14 +12,14 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import NamedTuple
 
-from .admission import admit_bundle, admit_pair, validate_transformation
+from .admission import admit_bundle, observation_ordered, validate_transformation
 from .aggregate_inputs import aggregate_groups, moment_requirements
 from .analysis import ValidatedPlan, analyze_validated
 from .bounds import RowBound, as_table_bounds
 from .conditions import DOUBLE_SCHEDULES, REDUCTION_SCHEDULES, Condition
 from .errors import VerificationError
 from .ir import (
-    Aggregate, ExistsSubplan, Expr, Project, Projection, ResultObservation, SnapshotError, _plan_descendants,
+    Aggregate, ExistsSubplan, Expr, Project, Projection, SnapshotError, _plan_descendants,
 )
 from .methods import Method, ReportMethod
 
@@ -103,13 +103,8 @@ def _same_visible_group_inputs(left, right, row_bound):
 def _validated_logical_pair(before, after, observation, row_bound):
     if before.stage_graph is not None or after.stage_graph is not None:
         raise VerificationError("input conditions on a transformation pair require logical plans")
-    if isinstance(observation, ResultObservation):
-        left, right = admit_pair(before, after, row_bound, observation)
-        ordered = observation.ordered
-    else:
-        left, right, anchor = validate_transformation(before, after, observation, row_bound)
-        ordered = analyze_validated(anchor).logical_result_ordered()
-    return left, right, ordered
+    left, right, anchor = validate_transformation(before, after, observation, row_bound)
+    return left, right, observation_ordered(anchor)
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,7 +15,7 @@ from .bound_reports import implied_proof, sweep_witness
 from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from .input_options import RESTRICTION_FIELDS, add_input_restrictions, requested_fields, resolve_input_bounds
 from .ir import (
-    NativeContextBoundary, NativeWindowProgram, ScalarSubplan, Snapshot, SnapshotError, query_parameters,
+    NativeContextBoundary, NativeWindowProgram, ResultObservation, ScalarSubplan, Snapshot, SnapshotError, query_parameters,
 )
 from .methods import ReportMethod
 from .native_pair import load_native_pair
@@ -254,7 +254,7 @@ def run(arguments: Sequence[str] | None = None, *, native_loader=None, native_ca
                 results[bound] = hit
                 codes[bound] = 1
         if options.search_scalar_witness and native_scalar_timing is not None:
-            _explain_scalar_timing(options, results, pair_once, native_scalar_timing)
+            _explain_scalar_timing(options, results, pair_once, native_scalar_timing, observation_once)
         if options.row_bounds is not None:
             return max(codes.values()), {
                 "comparison_scope": comparison_scope,
@@ -351,7 +351,7 @@ def _chain_proof(options, original, load, direct):
                "observation_kind": observation, "native_structure_sha256": hashes, "proof_chain": steps}
 
 
-def _explain_scalar_timing(options, results, load, explain):
+def _explain_scalar_timing(options, results, load, explain, observation_loader=None):
     """Search once per direct pair, after all unconditional witness propagation."""
     pending = {n: r for n, r in results.items() if n >= 2 and r["status"] in {"UNKNOWN", "UNSUPPORTED"}
                and r.get("native_structure_sha256")}
@@ -362,12 +362,12 @@ def _explain_scalar_timing(options, results, load, explain):
             from .guard_probe import applicable
             if not applicable(load(options.before)[0], load(options.after)[0]):
                 return
-            # Reopen the full observation even if the primary proof used
-            # only its sorted interface. A chain may have evicted the pair.
+            # Use the same observation decoder and require all three
+            # original hashes. A chain may have evicted the pair.
             before, after, anchor, digests = load_native_pair(
-                options.before, options.after, options.diagnostic_observation_snapshot, load)
+                options.before, options.after, options.diagnostic_observation_snapshot, load, observation_loader)
             eligible = {n: r for n, r in pending.items() if r["native_structure_sha256"] == digests}
-            if not eligible or not isinstance(anchor, Snapshot):
+            if not eligible or not isinstance(anchor, (Snapshot, ResultObservation)):
                 return
             domain = resolve_input_bounds(options, before.tables, rows=max(eligible))
         # A guard input can need two distinct derivations of a self-join.

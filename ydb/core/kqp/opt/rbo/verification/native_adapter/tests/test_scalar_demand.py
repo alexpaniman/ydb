@@ -17,7 +17,8 @@ from rbo_verifier.outcomes import GuardKind, ScalarGuard
 from rbo_verifier.ir import (
     NATIVE_UDF_FINGERPRINT_PREFIX,
     Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection,
-    ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey,
+    ResultObservation, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table, UnionAll,
+    UnionInput, UniqueKey,
 )
 from rbo_verifier import verify
 from rbo_verifier.analysis import ValidatedPlan
@@ -403,6 +404,33 @@ class ScalarTimingTests(unittest.TestCase):
         self.assertEqual(report["timing"], "consumer")
         self.assertIn("filter", report["assumption"])
         self.assertEqual(report["native_structure_sha256"], {"before": "a", "after": "b", "observation": "a"})
+
+    def test_independent_observation_uses_only_admitted_schema_and_order(self):
+        before, after = pair()
+        anchor = ResultObservation(before.tables, ValidatedPlan(before).output_schema, False, {}, None)
+        with mock.patch("native_adapter.cli.load_for_verification",
+                        side_effect=[(before, "a"), (after, "b"), (anchor, "c")]) as load:
+            with redirect_stdout(io.StringIO()) as out:
+                code = main(["verify-scalar-timing", "left", "right", "--observation", "original",
+                             "--solver", "unused", "--timing", "consumer"])
+        self.assertTrue(load.call_args.kwargs["observation"])
+        report = json.loads(out.getvalue())
+        self.assertEqual((code, report["status"], report["observation_kind"]),
+                         (0, "VERIFIED_BOUNDED_CONDITIONAL", "bag"))
+        self.assertEqual(report["native_structure_sha256"], {"before": "a", "after": "b", "observation": "c"})
+        with self.assertRaisesRegex(ValueError, "matching terminal order"):
+            verify_timing(before, after, replace(anchor, ordered=True), 2, None, 5000, 5000, "consumer")
+
+    def test_both_diagnostics_reject_mismatched_thin_observations(self):
+        before, after = pair()
+        wrong = ResultObservation(before.tables, (Column("other", "Int64", False),), False, {}, None)
+        for observation, reason in ((wrong, "incompatible"), (None, "expected a logical initial")):
+            with self.subTest(observation=observation):
+                args = before, after, observation, 2, None, 5000, 5000
+                with self.assertRaisesRegex(ValueError, reason):
+                    find_demand_input(*args)
+                with self.assertRaisesRegex(ValueError, reason):
+                    verify_timing(*args, "producer")
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_cli_conditional_counterexample_has_failure_exit_and_witness(self):
@@ -1373,6 +1401,25 @@ class ScalarDemandTests(unittest.TestCase):
         _explain_scalar_timing(options, {2: verdict}, plans.__getitem__, search)
         search.assert_not_called()
         self.assertNotIn("scalar_timing_example", verdict)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_scalar_search_reuses_the_primary_observation_and_keeps_unknown(self):
+        from native_adapter.cli import check_pair
+
+        before, after = pair()
+        anchor = ResultObservation(before.tables, ValidatedPlan(before).output_schema, False, {}, None)
+        def load(path, **kwargs):
+            if str(path) == "original":
+                self.assertTrue(kwargs.get("observation"))
+                return anchor, "c"
+            return (before, "a") if str(path) == "left" else (after, "b")
+
+        _, doc = check_pair(["left", "right", "--observation", "original", "--solver", SOLVER,
+                             "--search-scalar-witness", "--rows", "2"], load)
+        self.assertEqual(doc["status"], "UNKNOWN")
+        self.assertEqual(doc["native_structure_sha256"]["observation"], "c")
+        self.assertEqual(doc["scalar_timing_example"]["conflict"], "producer")
+        self.assertNotIn("witness", doc)
 
     def test_wide_example_never_flows_to_a_smaller_inconclusive_bound(self):
         from types import SimpleNamespace

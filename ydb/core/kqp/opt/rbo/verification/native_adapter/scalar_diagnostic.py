@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import replace
+from functools import partial
 import json
 from pathlib import Path
 import sys
@@ -15,7 +16,9 @@ from rbo_verifier.bundle import build_scalar_guard_search
 from rbo_verifier.native_pair import load_native_pair
 from rbo_verifier.deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from rbo_verifier.input_options import add_input_restrictions, resolve_input_bounds
-from rbo_verifier.ir import Expr, Filter, NativeContextBoundary, ScalarSubplan, Snapshot, _conjuncts, expression_columns
+from rbo_verifier.ir import (
+    Expr, Filter, NativeContextBoundary, ResultObservation, ScalarSubplan, Snapshot, _conjuncts, expression_columns,
+)
 from rbo_verifier.physical_congruence import bounded_scalar_guards, scalar_guards_match_demanded_errors
 from rbo_verifier.scalar_inputs import guarded_columns
 from rbo_verifier.stages import TASKS
@@ -193,12 +196,15 @@ def main(arguments, load_endpoint, load_logical, *, compare=False):
             raise ValueError("row bounds must be nonnegative and time budgets positive")
         with construction_deadline(options.construction_timeout_ms):
             if logical:
-                before, after, anchor, digests = load_native_pair(*pair, load_logical)
+                before, after, anchor, digests = load_native_pair(
+                    *pair, load_logical, partial(load_logical, observation=True))
                 metadata["native_structure_sha256"] = digests
+                if not isinstance(anchor, (Snapshot, ResultObservation)):
+                    raise ValueError("scalar timing needs an independent logical observation")
                 if compare:
-                    if not isinstance(anchor, Snapshot):
-                        raise ValueError("scalar timing needs an independent logical observation")
                     before, after = _timing_input(before), _timing_input(after)
+                elif not isinstance(before, Snapshot) or not isinstance(after, Snapshot):
+                    raise ValueError("scalar timing requires logical snapshots")
                 tables = before.tables
             else:
                 pairs, metadata = load_capture(options.capture, load_endpoint)

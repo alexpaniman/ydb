@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .analysis import ValidatedPlan
+from .analysis import ValidatedPlan, analyze_validated
 from .bounds import RowBound, table_rows, validate_domain
 from .errors import ObservationSchemaMismatch, SchemaMismatch, VerificationError
 from .ir import (
@@ -270,9 +270,14 @@ def admit_pair(before: Snapshot, after: Snapshot, row_bound: RowBound,
 
 
 def validate_transformation(
-    before: Snapshot, after: Snapshot, observation: Snapshot, row_bound: RowBound,
-) -> tuple[ValidatedPlan, ValidatedPlan, ValidatedPlan]:
+    before: Snapshot, after: Snapshot, observation: Snapshot | ResultObservation, row_bound: RowBound,
+) -> tuple[ValidatedPlan, ValidatedPlan, ValidatedPlan | ResultObservation]:
     """Admit each distinct role once. Only the original schema and order may flow from the anchor."""
+    if isinstance(observation, ResultObservation):
+        left, right = admit_pair(before, after, row_bound, observation)
+        return left, right, observation
+    if not isinstance(observation, Snapshot):
+        raise VerificationError("expected a logical initial snapshot or result observation")
     if observation.stage_graph is not None:
         raise VerificationError("transformation-pair observation requires a logical initial snapshot")
     if observation is before:
@@ -293,6 +298,13 @@ def validate_transformation(
         raise ObservationSchemaMismatch(f"observation snapshot is incompatible with pair output: {error}") from error
     # Equal but distinct typed anchors still need independent validation.
     return left, right, left if observation == before else anchor
+
+
+def observation_ordered(anchor: ValidatedPlan | ResultObservation) -> bool:
+    """Read the order of an admitted result interface or its original plan."""
+    if isinstance(anchor, ResultObservation):
+        return anchor.ordered
+    return analyze_validated(anchor).logical_result_ordered()
 
 
 def _check_observation(before_validated: ValidatedPlan, after_validated: ValidatedPlan,
