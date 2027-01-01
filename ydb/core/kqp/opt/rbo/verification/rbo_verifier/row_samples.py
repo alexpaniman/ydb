@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 
 from .bounds import RowBound, at_most_rows, cap_table_rows, default_rows, table_rows
-from .ir import Aggregate, Filter, Join, Limit, Project, Scan, Snapshot, Sort, UnionAll, plan_node_inputs
+from .ir import Aggregate, Filter, Join, Limit, Project, Scan, Snapshot, Sort, UnionAll, _conjuncts, plan_node_inputs
 from .terminal_order import through_slice
 
 
@@ -54,15 +54,86 @@ def _union_reads(snapshot: Snapshot) -> Counter[str] | None:
     return max(reads[snapshot.plan.root], key=len, default=None)
 
 
+def _count_threshold(group: Aggregate, where: Filter) -> int | None:
+    """First count that can pass a direct lower bound or equality test."""
+    counts = {a.output for a in group.aggregates if a.function == "count" and not a.distinct}
+    minimum = 0
+    for expr in _conjuncts(where.predicate):
+        if expr.kind not in ("eq", "gt", "gte", "lt", "lte"):
+            continue
+        x, y = expr.args
+        if expr.kind in ("lt", "lte") or expr.kind == "eq" and x.kind == "literal":
+            x, y = y, x
+        if x.kind == "column" and x.column in counts and y.kind == "literal" and type(y.value) is int:
+            minimum = max(minimum, y.value + int(expr.kind in ("gt", "lt")))
+    return minimum if 3 <= minimum <= MAX_PAGE_SAMPLE else None
+
+
+def _count_sample(snapshot: Snapshot, bound: RowBound) -> RowBound | None:
+    """Try many matching rows on one input and one row in the other tables.
+
+    A scan that omits a key column can return repeated tuples even when
+    every storage key is distinct. Prefer it to a scan exposing a full
+    unique key. Give an average feeding the group a second value so one
+    row can exceed its own group mean. The full plans and original
+    integrity constraints decide whether duplicates actually occur.
+    """
+    nodes = snapshot.plan.node_map()
+    tables = snapshot.table_map()
+    for node in snapshot.plan.nodes:
+        if not isinstance(node, Filter) or not isinstance(group := nodes[node.input], Aggregate):
+            continue
+        count = _count_threshold(group, node)
+        if count is None:
+            continue
+        pending = [group.input]
+        seen = set()
+        candidates = []
+        means = set()
+        while pending:
+            source = pending.pop()
+            if source in seen:
+                continue
+            seen.add(source)
+            op = nodes[source]
+            if isinstance(op, Scan):
+                table = tables[op.table]
+                base = tables[table.derived_from] if table.derived_from else table
+                if table_rows(bound, base) >= count:
+                    fields = {c.source for c in op.columns}
+                    unique = any(set(key.columns) <= fields for key in base.unique_keys)
+                    candidates.append((unique, base.name))
+            elif isinstance(op, (Join, Project, Filter, Sort, Limit)):
+                pending.extend(plan_node_inputs(op))
+            elif isinstance(op, Aggregate) and any(t.function == "avg" for t in op.aggregates):
+                source = nodes[op.input]
+                while isinstance(source, (Filter, Project)):
+                    source = nodes[source.input]
+                if isinstance(source, Scan):
+                    means.add(tables[source.table].derived_from or source.table)
+        if candidates:
+            _, target = min(candidates)
+            limits = {t.name: count if t.name == target else 1 for t in snapshot.tables if not t.derived_from}
+            if others := means - {target}:
+                limits[min(others)] = 2
+            return cap_table_rows(at_most_rows(bound, count), limits)
+    return None
+
+
 def join_sample(snapshots: tuple[Snapshot, Snapshot], bound: RowBound) -> RowBound | None:
-    """Try one row per table and two for tables read under several aliases.
+    """Try a group threshold, repeated reads or a joined UNION alternative.
 
     Two filters on the same table can require distinct rows. Count the
     reads in each plan separately, taking the larger count per table.
     All the original predicates and row occurrences are evaluated.
     """
-    if default_rows(bound) < 2 or any(s.stage_graph is not None for s in snapshots):
+    if default_rows(bound) < 2 or any(not isinstance(s, Snapshot) or s.stage_graph is not None for s in snapshots):
         return None
+    if default_rows(bound) >= 3:
+        for snapshot in snapshots:
+            sample = _count_sample(snapshot, bound)
+            if sample is not None and any(table_rows(sample, t) < table_rows(bound, t) for t in snapshot.tables):
+                return sample
     reads = Counter()
     has_product = False
     for snapshot in snapshots:

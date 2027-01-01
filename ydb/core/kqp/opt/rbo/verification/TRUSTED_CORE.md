@@ -5309,6 +5309,15 @@ an incomplete model or a failed search returns control to the full
 comparison. The [tests](ut/test_cli_budget.py) include a case that
 needs two rows even in a table read only once.
 
+A direct comparison with a grouped `COUNT` can instead suggest a
+specific minimum group size from 3 to 16. The [row sampler](rbo_verifier/row_samples.py)
+prefers a scan that omits part of a key. Other tables get one slot,
+except that one input to an average can get two. The [value search](rbo_verifier/witness_search.py)
+tries a common integer join key while leaving unobserved storage keys
+free. It can try amounts of 3 and 1 on distinct keys in the two-row
+table. No lower bound is asserted on the true cardinalities. Every
+original key, filter, domain constraint and comparison still applies.
+
 When all tables have repeated scans, a join over unions can still
 use a small database. The sample counts one input to each `UNION ALL`
 and allows the right table of a left join to be empty. It considers

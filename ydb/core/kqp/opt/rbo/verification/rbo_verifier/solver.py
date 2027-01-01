@@ -206,6 +206,11 @@ class _ComparisonSolver:
         if not self.requested:
             return None
         problem = self.problem
+        if ((group := witness_search.joined_group(problem)) is not None
+                and (budget := self.budget.share(3, 3000)) is not None):
+            answer = self._probe_mismatch("joined_group", group, budget)
+            if answer and answer.status == "sat" and answer.values:
+                return self._classify(answer)
         if problem.witness_check is WitnessCheck.DISJOINT:
             # Prefer a reproducible one-row precision boundary or NaN over
             # arbitrary rounded values picked by a cardinality probe.

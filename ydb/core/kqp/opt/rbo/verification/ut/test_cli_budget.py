@@ -89,6 +89,59 @@ class LogicalJoinSearchTest(unittest.TestCase):
         self.assertNotIn("witness_table_row_bounds", result)
 
     @staticmethod
+    def _count_plan(*, threshold=9, changed=False, comparison="gt"):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+            Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn,
+            Snapshot, Sort, SortOrder, Table, UniqueKey,
+        )
+
+        key = Column("k", "Int32", False)
+        serial = Column("id", "Uint64", False)
+        tables = (Table("D", (key,), (UniqueKey(("k",), False),)),
+                  Table("F", (key, serial), (UniqueKey(("k", "id"), False),)))
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        d = Scan("d", "D", (ScanColumn("k", "d"),), None, None)
+        f = Scan("f", "F", (ScanColumn("k", "f"),), None, None)
+        join = Join("join", "d", "f", "inner", (JoinKey("d", "f", False),), truth)
+        count = AggregateTrait("f", "count", "n", "Uint64", False, False, False)
+        group = Aggregate("counts", "join", ("d",), (count,), "undefined", False)
+        args = (Expr("column", column="n"), Expr("literal", result_type="Uint64", nullable=False, value=threshold))
+        predicate = Expr(comparison, args[::-1] if comparison in ("lt", "lte") else args)
+        if changed:
+            predicate = Expr("literal", result_type="Bool", nullable=False, value=False)
+        gate = Filter("gate", group.id, predicate)
+        top = Sort("sorted", gate.id, (SortOrder("n", True, True),), None, "undefined")
+        return Snapshot(tables, Plan((d, f, join, group, gate, top), top.id, ("d", "n"), ()))
+
+    def test_count_sample_repeats_join_keys_but_preserves_hidden_storage_keys(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
+
+        pair = self._count_plan(), self._count_plan(changed=True)
+        with mock.patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as calls:
+            result = self.check(bound=10**18, pair=pair)
+        self.assertIn("joined_group", [call.args[4].name for call in calls.call_args_list])
+        self.assertEqual(result["status"], "COUNTEREXAMPLE")
+        self.assertEqual(result["witness_table_row_bounds"], {"D": 1, "F": 10})
+        rows = result["witness"]["F"]
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(len({r["id"] for r in rows}), 10)
+        self.assertEqual({r["k"] for r in rows}, {result["witness"]["D"][0]["k"]})
+
+    def test_count_sample_respects_threshold_direction_and_existing_caps(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_samples import join_sample
+
+        for comparison in ("eq", "gt", "gte", "lt", "lte"):
+            item = self._count_plan(comparison=comparison)
+            bound = TableRowBounds(20, {"D": 1}, {("F", "k"): (2, 4)})
+            sample = join_sample((item, item), bound)
+            self.assertEqual(sample.caps, {"D": 1, "F": 10 if comparison in ("gt", "lt") else 9})
+            self.assertEqual(sample.integer_ranges, bound.integer_ranges)
+            self.assertIsNone(join_sample((item, item), TableRowBounds(20, {"D": 1, "F": 8})))
+        huge = self._count_plan(threshold=100_000)
+        self.assertIsNone(join_sample((huge, huge), 10**18))
+
+    @staticmethod
     def _union_plan(changed=False, arms="ABC"):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
             Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UnionAll, UnionInput,

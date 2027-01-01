@@ -388,10 +388,48 @@ def repeated_numeric(problem: Problem) -> smt.Term | None:
 
 
 def _can_sample_rows(problem: Problem) -> bool:
+    # Comparing the inputs of a complete terminal sort still retains all
+    # rows and an exact mismatch. Exclude row-lifting and discharged proofs.
     return (not problem.diagnostic_only
             and not problem.requires_replay and not problem.list_parameters
-            and not problem.uses_structural_reduction
+            and problem.method is None
             and sum(map(len, problem.witness.values())) <= 256)
+
+
+def joined_group(problem: Problem) -> smt.Term | None:
+    """Try one common integer key across many rows of one joined input.
+
+    Leave storage-only fields free. A hidden key can make all input rows
+    unique while every visible join key is identical. In a two-row input,
+    try distinct keys and a larger first amount to exceed the group mean.
+    """
+    if not _can_sample_rows(problem) or len(problem.witness) < 2:
+        return None
+    sizes = sorted(len(rows) for rows in problem.witness.values() if len(rows) > 1)
+    if not sizes or not 3 <= sizes[-1] <= MAX_PAGE_SAMPLE or sizes[:-1] not in ([], [2]):
+        return None
+    rows = tuple(row for table in problem.witness.values() for row in table)
+    visible = smt.referenced_symbols(
+        (problem.semantic_mismatch.predicate,), (cell.value for row in rows for cell in row.cells.values()),
+    )
+    pins = [row.present for row in rows]
+    for table in problem.witness.values():
+        for i, row in enumerate(table):
+            first = True
+            for name, cell in row.cells.items():
+                if cell.value not in visible:
+                    continue
+                pins.append(smt.not_(cell.is_null))
+                if cell.type in INTEGER_TYPES:
+                    value = i + 1 if first and len(table) == 2 else 1
+                    pins.append(smt.eq(cell.value, smt.int_value(value)))
+                    first = False
+                elif len(table) == 2 and (dtype := decimal.parse_type(cell.type)) and dtype.integral_digits:
+                    amount = (3 if i == 0 else 1) * 10**dtype.scale
+                    pins.append(smt.eq(cell.value, smt.int_value(amount)))
+                elif i:
+                    pins.append(smt.eq(cell.value, table[0].cells[name].value))
+    return smt.and_(*pins)
 
 
 def _bit_masks(problem: Problem) -> Iterator[smt.Term]:

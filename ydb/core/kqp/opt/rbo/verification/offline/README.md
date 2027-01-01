@@ -585,7 +585,8 @@ python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
   reversing a sort key, switching an extremum and then rejecting a scan.
   Other applicable edits follow in plan order. After checking for a
   structural proof at the requested bound, it may try one row per table
-  and a smaller bound on tables read once. Only a difference ends the
+  and a smaller input selected from repeated reads, union branches or
+  a `COUNT` threshold of up to 16. Only a difference ends the
   search early. Each verdict records the actual bound, including any
   table caps. `EQUIVALENT` requires agreement at the requested bound.
 * `--audit-proofs-at N` tries every supported single edit, including
