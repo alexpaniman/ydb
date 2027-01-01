@@ -88,6 +88,19 @@ and `(0,NULL)` with the legacy optimizer. See the [key comparison contract](TRUS
 The upstream fix merged December 29. This replay makes no claim about a
 later engine.
 
+A nested variant uses `u Uint32`, `y Int64`, `z Uint64` and one
+row `(id, u, y, z) = (0, NULL, 4294967296, 4294967296)`.
+
+```sql
+SELECT o.id, (SELECT MAX((SELECT MAX(j.id) FROM `/Root/Nums` AS j WHERE j.z = o.u))
+              FROM `/Root/Nums` AS i WHERE i.y = o.u) AS v
+FROM `/Root/Nums` AS o ORDER BY o.id;
+```
+
+The solver found this input at one row. The outer aggregate has no
+matching rows. SQLite returned `(0,NULL)`. New RBO on December 26
+returned `(0,0)` and the legacy compiler rejected `YqlSubLink`.
+
 ## What a second reference buys
 
 I compared independently captured Initial plans with identical table

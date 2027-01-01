@@ -2517,6 +2517,50 @@ class CorrelatedScalarSubplanEvaluationTest(unittest.TestCase):
             result[row.cells["k"].value.atom] = key or 0
         return result
 
+    @staticmethod
+    def _scalar_with_bound_scalar(dependency):
+        # For each outer key, count the non-NULL results of a scalar
+        # lookup for each matching inner row. The key can originate in
+        # either scope but must be present at the immediate consumer.
+        raw = _correlated_scalar_snapshot()
+        raw["schema"]["tables"].append({"name": "Probe", "unique_keys": [],
+                                        "columns": [{"name": "k", "type": "Int64", "nullable": True}]})
+        plan = raw["plan"]
+        plan["nodes"].extend((
+            {"id": "probe_scan", "op": "scan", "table": "Probe", "predicate": None, "pushed_limit": None,
+             "columns": [{"source": "k", "output": "probe.k"}]},
+            {"id": "probe_bind", "op": "outer_bind", "input": "probe_scan", "dependency": dependency,
+             "type": "Int64", "nullable": True},
+            {"id": "probe_filter", "op": "filter", "input": "probe_bind", "predicate": _equality("probe.k", dependency)},
+        ))
+        project = next(n for n in plan["nodes"] if n["id"] == "inner_project")
+        project["columns"][1]["expression"] = {"kind": "column", "column": "probe"}
+        plan["subplans"].append({"binding": "probe", "kind": "scalar", "root": "probe_filter",
+                                 "consumers": ["inner_project"], "dependencies": [dependency],
+                                 "output": {"column": "probe.k", "type": "Int64", "nullable": True},
+                                 "type": "Int64", "nullable": True})
+        return raw
+
+    def test_nested_scalar_binds_immediate_values_and_gates_cardinality_errors(self):
+        for dependency, expected in (("inner.v", [0, 1]), ("outer.k", [1, 0])):
+            raw = self._scalar_with_bound_scalar(dependency)
+            raw["plan"]["subplans"].reverse()
+            _, database, family = self._evaluate(raw)
+            inner = ((1, 7), (2, 9))
+            env = _correlated_constants(database, (1, 2), inner) | self._probe_rows(database, (1, 9))
+            self.assertEqual(self._results(family, env), [(False, n) for n in expected])
+            self.assertFalse(_ground(family.outcomes[0].error, env))
+            duplicate = 7 if dependency == "inner.v" else 1
+            for outer, present, failure in (((1, 2), (True, True), True), ((1, 2), (False, True), False),
+                                            ((3, 2), (True, True), False), ((None, 2), (True, True), False)):
+                env = (_correlated_constants(database, outer, inner, outer_present=present)
+                       | self._probe_rows(database, (duplicate, duplicate)))
+                self.assertEqual(_ground(family.outcomes[0].error, env), failure)
+
+    def test_nested_scalar_may_not_capture_an_unbound_name(self):
+        with self.assertRaisesRegex(SnapshotError, "not available to the consumer"):
+            parse_snapshot(self._scalar_with_bound_scalar("missing"))
+
     def test_leaf_boolean_probes_inside_a_scalar_bind_the_immediate_consumer(self):
         for kind, negate in (("in", False), ("in", True), ("exists", False)):
             raw = self._scalar_with_leaf_probe(kind, negate=negate)

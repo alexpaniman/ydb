@@ -267,17 +267,21 @@ def validate_subplans(
     def exact_nested_binding(owner, nested):
         if isinstance(owner, InSubplan):
             return isinstance(nested, (InSubplan, ScalarSubplan))
-        # A scalar invoked by the main plan may test a fixed inner bag.
-        # The lookup and predicate bind the immediate consumer's columns.
-        # No choice, error, capture or third invocation may enter via that bag.
-        return (isinstance(owner, ScalarSubplan) and all(c in main_nodes for c in owner.consumers)
-                and isinstance(nested, (InSubplan, ExistsSubplan)) and not nested.bound_body
-                and not nested_bindings_by_owner[nested.binding]
+        if (not isinstance(owner, ScalarSubplan) or not all(c in main_nodes for c in owner.consumers)
+                or nested_bindings_by_owner[nested.binding]):
+            return False
+        if isinstance(nested, ScalarSubplan):
+            # Each invocation binds the immediate consumer's row. An
+            # enclosing capture must first become a column of that row.
+            # A closed scalar would need a separate sharing contract.
+            return has_bound_body(nested)
+        # A Boolean lookup inside the scalar uses a fixed inner bag.
+        return (not nested.bound_body
                 and (nested.predicate is None or total_probe_expression(nested.predicate))
                 and closed_probe_input(nested.root, nodes, virtual_columns))
 
     nested_error = ("unsupported nested binding: IN accepts a leaf scalar or one-level IN, "
-                    "and a top-level scalar accepts a deterministic leaf IN or EXISTS")
+                    "and a top-level scalar accepts a correlated leaf scalar or a deterministic leaf IN or EXISTS")
     lateral_owned = set()
     free = {}
     if any(isinstance(node, (OuterBind, LateralApply)) for node in snapshot.plan.nodes):

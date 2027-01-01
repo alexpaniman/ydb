@@ -4858,7 +4858,16 @@ lookups can be compared after each expansion. Each candidate still needs
 a validated comparison of the entire result.
 
 Nested lookups retain their invocation site. An IN inside a scalar
-aggregate's input filter tests the original inner row. For a scalar
+aggregate's input filter tests the original inner row. A top-level
+scalar body can invoke a correlated scalar leaf. Each leaf binds only
+columns of its immediate consumer, including any explicit copy of a
+grandparent key. The leaf has one consumer and no child bindings.
+The [row evaluator](rbo_verifier/relation.py) passes down the shared
+work budget and gates the leaf's cardinality error on the presence of
+both caller rows. [Tests](ut/test_subplans.py) vary each capture, reverse
+the binding declarations and suppress a duplicate lookup at either level.
+
+For a scalar
 inside a positive IN filter, replacing its result with MIN requires an
 independent proof of at most one row per parameter tuple. For an empty
 aggregate input, a strict filter can discard a missing group when the
