@@ -311,8 +311,12 @@ class _Search:
 
         problem = self.problem
         binary64 = problem.witness_check is WitnessCheck.DISJOINT
-        if (hint := witness_search.literal_text(problem)) is not None:
-            yield self._trial("literal_input", hint)
+        for name, hint in witness_search.literal_text(problem):
+            if name == "short_text_input":
+                if budget := self.budget.share(2, 4000):
+                    yield replace(self, budget=budget)._trial(name, hint)
+            else:
+                yield self._trial(name, hint)
         if binary64 and len(problem.witness) == 2 and self.initial_schedule:
             for name, pins in witness_search.floating_join_inputs(problem):
                 if budget := self.budget.share(4, 2000):

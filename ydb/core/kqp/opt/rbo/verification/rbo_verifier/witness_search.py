@@ -69,7 +69,7 @@ def shuffle_sample(problem: Problem) -> tuple[smt.Term, tuple[tuple[str, dq_hash
     return smt.and_(*hints), inputs
 
 
-def literal_text(problem: Problem) -> smt.Term | None:
+def literal_text(problem: Problem) -> Iterator[tuple[str, smt.Term]]:
     """Try concrete short strings before arbitrary order representatives.
 
     An absent input slot has no pinned payload during replay. Make the
@@ -77,12 +77,15 @@ def literal_text(problem: Problem) -> smt.Term | None:
     strings too. This is a search hint, never a premise for a verdict.
     """
     if not problem.model.abstract_text:
-        return None
+        return
     literals = tuple(term for _, term in sample_atoms(problem.script))
     per_input = dict(problem.model.text_samples)
     if not literals:
-        return None
-    pins = []
+        return
+    fields = [c.value for rows in problem.witness.values() for row in rows
+              for c in row.cells.values() if c.type in STRING_TYPES]
+    active = smt.referenced_symbols((problem.semantic_mismatch.predicate,), fields)
+    sample, pins = [], []
 
     def suggest(cell):
         choices = per_input.get(cell.value, literals)
@@ -90,12 +93,26 @@ def literal_text(problem: Problem) -> smt.Term | None:
 
     for rows in problem.witness.values():
         for row in rows:
-            fields = [suggest(c) for c in row.cells.values() if c.type in STRING_TYPES]
-            if fields:
-                pins.append(row.present)
-                pins.extend(fields)
-    pins.extend(suggest(c) for c in problem.parameters.values() if c.type in STRING_TYPES)
-    return smt.and_(*pins) if pins else None
+            strings = [c for c in row.cells.values() if c.type in STRING_TYPES]
+            if not strings:
+                continue
+            sample.append(row.present)
+            pins.append(row.present)
+            for cell in strings:
+                hint = suggest(cell)
+                pins.append(hint)
+                if cell.value in active or cell.value in per_input or cell.value.operation != "symbol":
+                    sample.append(hint)
+                else:
+                    # A wide table can contain many unrelated text columns.
+                    # Constraints and UDF definitions can still use them.
+                    # Retry with all alternatives if this sample fails.
+                    sample.append(cell.is_null if cell.is_null != smt.FALSE else smt.eq(cell.value, literals[0]))
+    parameters = [suggest(c) for c in problem.parameters.values() if c.type in STRING_TYPES]
+    if sample != pins:
+        yield "short_text_input", smt.and_(*sample, *parameters)
+    if pins or parameters:
+        yield "literal_input", smt.and_(*pins, *parameters)
 
 
 def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:

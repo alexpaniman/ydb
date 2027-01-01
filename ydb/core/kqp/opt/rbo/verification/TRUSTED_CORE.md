@@ -852,6 +852,12 @@ Each checked truth value comes from evaluating the two concrete byte
 strings. Skipping a pair admits extra interpretations. A representative
 chosen to display a string rank supplies no such facts.
 
+On wide tables the [text search](rbo_verifier/witness_search.py) can first
+try NULL or one short literal for text cells absent from the mismatch
+formula. This is only a guess. A unique key or an auxiliary definition can
+still need these fields. The next search restores the full literal choice.
+Every witness must pass the same fixed-input replay.
+
 For `ValidateUtf8`, every present, non-NULL `Utf8` cell and every
 non-NULL `Utf8` parameter supplies one positive validity fact. MiniKQL
 checks [the same encoding](../../../../../../yql/essentials/minikql/mkql_type_ops.cpp)

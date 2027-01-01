@@ -727,6 +727,12 @@ def _dependencies(root: Term, needles: set[SymbolKey]) -> set[SymbolKey]:
     return _dependencies_many((root,), needles)
 
 
+def referenced_symbols(roots: Iterable[Term], candidates: Iterable[Term]) -> set[Term]:
+    """Find syntactic input occurrences for search hints, without following definitions."""
+    named = {_symbol_key(t): t for t in candidates if t.operation == "symbol"}
+    return {named[k] for k in _dependencies_many(roots, set(named))}
+
+
 def _depends_on(root: Term, needles: set[SymbolKey]) -> bool:
     return bool(_dependencies(root, needles))
 
@@ -902,8 +908,7 @@ class Script:
 
     def bit_inputs(self, candidates: Iterable[Term]) -> set[Term]:
         """Find input symbols involved in bit operations for witness search."""
-        named = {_symbol_key(t): t for t in candidates if t.operation == "symbol"}
-        return {named[k] for k in _dependencies_many(self.bit_operands, set(named))}
+        return referenced_symbols(self.bit_operands, candidates)
 
     def fresh_constant(self, hint: str, sort: str) -> Term:
         name = f"v_{self._next_symbol}"

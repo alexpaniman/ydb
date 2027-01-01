@@ -8,10 +8,10 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import regexp, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import regexp, smt, witness_search
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, StageEdge,
-    SnapshotError, Table, _total_probe_expression, parse_snapshot,
+    Aggregate, Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder,
+    StageEdge, SnapshotError, Table, UniqueKey, _total_probe_expression, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
@@ -211,6 +211,27 @@ class TextFunctionTest(unittest.TestCase):
         result = self.compare(left, right)
         self.assertEqual(result.status, "COUNTEREXAMPLE")
         self.assertIn(result.witness["T"][0]["y"], ("abxy", "xyab", "acxy", "xyac"))
+
+    def test_short_text_hint_does_not_constrain_a_required_unique_key(self):
+        table = Table("T", (Column("id", "String", False), Column("v", "String", False)),
+                      (UniqueKey(("id",), False),))
+        scan = Scan("s", "T", (ScanColumn("v", "v"),), None, None)
+        keep = _text_call("StartsWith", Expr("column", column="v"), _literal("a", "String"), kind="Bool")
+        where = Filter("f", "s", keep)
+        distinct = Aggregate("g", "f", ("v",), (), "undefined", False)
+        a = Snapshot((table,), Plan((scan, where, distinct), "g", ("v",), ()))
+        b = Snapshot((table,), Plan((scan, where), "f", ("v",), ()))
+        problem = build_transformation_pair_problem(a, b, 2, 5000, observation_snapshot=a, explicit_rows=True)
+        # The short sample gives both id cells the same value. A witness
+        # requires two identical payloads with distinct primary keys.
+        self.assertEqual([name for name, _ in witness_search.literal_text(problem)],
+                         ["short_text_input", "literal_input"])
+        verdict = solve(problem, SOLVER, 2, 5000)
+        self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+        first, second = verdict.witness["T"]
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(first["v"], second["v"])
+        self.assertTrue(first["v"].startswith("a"))
 
     def test_integer_round_trip_requires_destination_range(self):
         x = Expr("column", column="x")
