@@ -18,12 +18,12 @@ from .types import (
     UTC_FORMAT_BYTES, UTC_START, UTC_TYPES, VOID, bit_result, equality_comparison_compatible,
     integer_arithmetic_type, integer_bounds, integer_cast_is_complete, integer_comparison_compatible, integer_fits_utc,
     is_ascii_needle,
-    is_ordered_type, is_scalar_type, narrows_time, ordering_comparison_compatible, partition_reduction_type,
+    is_scalar_type, narrows_time, ordering_comparison_compatible, partition_reduction_type,
     static_in_comparison_compatible, supports_scalar_extrema, supports_stable_pickle, temporal_arithmetic,
     temporal_int_fits, temporal_result,
 )
 from .model import (
-    BINARY64_ORDER_COMPARISON, Column, DECIMAL_KEY_ORDERS, DOUBLE_TESTS, Expr, INTEGRAL_AVG_RANK_COMPARISON,
+    Column, DECIMAL_KEY_ORDERS, DOUBLE_TESTS, Expr,
     OPAQUE_DOUBLE_FINGERPRINT_PREFIX, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, SortOrder, ValueType,
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_ORDERED_KINDS, WINDOW_PARTITION_KINDS,
     WINDOW_ROWS_KINDS, _bool, _fail, _string, _validate_literal,
@@ -528,6 +528,11 @@ class _Scope(NamedTuple):
             _fail(path, "text result type or nullability differs")
         return expected
 
+    def _window_partition_type(self, dtype: str) -> bool:
+        if dtype in FLOAT_TYPES:
+            return self.binary64_mode
+        return is_scalar_type(dtype) and dtype not in OPAQUE_INPUT_TYPES
+
     def _check_window(self, expr: Expr, path: str) -> ValueType:
         if expr.kind in WINDOW_PARTITION_KINDS:
             window_input = self.columns.get(expr.window_input)
@@ -550,7 +555,7 @@ class _Scope(NamedTuple):
                 partition = self.columns.get(name)
                 if partition is None:
                     _fail(path, f"window partition column {name!r} is not available")
-                if not is_scalar_type(partition.type) or partition.type in FLOAT_TYPES or partition.type in OPAQUE_INPUT_TYPES:
+                if not self._window_partition_type(partition.type):
                     _fail(path, f"{expr.kind} partition key type {partition.type!r} is unsupported")
             return expected
 
@@ -567,7 +572,7 @@ class _Scope(NamedTuple):
             partition = self.columns.get(partition_name)
             if partition is None:
                 _fail(path, f"window partition column {partition_name!r} is not available")
-            if not is_scalar_type(partition.type) or partition.type in FLOAT_TYPES or partition.type in OPAQUE_INPUT_TYPES:
+            if not self._window_partition_type(partition.type):
                 _fail(path, f"{expr.kind} partition key type {partition.type!r} is unsupported")
             order = expr.order_by[0]
             key = self.columns.get(order.column)
@@ -593,7 +598,7 @@ class _Scope(NamedTuple):
                         _fail(path, "RANGE offsets require a single integer or Double order key")
             for order in expr.order_by:
                 if order.comparison is not None and not self.binary64_mode:
-                    _fail(path, "Double window order requires binary64 semantics")
+                    _fail(path, "floating window order requires binary64 semantics")
                 key = self.columns.get(order.column)
                 if key is None:
                     _fail(path, f"window rank order column {order.column!r} is not available")
@@ -602,7 +607,7 @@ class _Scope(NamedTuple):
                 column = self.columns.get(partition)
                 if column is None:
                     _fail(path, f"window rank partition column {partition!r} is not available")
-                if not is_scalar_type(column.type) or column.type in FLOAT_TYPES or column.type in OPAQUE_INPUT_TYPES:
+                if not self._window_partition_type(column.type):
                     _fail(path, f"window rank partition type {column.type!r} is unsupported")
             return ValueType(expr.result_type, expr.nullable)
         _fail(path, f"unsupported expression kind {expr.kind!r}")
@@ -680,32 +685,9 @@ def validate_order_column(
     item: SortOrder,
     path: str,
 ) -> None:
-    """Admit Double ordering only for one independently derived AVG lineage."""
+    """Check order syntax and the input comparator including its provenance."""
 
     _bool(item.ascending, f"{path}.ascending")
     _bool(item.nulls_first, f"{path}.nulls_first")
-    if column.type == DOUBLE:
-        if item.comparison == BINARY64_ORDER_COMPARISON:
-            return
-        if item.comparison != INTEGRAL_AVG_RANK_COMPARISON:
-            _fail(
-                path,
-                "completed integral AVG Double ordering requires comparison "
-                f"{INTEGRAL_AVG_RANK_COMPARISON!r}",
-            )
-        if not column.integral_avg_rank:
-            _fail(
-                path,
-                "integral AVG rank comparison requires a completed integral "
-                "AVG output",
-            )
-        return
-    if item.comparison is not None:
-        _fail(path, "ordering comparison tags may only be used with Double")
-    if not is_ordered_type(column.type):
-        _fail(
-            path,
-            f"ordering type {column.type!r} is unsupported; "
-            "modeled types are integers, String/Utf8, Date, Decimal, "
-            "and certified completed integral AVG Double",
-        )
+    if error := item.column_error(column):
+        _fail(path, error)

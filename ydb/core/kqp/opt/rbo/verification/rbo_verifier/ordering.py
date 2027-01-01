@@ -10,11 +10,11 @@ from math import factorial
 
 from . import construction, decimal, floating, smt
 from .errors import RelationError
-from .ir import BINARY64_ORDER_COMPARISON, Column, INTEGRAL_AVG_RANK_COMPARISON, SortOrder
+from .ir import Column, FLOAT_ORDER_TAGS, SortOrder
 from .observation import live_row_indices
 from .rows import BoundedChoice, Outcome, Relation, RelationFamily, Row, live_row_count, merge_choices
 from .scalar import Encoder as ScalarEncoder, Value
-from .types import DOUBLE, is_decimal_type, is_ordered_type
+from .types import is_decimal_type
 
 
 def require_order_columns(
@@ -31,27 +31,8 @@ def require_order_columns(
             raise RelationError(
                 f"{operation} column {item.column!r} is absent"
             )
-        if column.type == DOUBLE:
-            if item.comparison == BINARY64_ORDER_COMPARISON:
-                continue
-            if (
-                item.comparison != INTEGRAL_AVG_RANK_COMPARISON
-                or not column.integral_avg_rank
-            ):
-                raise RelationError(
-                    f"{operation} Double ordering requires comparison "
-                    f"{INTEGRAL_AVG_RANK_COMPARISON!r} on a completed "
-                    "integral AVG output"
-                )
-            continue
-        if item.comparison is not None:
-            raise RelationError(
-                f"{operation} comparison tags may only be used with Double"
-            )
-        if not is_ordered_type(column.type):
-            raise RelationError(
-                f"{operation} comparison type {column.type!r} is unsupported"
-            )
+        if error := item.column_error(column):
+            raise RelationError(f"{operation} {error}")
 
 
 def use_enumerated_sequences(family: RelationFamily) -> bool:
@@ -157,7 +138,7 @@ def window_rows_ordinal_constraints(
         left = rows[left_index]
         for right_index in live_indices[position + 1 :]:
             right = rows[right_index]
-            same_partition = scalar.not_distinct(
+            same_partition = scalar.same_group(
                 left.values[partition],
                 right.values[partition],
             )
@@ -226,49 +207,30 @@ def key_less(
 
 
 def ordered_value_equal(left: Value, right: Value, order: SortOrder) -> smt.Term:
-    if order.comparison != BINARY64_ORDER_COMPARISON:
-        return ScalarEncoder.not_distinct(left, right)
-    a, b = floating.Binary64(left.value), floating.Binary64(right.value)
-    return smt.or_(
-        smt.and_(left.is_null, right.is_null),
-        smt.and_(smt.not_(left.is_null), smt.not_(right.is_null),
-                 smt.not_(floating.aggregate_less(a, b)), smt.not_(floating.aggregate_less(b, a))),
-    )
+    if order.comparison in FLOAT_ORDER_TAGS:
+        return ScalarEncoder.same_group(left, right)
+    return ScalarEncoder.not_distinct(left, right)
 
 
 def _ordered_value_less(left: Value, right: Value, order: SortOrder) -> smt.Term:
     if left.type != right.type:
         raise RelationError("sort comparison type mismatch")
-    if left.type == DOUBLE:
-        if order.comparison not in {INTEGRAL_AVG_RANK_COMPARISON, BINARY64_ORDER_COMPARISON}:
-            raise RelationError(
-                "Double sort comparison requires the integral AVG rank tag"
-            )
-    elif order.comparison is not None:
-        raise RelationError("sort comparison tags may only be used with Double")
-    elif not is_ordered_type(left.type):
-        raise RelationError(
-            "sort comparison requires integer, String/Utf8, Date, Decimal, "
-            "or certified completed integral AVG Double values"
-        )
+    if error := order.value_type_error(left.type):
+        raise RelationError(error)
     null_before = (
         smt.and_(left.is_null, smt.not_(right.is_null))
         if order.nulls_first
         else smt.and_(smt.not_(left.is_null), right.is_null)
     )
-    if order.comparison == BINARY64_ORDER_COMPARISON:
-        ascending = floating.aggregate_less(floating.Binary64(left.value), floating.Binary64(right.value))
-        descending = floating.aggregate_less(floating.Binary64(right.value), floating.Binary64(left.value))
+    a, b = (left, right) if order.ascending else (right, left)
+    if order.comparison in FLOAT_ORDER_TAGS:
+        value_before = floating.aggregate_less(floating.operand(a.type, a.value), floating.operand(b.type, b.value))
     elif left.value.sort == smt.BOOL:
-        ascending = smt.and_(smt.not_(left.value), right.value)
-        descending = smt.and_(left.value, smt.not_(right.value))
+        value_before = smt.and_(smt.not_(a.value), b.value)
     elif is_decimal_type(left.type):
-        ascending = decimal.sort_less(left.value, right.value)
-        descending = decimal.sort_less(right.value, left.value)
+        value_before = decimal.sort_less(a.value, b.value)
     else:
-        ascending = smt.lt(left.value, right.value)
-        descending = smt.lt(right.value, left.value)
-    value_before = ascending if order.ascending else descending
+        value_before = smt.lt(a.value, b.value)
     return smt.or_(
         null_before,
         smt.and_(

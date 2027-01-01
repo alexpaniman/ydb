@@ -9,9 +9,7 @@ from . import aggregate, column_shard, decimal, dq_hash, smt
 from . import keys as key_facts
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import (
-    BINARY64_ORDER_COMPARISON,
     Column,
-    INTEGRAL_AVG_RANK_COMPARISON,
     Scan,
     Snapshot,
     Stage,
@@ -30,7 +28,7 @@ from .rows import (
 from .sorting import merge_family
 from .scalar import Encoder as ScalarEncoder
 from .stage_validation import local_hash_routes
-from .types import DOUBLE, shuffle_payload_type
+from .types import shuffle_payload_type
 from .value_transport import ValueTransportError, merge_exclusive_values
 
 
@@ -718,22 +716,8 @@ def _require_merge_order(relation: Relation, edge: StageEdge) -> None:
         column = columns.get(item.column)
         if column is None:
             raise StageError(f"merge edge {edge.id!r} input order columns differ")
-        if column.type == DOUBLE:
-            if (
-                item.comparison != BINARY64_ORDER_COMPARISON
-                and (
-                    item.comparison != INTEGRAL_AVG_RANK_COMPARISON
-                    or not column.integral_avg_rank
-                )
-            ):
-                raise StageError(
-                    f"merge edge {edge.id!r} Double order requires a "
-                    "binary64 comparison or certified integral AVG comparison"
-                )
-        elif item.comparison is not None:
-            raise StageError(
-                f"merge edge {edge.id!r} comparison tag requires Double"
-            )
+        if error := item.column_error(column):
+            raise StageError(f"merge edge {edge.id!r} {error}")
     for actual, expected in zip(relation.order, edge.order):
         if (
             actual.ascending != expected.ascending

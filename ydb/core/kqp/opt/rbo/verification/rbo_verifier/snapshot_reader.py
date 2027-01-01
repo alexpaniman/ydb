@@ -16,9 +16,8 @@ from .operations import COMPARISONS, OPAQUE_CALLS, SOURCE_TYPED, TYPED_BINARY, T
 from .snapshot import Snapshot
 from .model import (
     AGGREGATE_STATES,
-    Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column,
-    DECIMAL_PEER_COMPARISON,
-    DECIMAL_KEY_ORDERS, EmptySource, ExistsSubplan, Expr, FORMAT, Filter, INTEGRAL_AVG_RANK_COMPARISON,
+    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, DECIMAL_KEY_ORDERS,
+    DECIMAL_PEER_COMPARISON, EmptySource, ExistsSubplan, Expr, FLOAT_ORDER_TAGS, FORMAT, Filter, INTEGRAL_AVG_RANK_COMPARISON,
     INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, LateralApply, Limit, LookupKey, MarkJoin, MAX_BOUND_DEPTH,
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS, ModuloShards, OPAQUE_DOUBLE_FINGERPRINT_PREFIX, OuterBind, Plan,
     PlanNode, PointLookup, Project, Projection, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, STAGE_CONNECTION_FIELDS,
@@ -516,10 +515,7 @@ def _parse_sort_order(value: Any, path: str) -> tuple[SortOrder, ...]:
             if "comparison" not in item
             else _string(item["comparison"], f"{item_path}.comparison")
         )
-        if (
-            comparison is not None
-            and comparison not in {INTEGRAL_AVG_RANK_COMPARISON, BINARY64_ORDER_COMPARISON}
-        ):
+        if comparison not in (None, INTEGRAL_AVG_RANK_COMPARISON, *FLOAT_ORDER_TAGS):
             _fail(
                 f"{item_path}.comparison",
                 f"unsupported ordering comparison {comparison!r}",

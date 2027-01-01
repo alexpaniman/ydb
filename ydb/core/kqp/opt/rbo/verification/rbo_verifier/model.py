@@ -15,7 +15,7 @@ from .list_parameters import LIST_TYPES
 from .types import (
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, FLOAT, FLOAT_TYPES, FLOAT_WIDTHS,
     INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TZ_TIMESTAMP,
-    integer_bounds, is_scalar_type, key_matches_itself, partition_reduction_type,
+    integer_bounds, is_ordered_type, is_scalar_type, key_matches_itself, partition_reduction_type,
     scalar_kind, supports_parameter,
 )
 from .floating import SEMANTIC_MODE as BINARY64_SEMANTIC_MODE
@@ -57,7 +57,10 @@ DOUBLE_TESTS = frozenset({"is_nan_double", "is_inf_double", "is_finite_double"})
 DOUBLE_UNARY = DOUBLE_TESTS | {
     "negate_double", "abs_double", "sqrt_double", "floor_double", "ceil_double", "trunc_double",
 }
+BINARY32_ORDER_COMPARISON = "binary32_total_v1"
 BINARY64_ORDER_COMPARISON = "binary64_total_v1"
+FLOAT_ORDER_COMPARISON = MappingProxyType({FLOAT: BINARY32_ORDER_COMPARISON, DOUBLE: BINARY64_ORDER_COMPARISON})
+FLOAT_ORDER_TAGS = tuple(FLOAT_ORDER_COMPARISON.values())
 DECIMAL_PEER_COMPARISON = "yql_decimal_peers_v1"
 WHOLE_PARTITION_DECIMAL_SUM_TYPE = "Decimal(35,2)"
 WINDOW_RANK_ORDER_TYPE = "Decimal(15,4)"
@@ -372,6 +375,31 @@ class SortOrder:
     ascending: bool
     nulls_first: bool
     comparison: str | None = None
+
+    def value_type_error(self, dtype: str) -> str | None:
+        """Check the comparator at the width of the actual payload."""
+        if dtype in FLOAT_TYPES:
+            if self.comparison == FLOAT_ORDER_COMPARISON[dtype]:
+                return None
+            if dtype == DOUBLE:
+                if self.comparison == INTEGRAL_AVG_RANK_COMPARISON:
+                    return None
+                return (f"completed integral AVG Double ordering requires comparison {INTEGRAL_AVG_RANK_COMPARISON!r}, "
+                        f"or {BINARY64_ORDER_COMPARISON!r} for IEEE bits")
+            return f"Float ordering requires comparison {BINARY32_ORDER_COMPARISON!r}"
+        if self.comparison is not None:
+            return "ordering comparison tags may only be used with Double or Float"
+        if not is_ordered_type(dtype):
+            return f"ordering type {dtype!r} is unsupported"
+        return None
+
+    def column_error(self, column: Column) -> str | None:
+        """A legacy rank uses an abstract integer with certified AVG lineage."""
+        if error := self.value_type_error(column.type):
+            return error
+        if self.comparison == INTEGRAL_AVG_RANK_COMPARISON and not column.integral_avg_rank:
+            return "integral AVG rank comparison requires a completed integral AVG output"
+        return None
 
 
 @dataclass(frozen=True, slots=True)

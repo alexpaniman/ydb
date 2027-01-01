@@ -9,11 +9,12 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, smt, window
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, floating, smt, window
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import ordering, relation as relation_model
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.window_evaluation import WindowEvaluator
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr,
+    FLOAT_ORDER_COMPARISON,
     SortOrder,
     SnapshotError,
     WindowFrame,
@@ -341,6 +342,64 @@ def framed(connection=None, *, unit="rows", kind="window_frame_count", private=T
 
 
 class WindowRankTest(unittest.TestCase):
+    def test_width_specific_window_order_requires_ieee_semantics(self):
+        for dtype, other in (("Float", "Double"), ("Double", "Float")):
+            raw = _snapshot(1)
+            raw["semantic_mode"] = floating.SEMANTIC_MODE
+            raw["schema"]["tables"][0]["columns"][1]["type"] = dtype
+            rank = raw["plan"]["nodes"][1]["columns"][-1]["expression"]
+            order, = rank["order_by"]
+            with self.assertRaises(SnapshotError):
+                parse_snapshot(raw)
+            order["comparison"] = FLOAT_ORDER_COMPARISON[other]
+            with self.assertRaises(SnapshotError):
+                parse_snapshot(raw)
+            order["comparison"] = FLOAT_ORDER_COMPARISON[dtype]
+            parse_snapshot(raw)
+            del raw["semantic_mode"]
+            with self.assertRaises(SnapshotError):
+                parse_snapshot(raw)
+
+    def test_floating_partition_and_order_peers_preserve_payloads(self):
+        for dtype, sign, inf, one in (
+            ("Float", 1 << 31, 0x7F800000, 0x3F800000),
+            ("Double", 1 << 63, 0x7FF0000000000000, 0x3FF0000000000000),
+        ):
+            # Sorted peer groups from NULL to NaN. Include both zero signs,
+            # the smallest subnormals, infinities and two different NaNs.
+            groups = ((None, None), (sign + inf,), (sign + one,), (sign + 1,),
+                      (0, sign), (1,), (one,), (inf,), (inf + 1, sign + inf + 2))
+            samples = [v for group in groups for v in group]
+            samples = samples[1::2] + samples[::2]
+            rows = tuple(relation_model.Row(smt.TRUE, {
+                "key": Value(dtype, smt.bool_value(v is None), smt.int_value(v or 0)),
+                "id": Value("Int64", smt.FALSE, smt.int_value(i)),
+            }) for i, v in enumerate(samples))
+            source = relation_model.Relation((relation_model.Column("key", dtype, True),
+                                               relation_model.Column("id", "Int64", False)), rows)
+            evaluator = WindowEvaluator(Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE), "peers")
+            count = Expr("window_count", result_type="Uint64", nullable=False, window_input="id",
+                         partition_by=("key",))
+            for row, v in zip(rows, samples):
+                result = evaluator.whole_partition_value(count, source, row)
+                self.assertEqual(_ground(result.value), next(len(g) for g in groups if v in g))
+            for asc in (False, True):
+                order = (SortOrder("key", asc, asc, FLOAT_ORDER_COMPARISON[dtype]),)
+                rank = Expr("window_rank", result_type="Uint64", nullable=False, window_name="w", execution_order=0,
+                            partition_by=(), order_by=order, window_frame="rows_unbounded_preceding_current_row")
+                dense = replace(rank, kind="window_dense_rank", execution_order=1)
+                project = relation_model.Project("w", "input", (), False, True)
+                _, result, enabled, choices = evaluator.rank_values(project, source, (rank, dense), 0)
+                self.assertEqual((enabled, choices), (smt.TRUE, ()))
+                position = 1
+                expected = {}
+                for i, group in enumerate(groups if asc else reversed(groups), 1):
+                    for v in group:
+                        expected[v] = position, i
+                    position += len(group)
+                for v, fields in zip(samples, result):
+                    self.assertEqual((_ground(fields[rank].value), _ground(fields[dense].value)), expected[v])
+
     def test_staged_frame_cannot_publish_its_private_window_order(self):
         with self.assertRaisesRegex(SnapshotError, "fresh result sort or bag observation"):
             framed({"kind": "union_all", "parallel": False}, private=False)

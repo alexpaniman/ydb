@@ -8,7 +8,7 @@ from .analysis import AnalysisError, ValidatedPlan, analyze_validated, closed_si
 from .effects import STRUCTURAL_TERMS, preserve_demand
 from .evidence import ObservationMatch, step
 from .ir import (
-    Aggregate, BINARY64_ORDER_COMPARISON, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, LateralApply, Limit, MarkJoin, OuterBind, Project,
+    Aggregate, EmptySource, ExistsSubplan, Expr, Filter, FLOAT_ORDER_TAGS, InSubplan, Join, LateralApply, Limit, MarkJoin, OuterBind, Project,
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
     _total_probe_expression, expression_columns, plan_node_inputs, snapshot_expressions,
 )
@@ -132,7 +132,7 @@ def private_union_prefixes(plan, nodes, *, terminal=None):
         union = nodes[top.input]
         if not isinstance(union, UnionAll) or union.ordered or uses[union.id] != 1:
             continue
-        if not top.order or any(k.comparison not in (None, BINARY64_ORDER_COMPARISON) for k in top.order):
+        if not top.order or any(k.comparison not in (None, *FLOAT_ORDER_TAGS) for k in top.order):
             continue
         for arm in union.inputs:
             local = nodes[arm.node]

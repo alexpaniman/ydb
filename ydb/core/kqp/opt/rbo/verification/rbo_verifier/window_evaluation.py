@@ -112,10 +112,10 @@ class WindowEvaluator:
             spec = (call.partition_by, order, dense)
             if spec not in peer_ranks:
                 keys = tuple(tuple(row.values[item.column] for item in order) for row in source.rows)
-                active = (window_kernel.first_peers(present, keys, partitions, self.scalar.not_distinct)
+                active = (window_kernel.first_peers(present, keys, partitions, self.scalar.same_group)
                           if dense else present)
                 peer_ranks[spec] = window_kernel.rank_values(
-                    active, keys, partitions, lambda a, b: ordering.key_less(a, b, order), self.scalar.not_distinct)
+                    active, keys, partitions, lambda a, b: ordering.key_less(a, b, order), self.scalar.same_group)
             return peer_ranks[spec]
 
         def number_rows(call, partitions):
@@ -136,7 +136,7 @@ class WindowEvaluator:
                 # on the same keys. Ranking those positions removes gaps.
                 allowed = ordering.ordinal_constraints(source.rows, positions, order or None)
             consecutive = window_kernel.rank_values(
-                present, positions, partitions, smt.lt, self.scalar.not_distinct)
+                present, positions, partitions, smt.lt, self.scalar.same_group)
             return consecutive, allowed, variables
 
         for call in ranks:
@@ -162,12 +162,12 @@ class WindowEvaluator:
                         key, = order
                         members = window_kernel.frame_members(
                             frame, present, partitions, tuple(r.values[key.column] for r in source.rows),
-                            self.scalar.not_distinct, ascending=key.ascending, nulls_first=key.nulls_first,
+                            self.scalar.same_group, ascending=key.ascending, nulls_first=key.nulls_first,
                             binary64=self.scalar.binary64)
                     else:
                         positions = numbers if frame.unit == "rows" else rank_values(call, partitions)
                         members = window_kernel.frame_members(
-                            frame, present, partitions, positions, self.scalar.not_distinct)
+                            frame, present, partitions, positions, self.scalar.same_group)
                 inputs = tuple(row.values[call.window_input] for row in source.rows)
                 values = tuple(window_kernel.reduce_frame(
                     call.kind.removeprefix("window_frame_"), call.result_type, call.nullable,
@@ -251,7 +251,7 @@ class WindowEvaluator:
                 tuple(row.present for row in source.rows),
                 tuple(row.values[partition] for row in source.rows),
                 ordinals,
-                self.scalar.not_distinct,
+                self.scalar.same_group,
             )
             for row_values, value in zip(relational_values, values):
                 row_values[window] = value
@@ -283,6 +283,6 @@ class WindowEvaluator:
                 for row in source.rows
             ),
             tuple(candidate.values[key] for key in expression.partition_by),
-            self.scalar.not_distinct,
+            self.scalar.same_group,
             self.scalar.integral_integer_average,
         )

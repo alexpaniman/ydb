@@ -13,7 +13,7 @@ value and none can reach row evaluation, SMT, or witness construction.
 from rbo_verifier.ir import (
     Column, NativeWindowProgram, ResultObservation, parse_catalog,
 )
-from rbo_verifier.types import INTEGER_TYPES, is_ordered_type
+from rbo_verifier.types import FLOAT_TYPES, INTEGER_TYPES, is_ordered_type
 
 from .archive import array, keys, require, string
 from .lower import Lowerer
@@ -171,7 +171,7 @@ class _Reader(Lowerer):
             out = string(item["output"])
             require(out not in source and out not in outputs, "window needs fresh outputs")
             args = _kernel(item, source, schema[out], frame)
-            if schema[out][0] == "Double":
+            if schema[out][0] in FLOAT_TYPES:
                 self.uses_binary64 = True
             outputs[out] = item["kind"], item["function"], args, schema[out]
         require(schema.keys() == source.keys() | outputs.keys(), "unexpected window outputs")
@@ -244,7 +244,7 @@ class _Reader(Lowerer):
             step, outputs = _aggregate(node, values, source, schema)
             return (*steps, step), outputs
         native_order = self.archive.operators[node["id"]]["fields"]["order"]
-        require(all(source[key["column"]][0] == "Double" or is_ordered_type(source[key["column"]][0])
+        require(all(source[key["column"]][0] in FLOAT_TYPES or is_ordered_type(source[key["column"]][0])
                     for key in native_order), "unsupported ordering key")
         order = _order(native_order, values)
         if op == "window":

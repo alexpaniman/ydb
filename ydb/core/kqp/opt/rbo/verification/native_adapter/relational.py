@@ -1,6 +1,6 @@
 """Logical operators whose implementations reuse semantic projections."""
 
-from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, DECIMAL_PEER_COMPARISON, WINDOW_PARTITION_KINDS, WindowFrame
+from rbo_verifier.ir import DECIMAL_PEER_COMPARISON, FLOAT_ORDER_COMPARISON, WINDOW_PARTITION_KINDS, WindowFrame
 from rbo_verifier.types import FLOAT_TYPES, INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type, temporal_peers
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
@@ -174,8 +174,8 @@ def sort_order(native, source):
         name = string(key["column"])
         require(name in source, "sort column is absent from input")
         order = {"column": name, "ascending": ascending, "nulls_first": ascending}
-        if source[name][0] == "Double":
-            order["comparison"] = BINARY64_ORDER_COMPARISON
+        if comparison := FLOAT_ORDER_COMPARISON.get(source[name][0]):
+            order["comparison"] = comparison
         result.append(order)
     return result
 

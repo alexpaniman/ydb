@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from .dataflow import validate_average_state_dataflow, validate_error_projection_dataflow, validate_void_dataflow
 from .model import (
-    BINARY64_ORDER_COMPARISON, Column, Join, MarkJoin, Plan, Scan, Sort, StageGraph, Table, _fail, _unique,
+    FLOAT_ORDER_TAGS, Column, Join, MarkJoin, Plan, Scan, Sort, StageGraph, Table, _fail, _unique,
     checked_concat_corridor, query_parameters, uses_binary64, validate_catalog,
 )
 from .plan_schema import infer_plan_schemas, validate_node_options
@@ -65,7 +65,7 @@ def validate_snapshot(snapshot: Snapshot) -> dict[str, dict[str, Column]]:
     orders = [item for node in snapshot.plan.nodes if isinstance(node, Sort) for item in node.order]
     if snapshot.stage_graph is not None:
         orders.extend(item for edge in snapshot.stage_graph.edges for item in edge.order)
-    if not binary64_mode and any(item.comparison == BINARY64_ORDER_COMPARISON for item in orders):
+    if not binary64_mode and any(item.comparison in FLOAT_ORDER_TAGS for item in orders):
         _fail("snapshot.semantic_mode", "binary64 ordering requires explicit binary64 semantics")
 
     tables = validate_catalog(snapshot.tables, binary64_mode=binary64_mode)

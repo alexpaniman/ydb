@@ -27,7 +27,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
     sorting,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    BINARY64_ORDER_COMPARISON,
+    FLOAT_ORDER_COMPARISON,
     Column,
     INTEGRAL_AVG_RANK_COMPARISON,
     SnapshotError,
@@ -2648,15 +2648,18 @@ class IntegralAverageRankSortTest(unittest.TestCase):
 
 
 class SortingNetworkEncodingTest(unittest.TestCase):
-    def test_binary64_zero_and_nan_peers_share_lexicographic_and_network_order(self):
-        columns = (Column("d", "Double", False), Column("i", "Int64", False), Column("id", "Int64", False))
-        bits = (0, 0x8000000000000000, 0x7FF8000000000001, 0xFFF8000000000002)
+    def test_floating_zero_and_nan_peers_share_lexicographic_and_network_order(self):
+        self._floating_peers("Double", (0, 0x8000000000000000, 0x7FF8000000000001, 0xFFF8000000000002))
+        self._floating_peers("Float", (0, 0x80000000, 0x7FC00001, 0xFFC00002))
+
+    def _floating_peers(self, dtype, bits):
+        columns = (Column("d", dtype, False), Column("i", "Int64", False), Column("id", "Int64", False))
         rows = tuple(Row(smt.TRUE, {
-            "d": Value("Double", smt.FALSE, smt.int_value(value)),
+            "d": Value(dtype, smt.FALSE, smt.int_value(value)),
             "i": Value("Int64", smt.FALSE, smt.int_value(2 - index % 2)),
             "id": Value("Int64", smt.FALSE, smt.int_value(index)),
         }) for index, value in enumerate(bits))
-        order = (SortOrder("d", True, False, BINARY64_ORDER_COMPARISON), SortOrder("i", True, False))
+        order = (SortOrder("d", True, False, FLOAT_ORDER_COMPARISON[dtype]), SortOrder("i", True, False))
         for first, second in ((rows[0], rows[1]), (rows[2], rows[3])):
             self.assertTrue(_ground(sort_network_rows._sort_keys_equal(first, second, order[:1]), {}))
             self.assertTrue(_ground(ordering.row_less(second, first, order), {}))
@@ -2669,6 +2672,8 @@ class SortingNetworkEncodingTest(unittest.TestCase):
                 actual = tuple(_ground(row.values["id"].value, constants, script) for row in outcome.relation.rows)
                 expected = (1, 0, 3, 2) if len(order_keys) == 2 else tuple(sorted(range(4), key=lambda i: (i // 2, priorities[i])))
                 self.assertEqual(actual, expected, (order_keys, priorities))
+                payloads = tuple(_ground(row.values["d"].value, constants, script) for row in outcome.relation.rows)
+                self.assertEqual(payloads, tuple(bits[i] for i in expected))
 
     def test_aggregate_visitation_preserves_order_and_complete_binary64_states(self):
         columns = (Column("id", "Int64", False), Column("var", "Double", True), Column("avg", "Double", True))

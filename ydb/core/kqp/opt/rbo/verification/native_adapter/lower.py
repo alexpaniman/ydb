@@ -869,7 +869,7 @@ class Lowerer:
             if kind == "Window":
                 result = relational.window(node, sources[0], staged=self.execution is not None,
                                            explicit_rows=self.explicit_windows)
-                if any(c["expression"].get("type") == "Double" for c in result["columns"]):
+                if any(c["expression"].get("type") in FLOAT_TYPES for c in result["columns"]):
                     self.uses_binary64 = True
                 return result
             return relational.replicate(node, sources[0], self.archive.registry)
@@ -1386,7 +1386,7 @@ class Lowerer:
         self.tuple_outputs[child] = {}
         output = self.operator(self.raw["root"])
         sort = self.nodes[node["id"]]
-        require(sort["order"] and all(source[key["column"]][0] == "Double" or is_ordered_type(source[key["column"]][0])
+        require(sort["order"] and all(source[key["column"]][0] in FLOAT_TYPES or is_ordered_type(source[key["column"]][0])
                                       for key in sort["order"]), "unsupported result observation sort keys")
         require(sort["phase"] != "intermediate", "local sort cannot anchor global result order")
         parameters = {}
@@ -1405,7 +1405,8 @@ class Lowerer:
             # A hidden computation can select binary64 for the whole comparison.
             # Let full lowering resolve ambiguous floating-point mode selection.
             for expr in self.archive.expressions.values():
-                require("Double" not in (expr["type"] or {}).get("text", "") and expr["content_hex"] != b"Double".hex(),
+                text = (expr["type"] or {}).get("text", "")
+                require(all(t not in text and expr["content_hex"] != t.encode().hex() for t in FLOAT_TYPES),
                         "result observation requires full floating-point mode selection")
             for op in self.archive.operators.values():
                 if op["kind"] == "Aggregate":

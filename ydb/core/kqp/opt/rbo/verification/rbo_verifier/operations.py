@@ -12,7 +12,7 @@ from typing import Mapping, TypeVar
 
 from . import products
 from .model import (
-    BINARY64_ORDER_COMPARISON, DECIMAL_KEY_ORDERS, DOUBLE_UNARY, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS,
+    DECIMAL_KEY_ORDERS, DOUBLE_UNARY, FLOAT_ORDER_TAGS, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS,
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS,
     WINDOW_RANK_FRAME, WINDOW_RANK_RESULT_TYPE, WINDOW_RANKING_KINDS, WINDOW_ROWS_KINDS,
     Expr, SortOrder, WindowFrame, _bool, _fail, _index, _string, _unique,
@@ -217,9 +217,7 @@ def _check_window(expr: Expr, path: str) -> None:
         _string(key.column, f"{path}.order_by.column")
         _bool(key.ascending, f"{path}.order_by.ascending")
         _bool(key.nulls_first, f"{path}.order_by.nulls_first")
-        if key.comparison is not None and not (
-            isinstance(frame, WindowFrame) and frame.unit == "range" and key.comparison == BINARY64_ORDER_COMPARISON
-        ):
+        if key.comparison is not None and (kind in WINDOW_ROWS_KINDS or key.comparison not in FLOAT_ORDER_TAGS):
             _fail(f"{path}.order_by", f"{kind} requires untagged direct order keys")
 
     if kind in WINDOW_ROWS_KINDS:

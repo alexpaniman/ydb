@@ -1274,6 +1274,29 @@ adjacent input values at `2^24` and `2^53`. Discovery and replay always
 use the exact casts. The [function tests](ut/test_floating_casts.py) and
 [join regression](offline/tests/test_history.py) cover both directions.
 
+### Floating-point sort and window keys
+
+The [order contract](rbo_verifier/model.py) checks each comparison
+against the stored width. `binary32_total_v1` requires Float and
+`binary64_total_v1` requires Double. Both need the explicit IEEE
+semantics mode. A legacy integral AVG rank remains a separate Double
+carrier with checked aggregate provenance. The snapshot checker, sort
+evaluator and stage merge all use this contract.
+
+The [shared order](rbo_verifier/ordering.py) places all NaNs after
+non-NaNs in ascending order. The opposite direction reverses the value
+order. NULL placement remains an independent key property. Signed zeros
+are peers, as are all NaN payloads. A tie advances to the next key.
+[Window evaluation](rbo_verifier/window_evaluation.py) uses the same
+peer relation for partition membership, RANK, DENSE_RANK and frame
+boundaries. It preserves the input payload of each occurrence. A
+returned −0 can therefore still distinguish two results. RANGE with
+nonzero distance requires a single integer or Double order key.
+
+The [network test](ut/test_sort.py) varies all 24 tie orders over four
+floating values and checks the actual output bits. The [window test](ut/test_window_rank.py)
+also includes NULL, both infinities and the two smallest signed subnormals.
+
 ### Structural proofs and binary64
 
 A structural proof can use a bijection of choices. The [pair builder](rbo_verifier/verify.py)
