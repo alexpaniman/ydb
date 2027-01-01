@@ -861,8 +861,14 @@ distinguish two filters that compare these results with zero.
   have spacing two. At offsets 1 and 3 ties round to even, giving offsets
   0 and 4 respectively. Every other sampled conversion, addition,
   subtraction, product, quotient and remainder with a finite result is
-  exact. Nonzero divisors are powers of two. Finite square root inputs
+  exact. Nonzero divisors are powers of two apart from `6 / 3`. Finite square root inputs
   are +0, 1 and 4. Cancellation gives +0 under round-to-nearest.
+* For a Double mean, adding a key to DISTINCT can admit duplicate copies
+  of a value. With only two equal inputs the exact mean can stay the same.
+  The search tries `1, 1, 4`. The sample covers both orders of `1 + 5`,
+  conversion of the count 3, `5 / 2` and `6 / 3`. Every grouping of the
+  three terms gives 2, while reducing the two distinct values gives 2.5.
+  The agreement check still chooses visits and merges freely.
 * Floor, ceiling and truncation preserve both zeros, 1, 2 and 4. The
   fractional samples ±0.5 and ±1.5 distinguish all three functions.
   At −0.5, floor returns −1 while ceiling and truncation return −0.

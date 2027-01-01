@@ -217,6 +217,15 @@ def replay_facts(primitives: Primitives) -> smt.Term:
                         value = {"add": x + y, "sub": x - y, "mul": x * y}[name]
                     facts.append(smt.eq(result, exact_bits(value)))
     functions = dict(primitives)
+    if {"add", "div", "from_Uint64"} <= functions.keys():
+        # All trees on (1, 1, 4) and on its distinct set have exact
+        # intermediates. Complete just the missing calls for 6/3 and
+        # 5/2, without assigning values to unrelated divisions by 3.
+        facts.append(smt.eq(functions["from_Uint64"](smt.int_value(3)), exact_bits(3)))
+        for x, y in ((1, 5), (5, 1)):
+            facts.append(smt.eq(functions["add"](exact_bits(x), exact_bits(y)), exact_bits(6)))
+        for x, y in ((5, 2), (6, 3)):
+            facts.append(smt.eq(functions["div"](exact_bits(x), exact_bits(y)), exact_bits(x / y)))
     if "sqrt" in functions and "div" in functions:
         # A singleton Welford state finishes with sqrt(+0 / +0).
         # Two copies of the same small integer instead give sqrt(+0).

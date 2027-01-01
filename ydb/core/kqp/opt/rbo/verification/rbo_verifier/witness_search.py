@@ -221,6 +221,22 @@ def double_pair(problem: Problem) -> smt.Term | None:
     return smt.and_(*hints)
 
 
+def double_mean_triple(problem: Problem) -> smt.Term | None:
+    """Distinguish a bag mean of 2 from a distinct mean of 2.5 in every visit."""
+    if len(problem.witness) != 1 or not {"add", "div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys():
+        return None
+    rows, = problem.witness.values()
+    if len(rows) < 3 or not any(c.type == "Double" for c in rows[0].cells.values()):
+        return None
+    hints = [smt.not_(row.present) for row in rows[3:]]
+    for row, value in zip(rows[:3], (1, 1, 4), strict=True):
+        hints.append(row.present)
+        for cell in row.cells.values():
+            if cell.type == "Double":
+                hints.extend((smt.not_(cell.is_null), smt.eq(cell.value, floating.exact_bits(value))))
+    return smt.and_(*hints)
+
+
 def repeated_numeric(problem: Problem) -> smt.Term | None:
     """Try equal numeric values within a group, allowing one varying integer key field."""
     hints = []

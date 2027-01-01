@@ -18,6 +18,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
     Database, Evaluator, Outcome, Relation, RelationFamily, Row,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.solver import replay_input
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
@@ -282,6 +283,23 @@ class DoubleDistinctTest(unittest.TestCase):
                                      (op, predicate, value))
             direct = _direct(op)
             self.assertIsNone(projected_observation(ValidatedPlan(direct), ValidatedPlan(_expand(direct, ("k",)))))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_too_wide_distinct_key_changes_a_three_row_mean_in_every_visit(self):
+        direct = _direct("avg")
+        split = _expand(direct, extra=("k",))
+        for a, b in ((direct, split), (split, direct)):
+            problem = build_transformation_pair_problem(a, b, 3, 5000, observation_snapshot=direct)
+            self.assertIsNone(problem.proof_method)
+            result = solve(problem, SOLVER, 3, 5000)
+            self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "binary64_ground_replay"))
+            rows = result.witness["T"]
+            values = [struct.unpack(">d", bytes.fromhex(row["v"]["bits"]))[0] for row in rows]
+            self.assertEqual(sorted(values), [1., 1., 4.])
+            self.assertEqual(len({(v, r["k"]) for v, r in zip(values, rows)}), 3)
+            fresh = build_transformation_pair_problem(a, b, 3, 5000, observation_snapshot=direct, explicit_rows=True)
+            replay = replay_input(fresh, SOLVER, result.witness, timeout_ms=5000)
+            self.assertEqual(replay.status, "COUNTEREXAMPLE", replay.reason)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_removing_distinct_before_deviation_replays_two_equal_doubles(self):

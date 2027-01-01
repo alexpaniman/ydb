@@ -289,7 +289,10 @@ class _Search:
             # Try one simple schedule for discovery only. Zero selects
             # the unswapped visit, a single flush epoch and left folds.
             choices = problem.script.quantified_choice_dependencies((self.predicate,))
-            yield self._trial("double_pair_input", pair, *(smt.eq(c, smt.ZERO) for c in choices), ground=True)
+            initial = tuple(smt.eq(c, smt.ZERO) for c in choices)
+            yield self._trial("double_pair_input", pair, *initial, ground=True)
+            if (triple := witness_search.double_mean_triple(problem)) is not None:
+                yield self._trial("double_mean_input", triple, *initial, ground=True)
         # A SAT mismatch may just reflect two different schedules. Check
         # whether any input can pass replay before sampling more models.
         if _disjoint_replay_impossible(problem, self.solver, self.budget):

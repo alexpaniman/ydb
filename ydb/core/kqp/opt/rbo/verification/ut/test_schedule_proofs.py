@@ -327,6 +327,11 @@ class ScheduleProofTest(unittest.TestCase):
                 check(kernel.from_integer(smt.int_value(x), dtype), float(x))
                 if dtype == "Int64":
                     check(kernel.from_integer(smt.int_value(-x), dtype), float(-x))
+        check(kernel.from_integer(smt.int_value(3), "Uint64"), 3.)
+        for x, y in ((1., 5.), (5., 1.)):
+            check(kernel.add(floating.literal_bits(bits(x)), floating.literal_bits(bits(y))), x + y)
+        for x, y in ((5., 2.), (6., 3.)):
+            check(kernel.div(floating.literal_bits(bits(x)), floating.literal_bits(bits(y))), x / y)
         for x in (0., 0.5, 1., 2., 4.):
             a = floating.literal_bits(bits(x))
             if x.is_integer():
