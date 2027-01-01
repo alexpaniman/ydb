@@ -5256,6 +5256,15 @@ an incomplete model or a failed search returns control to the full
 comparison. The [tests](ut/test_cli_budget.py) include a case that
 needs two rows even in a table read only once.
 
+When all tables have repeated scans, a join over unions can still
+use a small database. The sample counts one input to each `UNION ALL`
+and allows the right table of a left join to be empty. It considers
+at most 16 combinations at any node, preferring the combination that
+visits the most distinct tables. Take the larger count per table across
+the two plans, limited to two and intersected with existing caps.
+A zero cap really means an empty input table. All branches and outer
+joins still run on that database.
+
 The [small-input search](rbo_verifier/row_samples.py) can handle a
 logical pair or one routed result that exhausted its row construction
 budget after structural checks. Keep every input
@@ -5283,12 +5292,16 @@ Each distinct sort has its own positions. Two uses of one sort share
 its positions. A [differential test](ut/test_sort.py) enumerates both
 cases with missing rows, ties and a one-row limit.
 
-For a single ordered outcome on each side with several free choices,
+For a single outcome on each side with several free positions or rows,
 the [solver](rbo_verifier/solver.py) can first ask whether the candidate
 row counts differ. This diagnostic can ignore ordering, enabledness,
 errors and exclusions. A SAT answer supplies only input values. The
-next query requires the actual in-domain mismatch with those inputs.
-Abstract operations still require a fresh refutation of agreement.
+next query normally requires the actual in-domain mismatch. For a
+binary64 input without intermediate observations, first recheck
+feasibility and then refute every exclusion, either empty language
+and every pair of matching results on that input. These obligations
+already imply an in-domain mismatch. Other abstract operations still
+require a fresh refutation of agreement.
 Neither failure nor agreement on the sample can supply a proof. The
 [schedule tests](ut/test_schedule_proofs.py) include differing counts
 with identical result sets and a floating comparison with an overlapping

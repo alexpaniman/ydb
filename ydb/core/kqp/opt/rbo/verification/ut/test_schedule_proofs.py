@@ -102,6 +102,26 @@ class ScheduleProofTest(unittest.TestCase):
             result = verify.solve(self._variable_sizes(), SOLVER, 1, 5000)
         self.assertEqual(result.status, "COUNTEREXAMPLE")
 
+    def test_binary64_count_hint_requires_a_feasible_input_and_disjoint_results(self):
+        mode = floating.SEMANTIC_MODE
+        script = smt.Script()
+        present = script.fresh_constant("present", smt.BOOL)
+        rows = (relation.WitnessRow(present, {}),)
+        source = _family(smt.ite(present, smt.ONE, smt.ZERO))
+        target = _family(smt.ZERO)
+        comparison = relation.family_mismatch(source, target, Encoder(script, semantic_mode=mode))
+        problem = assemble_problem(script, {"t": rows}, replace(comparison, count_hint=present), [],
+                                   row_bound=1, model=ModelSemantics(semantic_mode=mode))
+        for pins in (smt.FALSE, smt.not_(present)):
+            with self.subTest(pins=pins):
+                result = replay_checks.confirm_witness(problem, SOLVER, problem.witness_values(),
+                                                      smt_process.SolverBudget.start(5000), input_hint=pins)
+                self.assertIsNone(result)
+        result = verify.solve(problem, SOLVER, 1, 5000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(result.witness, {"t": [{}]})
+        self.assertEqual(result.witness_method, "disjoint_outcomes")
+
     def test_early_mean_candidate_cannot_hide_overlap_or_a_domain_exclusion(self):
         for overlap in (False, True):
             script = smt.Script()

@@ -167,8 +167,8 @@ def explain_quantified_error(
     return replace(answer, witness_error_side=side) if side else answer
 
 
-def _decodable_mismatch(problem: Problem) -> smt.Term | None:
-    """Restrict the in-domain mismatch to values we can present to the user."""
+def _decodable_inputs(problem: Problem) -> smt.Term | None:
+    """Restrict candidate discovery to values we can present to the user."""
     binary64 = problem.witness_check is WitnessCheck.DISJOINT
 
     def concrete(cell):
@@ -187,7 +187,7 @@ def _decodable_mismatch(problem: Problem) -> smt.Term | None:
                     nulls.append(cell.is_null)
                 elif not concrete(cell):
                     return None
-    return problem.candidate_predicate(*nulls)
+    return smt.and_(*nulls)
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,15 +409,27 @@ def confirm_witness(
         return None
     if problem.semantic_proof or callable(requested):
         return None
-    predicate = _decodable_mismatch(problem)
-    if predicate is None or predicate == smt.FALSE:
+    decodable = _decodable_inputs(problem)
+    if decodable is None:
+        return None
+    predicate = problem.candidate_predicate(decodable)
+    if predicate == smt.FALSE:
         return None
 
     # A trace may observe intermediate values. Only input_constraints
     # decides which values can cross into the second query.
-    observations = tuple(dict.fromkeys((*problem.witness_values(), *requested)))
+    inputs = problem.witness_values()
+    observations = tuple(dict.fromkeys((*inputs, *requested)))
     search = _Search(problem, solver, budget, predicate, observations)
     if input_hint is not None:
+        if problem.witness_check is WitnessCheck.DISJOINT and observations == inputs:
+            # The replay checks every interpretation and rules out both an
+            # empty language and any shared result. First show the input is
+            # feasible, without asking for a particular differing execution.
+            # A trace would still need to read its own observation terms.
+            branch = MismatchBranch("sampled_input", smt.and_(input_hint, decodable))
+            feasible = smt_process.query_obligation(problem.probe(branch), solver, inputs, budget, branch)
+            return search.confirm(_Trial(feasible, False))
         return search.confirm(search._trial("sampled_input", input_hint))
     first = None
     for trial in search.trials(ground_hint, first_visit=first_visit):

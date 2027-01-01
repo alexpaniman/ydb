@@ -122,15 +122,21 @@ def at_most_rows(bound: RowBound, maximum: int) -> RowBound:
     return replace(bound, default=maximum) if isinstance(bound, TableRowBounds) else maximum
 
 
-def cap_tables_at_one(bound: RowBound, tables: frozenset[str]) -> RowBound:
-    """Restrict selected tables to at most one row, preserving tighter caps."""
-    if not tables:
+def cap_table_rows(bound: RowBound, limits: Mapping[str, int]) -> RowBound:
+    """Intersect a set of per-table caps with every existing restriction."""
+    if not limits:
         return bound
     original = as_table_bounds(bound)
     caps = dict(original.caps)
-    for table in tables:
-        caps[table] = min(caps.get(table, original.default), 1)
+    for table, limit in limits.items():
+        if type(limit) is not int or limit < 0:
+            raise VerificationError("row cap must be a nonnegative integer")
+        caps[table] = min(caps.get(table, original.default), limit)
     return replace(original, caps=caps)
+
+
+def cap_tables_at_one(bound: RowBound, tables: frozenset[str]) -> RowBound:
+    return cap_table_rows(bound, dict.fromkeys(tables, 1))
 
 
 def table_rows(bound: RowBound, table: Table) -> int:

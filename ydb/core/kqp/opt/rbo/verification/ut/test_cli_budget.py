@@ -45,9 +45,12 @@ class LogicalJoinSearchTest(unittest.TestCase):
         nodes.append(Filter("out", "product", gate))
         return Snapshot(tables, Plan(tuple(nodes), "out", ("l",), ()))
 
-    def check(self, *args, bound=2, changed=True, needs_pair=False):
-        left = self.plan(needs_pair=needs_pair)
-        right = self.plan(changed=changed, needs_pair=needs_pair)
+    def check(self, *args, bound=2, changed=True, needs_pair=False, pair=None):
+        if pair is None:
+            left = self.plan(needs_pair=needs_pair)
+            right = self.plan(changed=changed, needs_pair=needs_pair)
+        else:
+            left, right = pair
         plans = {"a": left, "b": right, "original": left}
         options = ["a", "b", "--observation", "original", "--diagnostic-transformation-pair",
                    "--solver", str(SOLVER), "--rows", str(bound), *args]
@@ -84,6 +87,58 @@ class LogicalJoinSearchTest(unittest.TestCase):
             result = self.check()
         self.assertEqual(result["status"], "COUNTEREXAMPLE")
         self.assertNotIn("witness_table_row_bounds", result)
+
+    @staticmethod
+    def _union_plan(changed=False, arms="ABC"):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+            Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UnionAll, UnionInput,
+        )
+
+        tables = tuple(Table(t, (Column("k", "Int32", False),), ()) for t in (*arms, "dim", "ret"))
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        nodes = []
+
+        def scan(name, table):
+            nodes.append(Scan(name, table, (ScanColumn("k", name),), None, None))
+            return name
+
+        for side in ("l", "r"):
+            inputs = []
+            for arm in arms:
+                root = side + arm
+                fact = scan(root + "k", arm)
+                dim = scan(root + "d", "dim")
+                ret = scan(root + "r", "ret")
+                nodes.append(Join(root + "j", fact, dim, "cross", (), truth))
+                nodes.append(Join(root, root + "j", ret, "left", (JoinKey(fact, ret, False),), truth))
+                inputs.append(UnionInput(root, (fact, dim, ret)))
+            nodes.append(UnionAll(side, tuple(inputs), (side + "k", side + "d", side + "r"), False))
+        nodes.append(Join("pairs", "l", "r", "cross", (), truth))
+        condition = Expr("lt", (Expr("column", column="ld"), Expr("column", column="rd")))
+        gate = Expr("literal", result_type="Bool", nullable=False, value=False) if changed else condition
+        nodes.append(Filter("out", "pairs", gate))
+        return Snapshot(tables, Plan(tuple(nodes), "out", ("ld", "rd"), ()))
+
+    def test_join_of_unions_can_leave_unused_sales_and_returns_empty(self):
+        pair = self._union_plan(), self._union_plan(True)
+        result = self.check("--integer-range", "dim.k=7..8", pair=pair, bound=10**18)
+        self.assertEqual(result["status"], "COUNTEREXAMPLE")
+        self.assertEqual(result["witness_table_row_bounds"], {"A": 1, "B": 1, "C": 0, "dim": 2, "ret": 0})
+        self.assertEqual(sorted(row["k"] for row in result["witness"]["dim"]), [7, 8])
+        self.assertEqual(result["witness"]["C"], [])
+        self.assertEqual(result["witness"]["ret"], [])
+
+    def test_union_sample_preserves_tighter_caps_and_bounds_alternatives(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_samples import join_sample
+
+        base = self._union_plan()
+        bound = TableRowBounds(2, {"A": 0, "dim": 1}, {("B", "k"): (1, 2)})
+        sample = join_sample((base, base), bound)
+        self.assertEqual(sample.caps, {"A": 0, "B": 1, "C": 0, "dim": 1, "ret": 0})
+        self.assertEqual(sample.integer_ranges, bound.integer_ranges)
+        many = self._union_plan(arms="ABCDE")
+        self.assertIsNone(join_sample((many, many), 2))
 
 
 class LoweredPlanDiagnosticsTest(unittest.TestCase):

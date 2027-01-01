@@ -8,12 +8,50 @@ from __future__ import annotations
 
 from collections import Counter
 
-from .bounds import RowBound, at_most_rows, cap_tables_at_one, default_rows, table_rows
-from .ir import Aggregate, Filter, Join, Limit, Project, Scan, Snapshot, Sort
+from .bounds import RowBound, at_most_rows, cap_table_rows, default_rows, table_rows
+from .ir import Aggregate, Filter, Join, Limit, Project, Scan, Snapshot, Sort, UnionAll, plan_node_inputs
 from .terminal_order import through_slice
 
 
 MAX_PAGE_SAMPLE = 16
+_MAX_ALTERNATIVES = 16
+
+
+def _union_reads(snapshot: Snapshot) -> Counter[str] | None:
+    """Suggest rows for one combination of UNION ALL inputs.
+
+    Two joined unions may read every table twice, yet one candidate
+    result can use different arms on the two sides. Prefer a combination
+    covering many distinct tables. A left join can use an empty right
+    side. These counts only guide search, even under grouping and filters.
+    """
+    nodes = snapshot.plan.nodes
+    if snapshot.plan.subplans or not any(isinstance(n, UnionAll) for n in nodes):
+        return None
+    tables = snapshot.table_map()
+    reads: dict[str, tuple[Counter[str], ...]] = {}
+    for node in nodes:
+        inputs = plan_node_inputs(node)
+        if any(source not in reads for source in inputs):
+            return None
+        if isinstance(node, Scan):
+            reads[node.id] = (Counter({tables[node.table].derived_from or node.table: 1}),)
+        elif isinstance(node, (Project, Filter, Sort, Limit, Aggregate)):
+            reads[node.id] = reads[node.input]
+        elif isinstance(node, UnionAll):
+            if sum(len(reads[source]) for source in inputs) > _MAX_ALTERNATIVES:
+                return None
+            reads[node.id] = tuple(option for source in inputs for option in reads[source])
+        elif isinstance(node, Join) and node.kind == "left":
+            reads[node.id] = reads[node.left]
+        elif isinstance(node, Join) and node.kind in ("cross", "inner"):
+            left, right = reads[node.left], reads[node.right]
+            if len(left) * len(right) > _MAX_ALTERNATIVES:
+                return None
+            reads[node.id] = tuple(a + b for a in left for b in right)
+        else:
+            return None
+    return max(reads[snapshot.plan.root], key=len, default=None)
 
 
 def join_sample(snapshots: tuple[Snapshot, Snapshot], bound: RowBound) -> RowBound | None:
@@ -36,8 +74,12 @@ def join_sample(snapshots: tuple[Snapshot, Snapshot], bound: RowBound) -> RowBou
             has_product = True
     if not has_product or len(reads) < 2:
         return None
-    once = frozenset(table for table, count in reads.items() if count == 1)
-    sample = cap_tables_at_one(at_most_rows(bound, 2), once)
+    limits = {name: 1 for name, count in reads.items() if count == 1}
+    if not limits:
+        a, b = map(_union_reads, snapshots)
+        if a and b:
+            limits = {name: max(a[name], b[name]) for name in reads}
+    sample = cap_table_rows(at_most_rows(bound, 2), limits)
     if any(table_rows(sample, t) < table_rows(bound, t) for s in snapshots for t in s.tables):
         return sample
     return None
