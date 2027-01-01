@@ -1238,15 +1238,14 @@ class Encoder:
                 if known_equality is not None
                 else smt.eq(left_value, right_value)
             )
-        elif kind == "lt":
-            comparison = smt.lt(left_value, right_value)
-        elif kind == "lte":
-            comparison = smt.not_(smt.lt(right_value, left_value))
-        elif kind == "gt":
-            comparison = smt.lt(right_value, left_value)
         else:
-            assert kind == "gte"
-            comparison = smt.not_(smt.lt(left_value, right_value))
+            assert kind in ("lt", "lte", "gt", "gte")
+            less = smt.bool_lt if left.type == BOOL else smt.lt
+            if kind in ("gt", "lte"):
+                left_value, right_value = right_value, left_value
+            comparison = less(left_value, right_value)
+            if kind in ("lte", "gte"):
+                comparison = smt.not_(comparison)
         return Value(BOOL, smt.or_(left.is_null, right.is_null), comparison)
 
     def _floating_operand(self, value: Value) -> floating.Operand:

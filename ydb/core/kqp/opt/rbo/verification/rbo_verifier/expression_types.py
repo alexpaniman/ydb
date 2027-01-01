@@ -149,7 +149,7 @@ class _Scope(NamedTuple):
         ):
             _fail(path, "null-safe Decimal equality requires exactly matching types")
         if expr.kind != "eq" and not ordering_comparison_compatible(left.name, right.name):
-            _fail(path, f"{expr.kind} requires integer, String/Utf8, Date, or Decimal arguments")
+            _fail(path, f"{expr.kind} requires compatible Bool, integer, String/Utf8, temporal or Decimal arguments")
         nullable = left.nullable or right.nullable or products.has_nullable_field(left.name)
         return ValueType(BOOL, nullable and not expr.null_safe)
 

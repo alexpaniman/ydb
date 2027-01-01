@@ -388,6 +388,11 @@ def distinct(*terms: Term) -> Term:
     return Term(BOOL, "distinct", tuple(terms))
 
 
+def bool_lt(left: Term, right: Term) -> Term:
+    """Strict Boolean order shared by scalar comparisons and sorting."""
+    return and_(not_(left), right)
+
+
 def lt(left: Term, right: Term) -> Term:
     _require(left, INT)
     _require(right, INT)

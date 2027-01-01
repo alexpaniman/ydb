@@ -221,7 +221,8 @@ class ScalarKind(Enum):
 
     @property
     def ordered(self) -> bool:
-        return self in (ScalarKind.INTEGER, ScalarKind.TEXT, ScalarKind.TEMPORAL, ScalarKind.DECIMAL)
+        return self in (ScalarKind.BOOLEAN, ScalarKind.INTEGER, ScalarKind.TEXT,
+                        ScalarKind.TEMPORAL, ScalarKind.DECIMAL)
 
 
 _FIXED_KINDS = MappingProxyType({
@@ -423,7 +424,8 @@ def decimal_comparison_compatible(left: str, right: str) -> bool:
 
 def ordering_comparison_compatible(left: str, right: str) -> bool:
     return (
-        ordinary_integer_comparison_compatible(left, right)
+        left == right == BOOL
+        or ordinary_integer_comparison_compatible(left, right)
         or string_comparison_compatible(left, right)
         or (left == right and left in DATE_TIME_BOUNDS)
         or decimal_comparison_compatible(left, right)
@@ -444,7 +446,7 @@ SCALAR_EXTREMA = frozenset({"least", "greatest"})
 
 def supports_scalar_extrema(scalar_type: str) -> bool:
     """Data slots with reviewed MiniKQL scalar Min and Max overloads."""
-    return scalar_type in {BOOL, DOUBLE} or (is_ordered_type(scalar_type) and scalar_type != "Timestamp64")
+    return scalar_type == DOUBLE or (is_ordered_type(scalar_type) and scalar_type != "Timestamp64")
 
 
 def is_exact_group_type(scalar_type: str) -> bool:
@@ -453,4 +455,4 @@ def is_exact_group_type(scalar_type: str) -> bool:
     These types also support MIN on a singleton. Ordinary join equality
     has different semantics, see key_matches_itself.
     """
-    return scalar_type == BOOL or is_ordered_type(scalar_type)
+    return is_ordered_type(scalar_type)

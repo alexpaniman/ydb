@@ -1340,6 +1340,15 @@ adjacent input values at `2^24` and `2^53`. Discovery and replay always
 use the exact casts. The [function tests](ut/test_floating_casts.py) and
 [join regression](offline/tests/test_history.py) cover both directions.
 
+### Boolean comparisons and ordering
+
+The strict order on present Boolean values is `FALSE < TRUE`. Both
+scalar comparisons and lexicographic sort keys use `!left && right`.
+A missing operand makes an ordinary comparison unknown. For a sort or
+window, each key uses its own NULL placement and direction. Equal
+Boolean values are peers, as are two NULLs. A later key can break the
+tie. Without one, the permitted orders include all peer permutations.
+
 ### Floating-point sort and window keys
 
 The [order contract](rbo_verifier/model.py) checks each comparison

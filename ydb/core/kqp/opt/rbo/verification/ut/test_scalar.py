@@ -463,6 +463,30 @@ class IntegralSafeCastTest(unittest.TestCase):
                 )
 
 
+class BooleanComparisonTest(unittest.TestCase):
+    def test_false_precedes_true_and_null_stays_unknown(self):
+        args = tuple(Expr("column", column=c) for c in ("a", "b"))
+        schema = {c: Column(c, "Bool", True) for c in ("a", "b")}
+        encoder = Encoder(smt.Script())
+
+        def cell(value):
+            return encoder.null("Bool") if value is None else Value("Bool", smt.FALSE, smt.bool_value(value))
+
+        for a in (None, False, True):
+            for b in (None, False, True):
+                absent = a is None or b is None
+                expected = (None,) * 4 if absent else (a < b, a <= b, a > b, a >= b)
+                for kind, answer in zip(("lt", "lte", "gt", "gte"), expected):
+                    expr = Expr(kind, args)
+                    self.assertEqual(infer_expression(expr, schema, "compare"), schema["a"].value_type)
+                    result = encoder.evaluate(expr, {"a": cell(a), "b": cell(b)})
+                    self.assertEqual(result.is_null, smt.bool_value(absent))
+                    if not absent:
+                        self.assertEqual(_ground(result.value), answer)
+        with self.assertRaises(SnapshotError):
+            infer_expression(Expr("lt", args), schema | {"b": Column("b", "Int8", False)}, "compare")
+
+
 class IntegerComparisonTest(unittest.TestCase):
     @staticmethod
     def _evaluate(

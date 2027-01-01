@@ -151,7 +151,7 @@ NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Float and Doubl
 
 | Type | Meaning | SMT | Stored | Parameter | Sort | NULL-equal join | StablePickle |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Bool` | Boolean | Bool | yes | yes | no | yes | yes |
+| `Bool` | Boolean | Bool | yes | yes | yes | yes | yes |
 | `Double` | Double | Int | yes | no | no | no | no |
 | `Float` | Float | Int | yes | no | no | no | no |
 | `String` | byte string | Int | yes | yes | yes | yes | yes |

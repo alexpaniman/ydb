@@ -233,7 +233,7 @@ def _ordered_value_less(left: Value, right: Value, order: SortOrder) -> smt.Term
     if order.comparison in FLOAT_ORDER_TAGS:
         value_before = floating.aggregate_less(floating.operand(a.type, a.value), floating.operand(b.type, b.value))
     elif left.value.sort == smt.BOOL:
-        value_before = smt.and_(smt.not_(a.value), b.value)
+        value_before = smt.bool_lt(a.value, b.value)
     elif is_decimal_type(left.type):
         value_before = decimal.sort_less(a.value, b.value)
     else:

@@ -2404,15 +2404,21 @@ class SortConcreteDifferentialTest(unittest.TestCase):
         )
 
     def test_date_ordering_matches_reference_at_bounds_and_with_nulls(self):
+        self._check_scalar_order(DATE, (None, 0, MAX_DATE - 1))
+
+    def test_bool_ordering_matches_reference_including_nulls_and_ties(self):
+        self._check_scalar_order("Bool", (None, False, True))
+
+    def _check_scalar_order(self, dtype, values):
         for ascending, nulls_first in product((False, True), repeat=2):
             order = [order_item("a.k1", ascending, nulls_first)]
-            parsed = logical_sort(order, key1_type=DATE)
+            parsed = logical_sort(order, key1_type=dtype)
             database, family = _logical_family(parsed, 3)
             slot_states = tuple(
                 (ABSENT,)
                 + tuple(
                     (key, 0, slot)
-                    for key in (None, 0, MAX_DATE - 1)
+                    for key in values
                 )
                 for slot in range(3)
             )
