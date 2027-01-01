@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Callable, TypeAlias
 
-from . import admission, evaluation, logical_scalar, smt, terminal_order
+from . import admission, evaluation, join_lifting, logical_scalar, smt, terminal_order
 from .admission import ValidatedPair, native_context_requirement
 from .analysis import AnalysisError, analyze_validated
 from .bounds import RowBound, at_most_rows, default_rows, validate_domain
@@ -347,11 +347,12 @@ class _Singleton:
 
     method: Method
     folded: Snapshot | None = None  # Logical counterpart of a staged endpoint.
-    placement: Step | None = None
+    check: Step | None = None
+
     rows = 1
 
 
-_Reduction = _Singleton | logical_scalar.GuardReduction
+_Reduction = _Singleton | join_lifting.JoinSupport | logical_scalar.GuardReduction
 
 
 def _row_reduction(request: _Request, inputs: _Inputs) -> _Reduction | None:
@@ -367,6 +368,8 @@ def _row_reduction(request: _Request, inputs: _Inputs) -> _Reduction | None:
         if shape is not None and shape == single_row_shape(after):
             return _Singleton(shape.method)
         if maximum > 2:
+            if allow_bag and (support := join_lifting.certify(request.roots)) is not None:
+                return support
             guard = inputs.logical.guard_reduction()
             if guard is not None and guard.rows < maximum:
                 return guard
@@ -426,7 +429,12 @@ def _compare_rows(
         request.observers.comparison(comparison)
         return comparison.mismatch, None
 
-    method = reduction.method if isinstance(reduction, _Singleton) else None
+    method = reduction.method if reduction is not None else None
+    if isinstance(reduction, join_lifting.JoinSupport):
+        # The multiplicity proof covers deterministic total bags only.
+        # Fall back to the original bound if the interpreter sees more.
+        if ordered or state.domain_exclusions() or not reduction.covers(families):
+            return None
     if method is None and inputs.logical is not None and ordered is not None:
         rule = inputs.logical.in_domain_method(families, state.exclusions, ordered)
         if rule is not None:
@@ -476,8 +484,8 @@ def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) -> P
         from .row_lifting import function_condition
         problem = replace(problem, equivalence_condition=function_condition(request.originals[0], reduction.folded))
     children = ()
-    if isinstance(reduction, _Singleton) and reduction.placement is not None:
-        children = (reduction.placement,)
+    if isinstance(reduction, (_Singleton, join_lifting.JoinSupport)) and reduction.check is not None:
+        children = (reduction.check,)
     check = step(method.code if method else "symbolic_rows", children)
     if inputs.terminals is not None:
         check = step("compare_terminal_inputs", (check,))

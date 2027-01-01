@@ -152,6 +152,10 @@ EXAMPLES = MappingProxyType({
         "One-row SMT for DISTINCT and LIMIT", "ut.test_row_lifting",
         "test_order_changes_need_two_rows",
     ),
+    Method.JOIN_SUPPORT.code: Example(
+        "Two rows per table for logical joins", "ut.test_join_lifting",
+        "test_one_match_can_hide_a_lost_duplicate",
+    ),
 
     ReportMethod.SMT.code: Example(
         "Following an explicit comparison", "ut.test_proof_contract",

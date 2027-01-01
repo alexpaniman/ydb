@@ -49,7 +49,7 @@ def restore_full_join(validated):
     """Return a validated bag with the pair lookup replaced by one FULL JOIN."""
     snapshot = validated.snapshot
     plan = snapshot.plan
-    if (snapshot.stage_graph or snapshot.semantic_mode or plan.subplans
+    if (snapshot.stage_graph or snapshot.has_scan_error or plan.subplans
             or not any(isinstance(n, Join) and n.kind == "full" for n in plan.nodes)):
         return None
     nodes = plan.node_map()
@@ -66,11 +66,18 @@ def restore_full_join(validated):
     if not isinstance(left, Join) or left.kind != "left" or left.predicate != _TRUE:
         return None
     a, pairs = nodes[left.left], nodes[left.right]
-    if (not isinstance(pairs, Join) or pairs.kind != "inner" or not _total_probe_expression(pairs.predicate)
+    conditions = []
+    while isinstance(pairs, Filter) and _total_probe_expression(pairs.predicate):
+        conditions.append(pairs.predicate)
+        pairs = nodes[pairs.input]
+    if (not isinstance(pairs, Join) or pairs.kind not in {"inner", "cross"}
+            or pairs.kind == "cross" and (pairs.keys or pairs.predicate != _TRUE)
+            or not _total_probe_expression(pairs.predicate)
             or not isinstance(a, Scan) or not isinstance(b, Scan)
             or any(k.equal_nulls for k in (*left.keys, *full.keys))):
         return None
-    conditions = [] if pairs.predicate == _TRUE else [pairs.predicate]
+    if pairs.predicate != _TRUE:
+        conditions.append(pairs.predicate)
     first, first_filters = filtered_scan(nodes[pairs.left], nodes)
     second, second_filters = filtered_scan(nodes[pairs.right], nodes)
     conditions.extend(f.predicate for f in (*first_filters, *second_filters))

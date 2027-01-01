@@ -78,6 +78,7 @@ A reduction may leave SMT or domain obligations. Only the enclosing verdict esta
 | [`buffered_scalar_cardinality`](../TRUSTED_CORE.md#using-a-common-failure-across-buffered-results) | [rbo_verifier/bundle.py](../rbo_verifier/bundle.py) [test](../ut/test_physical_congruence.py) | Use a common scalar failure to mask all buffered slots outside a tighter table cap. |
 | [`single_row_bag_smt`](../TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit) | [rbo_verifier/row_lifting.py](../rbo_verifier/row_lifting.py) [test](../ut/test_row_lifting.py) | Compare a singleton by SMT after proving that bag equality lifts to the requested bound. |
 | [`single_row_ordered_smt`](../TRUSTED_CORE.md#one-row-smt-for-distinct-and-limit) | [rbo_verifier/row_lifting.py](../rbo_verifier/row_lifting.py) [test](../ut/test_row_lifting.py) | Compare a singleton by SMT after checking the common order, slice and row-local computation. |
+| [`logical_join_support_smt`](../TRUSTED_CORE.md#two-rows-per-table-for-logical-joins) | [rbo_verifier/join_lifting.py](../rbo_verifier/join_lifting.py) [test](../ut/test_join_lifting.py) | Check up to two rows per table by SMT. Pair contributions and unmatched rows determine every multiplicity. |
 
 ## Solver, composition and diagnostics
 

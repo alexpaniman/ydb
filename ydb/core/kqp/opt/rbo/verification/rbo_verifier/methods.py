@@ -163,10 +163,19 @@ class Method(_Entry):
         "single_row_ordered_smt", "row_lifting",
         "Compare a singleton by SMT after checking the common order, slice and row-local computation.",
     )
+    JOIN_SUPPORT = (
+        "logical_join_support_smt", "join_lifting",
+        "Check up to two rows per table by SMT. Pair contributions and unmatched rows determine every multiplicity.",
+    )
 
     @property
-    def needs_singleton_check(self) -> bool:
-        return self in (Method.SINGLE_ROW_BAG, Method.SINGLE_ROW_ORDERED)
+    def support_rows(self) -> int | None:
+        """A lifting proof must check its complete support, including empty inputs."""
+        if self in (Method.SINGLE_ROW_BAG, Method.SINGLE_ROW_ORDERED):
+            return 1
+        if self is Method.JOIN_SUPPORT:
+            return 2
+        return None
 
 
 @unique

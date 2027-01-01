@@ -813,7 +813,7 @@ class ProofEvidenceTest(unittest.TestCase):
         codes = [method.code for method in (*Method, *ReportMethod, *WitnessMethod)]
         self.assertEqual(len(codes), len(set(codes)))
         for method in Method:
-            if method.needs_singleton_check:
+            if method.support_rows is not None:
                 continue
             with self.subTest(method=method):
                 problem = discharged_problem(smt.Script(), {}, method, None, 2)
@@ -829,7 +829,7 @@ class ProofEvidenceTest(unittest.TestCase):
                 with self.assertRaisesRegex(verify.VerificationError, "semantic mismatch"):
                     one_query(smt.Script(), smt.TRUE, method=method)
 
-    def test_singleton_check_needs_a_lifting_argument_and_an_smt_result(self):
+    def test_smaller_check_needs_a_lifting_argument_and_an_smt_result(self):
         branch = MismatchBranch("different", smt.TRUE)
         mismatch = FamilyMismatch((branch,))
 
@@ -838,11 +838,15 @@ class ProofEvidenceTest(unittest.TestCase):
 
         with self.assertRaisesRegex(verify.VerificationError, "lifting argument"):
             build(None, 1)
-        for method in (Method.SINGLE_ROW_ORDERED, Method.SINGLE_ROW_BAG):
-            for wrong in (None, 0, 2, 10, True):
+        with self.assertRaisesRegex(verify.VerificationError, "total row expressions"):
+            guard = MismatchBranch("guard", smt.TRUE, "scalar cardinality")
+            assemble_problem(smt.Script(), {}, mismatch, [guard], row_bound=10,
+                             method=Method.JOIN_SUPPORT, solver_row_bound=2)
+        for method, size in ((Method.SINGLE_ROW_ORDERED, 1), (Method.SINGLE_ROW_BAG, 1), (Method.JOIN_SUPPORT, 2)):
+            for wrong in (None, 0, 3 - size, 3, 10, True):
                 with self.subTest(bound=wrong), self.assertRaises(verify.VerificationError):
                     build(method, wrong)
-            lifted = build(method, 1)
+            lifted = build(method, size)
             with self.assertRaisesRegex(TypeError, "solver_row_bound"):
                 replace(lifted, solver_row_bound=None)
             self.assertFalse(lifted.semantic_proof)

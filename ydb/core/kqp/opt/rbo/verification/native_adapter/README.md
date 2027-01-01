@@ -165,6 +165,13 @@ When an `equivalence_condition` is present, compare the two named functions
 on the reported column and literal arguments. They must return the same
 value, including NULL, for every legal row.
 
+For a total unordered join or existence test on two independent tables,
+`logical_join_support_smt` can check the original plans with
+`solver_row_bound: 2`. A single match can hide duplicate loss. The
+[multiplicity argument](../TRUSTED_CORE.md#two-rows-per-table-for-logical-joins)
+explains why checking every input up to two rows per table suffices for
+these shapes. `--explicit-rows` also disables this reduction.
+
 For example, JsonValueDistinct 01 event 8 compares scalar and storage
 extraction on `payload`. The capture omits the storage accessor, so
 the ordinary verdict is `UNKNOWN`. Read `conditional_counterexample`

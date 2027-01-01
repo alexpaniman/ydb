@@ -5782,6 +5782,51 @@ one row if it cannot use two and leaves the example out if neither fits.
 The [tests](native_adapter/tests/test_contracts.py) also check reversed
 calls, different paths, hidden predicates and a changed LIMIT.
 
+### Two rows per table for logical joins
+
+[The support check](rbo_verifier/join_lifting.py) bounds the size of the
+smallest distinguishing input for two total, unordered logical bags over
+the same two independent tables. `logical_join_support_smt` evaluates the
+**original plans** on zero, one or two arbitrary occurrences per table.
+A successful proof requires UNSAT. The recognizer alone proves no equality.
+
+Fix a legal database, all parameters and pure functions, and one visible
+output tuple, including NULLs and any observed floating bits. Give each
+input occurrence a Boolean variable indicating whether we keep it.
+All supported input restrictions are preserved by deleting occurrences.
+Write the output multiplicity as a multilinear polynomial in these variables.
+
+* Each matched pair contributes zero or `x y` for its two occurrences.
+* Each left occurrence `x` can also contribute
+  `x (a + b ∏(1 − y))`, with the product taken over the right occurrences
+  that match `x`. Here `a` is its contribution on a hit, and `a + b` on a
+  miss. This covers padding, semi and anti joins, or one Boolean existence
+  result used by a total filter or projection. The same holds on the right.
+
+Equality on all restrictions to two rows per table fixes all coefficients
+involving at most two rows per table by inclusion-exclusion. Every other
+possible monomial has one center `x` and at least three distinct neighbors
+on the opposite side. Its coefficient is `(−1)^k b` for `k` neighbors if
+they all match, and zero otherwise. To recover it, inspect every coefficient
+of `x y_i y_j` over pairs of those neighbors. They must all equal the same
+nonzero `b` for the higher coefficient to be nonzero. No other center can
+contribute to these three-variable coefficients. This proves equality of
+every multiplicity, even when join directions and predicates differ.
+
+The recognizer admits one binary join or one Boolean existence decision
+per probe. Two special expansions also fit. A FULL JOIN may reattach
+matching pairs through [complete unique identities](rbo_verifier/full_join.py).
+A semi or anti join may first compute matches for distinct probe keys.
+Every probe must supply its own key to the unfiltered domain and reattach
+on every key field by NULL-safe equality. A floating group representative
+may only be used for equality or presence, both invariant under zero sign
+and NaN payload choices. These arguments justify the support bound alone.
+
+Self-joins, arbitrary correlated bodies, extra membership tests, limits,
+ordered results, domain exclusions and observable choices fall outside
+the proof. The [tests](ut/test_join_lifting.py) include a LEFT JOIN whose
+lost duplicates are invisible on every one-row input.
+
 ### Private scan predicate inputs and logical pushdown
 
 A scan may bind catalog columns privately for its reviewed row-local predicate

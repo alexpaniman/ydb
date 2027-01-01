@@ -180,7 +180,7 @@ class Evidence:
 
         scope = self._scope
         residual = []
-        if scope.method is None or scope.method.needs_singleton_check:
+        if scope.method is None or scope.method.support_rows is not None:
             residual.append({"name": scope.semantic_mismatch.name})
         for b in scope.soundness_exclusions:
             residual.append({"name": b.name, **({"reason": b.domain_reason} if b.domain_reason else {})})

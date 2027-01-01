@@ -113,18 +113,19 @@ class _ProofScope:
 
     def _check_reduction(self) -> None:
         maximum = default_rows(self.row_bound)
+        if self.method is not None and not isinstance(self.method, Method):
+            raise VerificationError("only a comparison can carry a checked proof method")
+        support = self.method.support_rows if self.method is not None else None
         if self.solver_row_bound is not None:
             if type(self.solver_row_bound) is not int or not 0 < self.solver_row_bound < maximum:
                 raise VerificationError("a reduced check needs a strictly smaller positive row bound")
-            if self.method not in (Method.SINGLE_ROW_BAG, Method.SINGLE_ROW_ORDERED, Method.GUARDED):
+            if support is None and self.method is not Method.GUARDED:
                 raise VerificationError("a smaller SMT problem requires a lifting argument")
-        if self.method is None:
-            return
-        if not isinstance(self.method, Method):
-            raise VerificationError("only a comparison can carry a checked proof method")
-        if self.method.needs_singleton_check and self.solver_row_bound != 1:
-            raise VerificationError("a singleton reduction must check exactly one row slot")
-        if not self.method.needs_singleton_check and self.semantic_mismatch.predicate != smt.FALSE:
+        if support is not None and self.solver_row_bound != support:
+            raise VerificationError(f"this reduction must check exactly {support} row slots per table")
+        if self.method is Method.JOIN_SUPPORT and self.soundness_exclusions:
+            raise VerificationError("join support requires total row expressions")
+        if self.method is not None and support is None and self.semantic_mismatch.predicate != smt.FALSE:
             raise VerificationError("a structural certificate must discharge the semantic mismatch")
 
 
@@ -247,7 +248,7 @@ class Problem:
     @property
     def semantic_proof(self) -> bool:
         """The result comparison is discharged. Check the domain separately."""
-        return self.method is not None and not self.method.needs_singleton_check
+        return self.method is not None and self.method.support_rows is None
 
     @property
     def unconditional_certificate(self) -> bool:
