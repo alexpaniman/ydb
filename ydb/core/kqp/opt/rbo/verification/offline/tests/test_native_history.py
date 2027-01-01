@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -60,7 +61,7 @@ class NativeHistoryTest(unittest.TestCase):
         stages = Counter(stage for test in EXPERIMENTS if test.edit for stage in test.stages)
         self.assertEqual(stages, {"logical": 13, "cbo": 15, "final": 18})
         self.assertEqual(Counter(t.expected for t in EXPERIMENTS if not t.edit),
-                         {"DETECTED": 4, "EQUIVALENT": 7, "SCHEMA_MISMATCH": 1, "OUTSIDE": 1, "DOMAIN_EXCLUSION": 1})
+                         {"DETECTED": 5, "EQUIVALENT": 7, "SCHEMA_MISMATCH": 1, "DOMAIN_EXCLUSION": 1})
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             prepare(root, "optimizer-history")
@@ -68,6 +69,19 @@ class NativeHistoryTest(unittest.TestCase):
             self.assertEqual(inputs.keys(), {t.query + ".sql" for t in EXPERIMENTS})
             for name, metadata in inputs.items():
                 self.assertEqual(metadata["sha256"], digest(root / "queries" / name))
+
+    def test_only_the_identified_pre_layout_refusal_is_an_archive_gap(self):
+        error = "StageGraph relies on an unsupported source co-partitioning assumption from shuffle elimination"
+        table = {"name": "Mod"}
+        catalog = {"tables": [table]}
+        before = SimpleNamespace(raw={"catalog": catalog})
+        after = SimpleNamespace(raw={"catalog": catalog, "execution_error": error})
+        self.assertTrue(native._legacy_storage_capture(before, after))
+        for change in ({"execution": {}}, {"execution_error": "other"}, {"catalog": {"tables": []}}):
+            with self.subTest(change=change):
+                self.assertFalse(native._legacy_storage_capture(before, SimpleNamespace(raw=after.raw | change)))
+        table["modulo_column_shards"] = {"count": 2, "keys": ["a"]}
+        self.assertFalse(native._legacy_storage_capture(before, after))
 
     def test_inference_requires_two_comparisons_to_the_same_column(self):
         registry = [dict(id=alias + col, alias_hex=hx(alias), column_hex=hx(col))

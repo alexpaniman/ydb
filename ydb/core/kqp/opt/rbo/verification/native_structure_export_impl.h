@@ -179,6 +179,11 @@ private:
             if (table.PrimaryKey) {
                 for (const auto& name : *table.PrimaryKey) { Charge(); CountBytes(name); }
             }
+            for (const auto& name : table.UniformColumnShardKeys) { Charge(); CountBytes(name); }
+            if (table.ModuloColumnShards) {
+                Charge();
+                for (const auto& name : table.ModuloColumnShards->Keys) { Charge(); CountBytes(name); }
+            }
             if (table.DerivedFrom) { CountBytes(*table.DerivedFrom); }
         }
     }

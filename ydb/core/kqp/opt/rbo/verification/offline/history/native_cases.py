@@ -80,7 +80,7 @@ EXPERIMENTS = (
     Experiment("required-right-output", "Required-01", FINAL, "nullability of right key", expected="SCHEMA_MISMATCH"),
     Experiment("zero-low-word", "Width-02", FINAL, "storage limit 2^32", expected="EQUIVALENT"),
     Experiment("two-low-word", "Width-03", FINAL, "storage limit 2^32 + 2", expected="EQUIVALENT"),
-    Experiment("storage-shuffle", "Sharding-01", FINAL, "MODULO_N without a second shuffle", expected="OUTSIDE"),
+    Experiment("storage-shuffle", "Sharding-01", FINAL, "MODULO_N without a second shuffle"),
     Experiment("two-shuffles", "Sharding-02", FINAL, "both shuffles on MODULO_N", expected="EQUIVALENT"),
     Experiment("uniform", "Sharding-03", FINAL, "shuffle elimination on uniform shards", expected="EQUIVALENT"),
     Experiment("optional-scalar-count", "ScalarType-01", FINAL, "optional result of global COUNT", expected="EQUIVALENT"),
@@ -96,6 +96,7 @@ _REJECTED_MATCH = {"A": [{"id": 1, "c": 3}], "B": [{"id": 2, "c": 3}]}
 _LOOKUP = {"Uni": [{"a": 2}, {"a": 3}], "LookupRows": [{"a": 2}, {"a": 3}],
            "Matches": [{"a": 2, "b": 2}, {"a": 3, "b": 3}]}
 DATABASES = {
+    "storage-shuffle": {"Mod": [{"a": 2}, {"a": 4}], "Matches": [{"a": 1, "b": 2}, {"a": 2, "b": 4}]},
     "pull-up-map": {"A": [], "B": [{"id": 4, "b": 23}], "C": []},
     "lost-residual": {"A": [{"id": 1}], "B": [{"id": 11, "b": 1, "c": 5}], "C": [{"id": 1, "b": 6}]},
     "drop-xz": {"A": [{"id": 1, "b": 1, "c": 1}], "B": [{"id": 1, "c": 4}], "C": [{"id": 2, "b": 4}]},

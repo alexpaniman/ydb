@@ -3018,7 +3018,9 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         UNIT_ASSERT(!sink.Results.back().NativeRootInput);
     }
 
-    Y_UNIT_TEST(ColumnShardHashRequiresTheExecutorsOrderedUniformLayout) {
+    Y_UNIT_TEST(ColumnShardHashRequiresTheExecutorsOrderedActiveLayout) {
+        using THash = NKikimrSchemeOp::TColumnTableSharding::THashSharding;
+        using ELayout = TKikimrColumnTableMetadata::ELayout;
         NKikimrSchemeOp::TColumnTableDescription table;
         table.SetColumnShardCount(2);
         auto* layout = table.MutableSharding();
@@ -3026,9 +3028,10 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         layout->AddColumnShards(203);
         auto* hash = layout->MutableHashSharding();
         hash->AddColumns("k");
-        UNIT_ASSERT(!TKikimrColumnTableMetadata::IsUniformConsistency64(table));
-        hash->SetFunction(NKikimrSchemeOp::TColumnTableSharding::THashSharding::HASH_FUNCTION_CONSISTENCY_64);
-        UNIT_ASSERT(TKikimrColumnTableMetadata::IsUniformConsistency64(table));
+        const auto detect = [&] { return TKikimrColumnTableMetadata::DetectLayout(table); };
+        UNIT_ASSERT(detect() == ELayout::Unknown);
+        hash->SetFunction(THash::HASH_FUNCTION_CONSISTENCY_64);
+        UNIT_ASSERT(detect() == ELayout::UniformConsistency64);
         for (ui32 i : {1U, 0U}) {
             auto* shard = layout->AddShardsInfo();
             shard->SetSequenceIdx(i);
@@ -3036,13 +3039,87 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
             shard->SetIsOpenForRead(true);
             shard->SetIsOpenForWrite(true);
         }
-        UNIT_ASSERT(TKikimrColumnTableMetadata::IsUniformConsistency64(table));
+        UNIT_ASSERT(detect() == ELayout::UniformConsistency64);
         layout->MutableShardsInfo(0)->SetSequenceIdx(0);
-        UNIT_ASSERT(!TKikimrColumnTableMetadata::IsUniformConsistency64(table));
+        UNIT_ASSERT(detect() == ELayout::Unknown);
         layout->MutableShardsInfo(0)->SetSequenceIdx(1);
         hash->AddTabletsForConsistency();
-        UNIT_ASSERT(!TKikimrColumnTableMetadata::IsUniformConsistency64(table));
+        UNIT_ASSERT(detect() == ELayout::Unknown);
+        hash->ClearTabletsForConsistency();
+        hash->SetFunction(THash::HASH_FUNCTION_MODULO_N);
+        UNIT_ASSERT(detect() == ELayout::ModuloN);
+        layout->MutableShardsInfo(0)->SetIsOpenForRead(false);
+        UNIT_ASSERT(detect() == ELayout::Unknown);
+        layout->MutableShardsInfo(0)->SetIsOpenForRead(true);
+        hash->SetModuloPartsCount(4);
+        UNIT_ASSERT(detect() == ELayout::Unknown);
+        hash->ClearModuloPartsCount();
+        hash->AddTabletsForModulo();
+        UNIT_ASSERT(detect() == ELayout::Unknown);
+        hash->ClearTabletsForModulo();
+        hash->SetFunction(THash::HASH_FUNCTION_CLOUD_LOGS);
+        UNIT_ASSERT(detect() == ELayout::Unknown);
     }
+
+    Y_UNIT_TEST(ColumnShardModuloCatalogRetainsItsOwnKeysAndCount) {
+        TFixture f;
+        auto read = f.Read();
+        TOpRoot root(read, TPositionHandle(), {{f.Key, "key"}});
+        root.PlanProps.InfoUnitRegistry = f.Registry;
+        auto catalog = CaptureSemanticSnapshotCatalogV1(root, f.Rbo);
+        UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
+        auto& table = catalog.Catalog.Tables.at(0);
+        table.ModuloColumnShards = TSemanticSnapshotModuloShardsV1{{"k"}, 2};
+        const auto raw = Parse(ExportNativeStructureSnapshotV1(root, f.Rbo, &catalog.Catalog));
+        const auto& captured = raw["catalog"]["tables"][0];
+        UNIT_ASSERT(!captured.Has("uniform_column_shard_keys"));
+        UNIT_ASSERT_VALUES_EQUAL(captured["modulo_column_shards"]["keys"][0].GetStringSafe(), "k");
+        UNIT_ASSERT_VALUES_EQUAL(captured["modulo_column_shards"]["count"].GetUIntegerSafe(), 2);
+    }
+
+    Y_UNIT_TEST(NativeStructureBroadcastCrossNeedsNoStoragePartitioning) {
+        for (const bool broadcast : {false, true}) {
+            TFixture f;
+            const auto pos = TPositionHandle();
+            auto left = f.Read();
+            const auto other = f.Registry.Add(TInfoUnit("right", "k"));
+            auto right = MakeIntrusive<TOpRead>("right", TUnorderedIUs{other}, NYql::EStorageType::RowStorage,
+                NOpt::BuildTableMeta(*f.Table, pos, f.Expr).Ptr(), nullptr, nullptr,
+                std::nullopt, std::nullopt, ESortDir::None, TPhysicalOpProps{}, pos);
+            const auto* int32 = f.Expr.MakeType<TDataExprType>(NUdf::EDataSlot::Int32);
+            f.SetType(*right, {{other, int32}});
+            auto join = MakeIntrusive<TOpJoin>(left, right, pos, "Cross", TJoinIUs{});
+            join->LeftShuffleBy = TOrderedIUs<>{};
+            join->RightShuffleBy = TOrderedIUs<>{};
+            f.SetType(*join, {{f.Key, int32}, {f.Other, int32}, {other, int32}});
+            TOpRoot root(join, pos, {{f.Key, "key"}, {other, "other"}});
+            root.PlanProps.InfoUnitRegistry = f.Registry;
+            const auto catalog = CaptureSemanticSnapshotCatalogV1(root, f.Rbo);
+            UNIT_ASSERT_C(catalog.IsSupported(), catalog.UnsupportedReason);
+            auto& graph = root.PlanProps.StageGraph;
+            const auto& l = graph.AddSourceStage(left->StorageType);
+            const auto& r = graph.AddSourceStage(right->StorageType);
+            const auto& out = graph.AddStage();
+            left->Props.StageId = l.Id();
+            right->Props.StageId = r.Id();
+            join->Props.StageId = out.Id();
+            root.ComputeParents();
+            root.PlanProps.BindStageInput(*join, 0, graph.Connect(l, out, MakeIntrusive<TMapConnection>(graph.AllocateOutput(l))));
+            if (broadcast) {
+                root.PlanProps.BindStageInput(*join, 1, graph.Connect(r, out, MakeIntrusive<TBroadcastConnection>(graph.AllocateOutput(r))));
+            } else {
+                root.PlanProps.BindStageInput(*join, 1, graph.Connect(r, out, MakeIntrusive<TMapConnection>(graph.AllocateOutput(r))));
+            }
+            const auto raw = Parse(ExportNativeStructureSnapshotV1(root, f.Rbo, &catalog.Catalog));
+            if (broadcast) {
+                UNIT_ASSERT_C(raw.Has("execution"), raw["execution_error"].GetStringSafe());
+            } else {
+                UNIT_ASSERT(!raw.Has("execution"));
+                UNIT_ASSERT_STRING_CONTAINS(raw["execution_error"].GetStringSafe(), "source co-partitioning");
+            }
+        }
+    }
+
     Y_UNIT_TEST(InSubplanUsesItsRegisteredOptionalResult) {
         const auto make = [](bool optionalResult, bool optionalMember) {
             TFixture f("Int32");

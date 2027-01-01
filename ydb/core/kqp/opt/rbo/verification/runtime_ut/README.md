@@ -71,8 +71,10 @@ keys 2 and 4 across two MODULO_N shards. The other table stores `(1,2)` and
 failing plan uses a single `ColumnShardHashV1`. The two controls return
 both rows. One uses two `HashV2` exchanges and the other uses a single
 `ColumnShardHashV1` with uniform shards.
-This is a runtime reproduction. The [offline experiment](../HISTORICAL_MUTATIONS.md#inject-before-native-lowering)
-reports the missing co-partitioning evidence. In `nan-packed` and `empty-sum`
+The [offline experiment](../HISTORICAL_MUTATIONS.md#inject-before-native-lowering)
+now checks the same input against the captured layout. The range hash
+sends both partners to one task, so one match is lost under either task
+numbering. The verifier proves both controls. In `nan-packed` and `empty-sum`
 both engines agree on the wrong answer. This is why the verifier compares the
 original logical semantics to the optimized plan.
 

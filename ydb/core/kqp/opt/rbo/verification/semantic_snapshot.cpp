@@ -14271,6 +14271,11 @@ private:
                 continue;
             }
             const auto& join = static_cast<const TOpJoin&>(*op);
+            // AssignStages uses Map + Broadcast for a keyless Cross. Empty
+            // shuffle requests impose no co-partitioning requirement here.
+            if (IsBroadcastCross(join)) {
+                continue;
+            }
             if ((join.LeftShuffleBy && join.LeftShuffleBy->Items().empty() && !HasExplicitPartition(*op, 0)) ||
                 (join.RightShuffleBy && join.RightShuffleBy->Items().empty() && !HasExplicitPartition(*op, 1)))
             {
@@ -14281,7 +14286,20 @@ private:
         }
     }
 
-    bool HasUniformShardInput(const IOperator& join, ui32 mapSide) const {
+    bool IsBroadcastCross(const TOpJoin& join) const {
+        if (join.JoinKind != "Cross" || !join.JoinKeys.Items().empty() || !join.MarkKeys.Items().empty()) {
+            return false;
+        }
+        const auto* right = Root.PlanProps.GetStageInputEdge(join, 1);
+        if (!right || !dynamic_cast<const TBroadcastConnection*>(&right->Connection())) {
+            return false;
+        }
+        const auto* left = Root.PlanProps.GetStageInputEdge(join, 0);
+        return left ? dynamic_cast<const TMapConnection*>(&left->Connection()) != nullptr
+                    : right->Consumer().IsFusedRead();
+    }
+
+    bool HasShardInput(const IOperator& join, ui32 mapSide) const {
         if (join.GetKind() != EOperator::Join) {
             return false;
         }
@@ -14310,13 +14328,13 @@ private:
         }
         const auto identity = TableReference(*read, Cluster).Identity;
         return std::any_of(Catalog.Tables.begin(), Catalog.Tables.end(), [&](const auto& table) {
-            return table.Name == identity && !table.UniformColumnShardKeys.empty();
+            return table.Name == identity && (!table.UniformColumnShardKeys.empty() || table.ModuloColumnShards);
         });
     }
 
     bool HasExplicitPartition(const IOperator& join, ui32 side) const {
         const auto* edge = Root.PlanProps.GetStageInputEdge(join, side);
-        if ((edge && dynamic_cast<const TShuffleConnection*>(&edge->Connection())) || HasUniformShardInput(join, side)) {
+        if ((edge && dynamic_cast<const TShuffleConnection*>(&edge->Connection())) || HasShardInput(join, side)) {
             return true;
         }
         if (!edge || !dynamic_cast<const TMapConnection*>(&edge->Connection())) {
@@ -14541,7 +14559,7 @@ private:
                 if (boundary.ConsumerNode->GetKind() == EOperator::Join) {
                     for (ui32 side : {0U, 1U}) {
                         if (boundary.ConsumerNode->GetChild(1 - side).Get() == boundary.ProducerNode &&
-                            HasUniformShardInput(*boundary.ConsumerNode, side)) {
+                            HasShardInput(*boundary.ConsumerNode, side)) {
                             return "ColumnShardHashV1";
                         }
                     }
@@ -15031,12 +15049,23 @@ NJson::TJsonValue ExportCatalog(const TSemanticSnapshotCatalogV1& catalog, bool 
             keys.AppendValue(std::move(keyJson));
         }
         tableJson["unique_keys"] = std::move(keys);
-        if (!table.UniformColumnShardKeys.empty()) {
+        if (!table.UniformColumnShardKeys.empty() || table.ModuloColumnShards) {
+            const auto& layout = table.ModuloColumnShards;
+            if (layout && (!table.UniformColumnShardKeys.empty() || !layout->Count || layout->Keys.empty())) {
+                Unsupported("Invalid column shard layout");
+            }
             auto columns = JsonArray();
-            for (const auto& name : table.UniformColumnShardKeys) {
+            for (const auto& name : layout ? layout->Keys : table.UniformColumnShardKeys) {
                 columns.AppendValue(name);
             }
-            tableJson["uniform_column_shard_keys"] = std::move(columns);
+            if (layout) {
+                auto modulo = JsonMap();
+                modulo["keys"] = std::move(columns);
+                modulo["count"] = layout->Count;
+                tableJson["modulo_column_shards"] = std::move(modulo);
+            } else {
+                tableJson["uniform_column_shard_keys"] = std::move(columns);
+            }
         }
         if (table.PrimaryKey) {
             auto primary = JsonArray();
@@ -15350,7 +15379,9 @@ static TSemanticSnapshotCatalogCaptureResult CaptureInitialCatalog(
                 table.MaximumStoredStringCellBytes =
                     MaxOlapStoredStringBytes;
                 const auto* columnTable = dynamic_cast<const TKikimrColumnTableMetadata*>(&metadata);
-                if (columnTable && columnTable->UniformConsistency64 && metadata.SysView.empty() &&
+                using ELayout = TKikimrColumnTableMetadata::ELayout;
+                if (columnTable && columnTable->Layout != ELayout::Unknown && metadata.SysView.empty() &&
+                    !metadata.PartitionedByColumns.empty() &&
                     MetadataTableReference(metadata, ctx.KqpCtx.Cluster).Identity == identity &&
                     std::all_of(metadata.PartitionedByColumns.begin(), metadata.PartitionedByColumns.end(),
                         [&](const auto& name) {
@@ -15359,7 +15390,12 @@ static TSemanticSnapshotCatalogCaptureResult CaptureInitialCatalog(
                                 std::find(metadata.KeyColumnNames.begin(), metadata.KeyColumnNames.end(), name) != metadata.KeyColumnNames.end();
                         }))
                 {
-                    table.UniformColumnShardKeys = metadata.PartitionedByColumns;
+                    if (columnTable->Layout == ELayout::UniformConsistency64) {
+                        table.UniformColumnShardKeys = metadata.PartitionedByColumns;
+                    } else if (columnTable->Layout == ELayout::ModuloN) {
+                        table.ModuloColumnShards = TSemanticSnapshotModuloShardsV1{
+                            metadata.PartitionedByColumns, columnTable->ShardCount};
+                    }
                 }
             }
             THashSet<TString> emitted;

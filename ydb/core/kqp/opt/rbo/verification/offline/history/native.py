@@ -54,10 +54,18 @@ def _load(root, stage, query, metadata):
     return archives[0], archives[1], hashes
 
 
-def _outside(test, candidate):
-    """An expected refusal is a gap. Do not treat arbitrary errors as expected."""
-    require(test.name == "storage-shuffle", "unregistered native admission gap")
-    reason = "StageGraph relies on an unsupported source co-partitioning assumption"
+def _legacy_storage_capture(initial, candidate):
+    """Only pre-layout archives can retain the historical exporter gap."""
+    catalog = initial.raw["catalog"]
+    reason = "StageGraph relies on an unsupported source co-partitioning assumption from shuffle elimination"
+    return (candidate.raw.get("execution_error", "").endswith(reason)
+            and "execution" not in candidate.raw and catalog == candidate.raw.get("catalog")
+            and all("modulo_column_shards" not in t for t in catalog["tables"]))
+
+
+def _outside(candidate):
+    """Check that the old missing evidence is still refused on both paths."""
+    reason = candidate.raw["execution_error"]
     for explicit in (False, True):
         try:
             Lowerer(candidate, endpoint=True, explicit_rows=explicit).run(parsed=True)
@@ -66,7 +74,7 @@ def _outside(test, candidate):
                 raise
         else:
             raise OfflineError("the MODULO_N case is now admitted, review its semantics")
-    return {"outcome": "OUTSIDE", "reason": candidate.raw["execution_error"], "ok": True}
+    return {"expected": "OUTSIDE", "outcome": "OUTSIDE", "reason": reason, "ok": True}
 
 
 def _lower(archive, endpoint):
@@ -80,8 +88,8 @@ def _lower(archive, endpoint):
 def _run(test, stage, initial, candidate, solver, timeout_ms):
     endpoint = stage == "final"
     before = _lower(initial, endpoint)
-    if test.expected == "OUTSIDE":
-        return _outside(test, candidate)
+    if test.name == "storage-shuffle" and _legacy_storage_capture(initial, candidate):
+        return _outside(candidate)
     bound, data = inputs(test, before)
 
     def compare(after, changed_node, change, fixed=None):

@@ -23,6 +23,11 @@ struct TSemanticSnapshotCatalogKeyV1 {
     bool NullsDistinct = false;
 };
 
+struct TSemanticSnapshotModuloShardsV1 {
+    TVector<TString> Keys;
+    ui32 Count;
+};
+
 struct TSemanticSnapshotCatalogTableV1 {
     // Length-prefixed cluster/path/path-id/sys-view/schema-version identity.
     // This exact string is also used by scan nodes and as the witness table key.
@@ -37,6 +42,7 @@ struct TSemanticSnapshotCatalogTableV1 {
     // Exact physical key identity; never inferred from a uniqueness constraint.
     std::optional<TVector<TString>> PrimaryKey;
     TVector<TString> UniformColumnShardKeys = {};
+    std::optional<TSemanticSnapshotModuloShardsV1> ModuloColumnShards = {};
 };
 
 // Capture this once from the initial plan, then reuse it for both exports.  In

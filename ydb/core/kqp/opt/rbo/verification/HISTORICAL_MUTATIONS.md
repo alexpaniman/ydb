@@ -17,8 +17,8 @@ separate ways to check the evidence.
 On the main fixture, 46 of 46 injected archive changes produced replayed
 differences. The 46 unchanged controls passed. Separately, seven of the
 37 unmodified database inputs differed from the SQL expectation in New RBO.
-Four had semantic counterexamples, one had a schema mismatch and two
-exposed modeling gaps. These experiments overlap the report sample.
+Five had semantic counterexamples, one had a schema mismatch and one
+exposed an evaluation timing gap. These experiments overlap the report sample.
 
 The unit of testing is a **change to a pair of typed plans**. A case starts
 with a reference plan and changes a specific join, predicate, evaluation site,
@@ -165,26 +165,29 @@ combines two equalities using a [conditional key](native_adapter/lookup.py).
 The [engine replay](runtime_ut/README.md#historical-optimizer-queries)
 checks actual routing on the same SQL.
 
-There are **fourteen more comparisons with no edits**. Four found semantic
-differences on the original endpoints (scalar demand, ROLLUP, Decimal NaN
-and empty correlated SUM). One found changed right-key nullability.
+There are **fourteen more comparisons with no edits**. Five found semantic
+differences on the original endpoints (scalar demand, ROLLUP, Decimal NaN,
+empty correlated SUM and storage shuffle). One found changed right-key nullability.
 Seven proved equivalent at two rows. These cover three wide limits, two
 safe distributions, the optional scalar COUNT and filtering NULL before Top.
-Two cases record specific gaps. Neither counts as a detection.
 
-* The earlier `storage-shuffle` archive lacks a storage layout and records
-  a specific co-partitioning error. It cannot provide the placement facts
-  needed by the typed test. The database lost a matching row on this input.
-* `unwrap-top` reaches both solvers. Both prove equivalence inside the
-  modeled domain and report `UNKNOWN` because a required UNWRAP may see
-  NULL. The suite records `DOMAIN_EXCLUSION` only for this exact diagnostic.
-  The unrestricted query can fail while processing a discarded row.
+The `storage-shuffle` capture records the keys and count of active MODULO_N
+shards. Both solvers discovered the split on keys 2 and 4 and confirmed
+the database example with right-hand rows `(1,2)` and `(2,4)`. An older
+capture lacks the layout and records a specific co-partitioning error.
+Only that refusal with missing evidence remains `OUTSIDE`.
+
+The remaining case, `unwrap-top`, reaches both solvers. Both prove
+equivalence inside the modeled domain and report `UNKNOWN` because a
+required UNWRAP may see NULL. The suite records `DOMAIN_EXCLUSION` only
+for this diagnostic. The unrestricted query can fail while processing
+a discarded row.
 
 Every confirmed difference also tests the structural prover at three
 and 10¹⁸ rows per table. Both domains contain the counterexample. An
-equivalence proof at either bound would contradict it. All 94 pairs
-(44 typed and 50 native) declined a direct proof at both bounds. The
-34 staged pairs also declined the separate bundle proof at both bounds.
+equivalence proof at either bound would contradict it. All 95 pairs
+(44 typed and 51 native) declined a direct proof at both bounds. The
+35 staged pairs also declined the separate bundle proof at both bounds.
 The report keeps these checks in `structural_checks` and fails the run
 on a contradiction or an incomplete check. No large table is instantiated.
 
