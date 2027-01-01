@@ -185,11 +185,27 @@ class _ComparisonSolver:
             return self._classify(answer)
         return None
 
+    def _floating_inputs(self, hints: Iterable[smt.Term | None]) -> SolverQuery | None:
+        for hint in hints:
+            if hint is None or not (budget := self.budget.share(3, 2000)):
+                continue
+            suggestion = replay.Suggestion(replay.SearchKind.FLOATING, hint)
+            witness = replay.confirm_witness(self.problem, self.solver, self.requested, budget, suggestion=suggestion)
+            if witness is not None:
+                return witness
+        return None
+
     def try_witnesses(self) -> SolverQuery | None:
         """Try cheap candidates. Never use UNSAT here to prove equality."""
         if not self.requested:
             return None
         problem = self.problem
+        if problem.witness_check is WitnessCheck.DISJOINT:
+            # Prefer a reproducible one-row precision boundary or NaN over
+            # arbitrary rounded values picked by a cardinality probe.
+            specific = (witness_search.nan_membership(problem), *witness_search.precision_collisions(problem))
+            if (found := self._floating_inputs(specific)) is not None:
+                return found
         if (found := self.try_count_input()) is not None:
             return found
         if (problem.witness_check in (WitnessCheck.FUNCTIONS, WitnessCheck.DISJOINT)
@@ -199,18 +215,12 @@ class _ComparisonSolver:
             if (found := replay.confirm_witness(problem, self.solver, self.requested, budget, suggestion=suggestion)):
                 return found
         if problem.witness_check is WitnessCheck.DISJOINT:
-            hints = [witness_search.nan_membership(problem), *witness_search.precision_collisions(problem),
-                     witness_search.separated_numeric_rows(problem)]
+            hints = [witness_search.separated_numeric_rows(problem)]
             if {"div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys():
                 # One contributing row can expose a changed AVG argument.
                 hints.append(witness_search.single_floating(problem))
-            for hint in hints:
-                if hint is None or not (budget := self.budget.share(3, 2000)):
-                    continue
-                suggestion = replay.Suggestion(replay.SearchKind.FLOATING, hint)
-                witness = replay.confirm_witness(problem, self.solver, self.requested, budget, suggestion=suggestion)
-                if witness is not None:
-                    return witness
+            if (found := self._floating_inputs(hints)) is not None:
+                return found
         hints = tuple(witness_search.exact_hints(problem))
         # A window followed by a sort can enumerate two independent
         # orderings. Reserve time to render the full witness query.
