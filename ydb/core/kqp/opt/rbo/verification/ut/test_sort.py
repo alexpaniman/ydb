@@ -4456,6 +4456,27 @@ class SortMutationTest(unittest.TestCase):
             )
         )
 
+    def test_ordered_union_preserves_shared_and_independent_top_choices(self):
+        order = [order_item("a.k1")]
+        for shared in (False, True):
+            nodes = [scan(), sort_node("left", "scan", order, 1)]
+            if not shared:
+                nodes.append(sort_node("right", "scan", order, 1))
+            union = union_node("both", "left", "left" if shared else "right")
+            nodes.append(dict(union, ordered=True))
+            parsed = parse_snapshot(snapshot(nodes, "both"))
+            database, family = _logical_family(parsed, 3)
+            outcome, = family.outcomes
+            self.assertEqual(len(outcome.choices), 3 if shared else 6)
+            for rows in (
+                    ((1, 0, 3), (1, 0, 1), (1, 0, 2)),
+                    (ABSENT, (1, 0, 1), (1, 0, 2)),
+                    ((2, 0, 3), (1, 0, 1), (1, 0, 2))):
+                winners = [r for r in rows if r is not ABSENT and r[0] == 1]
+                expected = {(x, x) for x in winners} if shared else set(product(winners, repeat=2))
+                with self.subTest(rows=rows, shared=shared):
+                    self.assertEqual(_sequences(family, _database_constants(database, rows)), expected)
+
     def test_sort_enumerates_through_three_rows_then_uses_ordinals(self):
         parsed = logical_sort([order_item("a.k1")])
         for row_bound, outcome_count in ((3, 6), (4, 1), (48, 1)):

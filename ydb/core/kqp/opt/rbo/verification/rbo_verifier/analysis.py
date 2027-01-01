@@ -116,14 +116,14 @@ class AnalyzedPlan:
     def demanded_columns(self, *, skip_predicates=()):
         return demanded_columns(self.snapshot.plan, self.nodes, self.schemas, skip_predicates=skip_predicates)
 
-    def multiplies_sort_choices(self, node: Sort, *, compact_merge: bool) -> bool:
+    def multiplies_sort_choices(self, node: Sort, *, compact: bool) -> bool:
         """A cost hint only. Reusing an enumerated family multiplies alternatives."""
         graph = self.snapshot.stage_graph
-        if graph is not None and compact_merge:
+        if graph is not None and compact:
             producers = {e.producer for e in graph.edges if e.kind == "merge"}
             if any(s.id in producers and node.id in s.nodes for s in graph.stages):
                 return True
-        if node.phase != "intermediate":
+        if node.phase != "intermediate" and not (graph is None and compact):
             return False
         pending = list(self.parents[node.id])
         seen = set()

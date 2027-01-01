@@ -5160,6 +5160,13 @@ reverses a local TopSort and its Merge together. A skipped prefix of two
 rows needs a three-row witness. A sample too small to reach the output
 leaves the claim open.
 
+The same encoding applies to error-free logical sorts with at least
+three candidates upstream of a union or another sort. Four independent
+three-row sorts otherwise create up to 1,296 combinations at a union.
+Each distinct sort has its own positions. Two uses of one sort share
+its positions. A [differential test](ut/test_sort.py) enumerates both
+cases with missing rows, ties and a one-row limit.
+
 [Input suggestions](rbo_verifier/witness_search.py) can give successive
 rows distinct numeric keys, leaving each integer column's starting
 value free. All filters, input constraints and ordering choices still
