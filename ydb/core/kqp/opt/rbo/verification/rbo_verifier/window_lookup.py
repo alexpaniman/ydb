@@ -1,0 +1,151 @@
+"""Compare a whole-partition window with an aggregate joined to its input.
+
+Only bag-preserving copies can supply partition and argument columns.
+Numeric and order obligations remain with the logical algebra.
+"""
+
+from collections import defaultdict
+from dataclasses import replace
+
+from . import decimal
+from .ir import Aggregate, AverageStateType, Expr, Join, Project, Projection, Scan, ScanColumn
+from .logical_terms import TRUE, VOID_LITERAL
+from .types import is_exact_group_type, partition_reduction_type
+
+
+def share_full_scans(snapshot, schemas):
+    """Expose the underlying row of independently pruned reads to the partition lookup."""
+    reads = defaultdict(list)
+    consumers = {c for sub in snapshot.plan.subplans for c in sub.consumers}
+    for node in snapshot.plan.nodes:
+        if isinstance(node, Scan) and node.predicate is None and node.can_summarize_as_bag and node.id not in consumers:
+            reads[node.table, node.storage].append(node)
+    replacements = {}
+    common = []
+    if all(len(scans) == 1 for scans in reads.values()):
+        return snapshot, schemas
+    schemas = dict(schemas)
+    for scans in reads.values():
+        if len(scans) < 2:
+            continue
+        scan = scans[0]
+        source = scan.id + ".full"
+        while source in schemas:
+            source += ".full"
+        fields = {c.source: replace(schemas[n.id][c.output], name=c.source) for n in scans for c in n.columns}
+        common.append(replace(scan, id=source, columns=tuple(ScanColumn(k, k) for k in fields), predicate_columns=()))
+        schemas[source] = fields
+        for n in scans:
+            columns = tuple(Projection(c.output, Expr("column", column=c.source)) for c in n.columns)
+            replacements[n.id] = Project(n.id, source, columns, False)
+    # Each ordinary join port still visits the scan with a fresh row occurrence.
+    nodes = (*common, *(replacements.get(n.id, n) for n in snapshot.plan.nodes))
+    return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes)), schemas
+
+
+def repeatable_inputs(nodes, schemas, aliases):
+    """Identify copies of the same bag and their surviving fields.
+
+    Full reads already have a shared source. A projection can drop fields,
+    and a repeated equijoin can give both ports fresh names. Keep the port
+    in every field identity, even when a table occurs on both sides.
+    """
+    identities = {}
+
+    def intern(key):
+        return identities.setdefault(key, len(identities))
+
+    # Synthetic full scans can occur after their projections in schemas.
+    layouts = {
+        n.id: (intern(("scan", n.id)), {c.output: intern(("field", c.source)) for c in n.columns})
+        for n in nodes.values() if isinstance(n, Scan) and n.can_summarize_as_bag and n.predicate is None
+    }
+    # Ordinary producers precede their consumers in the validated schemas.
+    for ident in schemas:
+        if ident in aliases:
+            source, names = aliases[ident]
+            if source in layouts:
+                bag, fields = layouts[source]
+                layouts[ident] = bag, {k: fields[v] if v is not None else None for k, v in names.items()}
+            continue
+        node = nodes[ident]
+        if (not isinstance(node, Join) or node.predicate != TRUE
+                or node.left not in layouts or node.right not in layouts):
+            continue
+        left, a = layouts[node.left]
+        right, b = layouts[node.right]
+        if not a.keys().isdisjoint(b):
+            continue
+        keys = tuple((a[k.left], b[k.right], k.equal_nulls, k.equal_nan) for k in node.keys)
+        bag = intern(("join", node.kind, left, right, keys))
+        fields = {k: intern(("port", i, v)) for i, port in enumerate((a, b))
+                  for k, v in port.items() if k in schemas[ident]}
+        layouts[ident] = bag, fields
+    return layouts
+
+
+def fold_lookup(join, nodes, aliases, schemas, layouts):
+    """Check the complete partition lookup, including NULL reattachment."""
+    if join.predicate != TRUE or not (join.kind == "inner" or join.kind == "cross" and not join.keys):
+        return None
+    return (_fold(join, nodes[join.right], join.left, aliases, schemas, layouts)
+            or _fold(join, nodes[join.left], join.right, aliases, schemas, layouts))
+
+
+def _fold(join, group, row_input, aliases, schemas, layouts):
+    """A complete lookup of the row's own partition supplies one aggregate value per row."""
+    if (not isinstance(group, Aggregate) or group.phase != "undefined" or group.distinct_all
+            or not group.aggregates or len(join.keys) != len(group.keys)):
+        return None
+
+    def origin(node_id):
+        if node_id in aliases:
+            return aliases[node_id]
+        return node_id, {k: k for k in schemas[node_id]}
+
+    source, rows = origin(row_input)
+    other, grouped = origin(group.input)
+    if source != other:
+        if source not in layouts or other not in layouts or layouts[source][0] != layouts[other][0]:
+            return None
+        # The argument and every grouping key must still be available at
+        # the surviving input. Fields used only inside a join may be pruned.
+        names = {identity: name for name, identity in layouts[source][1].items()}
+        required = (*group.keys, *(t.input for t in group.aggregates))
+        copied = {}
+        for name in required:
+            original = grouped[name]
+            if original is None:
+                copied[name] = None  # COUNT(*) unit
+                continue
+            token = layouts[other][1][original]
+            if token not in names:
+                return None
+            copied[name] = names[token]
+        grouped = copied
+    links = [(k.left, k.right) if row_input == join.left else (k.right, k.left) for k in join.keys]
+    if {key for _, key in links} != set(group.keys):
+        return None
+    for (field, key), link in zip(links, join.keys):
+        column = schemas[group.input][key]
+        if (rows[field] != grouped[key] or not is_exact_group_type(column.type)
+                or not link.matches_copy(column)):
+            return None
+    partition = tuple(grouped[key] for key in group.keys)
+    columns = {name: VOID_LITERAL if value is None else Expr("column", column=value) for name, value in rows.items()}
+    columns.update((key, Expr("column", column=grouped[key])) for key in group.keys)
+    for trait in group.aggregates:
+        column = schemas[group.input][trait.input]
+        result = partition_reduction_type(trait.function, column.type, column.nullable)
+        if result is None or trait.distinct or trait.unwrap:
+            return None
+        dtype, nullable = result
+        widened = not group.keys and trait.function != "count"
+        if trait.output_type != dtype or trait.output_nullable != (nullable or widened):
+            return None
+        state = AverageStateType(decimal.sum_type(dtype), "Uint64", column.nullable) if trait.function == "avg" else None
+        if trait.state != state:
+            return None
+        columns[trait.output] = Expr("window_" + trait.function, result_type=dtype, nullable=nullable,
+                                     window_input=grouped[trait.input], partition_by=partition)
+    return Project(join.id, source, tuple(Projection(name, expr) for name, expr in columns.items()), False, True)

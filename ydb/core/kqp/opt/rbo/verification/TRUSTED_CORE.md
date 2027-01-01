@@ -2217,11 +2217,18 @@ choices. Reordered self-joins over these ports bind independent row
 occurrences even when both branches refer to one scan node.
 An observer requesting task
 values uses the explicit row evaluator, as does canonical SMT export.
-For a whole-partition COUNT, Decimal SUM or AVG lowered to a grouped lookup, the
-logical proof checks that both ports see the same rows, that the join tests
+For a whole-partition COUNT, numeric MIN or MAX, or Decimal SUM or AVG
+lowered to a grouped lookup, the [logical proof](rbo_verifier/window_lookup.py)
+checks that both ports see the same rows, that the join tests
 every partition key, and that the grouped argument and accumulator match the
 window. Full reads of the same table and storage can supply different columns
-of those rows. Filtered or limited reads need independent justification. A
+of those rows. The two branches may copy the same equijoin tree over those
+reads. Each comparison retains its two input ports, key expressions, NULL
+and NaN policies and join kind. The proof follows grouping keys and arguments
+back to the corresponding fields of the surviving input, even in a self-join.
+The [mutation tests](ut/test_logical_congruence.py) check these premises
+against explicit row evaluation. Filtered or limited reads need independent
+justification. A
 nullable or Decimal partition key requires identity equality, since ordinary
 equality loses NULL or NaN. A global group attaches
 through a cross join. With a required argument, each detail row contributes

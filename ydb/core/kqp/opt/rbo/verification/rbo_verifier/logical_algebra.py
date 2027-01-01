@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Mapping, NamedTuple
 
-from . import decimal
+from . import decimal, window_lookup
 from .aggregate_inputs import fold_argument_deduplication
 from .aggregate_stability import common_rounded_integer, power_of_two_divisor, stable_decimal_sum
 from .bounds import (
@@ -20,8 +20,8 @@ from .bounds import (
 )
 from .group_cardinality import singleton_numbered_group
 from .ir import (
-    Aggregate, AggregateTrait, AverageStateType, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan,
-    Join, Limit, MarkJoin, OuterBind, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, SnapshotError, Sort,
+    Aggregate, AggregateTrait, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan,
+    Join, Limit, MarkJoin, OuterBind, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort,
     UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS,
     _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, checked_concat_corridor,
     expression_columns, has_bound_body, plan_node_inputs, snapshot_expressions,
@@ -34,10 +34,7 @@ from .logical_terms import (
     VOID_LITERAL,
 )
 from .row_cardinality import grouping_subset
-from .types import (
-    DOUBLE, INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_exact_group_type,
-    partition_reduction_type,
-)
+from .types import DOUBLE, INTEGER_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_exact_group_type
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -162,79 +159,6 @@ def _union_columns(node, sources, intern, layouts):
     return union, columns
 
 
-def _share_full_scans(snapshot, schemas):
-    """Expose the underlying row of independently pruned reads to the partition lookup."""
-    reads = defaultdict(list)
-    consumers = {c for sub in snapshot.plan.subplans for c in sub.consumers}
-    for node in snapshot.plan.nodes:
-        if isinstance(node, Scan) and node.predicate is None and node.pushed_limit is None and node.id not in consumers:
-            reads[node.table, node.storage].append(node)
-    replacements = {}
-    common = []
-    if all(len(scans) == 1 for scans in reads.values()):
-        return snapshot, schemas
-    schemas = dict(schemas)
-    for scans in reads.values():
-        if len(scans) < 2:
-            continue
-        scan = scans[0]
-        source = scan.id + ".full"
-        while source in schemas:
-            source += ".full"
-        fields = {c.source: replace(schemas[n.id][c.output], name=c.source) for n in scans for c in n.columns}
-        common.append(replace(scan, id=source, columns=tuple(ScanColumn(k, k) for k in fields), predicate_columns=()))
-        schemas[source] = fields
-        for n in scans:
-            columns = tuple(Projection(c.output, Expr("column", column=c.source)) for c in n.columns)
-            replacements[n.id] = Project(n.id, source, columns, False)
-    # Each ordinary join port still visits the scan with a fresh row occurrence.
-    nodes = (*common, *(replacements.get(n.id, n) for n in snapshot.plan.nodes))
-    return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes)), schemas
-
-
-def _partition_window_join(join, group, row_input, aliases, schemas):
-    """A complete lookup of the row's own partition supplies one aggregate value per row."""
-    if (not isinstance(group, Aggregate) or group.phase != "undefined" or group.distinct_all
-            or not group.aggregates or len(join.keys) != len(group.keys)):
-        return None
-
-    def origin(node_id):
-        if node_id in aliases:
-            return aliases[node_id]
-        return node_id, {k: k for k in schemas[node_id]}
-
-    source, rows = origin(row_input)
-    other, grouped = origin(group.input)
-    if source != other:
-        return None
-    links = [(k.left, k.right) if row_input == join.left else (k.right, k.left) for k in join.keys]
-    if {key for _, key in links} != set(group.keys):
-        return None
-    for (field, key), link in zip(links, join.keys):
-        column = schemas[group.input][key]
-        if (rows[field] != grouped[key] or not is_exact_group_type(column.type)
-                or not link.matches_copy(column)):
-            return None
-    partition = tuple(grouped[key] for key in group.keys)
-    columns = {name: VOID_LITERAL if value is None else Expr("column", column=value) for name, value in rows.items()}
-    columns.update((key, Expr("column", column=grouped[key])) for key in group.keys)
-    for trait in group.aggregates:
-        column = schemas[group.input][trait.input]
-        result = partition_reduction_type(trait.function, column.type, column.nullable)
-        if result is None or trait.distinct or trait.unwrap:
-            return None
-        dtype, nullable = result
-        widened = not group.keys and trait.function != "count"
-        if trait.output_type != dtype or trait.output_nullable != (nullable or widened):
-            return None
-        state = AverageStateType(decimal.sum_type(dtype), "Uint64", column.nullable) if trait.function == "avg" else None
-        if trait.state != state:
-            return None
-        columns[trait.output] = Expr("window_" + trait.function, result_type=dtype, nullable=nullable,
-                                     window_input=grouped[trait.input], partition_by=partition)
-    return Project(join.id, source, tuple(Projection(name, expr) for name, expr in columns.items()), False, True)
-
-
 def _passive_storage_double(nodes, schemas):
     """This fragment can copy stored IEEE payloads but never interprets them."""
     if schemas is None:
@@ -322,7 +246,7 @@ class _Algebra:
         if snapshot.stage_graph is not None:
             raise OutsideAlgebra
         if rules.fold_partition_joins:
-            snapshot, schemas = _share_full_scans(snapshot, schemas)
+            snapshot, schemas = window_lookup.share_full_scans(snapshot, schemas)
         self.snapshot = snapshot
         self.nodes = snapshot.plan.node_map()
         self.catalog = snapshot.table_map()
@@ -361,6 +285,8 @@ class _Algebra:
         self.union_layouts = {}
         self.deduplications = {}
         self.alias_chains = self._column_copies()
+        if rules.fold_partition_joins:
+            self.window_inputs = window_lookup.repeatable_inputs(self.nodes, self.schemas, self.alias_chains)
 
         # Keep visits linear in the stored graph, even if a chain of
         # shared producers would expand into an exponential tree. This
@@ -493,10 +419,8 @@ class _Algebra:
         self._charge_visit()
         node = self.nodes[node_id]
         partition_join = False
-        if (self.rules.fold_partition_joins and isinstance(node, Join) and node.predicate == TRUE
-                and (node.kind == "inner" or node.kind == "cross" and not node.keys)):
-            window = (_partition_window_join(node, self.nodes[node.right], node.left, self.alias_chains, self.schemas)
-                      or _partition_window_join(node, self.nodes[node.left], node.right, self.alias_chains, self.schemas))
+        if self.rules.fold_partition_joins and isinstance(node, Join):
+            window = window_lookup.fold_lookup(node, self.nodes, self.alias_chains, self.schemas, self.window_inputs)
             if window is not None:
                 # The ordinary window proof below checks finite sums, count
                 # capacity and the complete input bag at the current bound.

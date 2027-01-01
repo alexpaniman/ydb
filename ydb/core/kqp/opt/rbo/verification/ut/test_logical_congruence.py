@@ -2742,6 +2742,41 @@ class LogicalCongruenceTest(unittest.TestCase):
                         self.assertIn("unwrap may receive NULL", verdict.reason)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_partition_max_over_copied_outer_join_checks_both_ports(self):
+        table = Table("t", tuple(Column(k, "Int32", True) for k in ("k", "x", "unused")), ())
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+        def joined(a, b, *, pruned, kind="left", right="k", nulls=False, predicate=true):
+            def read(alias):
+                fields = ("k", "x") if pruned else ("k", "x", "unused")
+                return Scan(alias, table.name, tuple(ScanColumn(k, alias + k) for k in fields), None, None)
+            return read(a), read(b), Join(a + b, a, b, kind, (JoinKey(a + "k", b + right, nulls),), predicate)
+
+        detail = joined("a", "b", pruned=False)
+        carried = tuple(Projection(c.output, Expr("column", column=c.output)) for n in detail[:2] for c in n.columns)
+        maximum = Expr("window_max", result_type="Int32", nullable=True, window_input="ax", partition_by=("bx",))
+        window = Project("window", "ab", (*carried, Projection("v", maximum)), False, True)
+        before = Snapshot((table,), Plan((*detail, window), "window", ("ax", "v"), ()))
+
+        def attach(*, arg="cx", match_nulls=True, **changes):
+            copied = joined("c", "d", pruned=True, **changes)
+            trait = AggregateTrait(arg, "max", "v", "Int32", True, False, False)
+            group = Aggregate("g", "cd", ("dx",), (trait,), "undefined", False)
+            lookup = Join("attach", "ab", "g", "inner", (JoinKey("bx", "dx", match_nulls),), true)
+            return Snapshot((table,), Plan((*detail, *copied, group, lookup), lookup.id, ("ax", "v"), ()))
+
+        for change in ({}, {"arg": "dx"}, {"match_nulls": False}, {"kind": "inner"},
+                       {"right": "x"}, {"nulls": True}, {"predicate": replace(true, value=False)}):
+            with self.subTest(change=change):
+                after = attach(**change)
+                proof = proven_observation(before, after, before_evaluation=True, row_bound=10**18,
+                                           schemas=(ValidatedPlan(before).schemas, ValidatedPlan(after).schemas))
+                self.assertEqual(proof, None if change else "bag")
+                raw = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+                self.assertIsNone(raw.proof_method)
+                self.assertEqual(solve(raw, SOLVER, 2, 5000).status, "COUNTEREXAMPLE" if change else "VERIFIED_BOUNDED")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_partition_count_over_separately_pruned_scans(self):
         table = Table("t", (Column("k", "Decimal(10,0)", False), Column("v", "Int64", True)), ())
         true = Expr("literal", result_type="Bool", nullable=False, value=True)

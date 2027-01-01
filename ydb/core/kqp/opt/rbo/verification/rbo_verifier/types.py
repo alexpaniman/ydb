@@ -299,11 +299,11 @@ def partition_reduction_type(function: str, dtype: str, nullable: bool, *, expli
         return None
     if explicit_frame and function == "sum" and dtype == "Interval":
         return "Interval", True
-    if explicit_frame and function in {"min", "max"} and is_decimal_type(dtype):
+    # Whole-partition extrema use exactly the grouped MIN/MAX semantics.
+    # The current row ensures a nonempty group, including on a NULL key.
+    if function in {"min", "max"} and (is_decimal_type(dtype) or dtype in INTEGER_TYPES):
         return dtype, nullable
     if explicit_frame and dtype in INTEGER_TYPES:
-        if function in {"min", "max"}:
-            return dtype, nullable
         if function == "avg":
             return DOUBLE, nullable
         if function == "sum":

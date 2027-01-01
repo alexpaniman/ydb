@@ -199,6 +199,21 @@ class GroupedJoinReplayTest(unittest.TestCase):
             before, boundary.snapshot, bound, observation_snapshot=before,
             required_native_context=native_context_requirement(boundary, bound), native_boundaries=(boundary,), **options)
 
+    def test_unordered_whole_partition_extrema_lower_without_explicit_rows(self):
+        for fn in ("min", "max"):
+            for nullable in (False, True):
+                f = Fixture(nullable)
+                window = f.wrap("Window", {**f.scope, "2": ("Int32", nullable)}, {
+                    "frame": {"type": "Rows", "begin": "UnboundedPreceding", "begin_value": 0,
+                              "end": "UnboundedFollowing", "end_value": 0},
+                    "partition": ["0"], "order": [],
+                    "functions": [{"output": "2", "kind": "Aggregate", "function": fn, "arguments": ["1"]}],
+                })
+                f.raw["operators"][0]["fields"]["columns"][1]["id"] = "2"
+                regular = Lowerer(f.raw).run(parsed=True)
+                self.assertEqual(regular, Lowerer(f.raw, explicit_rows=True).run(parsed=True))
+                self.assertEqual(regular.plan.node_map()[window["id"]].columns[-1].expression.kind, "window_" + fn)
+
     def test_exact_same_reduction_can_be_replayed_before_both_join_algorithms(self):
         for raw in (partition_pair(function="avg")[1], decimal_pair("Decimal(22,3)")[1]):
             left = private_scans(raw)
