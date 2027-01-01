@@ -4646,14 +4646,16 @@ inner joins over the same scans. One side may instead be a filter on
 a left-deep cross product.
 
 **Inner joins on both sides.** Check [the original traversal](rbo_verifier/join_traversal.py)
-of every join on the spine. Require left-major order under both the
-reference evaluator and compact lookups. Each visit selects one
-occurrence from every scan in port order. Each tuple of stored values
+of every join on the spine. Each visit selects one occurrence from every
+scan. The reference evaluator nests the new scan inside the prefix. A
+compact left lookup nests the prefix inside the new scan. Both sides
+use the same kernel setting. Match every position that switches,
+fixing the nesting order by induction. Each tuple of stored values
 either passes all tests on every copy or fails on every copy. Matching
 the entire output bag therefore fixes which occurrence tuples survive.
 This covers many-to-many joins with filters pushed onto either side.
 Turning a residual equality into a key can enable a compact left
-lookup, which blocks the proof even if the bags match.
+lookup on only one side, which blocks the proof even if the bags match.
 
 **Cross product on one side.** A visit selects one occurrence from the leftmost scan and one
 from each later scan that exposes no complete stored key. These scans

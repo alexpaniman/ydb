@@ -200,10 +200,12 @@ class ProductReductionTest(unittest.TestCase):
         self.assertRejected(left, change(right, "avg", aggregates=(mean, replace(sd, input="v"))))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
-    def test_inner_visits_match_unless_a_compact_lookup_reverses_the_ports(self):
-        pair = filtered_inner()
-        for compact in (False, True):
-            self.assertEqual(self.stream_mismatch(pair, compact, "baseline"), "unsat")
+    def test_inner_visits_match_unless_only_one_compact_lookup_reverses_the_ports(self):
+        for unique in (False, True):
+            pair = filtered_inner(unique_driver=unique)
+            self.assertEqual(product_reduction_observation(*map(ValidatedPlan, pair), 10**18), "bag")
+            for compact in (False, True):
+                self.assertEqual(self.stream_mismatch(pair, compact, "baseline"), "unsat")
         # A residual equality does not enable a left lookup. Moving it
         # to a key reverses the live visits for some storage orders.
         left, right = filtered_inner(unique_driver=True)

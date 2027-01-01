@@ -15,7 +15,7 @@ from .ir import (
     _closed_probe_input, _plan_descendants, _total_probe_expression, checked_concat_corridor, plan_node_inputs,
     snapshot_expressions,
 )
-from .join_traversal import traversal_changes
+from .join_traversal import VisitChange, traversal_changes
 from .keys import direct_equalities, scan_unique_key
 from .logical_congruence import input_cardinality_bound, joint_reduction_observation, proven_observation
 from .logical_reductions import scheduled_trait
@@ -25,10 +25,17 @@ from .types import INTEGER_TYPES
 
 
 @dataclass(frozen=True)
+class _VisitOrder:
+    """Scan positions in the reference nesting and the compact kernel's reversals."""
+    drivers: tuple[int, ...]
+    right_first: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
 class _Product:
     bag: ValidatedPlan
     reads: tuple[Scan, ...]
-    drivers: tuple[int, ...]
+    order: _VisitOrder
 
     @property
     def layout(self):
@@ -51,7 +58,7 @@ def _aligned_inputs(a, b):
     change which side the evaluator looks up. The wider copies below
     establish only bag equality, never uniqueness or visit order.
     """
-    if a.drivers != b.drivers or len(a.reads) != len(b.reads):
+    if a.order != b.order or len(a.reads) != len(b.reads):
         return None
     if a.layout == b.layout:
         return a.bag, b.bag
@@ -199,8 +206,26 @@ def _membership_bodies(context, product):
     return bodies
 
 
+def _inner_order(joins, traversal):
+    """Every occurrence of every port is a candidate, including repeated keys.
+
+    An inner join appends the new scan to the prefix's nesting order.
+    A compact left lookup prepends it instead. Both plans use the same
+    kernel setting, so match the positions that switch in that setting.
+    """
+    switches = []
+    for i, (join, _) in enumerate(joins, 1):
+        if join.kind != "inner":
+            return None
+        if join.id in traversal:
+            if traversal[join.id] is not VisitChange.RIGHT_FIRST_WHEN_COMPACT:
+                return None
+            switches.append(i)
+    return _VisitOrder(tuple(range(len(joins) + 1)), tuple(switches))
+
+
 def _product(context, root, *, inner_traversal=None):
-    """Check left-major enumeration. The caller must validate all consumers."""
+    """Record enumeration on this tree. The caller must validate all consumers."""
     nodes, snapshot = context.nodes, context.snapshot
 
     def unfiltered(key):
@@ -233,17 +258,14 @@ def _product(context, root, *, inner_traversal=None):
     joins.reverse()
     reads = (node, *(right for _, right in joins))
     if inner_traversal is not None:
-        # With inner joins on both sides every occurrence can drive a
-        # visit. In reference order each port extends the live prefix
-        # in scan order, including all duplicates of a non-unique key.
-        # A compact left lookup can reverse that nesting.
-        if kind != "inner" or any(join.id in inner_traversal for join, _ in joins):
+        order = _inner_order(joins, inner_traversal)
+        if order is None:
             return None
-        drivers = tuple(range(len(reads)))
     else:
         drivers = _driving_reads(context, root, node, joins)
         if drivers is None:
             return None
+        order = _VisitOrder(drivers)
     keep = _plan_descendants(nodes, root)
     if any(len(context.parents[k]) != 1 for k in keep if k != root):
         return None
@@ -261,7 +283,7 @@ def _product(context, root, *, inner_traversal=None):
     if any(e.kind != "cast_decimal" and not _total_probe_expression(replace(e, args=()), decimal_arithmetic=True)
            for e in snapshot_expressions(bag)):
         return None
-    return _Product(ValidatedPlan(bag), reads, drivers)
+    return _Product(ValidatedPlan(bag), reads, order)
 
 
 def _single_reduction(context, bag):
@@ -336,7 +358,7 @@ def checked_product_observation(before, after, row_bound):
                 or tuple(left.schemas[x.id].items()) != tuple(right.schemas[y.id].items())):
             return None
         a, b = _product(left, x.id), _product(right, y.id)
-        if (a is None or b is None or a.layout != b.layout or a.drivers != b.drivers
+        if (a is None or b is None or a.layout != b.layout or a.order != b.order
                 or not _same_visits(a.bag, b.bag, row_bound)):
             return None
         # Unlike a bag-only proof, the identical suffix receives each row
