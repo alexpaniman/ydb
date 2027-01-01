@@ -108,6 +108,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/reference.py
     rbo_verifier/regexp.py
     rbo_verifier/relation.py
+    rbo_verifier/repeated_input.py
     rbo_verifier/replay.py
     rbo_verifier/reporting.py
     rbo_verifier/restricted_proof.py

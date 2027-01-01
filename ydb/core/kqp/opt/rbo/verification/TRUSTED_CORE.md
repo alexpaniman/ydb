@@ -819,6 +819,37 @@ exclusions and equivalence obligation remain intact. The
 [semijoin tests](native_adapter/tests/test_scalar_demand.py) include
 the cases of an empty probe, two failing counts and a failed replay.
 
+### Repeating one input row for a count threshold
+
+[Repeated input](rbo_verifier/repeated_input.py) checks one specific
+database for a difference in **result presence**. It can never return
+an equivalence proof. The two logical plans must pass ordinary admission
+at the full count `N`. There is one base table and no caller-supplied
+constraints, indexes, parameter values or subqueries. The first complete
+row passes the same input checks as any other explicit witness.
+
+An unconstrained bag can repeat the row. When keys exist, one integer
+column present in **every** key takes the values `0` through `N - 1`.
+They must fit the column type. Neither scan may read it, including
+through private predicate columns. The expansion therefore preserves
+every visible input and satisfies every key.
+
+Under each fixed interpretation of the calls, total row-local operators
+pass either all copies or none. Ordinary keyed grouping then produces
+at most one group. Within the group a counted value contributes zero
+when NULL, one for `DISTINCT` and `N` otherwise. The count fits Uint64.
+The reduced plan rechecks the types of every HAVING filter with just
+these counts in scope. It may discard unused extrema and integral
+averages because they cannot fail here. No claim about their rounded
+values is needed. A positive top limit, sort or total final projection
+preserves presence.
+
+Both reduced plans return the same constant on success with a row.
+A fresh explicit replay on the fixed representative must distinguish
+them. Missing witnesses, agreement and payload-only differences give
+no conclusion. [Tests](ut/test_repeated_input.py) also compare small
+expansions directly in the original plans.
+
 ### Checking a witness with abstract functions
 
 A satisfying abstract mismatch gives a candidate input. The
