@@ -1075,6 +1075,15 @@ operators or trying a bag proof. A matched ordered slice can compare bags
 below its sort, but the proof still records the original observation.
 An internal order used to evaluate a window cannot impose a result order.
 
+An empty result has exactly one possible ordering. The [empty-result
+proof](rbo_verifier/logical_congruence.py) follows only projections,
+filters, sorts and limits to a literal false filter or zero cap. It stops
+at a global aggregate, which could create a row on empty input. Even
+when both results must be empty on success, require a total signature of
+each original plan at the full bound. In particular LIMIT 0 does not
+discharge a possible scalar cardinality error. The CLI separately warns
+about execution risks of LIMIT 0 outside the captured logical model.
+
 For example, if both plans can return either `a` or `b` on tied inputs,
 comparing an execution that returns `a` to one that returns `b` finds a
 difference. Both sets are still equal. This distinction governs the

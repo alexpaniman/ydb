@@ -910,6 +910,34 @@ class AssignedScalarTests(unittest.TestCase):
 
 class KeyedScalarTests(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_limit_zero_requires_total_inputs_even_with_an_empty_result(self):
+        for unique, ordered in product((False, True), repeat=2):
+            before, _ = pair(domain=False)
+            if unique:
+                p, t = before.tables
+                before = replace(before, tables=(p, replace(t, unique_keys=(UniqueKey(("k",), False),))))
+            a = (sorted_prefix(before, top=False, count=replace(ONE, value=0)) if ordered else take(before, 0))
+            scan = a.plan.node_map()["probe"]
+            empty = Filter("empty", scan.id, replace(TRUE, value=False))
+            b = replace(a, plan=Plan((scan, empty), empty.id, ("p",), ()), unordered_result=True)
+            for left, right in ((a, b), (b, a)):
+                proof = verify.build_transformation_pair_problem(
+                    left, right, 10**18, observation_snapshot=a, structural_only=True)
+                self.assertEqual(proof is not None, unique)
+                if unique:
+                    self.assertEqual(proof.observation_kind, "sequence" if ordered else "bag")
+                for explicit in (True, False):
+                    p = verify.build_transformation_pair_problem(
+                        left, right, 2, 5000, observation_snapshot=a, explicit_rows=explicit)
+                    result = verify.solve(p, SOLVER, 2, 5000)
+                    self.assertEqual(result.status, "VERIFIED_BOUNDED" if unique else "COUNTEREXAMPLE")
+                    if not unique:
+                        self.assertEqual(result.witness_error_side, "before" if left is a else "after")
+            populated = change(b, "empty", predicate=TRUE)
+            self.assertIsNone(verify.build_transformation_pair_problem(
+                a, populated, 10**18, observation_snapshot=a, structural_only=True))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_hidden_sort_key_keeps_demand_and_is_private_to_the_proof(self):
         from rbo_verifier.terminal_order import logical_terminal
         before, after = pair(domain=False)

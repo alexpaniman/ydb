@@ -17,7 +17,7 @@ from . import decimal
 from .aggregate_inputs import fold_argument_deduplication
 from .evidence import ObservationMatch, step
 from .ir import (
-    Aggregate, Filter, Join, Limit, Project, ScalarSubplan, Scan, WINDOW_PARTITION_KINDS, _conjuncts, _total_probe_expression,
+    Aggregate, Filter, Join, Limit, Project, ScalarSubplan, Scan, Sort, WINDOW_PARTITION_KINDS, _conjuncts, _total_probe_expression,
     plan_node_inputs,
 )
 from .logical_algebra import RewriteRules, input_cardinality_bound, moment_summary, picked_scalar_signature, result_signature
@@ -29,7 +29,7 @@ from .scan_matching import match_scan_occurrences, scan_labels_for_aliases
 
 __all__ = [
     "equivalent", "input_cardinality_bound", "joint_reduction_observation", "matching_decimal_scan_reductions",
-    "moment_summary", "proven_observation", "required_filter_columns", "signature_match",
+    "moment_summary", "proven_observation", "required_filter_columns", "signature_match", "total_empty_results",
 ]
 
 
@@ -66,6 +66,49 @@ def _agreement(signature: ResultSignature, strategy: str) -> ObservationMatch:
         output_terms=len(signature.output), scalar_errors=len(signature.scalar_errors),
         ordered=signature.order is not None, sliced=signature.limit is not None,
     ))
+
+
+def _empty_on_success(snapshot):
+    """Track zero rows only through operators that cannot create a row."""
+    if snapshot.stage_graph is not None or snapshot.semantic_mode is not None or snapshot.has_scan_error:
+        return False
+    nodes = snapshot.plan.node_map()
+    node = nodes[snapshot.plan.root]
+    while isinstance(node, (Project, Filter, Sort, Limit)):
+        if isinstance(node, Filter):
+            test = node.predicate
+            if test.kind == "literal" and test.value is False:
+                return True
+        if isinstance(node, (Limit, Sort)):
+            count = node.count if isinstance(node, Limit) else node.limit
+            if count is not None and count.kind == "literal" and count.value == 0:
+                return True
+        node = nodes[node.input]
+    return False
+
+
+def total_empty_results(roots, bound):
+    """Prove that the only observable result on both sides is empty.
+
+    Check the original roots. A scalar cardinality error, a checked
+    conversion or an overflowing aggregate can precede a zero Take.
+    """
+    if not all(_empty_on_success(v.snapshot) for v in roots):
+        return False
+    for root in roots:
+        identifiers = {}
+
+        def intern(key):
+            return identifiers.setdefault(key, len(identifiers))
+
+        try:
+            result = result_signature(root.snapshot, intern, before_evaluation=True,
+                                      row_bound=bound, schemas=root.schemas)
+        except OutsideAlgebra:
+            return False
+        if result.scalar_errors:
+            return False
+    return True
 
 
 def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors):

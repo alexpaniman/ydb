@@ -200,7 +200,8 @@ class LogicalProofObservationTest(unittest.TestCase):
                 sort["order"][0].update(ascending=False, nulls_first=False)
                 after = parse_snapshot(raw)
                 problem = build_transformation_pair_problem(before, after, 2, 5000, observation_snapshot=before)
-                self.assertIsNone(problem.proof_method)
+                # With total inputs, neither ordering is observable at a zero cap.
+                self.assertEqual(problem.proof_method, "logical_bag_congruence" if limit == 0 else None)
                 self.assertEqual(problem.observation_kind, "sequence")
                 self.assertEqual(problem.compared_terminal_inputs, limit in (None, 100))
                 if problem.compared_terminal_inputs:
