@@ -2302,8 +2302,18 @@ matches the closed scalar with the COUNT and MIN of the same selected
 occurrence. It checks the input bag and the selected expression. If
 the bag is empty the count is zero. Otherwise the count is one and
 MIN returns the selected value, including NULL. One choice is shared
-by all reads of that scalar. The checker rejects an offset, ordering,
-a second independent choice or a different selection domain.
+by all reads of that scalar. The checker rejects an offset, a second
+independent choice or a different selection domain.
+
+An ordered LIMIT 1 and a TopSort of one row have the same choices if
+the input bag, order expressions, directions, NULL placement and
+comparators agree. Every occurrence in the first peer group is eligible.
+A full sort *after* this selection can only see zero or one row.
+The [choice analysis](rbo_verifier/analysis.py) requires a closed,
+repeatable scan and total projections. Removing a later sort leaves
+the selection's original input port intact, including when two UNION ALL
+arms share a single choice. The [tests](ut/test_scalar_choice.py)
+change each part of the order and split a shared read into two picks.
 
 ### ColumnShard read limits
 

@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 
 from .aggregate_inputs import fold_double_deduplication
-from .analysis import AnalysisError, ValidatedPlan, analyze_validated
+from .analysis import AnalysisError, ValidatedPlan, analyze_validated, closed_single_pick
 from .effects import STRUCTURAL_TERMS, preserve_demand
 from .evidence import ObservationMatch, step
 from .ir import (
@@ -556,6 +556,13 @@ class _Signature:
     def _sort(self, node, consumer):
         inputs, ports, site = consumer.inputs, consumer.ports, consumer.site
         keys = self.terms.order(node.order, inputs)
+        if (node.phase == "undefined" and node.limit is None and not self.abstract_inputs
+                and not self.context.snapshot.plan.subplans and not self.terms.partial
+                and closed_single_pick(node.input, self.context.nodes, self.context.subplans_by_consumer) is not None):
+            # Only the complete sort disappears. Its input port still points
+            # to the original selection, even across multiple UNION ALL arms.
+            self.layouts.append((Sort, keys))
+            return ports[0], inputs
         # A TopSort can evaluate payloads on rows discarded by a later
         # Limit. Keep the boundary unless their evaluation is total.
         if (self.expand_top_sort and node.phase == "undefined" and node.limit is not None

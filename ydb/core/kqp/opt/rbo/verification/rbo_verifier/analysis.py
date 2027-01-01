@@ -19,7 +19,8 @@ from .physical_scalar import broadcast_guard, drained_join_guards, returned_join
 from .ir import (
     Aggregate, Column, EmptySource, Expr, Filter, Join, LateralApply, Limit, MarkJoin, OuterBind, PlanNode, Project,
     PointLookup, Scan, Snapshot, Sort, Subplan, UnionAll, WINDOW_PARTITION_KINDS, WINDOW_ORDERED_KINDS, WINDOW_ROWS_KINDS,
-    _plan_descendants, has_bound_body, plan_node_inputs, prepare_snapshot, stage_input_slots, stage_task_counts,
+    _closed_probe_input, _plan_descendants, _total_probe_expression, has_bound_body, plan_node_inputs,
+    prepare_snapshot, stage_input_slots, stage_task_counts,
 )
 
 
@@ -377,6 +378,40 @@ def _reject_correlated_limit_fanout(
                     f"branches {', '.join(sorted(distinct))}; correlated fan-out "
                     "is not modeled"
                 )
+
+
+def takes_one(node: PlanNode) -> bool:
+    if isinstance(node, Limit) and not node.ensure_at_most_one and node.offset is None:
+        count = node.count
+    elif isinstance(node, Sort) and node.limit is not None:
+        count = node.limit
+    else:
+        return False
+    return node.phase == "undefined" and count.kind == "literal" and count.value == 1
+
+
+def closed_single_pick(root, nodes, calls) -> Limit | Sort | None:
+    """Trace one Take or TopSort through total maps and subsequent full sorts.
+
+    The producer is a single repeatable scan. A sort below the selection
+    determines which rows are eligible. A full sort above it can only see
+    zero or one row. Keep the actual choice node so callers can check sharing.
+    """
+    node = nodes[root]
+    while True:
+        if isinstance(node, Project) and not node.logical_window and node.id not in calls:
+            if any(not _total_probe_expression(c.expression) or c.error_on_null or c.require_total
+                   or c.require_at_most_one is not None for c in node.columns):
+                return None
+        elif not (isinstance(node, Sort) and node.phase == "undefined" and node.limit is None):
+            break
+        node = nodes[node.input]
+    if not takes_one(node) or not _closed_probe_input(node.input, nodes, calls, allow_full_sort=True):
+        return None
+    scan = nodes[node.input]
+    while isinstance(scan, (Project, Filter, Sort)):
+        scan = nodes[scan.input]
+    return node if isinstance(scan, Scan) else None
 
 
 def exhausting_limits(validated: ValidatedPlan, row_bound: RowBound) -> frozenset[str]:

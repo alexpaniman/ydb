@@ -15,6 +15,7 @@ from dataclasses import replace
 
 from . import decimal
 from .aggregate_inputs import fold_argument_deduplication
+from .analysis import takes_one
 from .evidence import ObservationMatch, step
 from .ir import (
     Aggregate, Filter, Join, Limit, Project, ScalarSubplan, Scan, Sort, WINDOW_PARTITION_KINDS, _conjuncts, _total_probe_expression,
@@ -374,8 +375,7 @@ def signature_match(
             and bool(before.plan.subplans) != bool(after.plan.subplans)
             and any(isinstance(sub, ScalarSubplan) and not sub.dependencies
                     for plan in (before.plan, after.plan) for sub in plan.subplans)
-            and all(any(isinstance(n, Limit) and n.count.value == 1 for n in plan.nodes)
-                    for plan in (before.plan, after.plan))):
+            and all(any(map(takes_one, plan.nodes)) for plan in (before.plan, after.plan))):
         # One closed scalar chooses a single row once. Its counted form
         # must admit exactly the same choices, including the empty input.
         try:

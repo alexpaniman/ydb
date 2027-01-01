@@ -14,6 +14,7 @@ from typing import Mapping, NamedTuple
 from . import decimal, products, window_lookup
 from .aggregate_inputs import fold_argument_deduplication
 from .aggregate_stability import common_rounded_integer, power_of_two_divisor, stable_decimal_sum
+from .analysis import closed_single_pick
 from .bounds import (
     RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, requires_value, table_dependencies,
     table_key_row_bounds, table_rows,
@@ -967,27 +968,15 @@ class _Algebra:
         return self.normalized(rows)
 
     def _single_pick(self, root, source):
-        """One shared choice of a row from a closed unordered bag."""
-        if not self.rules.pick_scalar or source.order is not None or source.limit is None:
+        """One shared row from the first peer group or the entire unordered input."""
+        if not self.rules.pick_scalar or source.limit is None:
             return source
-        prefix = self.nodes[root]
-        while (isinstance(prefix, Project) and not prefix.logical_window and prefix.id not in self.bindings
-               and all(_total_probe_expression(c.expression) and not c.error_on_null and not c.require_total
-                       and c.require_at_most_one is None for c in prefix.columns)):
-            prefix = self.nodes[prefix.input]
-        if (self.picked_row is not None or not isinstance(prefix, Limit) or prefix.phase != "undefined"
-                or prefix.offset is not None or prefix.ensure_at_most_one or prefix.count.value != 1
-                or not _closed_probe_input(prefix.input, self.nodes, self.virtual_sites)):
+        if self.picked_row is not None or closed_single_pick(root, self.nodes, self.virtual_sites) is None:
             raise OutsideAlgebra
-        scan = self.nodes[prefix.input]
-        while isinstance(scan, (Project, Filter)):
-            scan = self.nodes[scan.input]
-        if not isinstance(scan, Scan):
-            raise OutsideAlgebra
-        # A nonempty input permits every occurrence; an empty input
-        # supplies no row. Bind all fields to that one occurrence. Reject
-        # repeated visits so no shared choice is replaced by independent ones.
-        picked = self.intern(("selected row", replace(source, limit=None).bag()))
+        # Compare all sort terms, including hidden keys, direction, NULL
+        # position and comparator. Bind every field to the same occurrence.
+        domain = replace(source, limit=None, order=None).bag()
+        picked = self.intern(("selected row", domain, source.order))
         self.picked_row = picked
         self.counts.factor_bounds[picked] = 1
         columns = {k: self.intern(("selected field", picked, v)) for k, v in source.columns.items()}
@@ -1258,6 +1247,9 @@ class _Algebra:
 
     def sort_rows(self, node: Sort) -> LogicalRows:
         source = self.visit(node.input)
+        if (self.rules.pick_scalar and node.limit is None and source.limit is not None
+                and closed_single_pick(node.input, self.nodes, self.virtual_sites) is not None):
+            return source
         source.bag()
         order = tuple((source.columns[k.column], k.ascending, k.nulls_first, k.comparison) for k in node.order)
         limit = None if node.limit is None else (self.terms.scalar(node.limit, {}), None)
