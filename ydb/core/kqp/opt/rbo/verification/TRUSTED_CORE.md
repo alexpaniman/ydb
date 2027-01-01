@@ -984,6 +984,13 @@ a failing group unprobed, that candidate cannot establish a difference.
   the original solver deadline. Search constraints apply only to candidate
   queries. Failure to find a witness never proves equivalence.
 
+On an already restricted comparison such as a fixed input with text
+functions, first try the mismatch without adding literal suggestions.
+This keeps every supplied value and avoids asking for a second, often
+incompatible, set of strings. The ordinary function-independent replay
+still has to refute agreement. A feasible interpretation alone cannot
+confirm a difference.
+
 After the small binary64 probes, the verifier can sometimes rule out
 every disjoint witness with one SMT query. Replay requires that no
 choice of schedules permits either an empty execution language or a

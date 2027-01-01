@@ -231,6 +231,7 @@ def _decodable_inputs(problem: Problem) -> smt.Term | None:
 
 class SearchKind(Enum):
     SAMPLED_INPUT = "sampled_input"
+    RESTRICTED_INPUT = "restricted_input"
     TEXT_JOIN = "short_join_input"
     FLOATING = "single_double_input"
     INTEGER_MEAN = "integer_mean_input"

@@ -220,6 +220,14 @@ class _ComparisonSolver:
         if not self.requested:
             return None
         problem = self.problem
+        if (problem.script.restricted and problem.witness_check is WitnessCheck.FUNCTIONS
+                and (budget := self.budget.share(3, 3500)) is not None):
+            # Replaying a concrete input already fixes the text columns.
+            # Extra literal suggestions can obscure a cheap model. Keep
+            # the full mismatch and the independent agreement check.
+            suggestion = replay.Suggestion(replay.SearchKind.RESTRICTED_INPUT, smt.TRUE)
+            if (found := replay.confirm_witness(problem, self.solver, self.requested, budget, suggestion=suggestion)):
+                return found
         if ((group := witness_search.joined_group(problem)) is not None
                 and (budget := self.budget.share(3, 4000)) is not None):
             answer = self._probe_mismatch("joined_group", group, budget)

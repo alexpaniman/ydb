@@ -688,6 +688,35 @@ class TextFunctionTest(unittest.TestCase):
                 present = Expr("exists", (test,))
                 self.assertEqual(self.compare(present, Expr("exists", (y,))).status, "VERIFIED_BOUNDED")
 
+    def test_fixed_text_inputs_still_need_independent_confirmation(self):
+        from unittest import mock
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import verify
+
+        table = Table("T", (Column("x", "Utf8", False),), ())
+        scan = Scan("s", "T", (ScanColumn("x", "x"),), None, None)
+        starts = _text_call("StartsWith", Expr("column", column="x"), _literal("a"), kind="Bool")
+
+        def plan(test):
+            return Snapshot((table,), Plan((scan, Filter("f", "s", test)), "f", ("x",), ()))
+
+        left, right = plan(starts), plan(_literal(False, "Bool"))
+
+        def check(value):
+            return verify.replay_transformation_input(
+                left, right, 1, SOLVER, {"T": [{"x": value}]}, observation_snapshot=left, timeout_ms=5000)
+
+        with mock.patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as calls:
+            hit = check("a")
+        self.assertEqual(hit.status, "COUNTEREXAMPLE")
+        self.assertEqual(hit.witness, {"T": [{"x": "a"}]})
+        queries = [call.args[4].name for call in calls.call_args_list]
+        self.assertIn("restricted_input", queries)
+        self.assertIn("agreement_on_candidate", queries)
+        self.assertNotIn("literal_input", queries)
+        self.assertEqual(check("").status, "WITNESS_NOT_REPRODUCED")
+        # A fresh string has a rank, but no ground fact about this call.
+        self.assertEqual(check("not-a-literal").status, "UNKNOWN")
+
     def test_unknown_byte_content_cannot_witness_a_difference(self):
         x = Expr("column", column="x")
         # These agree for every input, including those outside the literal set.
