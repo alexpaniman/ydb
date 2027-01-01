@@ -23,7 +23,7 @@ def _equal(field, number):
     return Expr("eq", (value, Expr("column", column=field)))
 
 
-def _pair(*, partial=False):
+def _pair(*, partial=False, secondary=None):
     key = Column("id", "Int32", False)
     unique = (UniqueKey(("id",), False),)
     tables = (
@@ -32,6 +32,10 @@ def _pair(*, partial=False):
         Table("quotes", (key, Column("region", "Int32", False), Column("amount", "Int32", True)), unique,
               primary_key=("id",)),
     )
+    if secondary:
+        quotes = replace(tables[1], columns=(*tables[1].columns, Column("unit", "Int32", False)))
+        units = Table("units", (key, Column("name", "Utf8", False)), unique, primary_key=("id",))
+        tables = (tables[0], quotes, units)
     nodes, roots, outputs = [], [], []
     for side, zone in zip("abc", (6, 8, 7)):
         region = Scan(side, "regions", tuple(ScanColumn(k, side + k) for k in ("id", "zone", "band")), None, None)
@@ -46,13 +50,29 @@ def _pair(*, partial=False):
         filtered = Filter(side + "f", side, pred)
         link = Join(side + "j", value.id, filtered.id, "inner", (JoinKey(side + "region", side + "id"),), _TRUE)
         total = AggregateTrait(side + "amount", "sum", side + "sum", "Int64", True, False, False)
-        group = Aggregate(side + "g", link.id, (z, b), (total,), "undefined", False)
-        nodes.extend((region, value, filtered, link, group))
+        keys = (z, b)
+        if secondary:
+            value = replace(value, columns=(*value.columns, ScanColumn("unit", side + "unit")))
+        nodes.extend((region, value, filtered, link))
+        if secondary:
+            units = Scan(side + "u", "units", (ScanColumn("id", side + "uid"), ScanColumn("name", side + "name")),
+                         None, None)
+            link = Join(side + "label", link.id, units.id, "inner", (JoinKey(side + "unit", side + "uid"),), _TRUE)
+            nodes.extend((units, link))
+            keys += (side + "name",)
+        group = Aggregate(side + "g", link.id, keys, (total,), "undefined", False)
+        nodes.append(group)
         roots.append(group.id)
         outputs.append(total.output)
-    nodes.append(Join("ab", roots[0], roots[1], "cross", (), _TRUE))
+    if secondary:
+        nodes.append(Join("ab", roots[0], roots[1], "inner", (JoinKey("aname", "bname"),), _TRUE))
+    else:
+        nodes.append(Join("ab", roots[0], roots[1], "cross", (), _TRUE))
     nodes.append(Join("all", "ab", roots[2], "cross", (), _TRUE))
-    changed = [replace(n, predicate=_TRUE) if n.id == "af" else n for n in nodes]
+    if secondary:
+        changed = [replace(n, keys=()) if n.id == secondary else n for n in nodes]
+    else:
+        changed = [replace(n, predicate=_TRUE) if n.id == "af" else n for n in nodes]
     return tuple(Snapshot(tables, Plan(tuple(chain), "all", tuple(outputs), ())) for chain in (nodes, changed))
 
 
@@ -116,16 +136,31 @@ class LookupSamplesTest(unittest.TestCase):
                 self.assertIn("restricted_input", names)
                 self.assertNotIn("joined_group", names)
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_unreferenced_lookup_row_or_extra_group_exposes_a_missing_key(self):
+        for join, count, label in (("alabel", 3, "a"), ("ab", 4, "b")):
+            with self.subTest(join=join):
+                pair = _pair(secondary=join)
+                sample = next(lookup_samples(pair, count))
+                self.assertEqual(len(sample.tables["quotes"]), count)
+                self.assertEqual(sample.tables["units"], [{"id": 1, "name": "a"}, {"id": 2, "name": label}])
+                check = lookup_difference(pair, 10**18, SOLVER, pair[0], 5000)
+                self.assertEqual(check.status, "COUNTEREXAMPLE")
+                self.assertEqual(check.witness, sample.tables)
+                limited = TableRowBounds(8, {"units": 1})
+                self.assertIsNone(lookup_difference(pair, limited, SOLVER, pair[0], 5000))
+
     def test_partial_alternatives_visit_a_boundary(self):
         pair = _pair(partial=True)
-        a, b, adjacent = lookup_samples(pair, 4)
+        a, b, adjacent, triple = lookup_samples(pair, 4)
         self.assertIn({"id": 4, "zone": 8, "band": None}, a.tables["regions"] + b.tables["regions"])
         self.assertIn({"id": 4, "zone": 2, "band": 16}, a.tables["regions"] + b.tables["regions"])
         self.assertEqual(adjacent.tables["regions"], [
             {"id": 1, "zone": 4, "band": 5}, {"id": 2, "zone": 4, "band": 6},
         ])
-        for rows in (2, 3):
-            self.assertEqual(list(lookup_samples(pair, rows)), [adjacent])
+        self.assertEqual(len(triple.tables["regions"]), 3)
+        self.assertEqual(list(lookup_samples(pair, 3)), [adjacent, triple])
+        self.assertEqual(list(lookup_samples(pair, 2)), [adjacent])
         self.assertFalse(list(lookup_samples(pair, 1)))
         self.assertFalse(list(lookup_samples(pair, TableRowBounds(4, {"quotes": 1}))))
 

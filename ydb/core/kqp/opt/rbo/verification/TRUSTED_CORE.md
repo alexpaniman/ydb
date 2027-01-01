@@ -5697,7 +5697,11 @@ groups on several branches of the same comparison. Equalities with
 integer literals suggest lookup rows. A partial key and two complete
 keys can also suggest rows on opposite sides of a cutoff. Two adjacent
 values under the partial key test predecessor and successor lookups
-even at a bound of two.
+even at a bound of two. Three rows can give a ranked result both
+neighbors. To test a changed lookup key, add an unreferenced row
+that might multiply the result. To test a changed grouping field,
+add a different value and a fourth fact referencing it.
+
 The search fills a referencing table with one row per lookup, varying
 one aggregate input at a time. It tries up to four databases of at
 most six rows per table. A `DISTINCT` mean can also suggest a value

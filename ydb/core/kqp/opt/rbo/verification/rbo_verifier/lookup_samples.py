@@ -92,6 +92,9 @@ def _groups(table, tests):
                 continue
             yield [*pair, row, {**row, key: other}]
         yield [pair[0], {**partial, key: lo + 1}]
+        # A rank can have both a predecessor and a successor with
+        # just one additional row in another branch.
+        yield [*pair, complete[-1]]
 
 
 def _unit(field):
@@ -160,6 +163,48 @@ def _populate(inputs, lookup, refs, groups, metric):
     return result
 
 
+def _extra_lookup(inputs: _Inputs, data, facts, changed):
+    """Distinguish a missing lookup key from a missing grouping key.
+
+    An unreferenced second lookup row tests multiplicity. For a changed
+    attribute, instead put the second row in another group and add a fact
+    for it. Never rely on column names to establish a correspondence.
+    """
+    for name, field in sorted(changed):
+        table = inputs.tables[name]
+        if len(data[name]) != 1 or not table.primary_key or len(table.primary_key) != 1:
+            continue
+        key, = table.primary_key
+        columns = table.column_map()
+        if columns[key].type not in INTEGER_TYPES:
+            continue
+        first, = data[name]
+        if first[key] != 1:
+            continue
+        references = [(fact, ref) for fact, ref in sorted(inputs.links.get((name, key), ())) if fact in facts]
+        if not references:
+            continue
+        second = {**first, key: 2}
+        if field != key:
+            if columns[field].type in STRING_TYPES:
+                second[field] = "b"
+            elif columns[field].type in INTEGER_TYPES:
+                second[field] = 2
+            elif columns[field].nullable:
+                second[field] = None
+            else:
+                continue
+        extra = {**data, name: [first, second]}
+        if field == key:
+            yield extra
+            continue
+        for fact, reference in references:
+            rows = data[fact]
+            hidden = inputs.hidden_keys(inputs.tables[fact])
+            row = {**rows[0], **{k: len(rows) + 1 for k in hidden}, reference: 2}
+            yield {**extra, fact: [*rows, row]}
+
+
 def _mean_inputs(inputs: _Inputs, metric: _Field, literals):
     """Give one value two occurrences and another value one.
 
@@ -201,7 +246,7 @@ def has_distinct_mean(snapshot, bound: RowBound) -> bool:
                     for n in snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates))
 
 
-def _suggest(snapshot, bound):
+def _suggest(snapshot, bound, changed_keys):
     tables = snapshot.table_map()
     nodes = snapshot.plan.nodes
     scans = [s for s in nodes if isinstance(s, Scan)]
@@ -242,6 +287,7 @@ def _suggest(snapshot, bound):
                     metrics.add(sources[trait.input])
                     if trait.function == "avg" and trait.distinct:
                         means.add(sources[trait.input])
+    changed = {sources[c] for c in changed_keys if c in sources}
     if default_rows(bound) >= 3:
         for metric in sorted(means):
             for data in _mean_inputs(inputs, metric, literals):
@@ -256,9 +302,19 @@ def _suggest(snapshot, bound):
             refs[target].add(key)
         measures = sorted(m for m in metrics if m[0] in refs)
         for groups in _groups(table, tests[name]):
+            if len(groups) > default_rows(bound):
+                continue
             for metric in measures:
                 data = _populate(inputs, name, refs, groups, metric)
-                if data and (sample := inputs.sample(bound, data)):
+                if not data:
+                    continue
+                # Spend extra probes on the smallest complete test for
+                # a group with both a predecessor and a successor.
+                if changed and len(groups) == 3:
+                    for alternative in _extra_lookup(inputs, data, refs, changed):
+                        if sample := inputs.sample(bound, alternative):
+                            yield sample
+                if sample := inputs.sample(bound, data):
                     yield sample
 
 
@@ -269,9 +325,14 @@ def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
         or any(t.derived_from is not None for t in s.tables) for s in pair
     ):
         return
+
+    def keys(side):
+        return {(k.left, k.right) for node in side.plan.nodes if isinstance(node, Join) for k in node.keys}
+
+    changed = {c for edge in keys(pair[0]) ^ keys(pair[1]) for c in edge}
     seen = []
     for side in pair:
-        for candidate in _suggest(side, bound):
+        for candidate in _suggest(side, bound, changed):
             if candidate not in seen:
                 yield candidate
                 seen.append(candidate)
