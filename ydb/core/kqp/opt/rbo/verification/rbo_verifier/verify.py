@@ -470,7 +470,7 @@ def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) -> P
                            compared_terminal_inputs=inputs.terminals is not None,
                            solver_row_bound=reduction.rows if reduction is not None else None)
     if request.transformation:
-        sequence = ordered or (inputs.terminals is not None and request.ordered is not False)
+        sequence = ordered or (inputs.terminals is not None and inputs.logical.ordered)
         problem = replace(problem, observation_kind="sequence" if sequence else "bag")
     elif isinstance(reduction, _Singleton) and reduction.folded is not None:
         from .row_lifting import function_condition

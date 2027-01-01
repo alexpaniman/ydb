@@ -67,6 +67,11 @@ class LogicalComparison:
     terminals: tuple[LogicalTerminal, LogicalTerminal] | None = field(init=False, default=None)
 
     def __post_init__(self):
+        # A self-observed Initial has the same order contract as a separate
+        # anchor. Resolve it before selecting any bag-only proof, while the
+        # original root and its windows are still present.
+        if self.ordered is None:
+            object.__setattr__(self, "ordered", analyze_validated(self.roots[0]).logical_result_ordered())
         left, right = (logical_terminal(v, allow_offset=True) for v in self.roots)
         if left is None or right is None or left.start != right.start:
             return
@@ -75,8 +80,7 @@ class LogicalComparison:
         if left.order != right.order:
             if left.start or any(v.snapshot.semantic_mode is not None for v in self.roots):
                 return
-            if self.ordered is False or (self.ordered is None
-                                         and not analyze_validated(self.roots[0]).logical_result_ordered()):
+            if not self.ordered:
                 return
         object.__setattr__(self, "terminals", (left, right))
 
@@ -88,8 +92,8 @@ class LogicalComparison:
         return left.bag, right.bag
 
     @property
-    def input_order(self) -> bool | None:
-        return self.ordered if self.terminals is None else False
+    def input_order(self) -> bool:
+        return self.terminals is None and bool(self.ordered)
 
     @property
     def can_lift_bag_proof(self) -> bool:
@@ -101,11 +105,8 @@ class LogicalComparison:
     def _root_proof(self, method: Method, observation: str | None, check: Step | None = None) -> Proof | None:
         if observation not in ("bag", "sequence"):
             return None
-        if observation == "bag":
-            if self.ordered is True:
-                return None
-            if self.ordered is None and analyze_validated(self.roots[0]).logical_result_ordered():
-                return None
+        if observation == "bag" and self.ordered:
+            return None
         return Proof(method, "bag" if self.ordered is False else observation,
                      check or step(method.code, observation=observation))
 
@@ -134,37 +135,36 @@ class LogicalComparison:
         original order requirement, interval, and bound. These rules prove
         equality without assumptions about either side's evaluation.
         """
-        if self.input_order is True or not self.can_lift_bag_proof:
+        if self.input_order or not self.can_lift_bag_proof:
             return None
         left, right = self.inputs[::-1] if reverse else self.inputs
         if left.snapshot.stage_graph is not None or right.snapshot.stage_graph is not None:
             return None
         bound = self.row_bound
-        if self.input_order is False:
-            from .full_join import restore_full_join
-            from .logical_congruence import proven_observation
-            restored = restore_full_join(right)
-            if restored is not None and proven_observation(
-                    left.snapshot, restored.snapshot, before_evaluation=True, row_bound=bound,
-                    schemas=(left.schemas, restored.schemas), preserve_scan_order=False) == "bag":
-                return self._input_proof(Method.BAG, "bag", rule="restore_full_join", reverse=reverse)
+        from .full_join import restore_full_join
+        from .logical_congruence import proven_observation
+        restored = restore_full_join(right)
+        if restored is not None and proven_observation(
+                left.snapshot, restored.snapshot, before_evaluation=True, row_bound=bound,
+                schemas=(left.schemas, restored.schemas), preserve_scan_order=False) == "bag":
+            return self._input_proof(Method.BAG, "bag", rule="restore_full_join", reverse=reverse)
 
-            from .subquery_congruence import correlated_bag_observation
-            if correlated_bag_observation(left, right, bound) is not None:
-                return self._input_proof(Method.BAG, "bag", rule="correlated_bag", reverse=reverse)
-            if self.terminals is None or not self.terminals[0].start:
-                from .projection_congruence import common_result_maps
-                limit = self.terminals[0].limit if self.terminals else None
-                if common_result_maps(left, right, bound, limit):
-                    return self._input_proof(Method.BAG, "bag", rule="common_result_maps", reverse=reverse)
+        from .subquery_congruence import correlated_bag_observation
+        if correlated_bag_observation(left, right, bound) is not None:
+            return self._input_proof(Method.BAG, "bag", rule="correlated_bag", reverse=reverse)
+        if self.terminals is None or not self.terminals[0].start:
+            from .projection_congruence import common_result_maps
+            limit = self.terminals[0].limit if self.terminals else None
+            if common_result_maps(left, right, bound, limit):
+                return self._input_proof(Method.BAG, "bag", rule="common_result_maps", reverse=reverse)
 
-            # Keep each input paired with its enclosing LIMIT when checking
-            # which scalar failures can reach the original result.
-            from .subquery_congruence import checked_filter_observation
-            first, second = self.roots[::-1] if reverse else self.roots
-            result = checked_filter_observation(left, right, bound, (first.snapshot, second.snapshot))
-            if result is not None:
-                return self._input_proof(Method.CHECKED_FILTER, result, reverse=reverse)
+        # Keep each input paired with its enclosing LIMIT when checking
+        # which scalar failures can reach the original result.
+        from .subquery_congruence import checked_filter_observation
+        first, second = self.roots[::-1] if reverse else self.roots
+        result = checked_filter_observation(left, right, bound, (first.snapshot, second.snapshot))
+        if result is not None:
+            return self._input_proof(Method.CHECKED_FILTER, result, reverse=reverse)
 
         from .dependent_domain import proves_domain_elimination
         if proves_domain_elimination(left, right, bound):
@@ -207,22 +207,20 @@ class LogicalComparison:
         result = logical_membership_observation(left, right, bound, originals)
         if result is not None:
             return self._input_proof(Method.MEMBERSHIP, result)
-        if self.input_order is False:
+        if not self.input_order:
             from .keyed_scalar import keyed_scalar_equivalent
             prefix = (self.terminals[0].limit if self.can_lift_bag_proof and self.terminals
                       and not self.terminals[0].start else None)
             if keyed_scalar_equivalent(left, right, bound, originals, prefix=prefix):
                 return self._input_proof(Method.KEYED_SCALAR, "bag")
-        if self.input_order is not True:
             from .global_scalar import global_scalar_equivalent
             if global_scalar_equivalent(left, right, bound, originals):
                 return self._input_proof(Method.GLOBAL_SCALAR, "bag")
             from .returned_scalars import returned_scalars
             if returned_scalars(left, right, bound, originals):
                 return self._input_proof(Method.RETURNED_SCALARS, "bag")
-        if (self.input_order is not True and before.semantic_mode is None
-                and guarded_logical_bags(left, right, bound)):
-            return self._input_proof(Method.BAG, "bag", rule="guarded_logical_bags")
+            if before.semantic_mode is None and guarded_logical_bags(left, right, bound):
+                return self._input_proof(Method.BAG, "bag", rule="guarded_logical_bags")
         return None
 
     def prove_layout(self) -> Proof | None:
@@ -295,7 +293,7 @@ class LogicalComparison:
 
     def guard_reduction(self) -> GuardReduction | None:
         """Check the original observation and any terminal before reducing a guard query."""
-        if self.input_order is not False or self._input_proof(Method.GUARDED, "bag") is None:
+        if self.input_order or self._input_proof(Method.GUARDED, "bag") is None:
             return None
         from . import global_scalar, keyed_scalar, returned_scalars
         originals = tuple(root.snapshot for root in self.roots)

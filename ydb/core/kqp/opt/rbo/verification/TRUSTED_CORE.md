@@ -1067,6 +1067,14 @@ could not give the plan a legal execution and cannot establish equality.
 The exact check requires nonempty sets and containment in both directions.
 An unmatched result must be possible on one side and impossible on the other.
 
+The original logical result decides whether order matters. When Initial
+is itself the left input, [proof selection](rbo_verifier/logical_proofs.py)
+resolves its order with the same [analysis](rbo_verifier/analysis.py) used
+for an independent observation. This happens before removing terminal
+operators or trying a bag proof. A matched ordered slice can compare bags
+below its sort, but the proof still records the original observation.
+An internal order used to evaluate a window cannot impose a result order.
+
 For example, if both plans can return either `a` or `b` on tied inputs,
 comparing an execution that returns `a` to one that returns `b` finds a
 difference. Both sets are still equal. This distinction governs the

@@ -4193,6 +4193,11 @@ class LogicalCongruenceTest(unittest.TestCase):
             forms = list(grouped_scalar_lookups(ValidatedPlan(before), 2))
             self.assertEqual(len(forms), 1 if function == "count" else 2)
             for after in forms:
+                # The actual Initial is often also the observation. Its
+                # unordered result must enable the same proof at any bound.
+                proof = build_transformation_pair_problem(
+                    before, after, 10**18, observation_snapshot=before, structural_only=True)
+                self.assertEqual((proof.proof_method, proof.observation_kind), ("logical_bag_congruence", "bag"))
                 problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
                 self.assertIsNone(problem.proof_method)
                 self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "VERIFIED_BOUNDED")
@@ -4200,6 +4205,8 @@ class LogicalCongruenceTest(unittest.TestCase):
                 wrong = replace(attach, keys=attach.keys[:1])
                 nodes = tuple(wrong if n == attach else n for n in after.plan.nodes)
                 changed = replace(after, plan=replace(after.plan, nodes=nodes))
+                self.assertIsNone(build_transformation_pair_problem(
+                    before, changed, 10**18, observation_snapshot=before, structural_only=True))
                 problem = build_logical_kernel_problem_for_tests(before, changed, 2, 10000)
                 self.assertIsNone(problem.proof_method)
                 self.assertEqual(solve(problem, SOLVER, 2, 10000).status, "COUNTEREXAMPLE")
@@ -4218,6 +4225,9 @@ class LogicalCongruenceTest(unittest.TestCase):
             candidate = replace(after, plan=replace(after.plan, nodes=nodes))
             self.assertEqual(subquery_observation(left, candidate, ValidatedPlan(candidate).schemas, 10**18)
                              is not None, size == 1)
+            proof = build_transformation_pair_problem(
+                before, candidate, 10**18, observation_snapshot=before, structural_only=True)
+            self.assertEqual(proof is not None, size == 1)
             timeout_ms = 15000
             problem = build_logical_kernel_problem_for_tests(before, candidate, 2, timeout_ms)
             result = solve(problem, SOLVER, 2, timeout_ms)
