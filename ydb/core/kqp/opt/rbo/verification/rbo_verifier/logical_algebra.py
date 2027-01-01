@@ -30,7 +30,7 @@ from .join import Payload, Retain, shape
 from .logical_premises import GroupPremises, InitialInputs, RecordedInputs
 from .logical_reductions import GroupKind, GroupReductions, MomentSummary, ReductionScope, ScheduledReductions
 from .logical_terms import (
-    LogicalRows, LogicalTerms, OutsideAlgebra, ResultSignature, TRANSITIVE_TYPES, TRUE, UNFILTERED_TEXT,
+    FALSE, LogicalRows, LogicalTerms, OutsideAlgebra, ResultSignature, TRANSITIVE_TYPES, TRUE, UNFILTERED_TEXT,
     VOID_LITERAL,
 )
 from .row_cardinality import grouping_subset
@@ -820,6 +820,12 @@ class _Algebra:
 
         def join_key(k):
             pair = (left.columns[k.left], right.columns[k.right])
+            if self.before_evaluation and all(v in self.conditions.literals for v in pair):
+                # The optimizer can implement ON TRUE/FALSE with constant
+                # keys. Fold only the match, keeping both inputs for padding.
+                a, b = (self.conditions.literals[v] for v in pair)
+                if a.result_type in INTEGER_TYPES and b.result_type in INTEGER_TYPES:
+                    return None if a.value == b.value else self.terms.call(FALSE, ())
             if k.equal_nan:
                 # Packed equality includes NaN but rejects NULL. It agrees
                 # with SQL equality if even one operand excludes NaN, and
@@ -845,7 +851,7 @@ class _Algebra:
                 self.counts.null_safe_equalities[key] = pair
                 return key
             return self.terms.call(Expr("eq"), pair)
-        keys = frozenset(join_key(k) for k in node.keys)
+        keys = frozenset(term for k in node.keys if (term := join_key(k)) is not None)
         if isinstance(node, MarkJoin):
             if self.schemas is None:
                 raise OutsideAlgebra

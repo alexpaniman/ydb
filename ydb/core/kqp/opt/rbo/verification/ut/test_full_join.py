@@ -21,6 +21,23 @@ def column(name):
     return Expr("column", column=name)
 
 
+def constant_keys(value, x, y):
+    a, b = (Scan(t, t, (ScanColumn("id", t),), None, None) for t in ("a", "b"))
+    tables = tuple(Table(t, (Column("id", "Int64", False),), ()) for t in ("a", "b"))
+    join = Join("full", a.id, b.id, "full", (), replace(TRUE, value=value))
+    before = Plan((a, b, join), join.id, ("a", "b"), ())
+
+    def keyed(scan, name, key, kind):
+        expr = Expr("literal", result_type=kind, nullable=False, value=key)
+        fields = (Projection(scan.id, column(scan.id)), Projection(name, expr))
+        return Project(name, scan.id, fields, False)
+
+    left, right = keyed(a, "x", x, "Int64"), keyed(b, "y", y, "Uint64")
+    on = replace(join, left=left.id, right=right.id, keys=(JoinKey("x", "y"),), predicate=TRUE)
+    after = replace(before, nodes=(a, b, left, right, on))
+    return tuple(Snapshot(tables, plan, unordered_result=True) for plan in (before, after))
+
+
 def pair(*, key=("id",), nullable=False, equal_nulls=False, substitute_default=False):
     """Match A and B on k, then find the participants again by id."""
     fields = (Column("id", "Int64", nullable), Column("k", "Int64", True))
@@ -61,6 +78,14 @@ class FullJoinTest(unittest.TestCase):
         problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
         self.assertIsNone(problem.proof_method)
         self.assertEqual(solve(problem, SOLVER, 2, 10000).status, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_constant_keys_preserve_padded_rows_including_empty_inputs(self):
+        for value in (True, False):
+            for x, y in ((0, 0), (0, 1), (-1, 2**64 - 1)):
+                with self.subTest(value=value, x=x, y=y):
+                    self.check(*constant_keys(value, x, y),
+                               "VERIFIED_BOUNDED" if value == (x == y) else "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_only_matched_pairs_can_use_equality_facts(self):

@@ -2546,6 +2546,13 @@ The exporter preserves `TJoinKey::EqualNulls` for each pair of input
 columns. A match also requires both rows and a true residual predicate.
 The flag controls NULL matching. Decimal NaN needs a separate check.
 
+The [logical algebra](rbo_verifier/logical_algebra.py) evaluates pairs
+of constant integer keys before matching rows. It retains both input
+bags and the join kind. For example, `FULL JOIN ON FALSE` preserves
+every row on either side with the opposite payload set to NULL.
+The [tests](ut/test_full_join.py) also check that signed −1 and the
+largest Uint64 do not match.
+
 | Key comparison | NULL against NULL | Decimal NaN against Decimal NaN |
 |---|---|---|
 | Ordinary logical equality | No match | No match |
