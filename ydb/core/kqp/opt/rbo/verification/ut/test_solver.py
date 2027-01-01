@@ -1,5 +1,6 @@
 """SMT solver protocol, exact portfolios, deadlines and replay policy."""
 
+import os
 import subprocess
 import unittest
 from dataclasses import replace
@@ -22,6 +23,62 @@ from .test_proof_contract import fewer_strategies, one_query
 
 
 class ModelProtocolTest(unittest.TestCase):
+    @staticmethod
+    def _wide_check(solver_path, *, possible=True):
+        script = smt.Script()
+        flags = tuple(script.fresh_constant("input", smt.BOOL) for _ in range(160))
+        problem = one_query(script, smt.and_(*flags) if possible else smt.FALSE)
+        branch, = problem.preferred_branches
+        return smt_process.query_obligation(
+            problem, solver_path, flags, smt_process.SolverBudget.start(5000), branch,
+            witness_errors=(flags[0], smt.FALSE))
+
+    @unittest.skipUnless(SOLVER and os.name == "posix", "requires Z3 with pipe support")
+    def test_wide_check_reads_values_and_flags_without_restarting_the_solver(self):
+        transport = smt_process.smt_dialog
+        with mock.patch.object(transport, "run", wraps=transport.run) as runs:
+            answer = self._wide_check(SOLVER)
+            self.assertEqual((answer.status, answer.witness_error_side), ("sat", "before"))
+            self.assertEqual(len(answer.values), 160)
+            self.assertTrue(all(answer.values.values()))
+            runs.assert_called_once()
+            self.assertEqual(self._wide_check(SOLVER, possible=False).status, "unsat")
+            self.assertEqual(runs.call_count, 2)
+
+        # A solver error here would reveal an unexpected second command.
+        commands = "(assert false)\n(check-sat)\n(this-is-not-an-smt-command)\n"
+        result = transport.run([str(SOLVER), "-in", "-smt2"], commands, 5)
+        self.assertEqual((result.returncode, result.stdout.strip(), result.stderr), (0, "unsat", ""))
+
+    @unittest.skipUnless(os.name == "posix", "requires pipe support")
+    def test_wide_checks_require_a_clean_reply_before_the_deadline(self):
+        def check(out, *, code=0, stderr="", late=False):
+            now = [0.0]
+
+            def reply(*args):
+                if late:
+                    now[0] += 6.0
+                return subprocess.CompletedProcess(args, code, out, stderr)
+
+            with mock.patch.object(smt_process.time, "monotonic", side_effect=lambda: now[0]), \
+                    mock.patch.object(smt_process.smt_dialog, "run", side_effect=reply):
+                return self._wide_check("solver")
+
+        self.assertEqual(check("unsat").status, "unsat")
+        self.assertEqual(check("unknown").status, "unknown")
+        self.assertEqual(check("unsat", late=True).status, "unknown")
+        for reply in ("unsat\n(error \"model unavailable\")", "sat", "unsat\nsat", "unsat\n()", ""):
+            with self.subTest(reply=reply), self.assertRaises(SolverError):
+                check(reply)
+        with self.assertRaises(SolverError):
+            check("unsat", code=1)
+        with self.assertRaises(SolverError):
+            check("unsat", stderr="unexpected warning")
+        with mock.patch.object(smt_process.smt_dialog, "run", side_effect=subprocess.TimeoutExpired("solver", 5)):
+            late = self._wide_check("solver")
+        self.assertEqual(late.status, "unknown")
+        self.assertIs(late.evidence, smt_process.QueryPhase.CHECK)
+
     def test_replay_trial_cannot_supply_a_new_proof_assumption_or_certify_itself(self):
         answer = smt_process.SolverQuery("sat", {})
         for term in (smt.FALSE, smt.TRUE, 1):

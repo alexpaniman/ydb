@@ -7,6 +7,7 @@ status belongs to a single predicate and can come from a diagnostic.
 from __future__ import annotations
 
 import math
+import os
 import subprocess
 import time
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterable, Literal, Mapping, TypeAlias
 
-from . import smt, smt_render
+from . import smt, smt_dialog, smt_render
 from .dq_hash import RoutingEvidence
 from .errors import SolverError
 from .list_parameters import ListWitnessError
@@ -25,6 +26,17 @@ from .problem import Problem
 
 class ProcessDeadlineExceeded(RuntimeError):
     pass
+
+
+class _Projection(Enum):
+    CANDIDATE = "candidate"
+    AFTER_SAT = "after_sat"
+    INTERACTIVE = "interactive"
+
+
+# Reserve the streaming protocol for wide inputs. Small checks, lazy
+# projections and probes with separate time limits keep the batch path.
+_WIDE_INPUT = 128
 
 
 RequestedValues: TypeAlias = Iterable[smt.Term] | Callable[[int | None], Iterable[smt.Term]]
@@ -144,6 +156,7 @@ def _execute(
     check_limit_ms: int | None = None,
     projection: tuple[smt.ModelValue, ...] = (),
     direct_smt: bool = False,
+    interactive: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Render the same predicate for check and model, charging both to one deadline."""
     timeout_ms = budget.remaining_ms()
@@ -169,6 +182,8 @@ def _execute(
         # Only the first check may have a shorter limit. Once SAT is established,
         # allow all remaining time to extract a complete model.
         timeout = budget.process_timeout_seconds(None if projection else timeout_ms)
+        if interactive:
+            return run_solver(solver, formula, timeout, interactive=True)
         return run_solver(solver, formula, timeout)
     except ProcessDeadlineExceeded as error:
         if projection:
@@ -188,7 +203,7 @@ def query_obligation(
     direct_smt: bool = False,
     search_model: bool = False,
 ) -> SolverQuery:
-    """Proof attempts require a clean check before any model request.
+    """Proof attempts require a clean check without any model request.
 
     In diagnostic model search, request an available projection in the
     same process. Keep lazy projections and separate check deadlines on
@@ -198,25 +213,21 @@ def query_obligation(
         raise SolverError("model search requires a diagnostic probe")
     if search_model and requested and not callable(requested) and check_limit_ms is None:
         return _read_model(problem, solver, requested, budget, branch, witness_errors,
-                           direct_smt=direct_smt, confirmed_sat=False)
+                           direct_smt=direct_smt, mode=_Projection.CANDIDATE)
+    if (not search_model and not problem.diagnostic_only and not callable(requested)
+            and len(requested) >= _WIDE_INPUT and check_limit_ms is None
+            and budget.deadline is not None and os.name == "posix"):
+        return _read_model(problem, solver, requested, budget, branch, witness_errors,
+                           direct_smt=direct_smt, mode=_Projection.INTERACTIVE)
     try:
         first = _execute(problem, solver, budget, branch, check_limit_ms=check_limit_ms, direct_smt=direct_smt)
     except ProcessDeadlineExceeded as error:
         return SolverQuery("unknown", {}, str(error))
-    _ensure_clean(first)
-    status = _single_status(first)
-    if status == "unknown":
-        return SolverQuery(status, {}, "solver returned unknown")
-    if budget.remaining_ms() == 0:
-        return SolverQuery(
-            "unknown",
-            {},
-            f"solver returned {status.upper()} after the global solver deadline",
-        )
-    if search_model and status == "unsat":
+    checked = _checked_status(first, budget)
+    if search_model and checked.status == "unsat":
         return SolverQuery("unknown", {}, "no model from candidate search")
-    if status == "unsat" or not requested:
-        return SolverQuery(status, {})
+    if checked.status != "sat" or not requested:
+        return checked
     if callable(requested):
         # Dense List graphs are needed only for a concrete SAT witness. Keep
         # their aliases and budget limits out of every UNSAT proof attempt.
@@ -226,7 +237,7 @@ def query_obligation(
             return SolverQuery.missing_model(str(error))
 
     return _read_model(problem, solver, requested, budget, branch, witness_errors,
-                       direct_smt=direct_smt, confirmed_sat=True)
+                       direct_smt=direct_smt, mode=_Projection.AFTER_SAT)
 
 
 def _read_model(
@@ -238,7 +249,7 @@ def _read_model(
     witness_errors: tuple[smt.Term, smt.Term] | None,
     *,
     direct_smt: bool,
-    confirmed_sat: bool,
+    mode: _Projection,
 ) -> SolverQuery:
     # Read the status of the same model as the witness rows. An exact
     # directional branch already supplies it without extra SMT terms.
@@ -250,13 +261,18 @@ def _read_model(
 
     projection = tuple(dict.fromkeys(requested)) + flags
     try:
-        process = _execute(problem, solver, budget, branch, projection=projection, direct_smt=direct_smt)
+        process = _execute(problem, solver, budget, branch, projection=projection, direct_smt=direct_smt,
+                           interactive=mode is _Projection.INTERACTIVE)
     except ProcessDeadlineExceeded as error:
-        if not confirmed_sat:
+        if mode is not _Projection.AFTER_SAT:
             return SolverQuery("unknown", {}, str(error))
         return SolverQuery.missing_model(f"counterexample found, but {error}")
     responses = _responses(process.stdout)
-    if responses and not confirmed_sat and responses[0] in ("unknown", "unsat"):
+    if mode is _Projection.INTERACTIVE and responses and responses[0] != "sat":
+        # No model request was sent. As for an ordinary proof, accept
+        # only an isolated status from a successful, timely process.
+        return _checked_status(process, budget)
+    if responses and mode is _Projection.CANDIDATE and responses[0] in ("unknown", "unsat"):
         _check_no_model(process, responses)
         return SolverQuery("unknown", {}, "no model from candidate search")
     if responses and responses[0] == "unknown":
@@ -265,7 +281,7 @@ def _read_model(
     _ensure_clean(process)
     values = _model_values(responses, projection)
     if budget.remaining_ms() == 0:
-        if not confirmed_sat:
+        if mode is not _Projection.AFTER_SAT:
             return SolverQuery("unknown", {}, "candidate model arrived after the global solver deadline")
         return SolverQuery.missing_model("counterexample found, but its model arrived after the global solver deadline")
     side = None
@@ -282,10 +298,16 @@ def run_solver(
     solver: str | Path,
     formula: str,
     process_timeout_seconds: float | None,
+    *,
+    interactive: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     if process_timeout_seconds is not None and process_timeout_seconds <= 0:
         raise ProcessDeadlineExceeded
     try:
+        if interactive:
+            if process_timeout_seconds is None:
+                raise SolverError("interactive solver checks require a deadline")
+            return smt_dialog.run([str(solver), "-in", "-smt2"], formula, process_timeout_seconds)
         return subprocess.run(
             [str(solver), "-in", "-smt2"],
             input=formula,
@@ -320,6 +342,17 @@ def _single_status(process: subprocess.CompletedProcess[str]) -> str:
         raise SolverError(f"expected exactly one solver status: {_diagnostic(process)}")
     assert isinstance(responses[0], str)
     return responses[0]
+
+
+def _checked_status(process: subprocess.CompletedProcess[str], budget: SolverBudget) -> SolverQuery:
+    """Validate a check that returned no projection, including the exit status."""
+    _ensure_clean(process)
+    status = _single_status(process)
+    if status == "unknown":
+        return SolverQuery("unknown", {}, "solver returned unknown")
+    if budget.remaining_ms() == 0:
+        return SolverQuery("unknown", {}, f"solver returned {status.upper()} after the global solver deadline")
+    return SolverQuery(status, {})
 
 
 def _check_no_model(

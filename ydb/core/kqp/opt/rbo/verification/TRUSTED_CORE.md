@@ -7163,9 +7163,21 @@ comparison retain their previous strategies.
 One [solver deadline](rbo_verifier/smt_process.py) covers rendering,
 solver processes and model extraction. Large graph walks check it in
 chunks. The verifier sends only a complete formula and rejects late
-answers. A timely SAT answer for the exact mismatch can still establish
-a difference if model extraction times out. If the witness needs replay
-or a domain check, missing model values leave it unconfirmed.
+answers. In the batch protocol an independently completed, timely SAT
+check on the exact mismatch can establish a difference even if the
+second solve times out. If the witness needs replay or a domain check,
+missing model values leave it unconfirmed.
+
+On POSIX, a timed comparison with at least 128 eagerly requested terms
+can [read the same model](rbo_verifier/smt_dialog.py) without a second
+solve. The first status line controls only whether to send `get-value`.
+For UNSAT the solver must receive no model request, return only the
+status and exit successfully with no diagnostics before the deadline.
+For SAT the verifier requires all requested bindings and a clean exit.
+An interrupted exchange returns UNKNOWN, even after the initial SAT
+line. Separate check deadlines, diagnostic probes and lazy projections
+keep their existing protocols. The [protocol tests](ut/test_solver.py)
+exercise all three statuses, errors, incomplete models and late replies.
 
 
 ### Synchronous indexes and complete-key LookupRows

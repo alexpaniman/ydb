@@ -131,6 +131,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/shared_subtrees.py
     rbo_verifier/small_result.py
     rbo_verifier/smt.py
+    rbo_verifier/smt_dialog.py
     rbo_verifier/smt_process.py
     rbo_verifier/smt_render.py
     rbo_verifier/snapshot.py
