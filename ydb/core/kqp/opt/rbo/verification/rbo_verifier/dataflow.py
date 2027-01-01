@@ -20,6 +20,61 @@ if TYPE_CHECKING:
     from .snapshot import Snapshot
 
 
+def demanded_columns(plan, nodes, schemas, *, skip_predicates=()) -> dict[str, set[str]]:
+    """Bound demand at forwarding maps, including every consumer of a shared stream.
+
+    Only direct copies may be dead. Count every computed expression as a
+    use. Unknown operators and correlated inputs retain their full schema.
+    A caller moving a predicate must check that predicate independently.
+    """
+    def all_columns():
+        return {key: set(schema) for key, schema in schemas.items()}
+
+    if plan.subplans or nodes.keys() != schemas.keys():
+        return all_columns()
+    needed = {key: set() for key in nodes}
+    needed[plan.root].update(plan.output)
+    # Validation builds a child's schema before the parent's.
+    for key in reversed(schemas):
+        node = nodes[key]
+        live = needed[key]
+        if isinstance(node, Project):
+            source = needed[node.input]
+            for p in node.columns:
+                if (p.expression.kind != "column" or p.output in live
+                        or p.error_on_null or p.require_total or p.require_at_most_one is not None):
+                    source.update(expression_columns(p.expression))
+                    if p.require_at_most_one is not None:
+                        source.add(p.require_at_most_one)
+        elif isinstance(node, (Filter, Sort, Limit)):
+            source = needed[node.input]
+            source.update(live)
+            if isinstance(node, Filter) and key not in skip_predicates:
+                source.update(expression_columns(node.predicate))
+            elif isinstance(node, Sort):
+                source.update(k.column for k in node.order)
+        elif isinstance(node, Aggregate):
+            needed[node.input].update(node.keys)
+            needed[node.input].update(t.input for t in node.aggregates)
+        elif isinstance(node, (Join, MarkJoin)):
+            if isinstance(node, MarkJoin):
+                needed[node.left].update(live - {node.output})
+                keys = node.keys + node.mark_keys
+            else:
+                uses = live | expression_columns(node.predicate)
+                needed[node.left].update(uses.intersection(schemas[node.left]))
+                needed[node.right].update(uses.intersection(schemas[node.right]))
+                keys = node.keys
+            needed[node.left].update(k.left for k in keys)
+            needed[node.right].update(k.right for k in keys)
+        elif isinstance(node, UnionAll):
+            for arm in node.inputs:
+                needed[arm.node].update(src for name, src in zip(node.output, arm.columns) if name in live)
+        elif not isinstance(node, (EmptySource, Scan)):
+            return all_columns()
+    return needed
+
+
 def _void_columns(columns: Mapping[str, Column]) -> set[str]:
     return {name for name, column in columns.items() if column.type == VOID}
 

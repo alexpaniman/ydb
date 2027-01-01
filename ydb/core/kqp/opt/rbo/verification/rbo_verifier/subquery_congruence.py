@@ -352,7 +352,6 @@ def _distinct_count_source(context, guard, row_bound):
 def _checked_join_form(context, guard, value, row_bound):
     """Fuse the only comparison of a global checked scalar with its private cross join."""
     from .logical_scalar import comparison_probe
-    from .projection_congruence import _live_fields
 
     nodes = context.nodes
     source, field = guard, value
@@ -381,7 +380,7 @@ def _checked_join_form(context, guard, value, row_bound):
     probe = comparison_probe(site.predicate, field, context.schemas[cross.left])
     if (probe is None or probe.nullable or probe.type not in INTEGER_TYPES
             or probe.type != context.schemas[guard][value].type
-            or value in _live_fields(context, skip_predicates={site_id})[guard]):
+            or value in context.demanded_columns(skip_predicates={site_id})[guard]):
         return None
     # counted_scalar established a keyless COUNT/MIN with one output
     # even on empty input. Each probe reaches the same comparison once.
@@ -397,7 +396,6 @@ def _checked_join_form(context, guard, value, row_bound):
 
 def _checked_range_form(context, guards, row_bound):
     """Move a pair of checked bounds onto the corresponding private join predicates."""
-    from .projection_congruence import _live_fields
     nodes = context.nodes
     for site in nodes.values():
         if not isinstance(site, Filter) or site.predicate.kind != "and" or len(site.predicate.args) != 2:
@@ -422,7 +420,7 @@ def _checked_range_form(context, guards, row_bound):
         kind = context.schemas[low.left][probe].type
         if kind not in INTEGER_TYPES or any(context.schemas[k][field].type != kind for k, field in guards.items()):
             continue
-        live = _live_fields(context, skip_predicates={site.id})
+        live = context.demanded_columns(skip_predicates={site.id})
         if any(field in live[k] for k, field in guards.items()):
             return None
         # Both scalar inputs produce one row. Every probe therefore
@@ -456,7 +454,6 @@ def _fused_scalar_comparisons(context, guards, row_bound):
 
 def _split_checked_filter(context, guards):
     """Split only at a leading test, retaining the checked Project at its original site."""
-    from .projection_congruence import _live_fields
     nodes = context.nodes
     plan = context.snapshot.plan
     calls = {}
@@ -516,7 +513,7 @@ def _split_checked_filter(context, guards):
     # The equality must be the only use of this partial field. In
     # particular, no join key, residual or second consumer of a shared
     # producer may depend on it, even through a chain of aliases.
-    live = _live_fields(analyze_validated(form), skip_predicates=set(uses.values()))
+    live = analyze_validated(form).demanded_columns(skip_predicates=set(uses.values()))
     if any(field in live[k] for k, field in guards.items()):
         return None
     return form

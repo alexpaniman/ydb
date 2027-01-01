@@ -14,6 +14,7 @@ from typing import Mapping
 
 from . import decimal
 from .bounds import RowBound, table_rows
+from .dataflow import demanded_columns
 from .distinct_unwrap import demanded_keys
 from .physical_scalar import broadcast_guard, drained_join_guards, returned_join_guards
 from .ir import (
@@ -111,6 +112,9 @@ class AnalyzedPlan:
     subplan_closed_inputs: Mapping[str, tuple[str, ...]]
     project_effects: Mapping[str, ProjectEffects]
     lateral_closed_inputs: Mapping[str, tuple[str, ...]]
+
+    def demanded_columns(self, *, skip_predicates=()):
+        return demanded_columns(self.snapshot.plan, self.nodes, self.schemas, skip_predicates=skip_predicates)
 
     def feeds_another_sort_or_union(self, node: Sort) -> bool:
         """A cost hint only. Reusing an enumerated family multiplies alternatives."""

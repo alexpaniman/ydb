@@ -10,7 +10,7 @@ from .evidence import ObservationMatch, step
 from .ir import (
     Aggregate, EmptySource, ExistsSubplan, Expr, Filter, FLOAT_ORDER_TAGS, InSubplan, Join, LateralApply, Limit, MarkJoin, OuterBind, Project,
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
-    _total_probe_expression, expression_columns, plan_node_inputs, snapshot_expressions,
+    _total_probe_expression, plan_node_inputs, snapshot_expressions,
 )
 from .join import Payload, shape
 from .join_traversal import traversal_changes
@@ -29,52 +29,6 @@ def _total_at_site(expr):
     # Native Decimal arithmetic returns NULL or an in-band result, including
     # infinity and NaN. Only reuse it when evaluating its operands is total.
     return expr.kind == "void" or _total_probe_expression(expr, decimal_arithmetic=True)
-
-
-def _live_fields(context, *, skip_predicates=()):
-    """Bound demand at forwarding maps, including every consumer of a shared stream."""
-    plan = context.snapshot.plan
-    needed = {key: set() for key in context.nodes}
-    needed[plan.root].update(plan.output)
-    # Validation builds a child's schema before the parent's. Count every
-    # computed definition as a potential consumer, even when its result is dead.
-    for key in reversed(context.schemas):
-        node = context.nodes[key]
-        live = needed[key]
-        if isinstance(node, Project):
-            source = needed[node.input]
-            for p in node.columns:
-                if p.expression.kind != "column" or p.output in live or p.error_on_null or p.require_at_most_one is not None:
-                    source.update(expression_columns(p.expression))
-                    if p.require_at_most_one is not None:
-                        source.add(p.require_at_most_one)
-        elif isinstance(node, (Filter, Sort, Limit)):
-            source = needed[node.input]
-            source.update(live)
-            if isinstance(node, Filter) and key not in skip_predicates:
-                source.update(expression_columns(node.predicate))
-            elif isinstance(node, Sort):
-                source.update(k.column for k in node.order)
-        elif isinstance(node, Aggregate):
-            needed[node.input].update(node.keys)
-            needed[node.input].update(t.input for t in node.aggregates)
-        elif isinstance(node, (Join, MarkJoin)):
-            if isinstance(node, MarkJoin):
-                needed[node.left].update(live - {node.output})
-                keys = node.keys + node.mark_keys
-            else:
-                uses = live | expression_columns(node.predicate)
-                needed[node.left].update(uses.intersection(context.schemas[node.left]))
-                needed[node.right].update(uses.intersection(context.schemas[node.right]))
-                keys = node.keys
-            needed[node.left].update(k.left for k in keys)
-            needed[node.right].update(k.right for k in keys)
-        elif isinstance(node, UnionAll):
-            for arm in node.inputs:
-                needed[arm.node].update(src for name, src in zip(node.output, arm.columns) if name in live)
-        elif not isinstance(node, (EmptySource, Scan)):
-            raise _OutsideProjectionProof
-    return needed
 
 
 def _plain_global_count(node):
@@ -338,10 +292,7 @@ class _Signature:
 
     def live_fields(self, key):
         if self.needed is None:
-            # Captures have additional demand edges. Keep all their fields.
-            captured = (self.context.snapshot.plan.subplans or self.context.lateral_closed_inputs
-                        or any(isinstance(n, LateralApply) for n in self.context.nodes.values()))
-            self.needed = self.context.schemas if captured else _live_fields(self.context)
+            self.needed = self.context.demanded_columns()
         return self.needed[key]
 
     def subplan_call(self, subplan, body, inputs, site):
