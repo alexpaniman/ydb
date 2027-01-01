@@ -440,6 +440,8 @@ def render_snapshot(snapshot: ir.Snapshot) -> str:
             + (f" derived_from={_quote(table.derived_from)}" if table.derived_from is not None else "")
             + (f" uniform_column_shard_keys={_list(table.uniform_column_shard_keys, _quote)}"
                if table.uniform_column_shard_keys else "")
+            + (f" modulo_column_shards={table.modulo_column_shards.count}"
+               f" keys={_list(table.modulo_column_shards.keys, _quote)}" if table.modulo_column_shards else "")
         )
 
     lines.extend((

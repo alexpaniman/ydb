@@ -52,8 +52,8 @@ class ModelSemantics:
     omitted_text_error: bool = False
     binary64_primitives: floating.Primitives = ()
     # None for logical comparisons. A staged comparison with only
-    # symbolic routes (e.g. private shard mappings) has an empty tuple.
-    routes: dq_hash.Functions | None = None
+    # symbolic routes (e.g. private shard mappings) has an empty registry.
+    routes: dq_hash.Routes | None = None
     # Discovery only. A cast can reverse the promotion used by a comparison.
     floating_to_integer: frozenset[tuple[str, str]] = frozenset()
     integer_promotions: frozenset[tuple[smt.Term, str, str]] = frozenset()
@@ -68,14 +68,14 @@ class ModelSemantics:
         )):
             raise VerificationError("model abstraction flags must be Boolean")
         object.__setattr__(self, "binary64_primitives", tuple(self.binary64_primitives))
-        if self.routes is not None:
-            object.__setattr__(self, "routes", tuple((tuple(slots), f) for slots, f in self.routes))
+        if self.routes is not None and not isinstance(self.routes, dq_hash.Routes):
+            raise VerificationError("expected the registered staged routing functions")
         object.__setattr__(self, "floating_to_integer", frozenset(self.floating_to_integer))
         object.__setattr__(self, "integer_promotions", frozenset(self.integer_promotions))
 
     @classmethod
     def encoded(cls, database: Database, scalar: Encoder, *, omitted_text_error: bool = False,
-                routes: dq_hash.Functions | None = None) -> ModelSemantics:
+                routes: dq_hash.Routes | None = None) -> ModelSemantics:
         return cls(
             semantic_mode=scalar.semantic_mode,
             abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,

@@ -11,7 +11,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Iterator, Mapping
 
-from . import dq_hash, floating, smt, smt_process, witness_search
+from . import column_shard, dq_hash, floating, smt, smt_process, witness_search
 from .dq_hash import RoutingEvidence
 from .errors import SolverError, VerificationError
 from .methods import WitnessMethod
@@ -196,12 +196,19 @@ class _Search:
     predicate: smt.Term
     observations: tuple[smt.Term, ...]
     route_samples: tuple[tuple[str, dq_hash.Payload], ...] = ()
+    route_kind: RoutingEvidence | None = None
 
     @cached_property
     def hash_facts(self) -> smt.Term:
-        if not self.route_samples:
+        if self.route_kind is None:
             return smt.TRUE
-        return dq_hash.replay_facts(self.problem.model.routes or (), self.route_samples)
+        routes = self.problem.model.routes
+        if routes is not None:
+            if self.route_kind is RoutingEvidence.HASH_V2:
+                return dq_hash.replay_facts(routes.hash_v2, self.route_samples)
+            if self.route_kind is RoutingEvidence.COLUMN_SHARD:
+                return column_shard.replay_facts(routes.shards, self.route_samples)
+        raise VerificationError("route replay requires registered staged routing functions")
 
     @cached_property
     def primitive_facts(self) -> smt.Term:
@@ -249,29 +256,41 @@ class _Search:
             evidence = WitnessMethod.FUNCTION_INDEPENDENT
         routing = None
         if problem.model.routes is not None:
-            routing = RoutingEvidence.INDEPENDENT if self.hash_facts == smt.TRUE else RoutingEvidence.HASH_V2
+            routing = RoutingEvidence.INDEPENDENT if self.hash_facts == smt.TRUE else self.route_kind
         side = _replayed_error_side(problem, self.solver, self.budget, fixed)
         return replace(candidate, evidence=evidence, routing=routing, witness_error_side=side)
 
     def replay_routes(self, values: Mapping[str, bool | int | str]) -> SolverQuery | None:
-        """Check feasibility and refute agreement with the same HashV2 equations.
+        """Check feasibility and refute agreement with the same routing equations.
 
         A symbolic model may rely on a split where DQ collides. Prefer a
         small reproducible split, then try the original values. Neither a
         failed search nor a collision discharges a comparison obligation.
         """
         problem = self.problem
-        if not problem.model.routes:
+        routes = problem.model.routes
+        if routes is None or not (routes.shards or routes.hash_v2):
             return None
-        hint, samples = witness_search.shuffle_sample(problem)
-        original = tuple(_input_samples(problem, values))
-        for pins, codes in ((hint, samples), (input_constraints(problem, values), original)):
+        original = input_constraints(problem, values), tuple(_input_samples(problem, values))
+
+        def attempts():
+            # Each evidence label certifies one specific partitioner.
+            # Never carry a constraint on another partitioner into replay.
+            if routes.shards:
+                for sample in witness_search.shard_samples(problem, routes.shards):
+                    yield RoutingEvidence.COLUMN_SHARD, sample
+                yield RoutingEvidence.COLUMN_SHARD, original
+            if routes.hash_v2:
+                yield RoutingEvidence.HASH_V2, witness_search.shuffle_sample(problem)
+                yield RoutingEvidence.HASH_V2, original
+
+        for kind, (pins, codes) in attempts():
             if self.budget.remaining_ms() == 0:
                 break
-            routed = replace(self, route_samples=codes)
+            routed = replace(self, route_kind=kind, route_samples=codes)
             if routed.hash_facts == smt.TRUE:
                 continue
-            trial = routed._trial("dq_hash_v2_candidate", pins)
+            trial = routed._trial(f"{kind.value}_candidate", pins)
             if witness := routed.confirm(trial):
                 return witness
         return None

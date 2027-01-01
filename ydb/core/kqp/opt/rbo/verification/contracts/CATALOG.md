@@ -143,6 +143,7 @@ Read witness_routing alongside the witness method. These checks never establish 
 | `symbolic_tasks` | One permitted task assignment exposes a difference. Check the actual partitioner. |
 | `routing_independent` | The difference survives every permitted task assignment on this input. |
 | `dq_hash_v2_two_tasks` | Two-output DQ HashV2 equations suffice. Unobserved calls and source placement remain free. |
+| `column_shard_two_tasks` | Two MODULO_N shards have distinct reader tasks. Even independent task numbering for the scan and ColumnShardHashV1 cannot recover agreement. |
 
 ## Scalar types
 

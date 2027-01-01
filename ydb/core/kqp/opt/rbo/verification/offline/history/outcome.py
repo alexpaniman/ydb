@@ -84,9 +84,12 @@ def comparison_outcome(result, error_side):
         return "UNCONFIRMED"
     if error_side and any(r.get("witness_error_side") != error_side for r in (primary, raw, fixed)):
         return "WRONG_ERROR_SIDE"
-    if result.get("kind") in HASH_SPLITS and (
-        result.get("replay_routing") != RoutingEvidence.HASH_V2.value
-        or any(r.get("witness_routing") != RoutingEvidence.HASH_V2.value for r in (primary, raw, fixed))
+    required = RoutingEvidence.HASH_V2 if result.get("kind") in HASH_SPLITS else None
+    if result.get("kind") == "storage-shuffle":
+        required = RoutingEvidence.COLUMN_SHARD
+    if required and (
+        result.get("replay_routing") != required.value
+        or any(r.get("witness_routing") != required.value for r in (primary, raw, fixed))
     ):
         return "UNCONFIRMED"
     return "DETECTED"

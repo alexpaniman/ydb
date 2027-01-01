@@ -411,6 +411,8 @@ _ROUTING = {
     RoutingEvidence.SYMBOLIC: "One permitted task assignment exposes a difference. Check the actual partitioner.",
     RoutingEvidence.INDEPENDENT: "The difference survives every permitted task assignment on this input.",
     RoutingEvidence.HASH_V2: "Two-output DQ HashV2 equations suffice. Unobserved calls and source placement remain free.",
+    RoutingEvidence.COLUMN_SHARD: "Two MODULO_N shards have distinct reader tasks. Even independent task numbering "
+                                  "for the scan and ColumnShardHashV1 cannot recover agreement.",
 }
 
 

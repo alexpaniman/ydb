@@ -311,7 +311,7 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
     if "witness_routing" in verdict:
         routing = verdict["witness_routing"]
         if (status != "COUNTEREXAMPLE" or not isinstance(verdict.get("witness"), dict)
-                or routing not in ("symbolic_tasks", "routing_independent", "dq_hash_v2_two_tasks")
+                or routing not in ("symbolic_tasks", "routing_independent", "dq_hash_v2_two_tasks", "column_shard_two_tasks")
                 or routing == "symbolic_tasks" and "witness_method" in verdict):
             raise OfflineError("invalid routing evidence for a counterexample")
     if "witness_method" in verdict:

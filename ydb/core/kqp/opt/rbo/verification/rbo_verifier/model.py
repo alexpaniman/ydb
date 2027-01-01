@@ -143,6 +143,13 @@ class Column:
 
 
 @dataclass(frozen=True, slots=True)
+class ModuloShards:
+    """Active, unsplit MODULO_N layout with one shard per remainder."""
+    keys: tuple[str, ...]
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
 class Table:
     name: str
     columns: tuple[Column, ...]
@@ -152,6 +159,7 @@ class Table:
     # Absent in legacy snapshots: no physical key identity may be inferred.
     primary_key: tuple[str, ...] | None = None
     uniform_column_shard_keys: tuple[str, ...] = ()
+    modulo_column_shards: ModuloShards | None = None
 
     def column_map(self) -> dict[str, Column]:
         return {column.name: column for column in self.columns}
@@ -1196,15 +1204,24 @@ def _shard_origin(stages, nodes, task_inputs, stage_id, path):
     _fail(path, "ColumnShardHashV1 requires a task-preserving path from a column-store scan")
 
 
-def uniform_scan_keys(scan: Scan, table: Table) -> tuple[str, ...]:
+def storage_scan_keys(scan: Scan, table: Table) -> tuple[str, ...]:
     """The storage hash input in scan output names, if fully visible."""
     names = {field.source: field.output for field in scan.columns}
-    if not all(k in names for k in table.uniform_column_shard_keys):
+    keys = table.modulo_column_shards.keys if table.modulo_column_shards else table.uniform_column_shard_keys
+    if not all(k in names for k in keys):
         return ()
-    return tuple(names[k] for k in table.uniform_column_shard_keys)
+    return tuple(names[k] for k in keys)
 
 
-def column_shard_routes(snapshot, schemas):
+@dataclass(frozen=True, slots=True)
+class ColumnShardRoute:
+    """Trace the task map separately from the rule for choosing a shard."""
+    source: str
+    keys: tuple[str, ...]
+    modulo: ModuloShards | None
+
+
+def column_shard_routes(snapshot, schemas) -> dict[str, ColumnShardRoute]:
     """Map each storage shuffle to the particular scan assigning its destination tasks."""
     graph = snapshot.stage_graph
     if graph is None or not any(e.hash_function == "ColumnShardHashV1" for e in graph.edges):
@@ -1227,12 +1244,13 @@ def column_shard_routes(snapshot, schemas):
         if other_join != join or not isinstance(nodes[join], (Join, MarkJoin)) or other_ordinal == ordinal:
             _fail(path, "ColumnShardHashV1 requires a sibling Map into the same join")
         source, scan = _shard_origin(stages, nodes, task_inputs, mapped.producer, path)
-        keys = uniform_scan_keys(scan, tables[scan.table])
+        table = tables[scan.table]
+        keys = storage_scan_keys(scan, table)
         if not keys:
-            _fail(path, "ColumnShardHashV1 requires the catalog's uniform shard keys in the scan output")
+            _fail(path, "ColumnShardHashV1 requires the catalog's uniform shard keys or explicit MODULO_N keys in the scan output")
         if tuple(schemas[producer][k].type for k in edge.keys) != tuple(schemas[scan.id][k].type for k in keys):
             _fail(path, "ColumnShardHashV1 key types must match the ordered storage keys")
-        routes[edge.id] = (source.id, keys)
+        routes[edge.id] = ColumnShardRoute(source.id, keys, table.modulo_column_shards)
     return routes
 
 
@@ -1336,12 +1354,19 @@ def validate_catalog(catalog: tuple[Table, ...], *, binary64_mode: bool) -> dict
         if not isinstance(table.uniform_column_shard_keys, tuple) or any(
                 not isinstance(name, str) for name in table.uniform_column_shard_keys):
             _fail(f"table {table.name!r}", "uniform shard keys must be an immutable tuple of column names")
-        if table.uniform_column_shard_keys:
-            keys = table.uniform_column_shard_keys
+        layout = table.modulo_column_shards
+        if layout is not None:
+            if (not isinstance(layout, ModuloShards) or type(layout.count) is not int or not 1 <= layout.count < 2**32
+                    or not isinstance(layout.keys, tuple) or not layout.keys
+                    or not all(isinstance(k, str) for k in layout.keys) or table.uniform_column_shard_keys):
+                _fail(f"table {table.name!r}", "require one active MODULO_N layout with keys and a positive shard count")
+        if table.uniform_column_shard_keys or layout:
+            keys = layout.keys if layout else table.uniform_column_shard_keys
+            kind = "MODULO_N" if layout else "uniform"
             if (not table.primary_key or table.derived_from is not None or not set(keys) <= set(table.primary_key)
                     or any(table_columns[k].type not in INTEGER_TYPES for k in keys)):
-                _fail(f"table {table.name!r}", "uniform shard keys must be physical integer primary-key columns")
-            _unique(keys, f"table {table.name!r} uniform shard keys")
+                _fail(f"table {table.name!r}", f"{kind} shard keys must be physical integer primary-key columns")
+            _unique(keys, f"table {table.name!r} {kind} shard keys")
     tables = {table.name: table for table in catalog}
     for table in catalog:
         if table.derived_from is None:

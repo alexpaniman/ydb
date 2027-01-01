@@ -1421,8 +1421,14 @@ the [replay](rbo_verifier/replay.py) ruled out.
   exclusion. Both checks are necessary. Inconsistent equations could
   make the second query vacuously UNSAT. The solver's original task
   choices never enter the second query. A failed trial cannot prove equality.
+* `column_shard_two_tasks` uses the same two checks with
+  [storage and exchange equations](rbo_verifier/column_shard.py).
+  It assumes two active MODULO_N shards with distinct reader tasks.
+  The solver can relabel the two tasks independently on each side.
+  Both numbering choices for each function must lead to a mismatch.
+  Replay uses one family of equations at a time.
 
-Ground evaluation assumes little-endian 64-bit YDB with the bundled libc++.
+HashV2 ground evaluation assumes little-endian 64-bit YDB with the bundled libc++.
 For each numeric key in order, combine the running hash (initially zero)
 with the unwrapped value hash or zero for NULL. Spread the result once
 and take its low bit. Float and Double use their stored IEEE bits, with
@@ -2272,8 +2278,8 @@ on the probe task in a broadcast join or at a common destination of equivalent
 hash keys. A Map from a final group retains the input shuffle's task indices
 when the group exposes every routing key. The join compares those keys in
 shuffle order and checks both hash versions. For a ColumnShardHashV1 shuffle
-into a join, the capture checks the scheme-cache version, uniform consistency
-hash, tablet order and active layout. Like the [task graph](../../../executer_actor/kqp_tasks_graph.cpp),
+into a join, the capture checks the scheme-cache version, hash function,
+tablet order and active layout. Like the [task graph](../../../executer_actor/kqp_tasks_graph.cpp),
 the [verifier](rbo_verifier/model.py) traces shard placement through the
 unique driving Map or StreamLookup at each stage. A lookup inherits the
 probe task. The storage layout of the fetched table supplies no evidence
@@ -2293,13 +2299,22 @@ equalities. It evaluates the actual conditional component. An extra,
 missing or null-safe test is outside this rule.
 
 The capture checks the layout of the probe independently of the hash
-chosen on the other side. With visible uniform keys, the [row evaluator](rbo_verifier/stages.py)
+chosen on the other side. With visible storage keys, the [row evaluator](rbo_verifier/stages.py)
 routes equal storage keys in one scan together. Only a ColumnShardHashV1
-exchange with the matching scan shares that routing function. A HashV2
-exchange can send matching rows to different tasks. A counterexample on
-these symbolic functions needs a runtime check to identify actual YDB
-destinations. An unsupported layout such as MODULO_N stays outside this
-model of shuffle elimination.
+exchange paired with a uniform consistency layout shares that function.
+A MODULO_N scan and the corresponding exchange have distinct functions.
+Other layouts and missing metadata prevent this inference.
+
+The [MODULO_N replay](ut/test_column_shard.py) concatenates present integer
+keys in storage order, in their original little-endian widths, up to 31 bytes.
+Both functions use XXH64 with seed zero. With two shards the
+[storage rule](../../../../tx/sharding/hash_modulo.cpp) selects `h % 2`.
+The [DQ exchange](../../../../../library/yql/dq/runtime/dq_output_consumer.cpp)
+selects `min(h / (UINT64_MAX / 2), 1)` with integer division. For each
+function only relative task equality within a scan is fixed on the sampled
+tuples. NULLs, larger keys, other shard counts and other functions remain
+symbolic. A mismatch under this weaker model also holds if the exchange
+uses the same shard-to-task mapping as the reader.
 
 The [join proof](rbo_verifier/physical_folding.py) separately traces the
 values of the ordered integer storage keys. It requires direct copies or

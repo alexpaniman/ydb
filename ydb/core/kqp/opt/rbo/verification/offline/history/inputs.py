@@ -1,8 +1,8 @@
 """Independently chosen inputs for each semantic fault.
 
 A Decimal cell is a scaled coefficient. Binary64 cells carry their exact
-bits. The shuffle tests use keys that separate on two DQ HashV2 outputs.
-Source placement remains symbolic.
+bits. The shuffle tests use keys that separate on two DQ HashV2 outputs
+or two MODULO_N shards. Task order remains symbolic for storage scans.
 """
 
 from rbo_verifier.decimal import NAN
@@ -47,6 +47,8 @@ INPUTS = {
     "full-null-group": NULL_GROUP,
     "exclusion-null-group": NULL_GROUP,
     "reversed-shuffle": {"a": [{"l": 1, "x": 2}], "b": [{"r": 1, "y": 2}]},
+    "storage-shuffle": {"a": [{"l": 2, "x": 1}, {"l": 4, "x": 2}],
+                        "b": [{"r": 2, "y": 1}, {"r": 4, "y": 2}]},
     "different-scales": {"decimal_left": [{"l": 1}], "decimal_right": [{"r": 10}]},
     "nan-packed": {"decimal_left": [{"l": NAN}], "decimal_right": [{"r": NAN}]},
     "late-key-cast": {"ints": [{"id": 1}], "decimals": [{"k": 100}]},

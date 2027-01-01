@@ -10,9 +10,25 @@ from __future__ import annotations
 from heapq import nsmallest
 from typing import Iterator, Mapping
 
-from . import decimal, dq_hash, floating, smt
+from . import column_shard, decimal, dq_hash, floating, smt
 from .problem import Problem
 from .types import FLOAT_TYPES, INTEGER_TYPES, STRING_TYPES, TEMPORAL_LAYOUTS, integer_bounds
+
+
+def shard_samples(problem: Problem, routes: tuple[column_shard.Routes, ...]):
+    """Try a conflicting pair of keys. A single key can always be relabeled."""
+    for slots in dict.fromkeys(route.slots for route in routes):
+        pair = column_shard.split_sample(slots)
+        if pair is None:
+            continue
+        hints = []
+        for rows in problem.witness.values():
+            hints.extend(smt.not_(row.present) for row in rows[2:])
+            for row, value in zip(rows, pair):
+                for cell in row.cells.values():
+                    if cell.type in slots:
+                        hints.extend((row.present, smt.not_(cell.is_null), smt.eq(cell.value, smt.int_value(value))))
+        yield smt.and_(*hints), tuple((slot, raw) for slot in slots for raw in pair)
 
 
 def shuffle_sample(problem: Problem) -> tuple[smt.Term, tuple[tuple[str, dq_hash.Payload], ...]]:

@@ -108,8 +108,11 @@ class HistoricalMutationsTest(unittest.TestCase):
         self.assertEqual(classify(target, dict(pair, replay_source="explicit")), "UNCONFIRMED")
 
     def test_hash_split_requires_actual_dq_evidence_in_both_runs_and_both_replays(self):
-        target = next(c for c in cases() if c.name == "full-null-group")
-        route = "dq_hash_v2_two_tasks"
+        self.check_routing("full-null-group", "dq_hash_v2_two_tasks", "column_shard_two_tasks")
+        self.check_routing("storage-shuffle", "column_shard_two_tasks", "dq_hash_v2_two_tasks")
+
+    def check_routing(self, name, route, other):
+        target = next(c for c in cases() if c.name == name)
         result = {"status": "COUNTEREXAMPLE", "row_bound": 2, "witness_routing": route}
         checks = [{"row_bound": n, "status": "DECLINED"} for n in (3, 10**18)]
         pair = {"kind": target.name, "verdict": result, "explicit": result, "replay_source": "verdict",
@@ -119,6 +122,7 @@ class HistoricalMutationsTest(unittest.TestCase):
             changed = dict(pair, **{field: dict(result, witness_routing="symbolic_tasks")})
             self.assertEqual(classify(target, changed), "UNCONFIRMED")
         self.assertEqual(classify(target, dict(pair, replay_routing=None)), "UNCONFIRMED")
+        self.assertEqual(classify(target, dict(pair, replay_routing=other)), "UNCONFIRMED")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_lossy_join_closure_has_exact_witness_with_two_slots_available(self):

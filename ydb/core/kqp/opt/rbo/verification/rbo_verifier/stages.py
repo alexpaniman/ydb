@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Callable, TypeAlias
 
-from . import aggregate, decimal, dq_hash, smt
+from . import aggregate, column_shard, decimal, dq_hash, smt
 from . import keys as key_facts
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import (
@@ -19,7 +19,7 @@ from .ir import (
     column_shard_routes,
     stage_input_slots,
     stage_task_counts,
-    uniform_scan_keys,
+    storage_scan_keys,
 )
 from .database import Database
 from .limit import limit_family
@@ -58,9 +58,24 @@ class Router:
         self.script = script
         self._sources: dict[tuple[str, int], smt.Term] = {}
         self._hashes: dict[tuple[str, tuple[str, ...]], smt.Function] = {}
+        self._two_shard_scans: list[Router] = []
 
-    def hash_v2_functions(self) -> dq_hash.Functions:
-        return tuple((slots, f) for (name, slots), f in self._hashes.items() if name == "HashV2")
+    def shard_router(self, *, two_modulo_shards: bool) -> Router:
+        private = Router(self.script)
+        if two_modulo_shards:
+            self._two_shard_scans.append(private)
+        return private
+
+    def routes(self) -> dq_hash.Routes:
+        return dq_hash.Routes(
+            hash_v2=tuple((slots, f) for (name, slots), f in self._hashes.items() if name == "HashV2"),
+            shards=tuple(
+                column_shard.Routes(slots, storage, exchange)
+                for scan in self._two_shard_scans
+                for (name, slots), storage in scan._hashes.items()
+                if name == "MODULO_N" and (exchange := scan._hashes.get(("ColumnShardHashV1", slots))) is not None
+            ),
+        )
 
     def source_task(self, table: str, slot: int) -> smt.Term:
         key = (table, slot)
@@ -131,8 +146,11 @@ class Evaluator:
         routes = column_shard_routes(self.snapshot, self.schemas)
         # Each scan has its own shard-to-task placement. Only the matching
         # shuffle inherits its mapping through the driving input.
-        self.shard_routers = {source: Router(router.script) for source, _ in routes.values()}
-        self.shuffle_routers = {edge: self.shard_routers[source] for edge, (source, _) in routes.items()}
+        self.shard_routers = {
+            source: router.shard_router(two_modulo_shards=layout is not None and layout.count == TASKS)
+            for source, layout in {route.source: route.modulo for route in routes.values()}.items()
+        }
+        self.shuffle_routers = {edge: self.shard_routers[route.source] for edge, route in routes.items()}
         # A local route is still deterministic for every key on this
         # edge. Its unknown block encoding supplies no cross-edge facts.
         for edge in local_hash_routes(self.graph, self.schemas):
@@ -266,7 +284,8 @@ class Evaluator:
         stored_key = key_facts.scan_unique_key(scan, table) if table.derived_from is None else None
         # Equal storage keys within this scan stay together even when the
         # opposite shuffle uses an unrelated hash function.
-        keys = uniform_scan_keys(scan, table) if stage.source_storage == "column" else ()
+        keys = storage_scan_keys(scan, table) if stage.source_storage == "column" else ()
+        storage_hash = "MODULO_N" if table.modulo_column_shards else "ColumnShardHashV1"
         if keys and stage.id not in self.shard_routers:
             self.shard_routers[stage.id] = Router(self.router.script)
 
@@ -274,7 +293,7 @@ class Evaluator:
             rows = []
             for slot, row in enumerate(relation.rows):
                 if keys:
-                    task = self.shard_routers[stage.id].key_task("ColumnShardHashV1", keys, row)
+                    task = self.shard_routers[stage.id].key_task(storage_hash, keys, row)
                 else:
                     task = self.router.source_task(scan.table, slot)
                 belongs = smt.not_(task) if task_index == 0 else task

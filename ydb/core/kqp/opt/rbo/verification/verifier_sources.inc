@@ -16,6 +16,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/bounds.py
     rbo_verifier/bundle.py
     rbo_verifier/cli.py
+    rbo_verifier/column_shard.py
     rbo_verifier/comparison_proofs.py
     rbo_verifier/conditional_proofs.py
     rbo_verifier/conditions.py

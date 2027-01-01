@@ -7,11 +7,12 @@ original symbolic routes, including collisions, for all key tuples.
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from enum import Enum, unique
 from itertools import islice, product
 from typing import Iterable, TypeAlias
 
-from . import floating, smt
+from . import column_shard, floating, smt
 from .types import FLOAT_TYPES, TEMPORAL_LAYOUTS, shuffle_payload_type
 
 
@@ -20,14 +21,29 @@ class RoutingEvidence(Enum):
     SYMBOLIC = "symbolic_tasks"
     INDEPENDENT = "routing_independent"
     HASH_V2 = "dq_hash_v2_two_tasks"
+    COLUMN_SHARD = "column_shard_two_tasks"
 
 
-# Only the shared DQ functions belong here. A private shard placement
-# (even if it happens to agree on the samples) must remain unconstrained.
+# Only the shared DQ functions belong here. Storage routes are private
+# to one scan and have a separate contract for replay.
 Functions: TypeAlias = tuple[tuple[tuple[str, ...], smt.Function], ...]
 Payload: TypeAlias = bool | int | None
 _NUMERIC = frozenset({"integer", "Decimal", "Bool", *FLOAT_TYPES, *TEMPORAL_LAYOUTS})
 _MASK = (1 << 64) - 1
+
+
+@dataclass(frozen=True, slots=True)
+class Routes:
+    """Only registered function calls are eligible for ground replay."""
+    hash_v2: Functions = ()
+    shards: tuple[column_shard.Routes, ...] = ()
+
+    def supports(self, kind: RoutingEvidence) -> bool:
+        if kind is RoutingEvidence.HASH_V2:
+            return bool(self.hash_v2)
+        if kind is RoutingEvidence.COLUMN_SHARD:
+            return bool(self.shards)
+        return kind in (RoutingEvidence.SYMBOLIC, RoutingEvidence.INDEPENDENT)
 
 
 def _mix(x: int) -> int:

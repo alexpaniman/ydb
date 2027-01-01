@@ -435,7 +435,7 @@ def validate_stage_graph(
             if (len(scans) != 1 or stage.inputs or stage.source_storage is not None or scan.storage is not None
                     or scan.pushed_limit is not None or scan.predicate is not None or scan.can_fail
                     or scan.predicate_columns or table.unique_keys or table.primary_key is not None
-                    or table.derived_from is not None or table.uniform_column_shard_keys):
+                    or table.derived_from is not None or table.uniform_column_shard_keys or table.modulo_column_shards):
                 _fail(stage_path, "AS_TABLE requires one unpartitioned parameter source")
         elif stage.source_storage is None and scans:
             _fail(f"{stage_path}.source_storage", "a scan stage must declare source storage")

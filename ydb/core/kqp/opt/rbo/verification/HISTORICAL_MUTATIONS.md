@@ -3,7 +3,7 @@
 The [optimizer team audit](OPTIMIZER_AUDIT.md) checks unedited captures,
 including faults already present at Initial and failures during execution.
 
-Of [29 named report items](#public-issue-sample), 14 have a matching
+Of [29 named report items](#public-issue-sample), 15 have a matching
 semantic counterexample and one has a schema difference. There are three
 separate ways to check the evidence.
 
@@ -51,11 +51,10 @@ Eighteen use a corrected plan, the other 38 compare the original to itself.
 
 | Outcome | Cases | Evidence |
 | --- | ---: | --- |
-| `DETECTED` | 43 | Normal and explicit evaluation both found a difference. A fresh explicit model confirmed the normal witness. Another confirmed a separately chosen input. |
+| `DETECTED` | 44 | Normal and explicit evaluation both found a difference. A fresh explicit model confirmed the normal witness. Another confirmed a separately chosen input. |
 | `SCHEMA_MISMATCH` | 2 | The public result type changed. |
 | `REJECTED` | 5 | A missing field, unresolved binding or duplicate name failed the expected admission check. |
 | `TIMING_HAZARD` | 2 | Both modes report the same Unwrap exclusion. A fixed input distinguishes early evaluation from checking returned rows. |
-| `OUTSIDE` | 1 | The required storage placement is unavailable. |
 | `EQUIVALENT` | 3 | Surplus work or changed estimates preserve the modeled outcomes. |
 
 A timeout, missing decoded witness, unconfirmed difference, disagreement
@@ -68,6 +67,10 @@ seven typed changes and five edits of native archives. The
 [Decimal routing test](routing_ut/decimal_shuffle_ut.cpp) checks that
 the coefficients of `1` and `1.0` reach different tasks. For FULL JOIN,
 integer keys `1` and `3` split, while `1` and `2` reach the same task.
+The `storage-shuffle` case requires `column_shard_two_tasks` on all four
+checks. With two reader tasks, Int32 keys `2` and `4` occupy separate
+MODULO_N shards. ColumnShardHashV1 sends their partners to the same task,
+so only one can match. The control explicitly shuffles both sides.
 Cases that rely on the placement of a source scan or a private shard
 mapping can still report [`symbolic_tasks`](TRUSTED_CORE.md#comparing-shuffle-keys).
 
@@ -169,8 +172,9 @@ Seven proved equivalent at two rows. These cover three wide limits, two
 safe distributions, the optional scalar COUNT and filtering NULL before Top.
 Two cases record specific gaps. Neither counts as a detection.
 
-* `storage-shuffle` fails export of execution evidence with a specific
-  co-partitioning error. The database lost a matching row on this input.
+* The earlier `storage-shuffle` archive lacks a storage layout and records
+  a specific co-partitioning error. It cannot provide the placement facts
+  needed by the typed test. The database lost a matching row on this input.
 * `unwrap-top` reaches both solvers. Both prove equivalence inside the
   modeled domain and report `UNKNOWN` because a required UNWRAP may see
   NULL. The suite records `DOMAIN_EXCLUSION` only for this exact diagnostic.
@@ -178,9 +182,9 @@ Two cases record specific gaps. Neither counts as a detection.
 
 Every confirmed difference also tests the structural prover at three
 and 10¹⁸ rows per table. Both domains contain the counterexample. An
-equivalence proof at either bound would contradict it. All 93 pairs
-(43 typed and 50 native) declined a direct proof at both bounds. The
-33 staged pairs also declined the separate bundle proof at both bounds.
+equivalence proof at either bound would contradict it. All 94 pairs
+(44 typed and 50 native) declined a direct proof at both bounds. The
+34 staged pairs also declined the separate bundle proof at both bounds.
 The report keeps these checks in `structural_checks` and fails the run
 on a contradiction or an incomplete check. No large table is instantiated.
 
@@ -315,12 +319,12 @@ authors and people who introduced a line are not used to infer discovery.
 
 | Reporter | Units | Replayed change matching the reported semantics | Original captures only | Related mutation only | Schema difference | Invalid-plan example | Timing hazard | Outside or no plan |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| alexpaniman | 22 | 10 | 1 | 0 | 1 | 3 | 1 | 6 |
+| alexpaniman | 22 | 11 | 1 | 0 | 1 | 3 | 1 | 5 |
 | Other reporters | 7 | 3 | 0 | 3 | 0 | 1 | 0 | 0 |
-| Total | 29 | 13 | 1 | 3 | 1 | 4 | 1 | 6 |
+| Total | 29 | 14 | 1 | 3 | 1 | 4 | 1 | 5 |
 
-**Fourteen units have a matching semantic counterexample** including the
-original TPC-DS captures. A fifteenth is an output schema defect. The three
+**Fifteen units have a matching semantic counterexample** including the
+original TPC-DS captures. A sixteenth is an output schema defect. The three
 related examples reproduce possible effects of an implementation error but
 do not establish its cause. Rejection of a hand-built invalid plan cannot
 detect an optimizer that aborts before exporting anything.
@@ -352,7 +356,7 @@ ROLLUP arms are identical. The archived full queries were also checked.
 | [#60166](https://github.com/ydb-platform/ydb/issues/60166) | `missing-hyperedge` | A CBO reorder omits an equality above LEFT. The repaired residual passes. |
 | [#60176](https://github.com/ydb-platform/ydb/issues/60176) | `null-safe-outer-reorder` | Null extension can match a NULL. Uses the regression shape from [#59855](https://github.com/ydb-platform/ydb/pull/59855). |
 | [#63075](https://github.com/ydb-platform/ydb/issues/63075) | `late-key-cast` | Int64 and Decimal are shuffled before conversion. Conversion on the sender passes. |
-| [#64058](https://github.com/ydb-platform/ydb/issues/64058) | `storage-shuffle` | Outside. Reproduced on YDB with MODULO_N placement. The checker refuses to assume uniform shard keys. |
+| [#64058](https://github.com/ydb-platform/ydb/issues/64058) | `storage-shuffle` | With two MODULO_N shards, the range hash loses a match. The same keys reproduced the loss on YDB. |
 | [#26611](https://github.com/ydb-platform/ydb/issues/26611) | `missing-join-key` | An unresolved key is rejected. A separate well-typed `wrong-key-pair` produces a difference, but the original failure was key arity. Counted once as invalid. |
 | [#45700](https://github.com/ydb-platform/ydb/issues/45700) | `stale-correlated-name` | Reject a stale outer variable after renaming. |
 | [#46623](https://github.com/ydb-platform/ydb/issues/46623) | `dead-shuffle-key` | Reject a column pruned while still referenced by an edge. |

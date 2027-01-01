@@ -19,7 +19,7 @@ from .model import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column,
     DECIMAL_KEY_ORDERS, EmptySource, ExistsSubplan, Expr, FORMAT, Filter, INTEGRAL_AVG_RANK_COMPARISON,
     INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, LateralApply, Limit, LookupKey, MarkJoin, MAX_BOUND_DEPTH,
-    MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS, OPAQUE_DOUBLE_FINGERPRINT_PREFIX, OuterBind, Plan,
+    MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS, ModuloShards, OPAQUE_DOUBLE_FINGERPRINT_PREFIX, OuterBind, Plan,
     PlanNode, PointLookup, Project, Projection, RESTRICTED_CONCAT_FINGERPRINT_PREFIX, STAGE_CONNECTION_FIELDS,
     ScalarSubplan, Scan, ScanColumn, Sort, SortOrder, Stage, StageEdge, StageGraph, StageOutput,
     Subplan, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey, VERSION, VarianceStateType,
@@ -538,7 +538,17 @@ def _parse_sort_order(value: Any, path: str) -> tuple[SortOrder, ...]:
 
 def _parse_table(value: Any, path: str) -> Table:
     obj = _object(value, path)
-    _keys(obj, {"name", "columns", "unique_keys"}, path, {"derived_from", "primary_key", "uniform_column_shard_keys"})
+    _keys(obj, {"name", "columns", "unique_keys"}, path,
+          {"derived_from", "primary_key", "uniform_column_shard_keys", "modulo_column_shards"})
+    modulo = None
+    if "modulo_column_shards" in obj:
+        where = f"{path}.modulo_column_shards"
+        layout = _object(obj["modulo_column_shards"], where)
+        _keys(layout, {"keys", "count"}, where)
+        modulo = ModuloShards(
+            tuple(_string(k, f"{where}.keys") for k in _array(layout["keys"], f"{where}.keys")),
+            _index(layout["count"], f"{where}.count"),
+        )
     raw_columns = _array(obj["columns"], f"{path}.columns")
     if not raw_columns:
         _fail(f"{path}.columns", "must not be empty")
@@ -572,6 +582,7 @@ def _parse_table(value: Any, path: str) -> Table:
         name=_string(obj["name"], f"{path}.name"),
         columns=tuple(columns),
         unique_keys=tuple(unique_keys),
+        modulo_column_shards=modulo,
         uniform_column_shard_keys=tuple(_string(item, f"{path}.uniform_column_shard_keys")
                                         for item in _array(obj.get("uniform_column_shard_keys", []),
                                                            f"{path}.uniform_column_shard_keys")),

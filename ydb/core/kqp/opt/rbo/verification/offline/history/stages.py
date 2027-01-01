@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from rbo_verifier.bounds import TableRowBounds
 from rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Expr, Limit, Sort, Stage, StageEdge, StageGraph, StageOutput,
+    Aggregate, AggregateTrait, Expr, Limit, ModuloShards, Sort, Stage, StageEdge, StageGraph, StageOutput, UniqueKey,
     WINDOW_RANK_FRAME, prepare_snapshot,
 )
 
@@ -72,13 +72,14 @@ def distribution():
                reference, dropped, rows=1, expected="REJECTED", rejection="column 'l' is not produced",
                control=replace(reference, stage_graph=graph))
 
+    a = replace(a, primary_key=("l",), unique_keys=(UniqueKey(("l",), False),),
+                modulo_column_shards=ModuloShards(("l",), 2))
     plain = plan((a, b), ("l",), left, right, replace(pairs, kind="inner"))
     both = routed(plain, ("l",), ("r",))
     kept = replace(both.stage_graph, edges=(connect("left", "join", 0, "map"),
                                            shuffle("right", "join", 1, "r", function="ColumnShardHashV1")))
-    yield Case("storage-shuffle", "issue/64058", "Drop a shuffle without an established storage routing contract",
-               plain, replace(plain, stage_graph=kept), rows=1, control=both,
-               expected="OUTSIDE", rejection="requires the catalog's uniform shard keys")
+    yield Case("storage-shuffle", "issue/64058", "Assume MODULO_N shards agree with ColumnShardHashV1",
+               plain, replace(plain, stage_graph=kept), rows=2, control=both)
 
 
 def decimals():

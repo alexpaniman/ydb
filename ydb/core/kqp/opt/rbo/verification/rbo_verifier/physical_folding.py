@@ -246,7 +246,10 @@ class _Placement:
                                  if field in row_bound.not_null_columns}
         self.merged_sources = {}
         self.routes = {}
-        self.shard_routes = column_shard_routes(snapshot, schemas) if schemas is not None else {}
+        # A MODULO_N scan inherits a task map, but the DQ shuffle
+        # selects a range of the hash. Only uniform layouts coincide.
+        storage = column_shard_routes(snapshot, schemas) if schemas is not None else {}
+        self.shard_routes = {edge: (route.source, route.keys) for edge, route in storage.items() if not route.modulo}
         self.local_routes = local_hash_routes(self.graph, schemas) if schemas is not None else frozenset()
         self.forwarded = {}
 

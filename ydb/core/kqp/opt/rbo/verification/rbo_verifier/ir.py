@@ -21,7 +21,7 @@ from .model import (  # noqa: F401
     LateralApply, Limit, LookupKey, MAX_BOUND_DEPTH, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS,
     MAX_WHOLE_PARTITION_WINDOWS_PER_SNAPSHOT, MAX_WINDOW_RANKS_PER_PROJECT, MAX_WINDOW_RANKS_PER_SNAPSHOT,
     MAX_WINDOW_ROWS_PER_PROJECT, MAX_WINDOW_ROWS_PER_SNAPSHOT, MAX_WINDOW_ROWS_PROJECTS_PER_SNAPSHOT, MarkJoin,
-    NATIVE_UDF_FINGERPRINT_PREFIX, NativeContextBoundary, NativePartitionStep, NativeWindowProgram,
+    ModuloShards, NATIVE_UDF_FINGERPRINT_PREFIX, NativeContextBoundary, NativePartitionStep, NativeWindowProgram,
     OPAQUE_DOUBLE_FINGERPRINT_PREFIX, OPAQUE_FINGERPRINT_PREFIX, OPERATOR_PHASES, OuterBind, Plan, PlanNode,
     PointLookup, Project, Projection, Q51_PRICE_TYPE, Q51_WINDOW_NAMES, RE2_FILTER_PREFIX,
     RESTRICTED_CONCAT_FINGERPRINT_PREFIX, RequiredGroupBound, ResultObservation, STAGE_CONNECTION_FIELDS,
@@ -35,7 +35,7 @@ from .model import (  # noqa: F401
     _string, _unique, _validate_limit_literal, _validate_literal, _validate_parameter,
     _validate_stored_column, binary64_average_state, checked_concat_corridor, column_scan_limit,
     column_shard_routes, decode_table_identity, expression_columns, has_bound_body, plan_node_inputs,
-    query_parameters, snapshot_expressions, stage_input_slots, uniform_scan_keys, uses_binary64, validate_catalog,
+    query_parameters, snapshot_expressions, stage_input_slots, storage_scan_keys, uses_binary64, validate_catalog,
 )
 from .plan_schema import resolve_physical_keys
 from .snapshot import Snapshot, validate_snapshot

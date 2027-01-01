@@ -250,7 +250,7 @@ class Evaluation:
             compared_terminal_inputs=compared_terminal_inputs,
             model=ModelSemantics.encoded(
                 self.database, scalar, omitted_text_error=omitted_text_error,
-                routes=self.router.hash_v2_functions() if self._staged else None,
+                routes=self.router.routes() if self._staged else None,
             ),
             parameters=scalar.parameters, list_parameters=scalar.list_parameters,
         )

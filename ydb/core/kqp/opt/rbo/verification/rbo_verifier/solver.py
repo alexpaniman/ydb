@@ -358,8 +358,7 @@ def _verdict(problem: Problem, query: SolverQuery, *, fixed_input: bool) -> Resu
     if problem.semantic_proof or not problem.witness_check.accepts(replay):
         raise SolverError("solver evidence does not establish a witness under this comparison's semantics")
     routing = query.routing
-    if ((routing is not None and problem.model.routes is None)
-            or (routing is RoutingEvidence.HASH_V2 and not problem.model.routes)):
+    if routing is not None and (problem.model.routes is None or not problem.model.routes.supports(routing)):
         raise SolverError("routing evidence does not match the encoded task assignments")
     if problem.model.routes is not None and routing is None:
         routing = RoutingEvidence.SYMBOLIC
