@@ -3408,18 +3408,27 @@ class LogicalCongruenceTest(unittest.TestCase):
         partial, = inline(validated, (second,))
         self.assertEqual(partial.plan.subplans, (second,))
         self.assertEqual(verdict(partial), "VERIFIED_BOUNDED")
-        first_step, after = inline(validated, ())
+        first_step, after, extended = inline(validated, ())
         self.assertEqual(first_step, partial)
         self.assertEqual(verdict(after), "VERIFIED_BOUNDED")
+        self.assertEqual(verdict(extended), "VERIFIED_BOUNDED")
+        self.assertEqual(correlated_bag_observation(validated, ValidatedPlan(extended), 10**18), "bag")
+        # The second set of probes can instead read the extended rows.
+        domains = [n for n in extended.plan.nodes if isinstance(n, Aggregate) and not n.aggregates]
+        self.assertEqual(sum(getattr(extended.plan.node_map()[n.input], "input", None) == old.input
+                             for n in domains), 1)
         domains = [n for n in after.plan.nodes if isinstance(n, Aggregate) and not n.aggregates]
         # Both sets of lookup keys come directly from the original rows.
         self.assertEqual(sum(getattr(after.plan.node_map()[n.input], "input", None) == old.input
                              for n in domains), 2)
-        output = after.plan.node_map()[project.id]
-        first_value, second_value = output.columns
-        wrong = replace(output, columns=(first_value, replace(second_value, expression=first_value.expression)))
-        self.assertEqual(verdict(replace(after, plan=replace(after.plan, nodes=tuple(
-            wrong if n == output else n for n in after.plan.nodes)))), "COUNTEREXAMPLE")
+        for variant in (after, extended):
+            output = variant.plan.node_map()[project.id]
+            first_value, second_value = output.columns
+            wrong = replace(output, columns=(first_value, replace(second_value, expression=first_value.expression)))
+            corrupt = tuple(wrong if n == output else n for n in variant.plan.nodes)
+            mutant = replace(variant, plan=replace(variant.plan, nodes=corrupt))
+            self.assertIsNone(correlated_bag_observation(validated, ValidatedPlan(mutant), 10**18))
+            self.assertEqual(verdict(mutant), "COUNTEREXAMPLE")
         # A sibling taking an arbitrary first value cannot be evaluated once
         # for all equal outer parameters.
         one = Expr("literal", result_type="Uint64", nullable=False, value=1)

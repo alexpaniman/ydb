@@ -5258,6 +5258,11 @@ use the original input to enumerate lookup keys. Each earlier lookup
 preserves every outer occurrence. Its distinct marker lookup contributes
 one row and its global counts, if needed, contribute exactly one even
 on empty input. Each expression retains its own match and NULL evidence.
+An alternative expansion can read the entire preceding result to collect
+its keys. Both inputs contain the same outer occurrences. The verifier
+only extends one prefix of calls, so it avoids trying every combination
+of these choices. A prior call that remains in the source must still
+match the target, for example through a direct mark join.
 
 The [reattachment check](rbo_verifier/types.py) asks whether every key
 matches an exact copy of itself. An ordinary equality can lose a NULL

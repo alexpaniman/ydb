@@ -106,24 +106,37 @@ def sibling_probes(validated, after, row_bound):
     consumer = nodes[next(iter(sites))]
     domain = (consumer.input if isinstance(consumer, Project)
               and all(isinstance(s, InSubplan) and not s.dependencies for s in plan.subplans) else None)
+    original = validated
     for selected in plan.subplans:
         if selected.binding in survivors:
             continue
         sub = next(s for s in validated.snapshot.plan.subplans if s.binding == selected.binding)
-        forms = (membership_values(validated, row_bound, sub, domain_input=domain) if isinstance(sub, InSubplan)
-                 else domain_exists_probes(validated, sub))
-        form = next(forms, None)
-        if form is None:
-            # The algebra can compare a surviving call with its target form
-            # directly, for example EXISTS with COUNT over a nonempty prefix.
-            continue
+        prefix = _next_probe(validated, sub, row_bound, domain)
+        if prefix is not None:
+            yield prefix
+        if (validated is not original and isinstance(consumer, Project)
+                and isinstance(selected, InSubplan) and not selected.dependencies):
+            # A later IN may read the entire preceding result, or the
+            # earlier call may already match a mark join directly. Try
+            # this one alternative without branching the prefix search.
+            base, call = (validated, sub) if domain is not None else (original, selected)
+            alternative = _next_probe(base, call, row_bound)
+            if alternative is not None:
+                yield alternative
+        if prefix is not None:
+            validated = prefix
+
+
+def _next_probe(validated, sub, row_bound, domain=None):
+    forms = (membership_values(validated, row_bound, sub, domain_input=domain) if isinstance(sub, InSubplan)
+             else domain_exists_probes(validated, sub))
+    form = next(forms, None)
+    if form is not None:
         try:
-            validated = ValidatedPlan(form)
+            return ValidatedPlan(form)
         except SnapshotError:
-            return
-        # A later IN may already match a direct semijoin. Comparing here
-        # avoids building a second, unnecessary domain for that predicate.
-        yield validated
+            pass
+    return None
 
 
 def _matching_parameters(validated, sub, outer, names, fresh, *, inner_keys):

@@ -5,7 +5,7 @@ from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.boolean_lookup import (
-    bound_boolean_filters, membership_values,
+    bound_boolean_filters, membership_values, sibling_probes,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, Expr, Filter, InSubplan, Join, JoinKey, OuterBind, Plan, Project, Projection, Scan, ScanColumn,
@@ -132,3 +132,20 @@ class BooleanLookupTest(unittest.TestCase):
         self.assertEqual(len(list(bound_boolean_filters(ValidatedPlan(active), row_bound=LARGE))), 1)
         witness = {"A": [{"k": 1, "v": 2}], "B": [{"k": 1, "v": 2}], "C": [{"k": 1, "v": 0}]}
         self.check(active, compact.snapshot, witness=witness)
+
+    def test_prior_membership_can_stay_direct(self):
+        initial = source(projected=True)
+        first, = initial.plan.subplans
+        read_c = read("C", "ck", "cv")
+        second = InSubplan("other", read_c.id, first.lookup, replace(first.output, column="cv"), ("use",), True)
+        use = initial.plan.node_map()["use"]
+        both = replace(use, columns=(*use.columns, Projection("extra", field(second.binding))))
+        plan = replace(initial.plan, nodes=(*initial.plan.nodes[:-1], read_c, both),
+                       subplans=(first, second), output=("result", "extra"))
+        initial = replace(initial, tables=(*initial.tables, table("C")), plan=plan)
+        target = replace(initial, plan=replace(plan, subplans=()))
+        direct, = (v.snapshot for v in sibling_probes(ValidatedPlan(initial), target, LARGE)
+                   if v.snapshot.plan.subplans == (first,))
+        self.check(initial, direct, bound=1)
+        wrong = change(direct, both, columns=(both.columns[0], Projection("extra", field(first.binding))))
+        self.check(initial, wrong, witness={"A": [{"k": 1, "v": 2}], "B": [], "C": [{"k": 1, "v": 2}]})
