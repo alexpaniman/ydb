@@ -16,7 +16,7 @@ from .errors import RelationError, VerificationError
 from .ir import Aggregate, Project, Snapshot, query_parameters, snapshot_expressions
 from .methods import Method
 from .problem import Problem, assemble_problem
-from .outcomes import FamilyMismatch, MismatchBranch, ScalarGuard, ScheduleProof, Side
+from .outcomes import FamilyMismatch, MismatchBranch, ScalarGuard, ScheduleProof, Side, UnwrapGuard
 from .database import Database
 from .family_comparison import successful_family_reachable
 from .relation import Evaluator
@@ -150,6 +150,9 @@ def required_totality_observer(
 
     def observe(scope: str, node_id: str, source: RelationFamily) -> None:
         checks = checked[node_id]
+        # Nested invocations and stages have no unconditional logical
+        # site. They cannot supply a premise for a support reduction.
+        root = context.snapshot.stage_graph is None and scope == f"{boundary}:logical"
         if checks.non_null:
             name = f"{boundary}:string_unwrap_non_total:{scope}:{node_id}"
             predicate = successful_family_reachable(
@@ -159,7 +162,8 @@ def required_totality_observer(
                     for row in relation.rows for column in checks.non_null
                 )),
             )
-            exclusions.append(MismatchBranch(name, predicate, "a required unwrap may receive NULL"))
+            unwrap = UnwrapGuard(side, node_id, checks.non_null) if root else None
+            exclusions.append(MismatchBranch(name, predicate, "a required unwrap may receive NULL", unwrap_guard=unwrap))
         if checks.scalar_counts:
             name = f"{boundary}:scalar_cardinality_non_total:{scope}:{node_id}"
             predicate = successful_family_reachable(
@@ -170,10 +174,6 @@ def required_totality_observer(
                     for row in relation.rows for guard in checks.scalar_counts
                 )),
             )
-            # A nested invocation can be disabled by an outer row guard.
-            # Only an unconditionally observed logical producer can bound
-            # an independent scalar call elsewhere in the plan.
-            root = context.snapshot.stage_graph is None and scope == f"{boundary}:logical"
             site = ScalarGuard(side, node_id if root else None)
             exclusions.append(MismatchBranch(name, predicate, "a scalar subquery cardinality guard may fail",
                                              scalar_guard=site))

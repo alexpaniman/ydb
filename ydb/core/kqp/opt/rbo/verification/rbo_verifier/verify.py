@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Callable, TypeAlias
 
-from . import admission, evaluation, join_lifting, logical_scalar, smt, terminal_order
+from . import admission, evaluation, join_lifting, logical_scalar, smt, terminal_order, unwrap_guard
 from .admission import ValidatedPair, native_context_requirement
 from .analysis import AnalysisError, analyze_validated
 from .bounds import RowBound, at_most_rows, default_rows, validate_domain
@@ -352,7 +352,7 @@ class _Singleton:
     rows = 1
 
 
-_Reduction = _Singleton | join_lifting.JoinSupport | logical_scalar.GuardReduction
+_Reduction = _Singleton | join_lifting.JoinSupport | logical_scalar.GuardReduction | unwrap_guard.UnwrapReduction
 
 
 def _row_reduction(request: _Request, inputs: _Inputs) -> _Reduction | None:
@@ -369,6 +369,8 @@ def _row_reduction(request: _Request, inputs: _Inputs) -> _Reduction | None:
         shape = single_row_shape(before, allow_bag=allow_bag)
         if shape is not None and shape == single_row_shape(after):
             return _Singleton(shape.method)
+        if inputs.logical is not None and (unwrap := unwrap_guard.guard_reduction(inputs.logical)):
+            return unwrap
         if maximum > 2 and inputs.logical is not None:
             if allow_bag and (support := join_lifting.certify(request.roots)) is not None:
                 return support
@@ -422,6 +424,10 @@ def _compare_rows(
 ) -> tuple[FamilyMismatch, Method | None] | None:
     """A reduced guard database can only answer the exact sites it covers."""
     scalar = state.scalar
+    if isinstance(reduction, unwrap_guard.UnwrapReduction):
+        if not reduction.covers(state.domain_exclusions()):
+            return None
+        return discharged_mismatch(Method.GUARDED), Method.GUARDED
     if isinstance(reduction, logical_scalar.GuardReduction):
         if ordered is not False or not reduction.covers(state.domain_exclusions()):
             raise VerificationError("reduced scalar guard obligations differ from the proved sites")
@@ -486,7 +492,8 @@ def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) -> P
         from .row_lifting import function_condition
         problem = replace(problem, equivalence_condition=function_condition(request.originals[0], reduction.folded))
     children = ()
-    if isinstance(reduction, (_Singleton, join_lifting.JoinSupport)) and reduction.check is not None:
+    if (isinstance(reduction, (_Singleton, join_lifting.JoinSupport, unwrap_guard.UnwrapReduction))
+            and reduction.check is not None):
         children = (reduction.check,)
     check = step(method.code if method else "symbolic_rows", children)
     if inputs.terminals is not None:

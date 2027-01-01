@@ -52,19 +52,24 @@ class CheckedKeys:
 
     def successful_inputs(self, snapshot: Snapshot) -> Snapshot | None:
         """On databases without a failure this new filter passes every row."""
-        assert snapshot.stage_graph is None
-        name = self.project + ".present"
-        if name in snapshot.plan.node_map():
-            return None
-        tests = tuple(Expr("exists", (Expr("column", column=k),)) for k, _ in self.columns)
-        present = Filter(name, self.scan, tests[0] if len(tests) == 1 else Expr("and", tests))
-        nodes = []
-        for node in snapshot.plan.nodes:
-            if node.id == self.project:
-                nodes.append(present)
-                node = replace(node, input=present.id)
-            nodes.append(node)
-        return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes)))
+        return checked_input(snapshot, self.project, self.scan, tuple(k for k, _ in self.columns))
+
+
+def checked_input(snapshot: Snapshot, project: str, source: str, columns: tuple[str, ...]) -> Snapshot | None:
+    """Insert a presence test immediately below the original Unwrap site."""
+    assert snapshot.stage_graph is None
+    name = project + ".present"
+    if name in snapshot.plan.node_map():
+        return None
+    tests = tuple(Expr("exists", (Expr("column", column=k),)) for k in columns)
+    present = Filter(name, source, tests[0] if len(tests) == 1 else Expr("and", tests))
+    nodes = []
+    for node in snapshot.plan.nodes:
+        if node.id == project:
+            nodes.append(present)
+            node = replace(node, input=present.id)
+        nodes.append(node)
+    return replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes)))
 
 
 def demanded_keys(snapshot: Snapshot, nodes) -> CheckedKeys | None:

@@ -67,6 +67,21 @@ class ScalarGuard:
 
 
 @dataclass(frozen=True, slots=True)
+class UnwrapGuard:
+    """Local input columns whose NULLs exclude an invocation of a logical Map."""
+
+    side: Side
+    node: str
+    columns: tuple[str, ...]
+
+    def __post_init__(self):
+        if self.side not in ("before", "after") or not isinstance(self.node, str) or not self.node:
+            raise ValueError("invalid unwrap guard site")
+        if type(self.columns) is not tuple or not self.columns or not all(isinstance(k, str) and k for k in self.columns):
+            raise ValueError("an unwrap guard must identify all checked columns")
+
+
+@dataclass(frozen=True, slots=True)
 class MismatchBranch:
     """One solver query. Its containing portfolio determines how to interpret SAT."""
 
@@ -75,6 +90,7 @@ class MismatchBranch:
     domain_reason: str | None = None
     _: KW_ONLY
     scalar_guard: ScalarGuard | None = None
+    unwrap_guard: UnwrapGuard | None = None
     witness_error_side: Side | None = None
 
     def __post_init__(self):
@@ -82,10 +98,13 @@ class MismatchBranch:
             raise ValueError("a solver branch needs a Boolean predicate")
         if self.scalar_guard is not None and not isinstance(self.scalar_guard, ScalarGuard):
             raise ValueError("a scalar exclusion needs a typed guard")
+        if self.unwrap_guard is not None and (
+                not isinstance(self.unwrap_guard, UnwrapGuard) or self.scalar_guard is not None):
+            raise ValueError("an unwrap exclusion needs its own typed guard")
         if self.witness_error_side is not None:
             if self.witness_error_side not in ("before", "after"):
                 raise ValueError("invalid error witness side")
-            if self.scalar_guard is not None or self.domain_reason is not None:
+            if self.scalar_guard is not None or self.unwrap_guard is not None or self.domain_reason is not None:
                 raise ValueError("a domain exclusion cannot certify a witness")
 
     def unread_failure(self, demanded: smt.Term, *, paged: bool = False) -> MismatchBranch:
@@ -101,7 +120,8 @@ class MismatchBranch:
 
 
 def _check_alternative(branch: MismatchBranch) -> None:
-    if not isinstance(branch, MismatchBranch) or branch.domain_reason is not None or branch.scalar_guard is not None:
+    if (not isinstance(branch, MismatchBranch) or branch.domain_reason is not None
+            or branch.scalar_guard is not None or branch.unwrap_guard is not None):
         raise ValueError("an exact mismatch needs semantic branches without domain exclusions")
 
 

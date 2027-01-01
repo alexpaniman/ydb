@@ -5929,6 +5929,27 @@ result slot again under the proposed restrictions. It reports these
 premises and replay arguments separately. The original inconclusive
 verdict stands.
 
+### Checking a nullable input before discarding rows
+
+A checked `Unwrap` in a row-local projection above a scan can encounter
+a NULL that never appears in the final page. The
+[logical reduction](rbo_verifier/unwrap_guard.py) keeps a separate
+[obligation](rbo_verifier/outcomes.py) for each side, projection and
+exact tuple of checked input fields. Any violating occurrence can be
+kept on its own because every operation below that site is total and
+row-local. A limit, join, window or earlier partial projection on this
+path prevents the argument.
+
+On the admitted domain, a filter requiring every checked field to be
+present just before that projection passes every input. Revalidate
+both plans with those filters and compare the entire result, including
+any order and page, at the requested bound. Only then may the solver
+check each original NULL obligation with one row per table. Any missing,
+duplicate, extra or altered obligation invalidates the reduction. A
+reachable NULL leaves the result inconclusive. The
+[negative controls](ut/test_unwrap_guard.py) include a reversed sort
+which needs two input rows to expose.
+
 ### Checked DISTINCT keys
 
 A direct Unwrap can fail on a present NULL. The
