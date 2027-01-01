@@ -8,9 +8,11 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, floating, smt, smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_stability import AggregateFacts, stable_aggregate
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Relation, Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.snapshot_reader import parse_expression
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, replay_input, solve
+from .test_double_distinct import _evaluator
 from .test_double_reduction import _raw
 from .test_integral_average import SOLVER
 
@@ -78,15 +80,16 @@ class Binary32Test(unittest.TestCase):
                     self.assertEqual({v.value.atom for v in winners}, {x for x in present if rank(x) == best})
 
     def test_float_admission_has_separate_width_and_arithmetic_checks(self):
-        for change in ("mode", "phase", "distinct", "type", "sum"):
+        for change in ("mode", "partial_distinct", "type", "sum", "unwrap"):
             raw = group("sum" if change == "sum" else "max")
             node = raw["plan"]["nodes"][-1]
             if change == "mode":
                 del raw["semantic_mode"]
-            if change == "phase":
+            if change == "partial_distinct":
                 node["phase"] = "intermediate"
-            if change == "distinct":
                 node["aggregates"][0]["distinct"] = True
+            if change == "unwrap":
+                node["aggregates"][0]["unwrap"] = True
             if change == "type":
                 node["aggregates"][0]["type"] = "Double"
             with self.subTest(change=change), self.assertRaises(SnapshotError):
@@ -94,6 +97,32 @@ class Binary32Test(unittest.TestCase):
         for payload in ("00", "0000000000000000", "7FC00000", 0):
             with self.assertRaises(SnapshotError):
                 parse_expression({"kind": "literal", "type": "Float", "value": {"bits": payload}}, "value")
+
+    def test_float_choices_keep_the_declared_width(self):
+        for op in ("min", "max", "some"):
+            raw = group(op)
+            node = raw["plan"]["nodes"][-1]
+            trait, = node["aggregates"]
+            if op != "some":
+                trait.update(distinct=True)
+            plan = parse_snapshot(raw)
+            self.assertEqual(plan.output_schema()[0].type, "Float")
+
+    def test_float_distinct_counts_exhaustive_triples(self):
+        raw = group("count")
+        raw["plan"]["nodes"][-1]["aggregates"][0].update(type="Uint64", nullable=False, distinct=True)
+        plan = parse_snapshot(raw)
+        evaluator = _evaluator(plan)
+        # A missing value does not count. Neither the zero sign nor a
+        # different NaN payload may add a new class.
+        for items in itertools.product((None, 0, 1 << 31, 0x7fc00001, 0xffc00002, 0x7f800000, 1), repeat=3):
+            rows = tuple(Row(smt.TRUE, {"v": Value("Float", smt.bool_value(v is None), smt.int_value(v or 0))})
+                         for v in items)
+            relation = Relation(plan.tables[0].columns, rows)
+            counted, = evaluator.aggregates.reduce(plan.plan.nodes[-1], relation).rows
+            present = (decode(v) for v in items if v is not None)
+            expected = {"nan" if math.isnan(v) else v for v in present}
+            self.assertEqual(counted.values["avg"].value.atom, len(expected), items)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_hash_classes_equal_exactly_the_aggregate_peers(self):

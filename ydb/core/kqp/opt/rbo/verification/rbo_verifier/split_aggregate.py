@@ -6,12 +6,12 @@ from .ir import Aggregate
 from .logical_congruence import proven_observation
 from .projection_congruence import projected_observation
 from .split_aggregate_inputs import collapse_for_bag_proof
-from .types import DOUBLE, INTEGER_TYPES, is_exact_group_type
+from .types import FLOAT_TYPES, INTEGER_TYPES, is_exact_group_type
 
 
-def _has_binary64_partials(plan):
+def _has_floating_partials(plan):
     return any(isinstance(n, Aggregate) and n.phase == "intermediate"
-               and any(plan.schemas[n.input][t.input].type == DOUBLE or integral_average_input(t)
+               and any(plan.schemas[n.input][t.input].type in FLOAT_TYPES or integral_average_input(t)
                        for t in n.aggregates)
                for n in plan.snapshot.plan.nodes)
 
@@ -51,7 +51,7 @@ def split_aggregate_observation(before, after, row_bound, *, exact_avg_inputs=Fa
         return None
     if left is before and right is after:
         return None
-    if ((_has_binary64_partials(before) or _has_binary64_partials(after))
+    if ((_has_floating_partials(before) or _has_floating_partials(after))
             and _stable_split(before, left, row_bound) and _stable_split(after, right, row_bound)):
         result = projected_observation(left, right, require_layout_change=False)
         if result == "bag":

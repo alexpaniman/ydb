@@ -4,7 +4,7 @@ from .analysis import ValidatedPlan
 from .ir import Filter, Plan, Scan, ScanColumn, Snapshot, SnapshotError, Table
 from .logical_congruence import proven_observation
 from .some_selection import Selection, selection
-from .types import DOUBLE
+from .types import FLOAT_TYPES
 
 
 def _input(s: Selection):
@@ -13,9 +13,9 @@ def _input(s: Selection):
     With no keys or other constraints this includes every projected row.
     Validation fails if a predicate reads a dropped field. Equal filtered
     bags then keep exactly the same occurrences of every input tuple,
-    including its unobserved Double payloads.
+    including its unobserved floating payloads.
     """
-    table = Table(s.table.name, tuple(c for c in s.table.columns if c.type != DOUBLE), ())
+    table = Table(s.table.name, tuple(c for c in s.table.columns if c.type not in FLOAT_TYPES), ())
     columns = tuple(ScanColumn(c.name, c.name) for c in table.columns)
     nodes = [Scan("source", s.table.name, columns, None, None)]
     for i, predicate in enumerate(s.predicates):

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Mapping
 
 from . import decimal, products
 from .types import (
-    DOUBLE, FLOAT, FLOAT_TYPES, INTEGER_TYPES, OPAQUE_INPUT_TYPES, VOID, integer_bounds, is_exact_group_type, sum_result_type,
+    DOUBLE, FLOAT_TYPES, INTEGER_TYPES, OPAQUE_INPUT_TYPES, VOID, integer_bounds, is_exact_group_type, sum_result_type,
 )
 from .model import (
     AGGREGATE_FUNCTIONS, AGGREGATE_STATES,
@@ -62,11 +62,11 @@ def infer_aggregate_schema(
                  and not t.unwrap and t.state is None for t in node.aggregates)
     # DistinctAll returns aliases of the chosen tuple, validated below.
     staged_keys = snapshot.stage_graph is not None and count_op is not None and (node.distinct_all or counts)
+    floating_keys = binary64_mode and (logical_group or staged_keys)
     for key in node.keys:
         if key not in input_schema:
             _fail(f"node {node.id!r}.keys", f"column {key!r} is not available")
         key_type = input_schema[key].type
-        floating_keys = binary64_mode and (logical_group or key_type == DOUBLE and staged_keys)
         if key_type in OPAQUE_INPUT_TYPES or key_type in FLOAT_TYPES and not floating_keys:
             _fail(f"node {node.id!r}.keys", f"aggregate keys may not consume {key_type}")
     if not node.aggregates:
@@ -134,32 +134,30 @@ def _result_column(
     staged: bool,
 ) -> Column:
     """Check one reduction's input, state and output contract."""
-    logical_double = binary64_mode and not staged and node.phase == "undefined"
+    logical_float = binary64_mode and not staged and node.phase == "undefined"
     integral_average = trait.integral_average
-    double_reduction = trait.floating_reduction and trait.output_type == DOUBLE
-    float_extremum = trait.floating_reduction and trait.output_type == FLOAT
-    if float_extremum and (not logical_double or trait.distinct or trait.unwrap or node.distinct_all):
-        _fail(trait_path, "Float extrema require a plain logical reduction in explicit binary64 mode")
-    if double_reduction and (not binary64_mode or (staged and node.phase not in {"intermediate", "final"})
-                             or trait.unwrap or node.distinct_all):
-        _fail(trait_path, f"Double {trait.function} requires binary64 mode and a checked reduction phase")
+    # MIN and MAX select an original payload at either width. Only
+    # Double has a SUM or AVG schedule (AggregateTrait.floating_reduction).
+    if trait.floating_reduction and (not binary64_mode or (staged and node.phase not in {"intermediate", "final"})
+                                     or trait.unwrap or node.distinct_all):
+        _fail(trait_path, f"{trait.output_type} {trait.function} requires binary64 mode and a checked reduction phase")
     variance = trait.function == "stddev_samp"
     if variance and not binary64_mode:
         _fail(trait_path, "stddev_samp requires explicit binary64 semantics")
-    double_count = (binary64_mode and trait.function == "count"
-                    and not trait.unwrap and trait.state is None and node.phase != "final")
+    floating_count = (binary64_mode and trait.function == "count"
+                      and not trait.unwrap and trait.state is None and node.phase != "final")
     # SOME copies the chosen bits, even for NaNs and signed zeros.
     # It uses the group's shared visit order without any arithmetic.
-    double_some = (trait.function == "some" and input_column.type == DOUBLE and binary64_mode
-                   and (logical_double or staged and node.phase in {"intermediate", "final"}))
-    if input_column.type == DOUBLE and not (
-        (integral_average and node.phase == "final") or double_reduction or variance or double_count
-        or double_some or node.distinct_all and trait.function == "distinct"
+    floating_some = (trait.function == "some" and input_column.type in FLOAT_TYPES and binary64_mode
+                     and (logical_float or staged and node.phase in {"intermediate", "final"}))
+    if input_column.type in FLOAT_TYPES and not (
+        (integral_average and node.phase == "final") or trait.floating_reduction or variance or floating_count
+        or floating_some or node.distinct_all and trait.function == "distinct"
     ):
-        _fail(trait_path, "aggregate inputs may not consume Double")
-    if trait.output_type == DOUBLE and not (
-            integral_average or double_reduction or variance or double_some or node.distinct_all):
-        _fail(trait_path, "aggregates may not produce Double")
+        _fail(trait_path, f"aggregate inputs may not consume {input_column.type}")
+    if trait.output_type in FLOAT_TYPES and not (
+            integral_average or trait.floating_reduction or variance or floating_some or node.distinct_all):
+        _fail(trait_path, f"aggregates may not produce {trait.output_type}")
     if input_column.type == VOID and (
         node.distinct_all
         or trait.input in node.keys
@@ -204,14 +202,14 @@ def _result_column(
     # The representatives of a floating equivalence class can
     # differ in bits. COUNT ignores this choice. Other direct
     # reductions need their own visit of the surviving values.
-    double_distinct = (
-        input_column.type == DOUBLE and logical_double and not trait.unwrap
-        and (double_count or double_reduction or len(node.aggregates) == 1 and variance)
+    floating_distinct = (
+        input_column.type in FLOAT_TYPES and logical_float and not trait.unwrap
+        and (floating_count or trait.floating_reduction or len(node.aggregates) == 1 and variance)
     )
     if (
         trait.distinct
         and not node.distinct_all
-        and not double_distinct
+        and not floating_distinct
         and not integer_distinct
         and not distinct_average
         and not distinct_deviation
@@ -224,7 +222,7 @@ def _result_column(
             "integer, String/Utf8 or nullable canonical Decimal with non-null "
             "Uint64 output, or a phase-undefined sum, min or max of fixed-width integers "
             "or avg of integers or Decimal, a single logical stddev_samp of integers, "
-            "or a logical count, sum, min, max, avg or single stddev_samp of Double",
+            "or a logical count, min, max of Float or Double, sum, avg or single stddev_samp of Double",
         )
 
     if node.distinct_all:
@@ -254,7 +252,7 @@ def _result_column(
     elif trait.function == "count":
         if trait.output_type != "Uint64" or trait.output_nullable:
             _fail(trait_path, "count output must be non-nullable Uint64")
-    elif double_reduction or float_extremum:
+    elif trait.floating_reduction:
         dtype = trait.output_type
         if input_column.type != dtype:
             _fail(trait_path, f"{dtype} {trait.function} requires {dtype} input and output")
@@ -302,7 +300,7 @@ def _result_column(
         if function == "some" and node.phase != "undefined" and not staged:
             _fail(trait_path, "partial some requires a validated stage graph")
         product_some = function == "some" and products.parse_type(input_column.type)
-        if not double_some and not product_some and not is_exact_group_type(input_column.type):
+        if not floating_some and not product_some and not is_exact_group_type(input_column.type):
             _fail(
                 trait_path,
                 f"{function} does not support {input_column.type!r}; "

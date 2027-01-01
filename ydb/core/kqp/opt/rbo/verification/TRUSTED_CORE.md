@@ -469,11 +469,15 @@ exclude [floating keys](rbo_verifier/model.py) or account for that choice.
 The [representative tests](ut/test_double_distinct.py) exercise the
 two zeros and different NaN payloads together.
 
-Logical `MIN` and `MAX` may return any original payload in the winning
-peer class, with NaNs last. A structural match must preserve the entire
+`MIN` and `MAX` may return any original payload in the winning peer
+class, with NaNs last. A structural match must preserve the entire
 reduction and its choices. Independent schedules can still disagree on
-the exact bits. This does not certify storage pushdown, staged `Float`
-aggregates or a particular tie choice in a database execution.
+the exact bits. The [aggregate contracts](rbo_verifier/aggregate_types.py)
+admit both widths for key selection, `SOME`, counting and extrema, including
+their checked intermediate and final phases. Only Double has an arithmetic
+schedule for SUM and AVG. A staged floating grouping key requires key-only
+deduplication, DISTINCT aliases or counts. These checks do not certify
+storage pushdown or a particular tie choice in a database execution.
 
 The [scalar adapter](native_adapter/scalars.py) reads ASCII decimal
 literals, signed `inf` and signed `nan` up to 2,048 characters. It
@@ -2960,7 +2964,7 @@ collide. The payload passed to the consumer keeps the original bits.
 The [row evaluator](rbo_verifier/aggregate_evaluation.py) emits one row per group.
 NULLs form one class. The first matching slot establishes group presence.
 A separate choice selects the returned key from any present member.
-All Double fields in a composite key use the same choice. A choice
+All Float and Double fields in a composite key use the same choice. A choice
 outside the class falls back to the original key. Each representative
 therefore occurs in the input and every member is selectable.
 

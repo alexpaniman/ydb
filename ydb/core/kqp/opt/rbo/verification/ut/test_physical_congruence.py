@@ -296,15 +296,15 @@ def distinct_unwrap_pair(*, second=False, fallback=0, mapped=False):
 
 
 @unittest.skipUnless(SOLVER, "requires Z3")
-def phased_double(function):
-    table = Table("T", (Column("v", "Double", True),), ())
+def phased_double(function, dtype="Double"):
+    table = Table("T", (Column("v", dtype, True),), ())
     scan = Scan("read", "T", (ScanColumn("v", "v"),), None, None, storage="column")
     if function == "keys":
         keys, traits, output = ("v",), (), ("v",)
         edge = StageEdge("e", "source", "root", 0, 0, 0, "hash_shuffle", keys=keys, hash_function="HashV2", use_spilling=False)
     else:
         state = AverageStateType("Double", "Uint64", True, "binary64_average_v1", "Double") if function == "avg" else None
-        trait = AggregateTrait("v", function, "x", "Double", True, False, False, state)
+        trait = AggregateTrait("v", function, "x", dtype, True, False, False, state)
         keys, traits, output = (), (trait,), ("x",)
         edge = StageEdge("e", "source", "root", 0, 0, 0, "union_all", parallel=False)
     group = Aggregate("group", scan.id, keys, traits, "undefined", False)
@@ -485,6 +485,19 @@ class EndpointCongruenceTest(unittest.TestCase):
         mixed = replace(partial, aggregates=(AggregateTrait("v", "max", "p", "Double", True, False, False),))
         with self.assertRaisesRegex(SnapshotError, "keys: aggregate keys may not consume Double"):
             ValidatedPlan(replace(after, plan=replace(after.plan, nodes=(scan, mixed, final))))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_two_phase_float_preserves_width_and_requires_the_peer_router(self):
+        for function in ("keys", "min", "max", "some"):
+            with self.subTest(function=function):
+                before, after = phased_double(function, "Float")
+                check = verify.build_problem(before, after, 1, 5000, explicit_rows=True)
+                self.assertEqual(verify.solve(check, SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
+        _, after = phased_double("keys", "Float")
+        graph = after.stage_graph
+        route = replace(graph.edges[0], hash_function="HashV1")
+        with self.assertRaisesRegex(SnapshotError, "binary64 HashV2"):
+            ValidatedPlan(replace(after, stage_graph=replace(graph, edges=(route,))))
 
     def test_inlining_global_scalars_keeps_decimal_visits_under_the_guards(self):
         bound = 10**18
