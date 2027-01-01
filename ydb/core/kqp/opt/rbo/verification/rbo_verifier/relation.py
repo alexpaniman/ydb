@@ -7,6 +7,7 @@ row, family and comparison APIs remain available from this module.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Iterator, Literal, Mapping
 
@@ -40,7 +41,7 @@ from .rows import (
     combine_families, derived_occurrence, map_family, merge_choices, single,
 )
 from .scalar import Encoder as ScalarEncoder, IntegralAverageCertificate, Value
-from .sorting import merge_family, sort_family, visitation_family
+from .sorting import merge_family, prefer_nested_ordinals, preserves_union_slots, sort_family, visitation_family
 from .subplan_evaluation import (
     BindingProduct, ConsumerInput, SubplanFamily, SubplanOutcome, bind_closed, binding_value, scalarize,
 )
@@ -439,7 +440,7 @@ class Evaluator:
         # Merge. Enumeration would also duplicate all upstream choices
         # and prevent a single comparison of two complete schedules.
         first = source.outcomes[0]
-        compact = len(source.outcomes) == 1 and len(first.relation.rows) >= 3 and first.error == smt.FALSE
+        compact = prefer_nested_ordinals(source)
         family = sort_family(
             source,
             node.order,
@@ -471,11 +472,25 @@ class Evaluator:
             ensure_at_most_one=node.ensure_at_most_one,
         )
 
+    def _union_input(self, node: UnionAll, index: int, uses: Counter[str]) -> RelationFamily:
+        # A private full sort on a logical bag input has no visible
+        # positions. Preserve real nodes for observers, shared uses,
+        # subplans, and any supplied physical edges or node overrides.
+        child = node.inputs[index].node
+        source = self.nodes.get(child)
+        if (not node.ordered and isinstance(source, Sort) and uses[child] == 1
+                and self.snapshot.stage_graph is None and not self.snapshot.plan.subplans
+                and self.node_observer is None and self.project_input_observer is None
+                and not self.edge_inputs and not self.node_overrides
+                and self._context.parents[child] == {node.id}):
+            family = self.node(source.input)
+            if preserves_union_slots(family, source):
+                return family
+        return self._input(node.id, index, child)
+
     def _union_all(self, node: UnionAll) -> RelationFamily:
-        sources = tuple(
-            self._input(node.id, index, item.node)
-            for index, item in enumerate(node.inputs)
-        )
+        uses = Counter(item.node for item in node.inputs)
+        sources = tuple(self._union_input(node, i, uses) for i in range(len(node.inputs)))
         if node.ordered:
             sources = tuple(
                 source

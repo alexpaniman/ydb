@@ -12,7 +12,8 @@ from typing import Iterator
 
 from . import construction, keys as key_facts, ordering, smt, sort_network_rows, sort_strategy
 from .errors import RelationError
-from .ir import SortOrder
+from .ir import Sort, SortOrder
+from .limit import covers_all_slots
 from .observation import live_row_indices
 from .rows import BoundedChoice, Outcome, Relation, RelationFamily, live_row_count, map_family, merge_choices
 
@@ -64,6 +65,29 @@ def _choose_sort_encoding(
         return sort_strategy.choose(costs, limits, requested)
     except ValueError as error:
         raise RelationError(str(error)) from error
+
+
+def prefer_nested_ordinals(source: RelationFamily) -> bool:
+    """Avoid multiplying permutations of a complete, successful input."""
+    item = source.outcomes[0]
+    return len(source.outcomes) == 1 and len(item.relation.rows) >= 3 and item.error == smt.FALSE
+
+
+def preserves_union_slots(source: RelationFamily, sort: Sort) -> bool:
+    """Can an unordered union use the input rows of this nested Sort?
+
+    The ordinal encodings retain every row in the same slot. Every
+    legal input admits a tie-respecting order. If all rows fit, sorting
+    can add only positions that the unordered union never reads. Keep
+    encodings that physically permute the slots on the reference path.
+    """
+    if sort.phase != "undefined" or not prefer_nested_ordinals(source):
+        return False
+    slots = len(source.outcomes[0].relation.rows)
+    if sort.limit is not None and not covers_all_slots(sort.limit, slots):
+        return False
+    plan = _choose_sort_encoding(source, sort.order, compact_prefix=False, requested="auto", nested=True)
+    return plan.encoding in {"trivial", "unique", "ordinals", "priorities"}
 
 
 def sort_family(

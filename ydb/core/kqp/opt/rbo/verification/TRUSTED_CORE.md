@@ -5598,6 +5598,20 @@ Each distinct sort has its own positions. Two uses of one sort share
 its positions. A [differential test](ut/test_sort.py) enumerates both
 cases with missing rows, ties and a one-row limit.
 
+For a private logical sort feeding unordered `UNION ALL`, the
+[row evaluator](rbo_verifier/relation.py) can use the original slots
+when the entire input fits. The [sort check](rbo_verifier/sorting.py)
+requires one successful family, at least three slots and an encoding
+that keeps every row in place. Every input admits a tie-respecting
+order. Any cap must fit even the absent slots. The union reads row
+presence, payload and occurrence from the same slots, discards the
+ordinals and gives each port its own occurrence. No other consumer
+can inspect the discarded positions. A shared sort, observer, staged
+edge, subplan, ordered union or shorter page retains the full sort.
+The [union tests](ut/test_union_all_variadic.py) compare the observed
+sort with the reduced encoding and reverse a key on either side of
+the exact page boundary.
+
 For a single outcome on each side with several free positions or rows,
 the [solver](rbo_verifier/solver.py) can first ask whether the candidate
 row counts differ on two enabled schedules. This can help even an

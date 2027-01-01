@@ -1,8 +1,12 @@
 """Native UnionAll preserves every input and its positional column mapping."""
 import copy
+from dataclasses import replace
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import SnapshotError, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import relation, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, SnapshotError, Sort, SortOrder, parse_snapshot
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_problem, build_transformation_prefix_problem, query_solver
 if __package__:
     from .test_verify import SOLVER
@@ -55,7 +59,32 @@ def _snapshot(count=3, *, staged=False, nested=False, ordered=False):
             "stage_graph": graph}
 
 
+def _sorted_union(take=None, *, ascending=True, ordered=False, duplicate=False):
+    seed = parse_snapshot(_snapshot(2, ordered=ordered))
+    first, second, union = seed.plan.nodes
+    cap = None if take is None else Expr("literal", result_type="Uint64", nullable=False, value=take)
+    sort = Sort("sorted", first.id, (SortOrder("t0.k", ascending, False),), cap, "undefined")
+    port = replace(union.inputs[0], node=sort.id)
+    union = replace(union, inputs=(port,) * (2 if duplicate else 1) + (union.inputs[1],))
+    return replace(seed, plan=replace(seed.plan, nodes=(first, second, sort, union)))
+
+
 class VariadicUnionValidationTest(unittest.TestCase):
+    def test_only_a_private_full_order_can_disappear(self):
+        for plan, expected in (
+            (_sorted_union(), 0),
+            (_sorted_union(4), 0),
+            (_sorted_union(3), 4),
+            (_sorted_union(4, duplicate=True), 4),
+            (_sorted_union(4, ordered=True), 8),
+        ):
+            script = smt.Script()
+            db = relation.Database(plan, 4, script)
+            evaluator = relation.Evaluator(plan, db, Encoder(script))
+            result, = evaluator.root().outcomes
+            self.assertEqual(len(result.choices), expected)
+            self.assertEqual("sorted" in evaluator.cache, bool(expected))
+
     def test_every_branch_must_match_the_output_schema(self):
         for field, value in (("columns", []), ("columns", ["missing"]), ("node", "missing")):
             raw = _snapshot()
@@ -73,6 +102,34 @@ class VariadicUnionValidationTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, 'requires the pinned solver')
 class VariadicUnionProofTest(unittest.TestCase):
+    def test_omitting_unobserved_positions_matches_the_observed_sort(self):
+        for size in (3, 5, 12):
+            seed = _sorted_union(size)
+            script = smt.Script()
+            database = relation.Database(seed, size, script)
+            scalar = Encoder(script)
+            seen = {}
+
+            def observe(scope, key, family):
+                seen[key] = family
+
+            fast = relation.Evaluator(seed, database, scalar, choice_scope="fast").root()
+            raw = relation.Evaluator(seed, database, scalar, choice_scope="raw", node_observer=observe).root()
+            self.assertTrue(seen["sorted"].sequence)
+            self.assertEqual(len(raw.outcomes[0].choices), size)
+            self.assertFalse(fast.outcomes[0].choices)
+            self.assertEqual(raw.outcomes[0].relation.rows, fast.outcomes[0].relation.rows)
+            mismatch = relation.family_mismatch(fast, raw, scalar)
+            problem = assemble_problem(script, database.witness, mismatch, (), row_bound=size)
+            self.assertEqual(query_solver(problem, SOLVER, timeout_ms=5000).status, "unsat")
+
+    def test_one_missing_slot_makes_order_observable(self):
+        for take, verdict in ((4, "VERIFIED_BOUNDED"), (3, "COUNTEREXAMPLE")):
+            left = _sorted_union(take)
+            right = _sorted_union(take, ascending=False)
+            problem = verify.build_logical_kernel_problem_for_tests(left, right, 4, 5000)
+            self.assertEqual(verify.solve(problem, SOLVER).status, verdict)
+
     def test_three_and_four_inputs_match_nested_binary_unions(self):
         for count in (3, 4):
             for ordered in (False, True):

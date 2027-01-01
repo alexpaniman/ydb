@@ -686,6 +686,11 @@ def _select_limit_value(
     return select_scalar(tuple(reversed(candidates)), first)
 
 
+def covers_all_slots(count: Expr, slots: int) -> bool:
+    """A complete TopSort cannot drop a row even if every slot is live."""
+    return _uint64_literal(count, "limit count") >= slots
+
+
 def _uint64_literal(expression: Expr, description: str) -> int:
     if (
         expression.kind != "literal"
