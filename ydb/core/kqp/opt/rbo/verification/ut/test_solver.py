@@ -383,6 +383,18 @@ class SolverProtocolTest(unittest.TestCase):
                 result = solver.query_solver(item, SOLVER, timeout_ms=5000)
                 self.assertEqual(result.status, expected)
                 self.assertEqual(result.phase == "all_schedules", left == right == (1,))
+                # The last exact disjunct can be false when only the
+                # other direction witnesses a discrepancy. On a
+                # restricted input the hint must leave that fallback.
+                replayed = problem(left, right)
+                pin = replayed.script.fresh_constant("pin", smt.BOOL)
+                replayed.script.assert_global(pin)
+                last = replayed.mismatch_branches[-1].predicate
+                self.assertEqual(witness_search.restricted_schedule(replayed), smt.TRUE if last == smt.FALSE else last)
+                result = solver.query_solver(replayed, SOLVER, (pin,), timeout_ms=5000)
+                self.assertEqual(result.status, expected)
+                if expected == "sat":
+                    self.assertTrue(result.values[pin.atom])
         excluded = solver.query_solver(problem((1,), (1,), excluded=True), SOLVER, timeout_ms=5000)
         self.assertEqual((excluded.status, excluded.phase), ("unknown", "soundness"))
 

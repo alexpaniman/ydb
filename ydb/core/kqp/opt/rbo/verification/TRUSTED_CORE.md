@@ -997,7 +997,13 @@ a failing group unprobed, that candidate cannot establish a difference.
 
 For a restricted comparison with a directly decodable witness, first
 ask for the full in-domain mismatch and its model without suggesting
-alternative column values. A miss returns to the ordinary comparison.
+alternative column values. For a comparison with schedule checks, the
+[search](rbo_verifier/witness_search.py) can also require the last
+disjunct of that mismatch. This usually asks for an execution on the
+second side with no matching execution on the first. Its position only
+affects search order. A miss leaves the full query, including the other
+direction and empty languages, to the [solver](rbo_verifier/solver.py).
+
 For a fixed input with text functions, trying the same input without
 literal suggestions avoids asking for a second, often incompatible,
 set of strings. The ordinary function-independent replay still has

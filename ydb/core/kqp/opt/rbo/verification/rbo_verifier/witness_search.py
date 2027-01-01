@@ -458,6 +458,20 @@ def _paired_amounts(tables, visible, *, separate_keys: bool) -> smt.Term | None:
     return smt.and_(*pins) if amounts else None
 
 
+def restricted_schedule(problem: Problem) -> smt.Term:
+    """Prefer one direction of a scheduled mismatch on a fixed database.
+
+    The outcome comparison normally lists unmatched executions after
+    the checks for empty languages. Suggest its last disjunct. The
+    search still requires the complete in-domain mismatch, and a miss
+    leaves every direction available for the ordinary solver.
+    """
+    branches = problem.mismatch_branches
+    if problem.sufficient_proofs and branches and len(branches) > 1 and branches[-1].predicate != smt.FALSE:
+        return branches[-1].predicate
+    return smt.TRUE
+
+
 def joined_group(problem: Problem) -> smt.Term | None:
     """Try one common integer key across many rows of one joined input.
 
