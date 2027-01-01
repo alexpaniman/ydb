@@ -151,9 +151,13 @@ class LogicalComparison:
                 schemas=(left.schemas, restored.schemas), preserve_scan_order=False) == "bag":
             return self._input_proof(Method.BAG, "bag", rule="restore_full_join", reverse=reverse)
 
-        from .subquery_congruence import correlated_bag_observation
+        from .subquery_congruence import correlated_bag_observation, probe_support_match
         if correlated_bag_observation(left, right, bound) is not None:
             return self._input_proof(Method.BAG, "bag", rule="correlated_bag", reverse=reverse)
+        support = probe_support_match(left, right.snapshot, right.schemas, bound)
+        if support is not None and support.observation == "bag":
+            return self._input_proof(Method.BAG, "bag", rule="simplify_probe_inputs",
+                                     reverse=reverse, children=(support.check,))
         if self.terminals is None or not self.terminals[0].start:
             from .projection_congruence import common_result_maps
             limit = self.terminals[0].limit if self.terminals else None

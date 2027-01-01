@@ -13,6 +13,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Scan, ScanColumn, Snapshot, Sort, SortOrder, Table,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import probe_support_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, solve
 from .test_full_join import TRUE, column, pair
 from .test_join import SOLVER
@@ -182,6 +183,37 @@ class JoinSupportTest(unittest.TestCase):
                 self.assertEqual(result.status, "VERIFIED_BOUNDED")
                 _, reference = self.compare(before, after, 2, explicit=True)
                 self.assertEqual(reference.status, result.status)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_only_the_set_of_matching_keys_matters_to_a_probe(self):
+        rank = Expr("window_row_number", result_type="Uint64", nullable=False,
+                    partition_by=("b",), order_by=(SortOrder("b", True, True),),
+                    window_frame="rows_unbounded_preceding_current_row",
+                    window_name="ordinal", execution_order=0)
+
+        def prefix(number=rank, count=1):
+            window = Project("numbered", b.id, (Projection("b", column("b")), Projection("i", number)),
+                             ordered=False, logical_window=True)
+            kept = Filter("prefix", window.id, Expr("lte", (column("i"), replace(LIMIT, value=count))))
+            return changed(before, a, b, window, kept, replace(probe, right=kept.id))
+
+        for kind in ("left_semi", "left_anti"):
+            before = basic(kind)
+            a, b, probe = before.plan.nodes
+            keys = Aggregate("keys", b.id, ("b",), (), "undefined", False)
+            unique = changed(before, a, b, keys, replace(probe, right=keys.id))
+            for after, valid in ((unique, True), (prefix(), True), (prefix(count=0), False),
+                                 (prefix(replace(rank, partition_by=())), False)):
+                with self.subTest(kind=kind, right=after.plan.nodes[-1].right, valid=valid):
+                    target = ValidatedPlan(after)
+                    support = probe_support_match(ValidatedPlan(before), after, target.schemas, LARGE)
+                    self.assertEqual(support is not None, valid)
+                    for x, y in ((before, after), (after, before)):
+                        proof = build_transformation_pair_problem(x, y, LARGE, observation_snapshot=x,
+                                                                  structural_only=True)
+                        self.assertEqual(proof is not None, valid)
+                    _, result = self.compare(before, after, 2, explicit=True)
+                    self.assertEqual(result.status, "VERIFIED_BOUNDED" if valid else "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_every_domain_guard_matters(self):

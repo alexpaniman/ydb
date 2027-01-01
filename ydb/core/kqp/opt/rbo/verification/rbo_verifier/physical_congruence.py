@@ -20,8 +20,8 @@ from .physical_folding import fold_endpoint, logical_endpoint as _logical_endpoi
 from .scalar_inputs import (
     closed_lookup, counted_scalar, has_only_blocking_limits, input_subtree, lookup_survives_probe,
 )
-from .subquery_congruence import subquery_observation
-from .subquery_rules import is_key_only_group, simplify_probe_inputs
+from .subquery_congruence import probe_support_match, subquery_observation
+from .subquery_rules import is_key_only_group
 from .types import STRING_TYPES
 
 
@@ -1107,20 +1107,8 @@ def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_
         proved = subquery_observation(before, candidate, schemas, row_bound)
         if proved is not None:
             return matched("subquery_congruence", proved)
-    reduced = simplify_probe_inputs(candidate, schemas)
-    if reduced is not None:
-        try:
-            reduced_schemas = ValidatedPlan(reduced).schemas
-        except SnapshotError:
-            return None
-        match = signature_match(before.snapshot, reduced, before_evaluation=True, row_bound=row_bound,
-                                schemas=(before.schemas, reduced_schemas), preserve_scan_order=False)
-        if match is not None:
-            return matched("simplify_probe_inputs", match.observation, (match.check,))
-        if before.snapshot.plan.subplans:
-            proved = subquery_observation(before, reduced, reduced_schemas, row_bound)
-            if proved is not None:
-                return matched("simplified_subquery", proved)
+    if match := probe_support_match(before, candidate, schemas, row_bound):
+        return matched("simplify_probe_inputs", match.observation, (match.check,))
     if any(project_effects(n).partition_windows for n in before.snapshot.plan.nodes if isinstance(n, Project)):
         window = _window_endpoint(candidate, schemas, row_bound)
         if window is not None:

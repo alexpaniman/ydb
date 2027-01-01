@@ -5,6 +5,7 @@ from dataclasses import replace
 from itertools import chain, count
 
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
+from .evidence import ObservationMatch, step
 from .grouped_lookup import (
     bind_inner, carry_arguments, direct_group_result, filtered_parameter_rows, inner_group_key,
     lookup_bindings, lookup_body, parameter_rows, restored_group_result, scalar_summary,
@@ -17,7 +18,7 @@ from .ir import (
 from .nested_lookup import nested_lookups
 from .scalar_inputs import closed_lookup, counted_scalar, has_only_blocking_limits
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, is_decimal_type, key_matches_itself
-from .logical_congruence import input_cardinality_bound, proven_observation, required_filter_columns
+from .logical_congruence import input_cardinality_bound, proven_observation, required_filter_columns, signature_match
 from .shared_subtrees import order_independent_groups
 from .group_cardinality import singleton_numbered_group
 from .lateral_expansion import (
@@ -27,11 +28,31 @@ from .lateral_expansion import (
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, fresh_names,
     grouped_aggregate, is_key_only_group, is_scalar_group, projection_chain, repeatable_lookup_group,
-    subquery_form,
+    simplify_probe_inputs, subquery_form,
 )
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+
+def probe_support_match(before, after, after_schemas, row_bound):
+    """Compare the full plans after preserving each semi/anti probe's matching keys."""
+    reduced = simplify_probe_inputs(after, after_schemas)
+    if reduced is None:
+        return None
+    try:
+        schemas = ValidatedPlan(reduced).schemas
+    except SnapshotError:
+        return None
+    match = signature_match(before.snapshot, reduced, before_evaluation=True, row_bound=row_bound,
+                            schemas=(before.schemas, schemas), preserve_scan_order=False)
+    if match is not None:
+        return match
+    if before.snapshot.plan.subplans:
+        result = subquery_observation(before, reduced, schemas, row_bound)
+        if result is not None:
+            return ObservationMatch(result, step("simplified_subquery", observation=result))
+    return None
 
 
 def subquery_observation(before, after, after_schemas, row_bound):

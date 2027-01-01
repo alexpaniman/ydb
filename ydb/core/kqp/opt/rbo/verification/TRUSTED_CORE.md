@@ -5254,6 +5254,16 @@ uses grouping equality and finds the inner row. An ordinary semijoin on
 the parameter loses that result. Both the automatic bag comparison and
 explicit SMT must return this one-row counterexample.
 
+On the tested side of a semi or anti join, only the set of matching keys
+matters when the residual condition is TRUE. A private key-only group
+preserves this set. A positive `ROW_NUMBER` prefix does too if every tested
+field copies a partition key. Each nonempty partition keeps a first row
+and every row in the partition has the same tested values. The
+[support check](rbo_verifier/subquery_rules.py) retains the window and
+requires a full plan comparison after removing the filter. With no
+partition key or a prefix of zero, the [row tests](ut/test_join_lifting.py)
+find a missing match. Both logical and folded endpoints use this check.
+
 An EXISTS inside an OR can instead become a left join that marks matches
 with TRUE. Its right side uses LateralApply over distinct outer keys and
 keeps one copy of each key with a match. The prover traces both the probe
