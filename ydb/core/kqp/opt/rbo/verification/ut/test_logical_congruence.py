@@ -4219,6 +4219,8 @@ class LogicalCongruenceTest(unittest.TestCase):
         before = replace(plan, plan=replace(plan.plan, nodes=(*plan.plan.nodes, take), root=take.id))
         left = ValidatedPlan(before)
         after, = grouped_scalar_lookups(left, 10**18)
+        client = Limit("client", take.id, replace(one, value=1001), None, "undefined")
+        capped = replace(before, plan=replace(before.plan, nodes=(*before.plan.nodes, client), root=client.id))
         for size in (1, 0):
             changed = replace(take, count=replace(one, value=size))
             nodes = tuple(changed if n.id == take.id else n for n in after.plan.nodes)
@@ -4227,6 +4229,9 @@ class LogicalCongruenceTest(unittest.TestCase):
                              is not None, size == 1)
             proof = build_transformation_pair_problem(
                 before, candidate, 10**18, observation_snapshot=before, structural_only=True)
+            self.assertEqual(proof is not None, size == 1)
+            proof = build_transformation_pair_problem(
+                capped, candidate, 10**18, observation_snapshot=capped, structural_only=True)
             self.assertEqual(proof is not None, size == 1)
             timeout_ms = 15000
             problem = build_logical_kernel_problem_for_tests(before, candidate, 2, timeout_ms)

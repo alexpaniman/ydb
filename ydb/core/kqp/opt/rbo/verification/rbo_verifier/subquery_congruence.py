@@ -1685,13 +1685,18 @@ def _terminal_lookup_slice(snapshot, nodes, consumer):
             node = nodes[node.input]
         return node
 
-    take = copies(nodes[snapshot.plan.root])
+    source = copies(nodes[snapshot.plan.root])
     # Even a zero prefix preserves equivalence here. The caller must
     # independently rule out a second lookup row for every parameter.
-    if (not isinstance(take, Limit) or take.phase != "undefined" or take.ensure_at_most_one
-            or take.count.kind != "literal" or take.count.value < 0):
+    # Leave every Take intact for the final result signature, including
+    # client caps outside an SQL limit and offset.
+    if not isinstance(source, Limit):
         return False
-    source = copies(nodes[take.input])
+    while isinstance(source, Limit):
+        if (source.phase != "undefined" or source.ensure_at_most_one
+                or source.count.kind != "literal" or source.count.value < 0):
+            return False
+        source = copies(nodes[source.input])
     if isinstance(source, Sort) and bag_consumer(source):
         source = copies(nodes[source.input])
     if source.id != consumer.id:

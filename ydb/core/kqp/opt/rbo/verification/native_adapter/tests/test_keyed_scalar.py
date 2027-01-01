@@ -144,6 +144,12 @@ def sorted_prefix(snapshot, *, top, count=ONE):
                    plan=replace(plan, nodes=(*plan.nodes, *suffix), root=suffix[-1].id))
 
 
+def take(snapshot, size, *, skip=None, name="take"):
+    page = Limit(name, snapshot.plan.root, replace(ONE, value=size),
+                 replace(ONE, value=skip) if skip is not None else None, "undefined")
+    return replace(snapshot, plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes, page), root=name))
+
+
 def self_lookup_page(cutoff, skip, *, cap=None, count=1):
     """Only ids 1 and 2 can contribute to the lookup. Earlier ids can hide them."""
     for snapshot in self_lookup(cutoff=cutoff):
@@ -891,6 +897,52 @@ class AssignedScalarTests(unittest.TestCase):
 
 
 class KeyedScalarTests(unittest.TestCase):
+    def test_unordered_pages_keep_the_actual_interval_and_the_input_order(self):
+        from rbo_verifier.terminal_order import unordered_page
+        a, b = pair(domain=False, output=True)
+        first = take(a, 4, skip=2)
+        for size, skip, span in ((1, 1, (3, 4)), (20, 1, (3, 6)), (1, 6, (6, 6))):
+            page = unordered_page(ValidatedPlan(take(first, size, skip=skip, name="cap")))
+            self.assertEqual(page.interval, span)
+            self.assertFalse(any(isinstance(n, Limit) for n in page.bag.snapshot.plan.nodes))
+        ordered = replace(sorted_prefix(b, top=False), unordered_result=True)
+        self.assertIsNone(unordered_page(ValidatedPlan(ordered)))
+        self.assertIsNone(unordered_page(ValidatedPlan(take(a, 0))))
+        self.assertIsNone(unordered_page(ValidatedPlan(change(first, "take", ensure_at_most_one=True))))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_guarded_unordered_slice_does_not_make_an_unused_lookup_total(self):
+        for output in (True, False):
+            a, b = (take(take(s, 1, skip=1), 1001, name="client") for s in pair(output=output, domain=False))
+            for left, right in ((a, b), (b, a)):
+                for explicit in (True, False):
+                    problem = verify.build_transformation_pair_problem(
+                        left, right, 2, 5000, observation_snapshot=a, explicit_rows=explicit)
+                    if not explicit:
+                        self.assertEqual(problem.proof_method, "logical_guarded_congruence")
+                    self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status, "UNKNOWN")
+                self.assertIsNotNone(guard_probe.prepare(left, right, a, 10**18, 5000))
+            # A different interval or a changed producer cannot reuse the proof.
+            self.assertIsNone(guard_probe.prepare(a, change(b, "take", offset=None), a, 10**18, 5000))
+            self.assertIsNone(guard_probe.prepare(a, deduplicate_lookup(b), a, 10**18, 5000))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_timing_uses_a_client_take_only_with_strict_headroom(self):
+        for output in (True, False):
+            # The left join has a conservative bound of four output rows.
+            a, b = (take(s, 5) for s in pair(domain=False, output=output))
+            result = find_demand_input(a, b, a, 2, SOLVER, 5000, 5000)
+            self.assertEqual(result["status"], "CANDIDATE")
+            for mode, status in (("producer", "COUNTEREXAMPLE_CONDITIONAL"),
+                                 ("consumer", "VERIFIED_BOUNDED_CONDITIONAL")):
+                check = verify_timing(a, b, a, 2, SOLVER, 5000, 5000, mode)
+                self.assertEqual(check["status"], status)
+                with self.assertRaisesRegex(ValueError, "streaming"):
+                    verify_timing(a, b, a, 10**18, SOLVER, 5000, 5000, mode)
+            for changed in (change(b, "take", count=replace(ONE, value=4)), change(b, "take", offset=ONE)):
+                with self.assertRaisesRegex(ValueError, "streaming"):
+                    find_demand_input(a, changed, a, 2, SOLVER, 5000, 5000)
+
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_boolean_lookup_needs_a_read_in_each_failing_group(self):
         for domain in (True, False):

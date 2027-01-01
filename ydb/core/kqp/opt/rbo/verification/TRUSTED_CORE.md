@@ -3519,7 +3519,18 @@ plan even when the comparison removes both operators.
 An outer Take without an offset may wrap that page. If its literal count
 covers the entire positive inner Take, the outer cap retains every possible
 result. Look through that cap and any plain copies when checking demand.
-The branch still compares both original slices for result equality.
+The verifier still compares both original slices for result equality.
+
+A chain of private unordered Takes has a different rule for successful
+results. Each step permits every subbag of the specified size. Translate
+the requested interval back through each skip and cap, then compare the
+complete bags for equal intervals. Every selection of occurrences can be
+extended to a larger subbag at the preceding step, even with duplicates.
+The [page proof](rbo_verifier/terminal_order.py) checks that the original
+input has no order, even when the result observer ignores order. It only
+uses the uncapped comparison to prove equality. It checks scalar failures
+on the original pages, and a difference between the uncapped bags cannot
+serve as a counterexample.
 
 For a common positive sorted prefix with no offset, a
 [keyed lookup proof](rbo_verifier/keyed_scalar.py)
@@ -4116,7 +4127,11 @@ projection checks its count when produced. Under consumer timing, a check
 is required by any row reaching a filter that tests its value, or a pair
 of input rows reaching an inner join that tests it. A leading independent
 two-valued IN may gate the comparison. A dead copy does not demand its
-value. The checker declines streaming limits. An ordered observation
+value. For a terminal chain of unordered Takes without skips, the
+[timing check](native_adapter/scalar_demand.py) may remove each cap if
+the maximum successful input is strictly smaller at the requested bound.
+Stopping at exactly the cap could leave a later error unread. The checker
+declines other streaming limits. An ordered observation
 requires matching terminal order and limit for the bag proof.
 
 For a keyed lookup, consumer timing considers exactly the matched groups.

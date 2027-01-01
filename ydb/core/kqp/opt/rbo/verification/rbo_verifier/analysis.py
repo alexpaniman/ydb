@@ -379,8 +379,20 @@ def _reject_correlated_limit_fanout(
                 )
 
 
+def exhausting_limits(validated: ValidatedPlan, row_bound: RowBound) -> frozenset[str]:
+    """Logical Takes that must request end-of-input if their result is drained.
+
+    A cap equal to the maximum output may still stop before an error.
+    Require strict headroom here even when every successful row fits.
+    """
+    snapshot = validated.snapshot
+    if snapshot.stage_graph is not None:
+        return frozenset()
+    return _order_insensitive_limits(snapshot, snapshot.plan.node_map(), row_bound, require_end=True)
+
+
 def _order_insensitive_limits(
-    snapshot: Snapshot, nodes: Mapping[str, PlanNode], row_bound: RowBound | None = None,
+    snapshot: Snapshot, nodes: Mapping[str, PlanNode], row_bound: RowBound | None = None, *, require_end=False,
 ) -> frozenset[str]:
     """Certify Take that cannot select rows, even across stage transfers.
 
@@ -426,21 +438,25 @@ def _order_insensitive_limits(
                 maximum = node.count.value * tasks[node_id]
                 return maximum if source is None else min(source, maximum)
             return source
-        if isinstance(node, Join) and node.kind in {"cross", "inner"}:
+        if isinstance(node, Join) and node.kind in {"cross", "inner", "left"}:
             left, right = input_bound(node), input_bound(node, 1)
             if left is not None and right is not None:
                 # The sum of task-local products cannot exceed the product
-                # of the two totals, including broadcast copies.
+                # of the two totals, including broadcast copies. Each left
+                # row contributes either matches or one padded row.
+                if node.kind == "left":
+                    right = max(1, right)
                 return min(maximum_of_interest, left * right)
         return None
 
-    return frozenset(
-        node.id for node in nodes.values()
-        if isinstance(node, Limit) and (
-            node.count.value == 0 or (
-                (node.offset is None or node.offset.value == 0)
-                and (maximum := input_bound(node)) is not None
-                and maximum <= node.count.value
-            )
-        )
-    )
+    def covered(node: Limit) -> bool:
+        if node.count.value == 0:
+            return not require_end
+        if node.offset is not None and node.offset.value != 0:
+            return False
+        maximum = input_bound(node)
+        if maximum is None:
+            return False
+        return maximum < node.count.value if require_end else maximum <= node.count.value
+
+    return frozenset(n.id for n in nodes.values() if isinstance(n, Limit) and covered(n))

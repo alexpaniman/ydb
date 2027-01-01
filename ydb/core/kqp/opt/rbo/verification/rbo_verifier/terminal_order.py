@@ -12,10 +12,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from .analysis import ValidatedPlan
+from .analysis import ValidatedPlan, analyze_validated, exhausting_limits
 from .ir import (
-    Expr, Join, Project, Projection, Scan, Snapshot, SnapshotError, Sort,
-    StageEdge, StageOutput,
+    Expr, Join, Limit, Project, Projection, Scan, Snapshot, SnapshotError, Sort,
+    StageEdge, StageOutput, plan_node_inputs,
 )
 from .output_contract import without_optional_lift
 from .types import DOUBLE, is_ordered_type
@@ -237,6 +237,65 @@ def certify(before: ValidatedPlan, after: ValidatedPlan) -> Certificate | None:
     return Certificate(before.snapshot, after.snapshot, left_bag, right_bag, left.visible_order)
 
 
+def _through_slice(start, stop, count, skip=0):
+    """Translate a requested half-open interval back through one Skip/Take."""
+    return skip + min(start, count), skip + (count if stop is None else min(stop, count))
+
+
+@dataclass(frozen=True, slots=True)
+class UnorderedPage:
+    """Proof inputs only. Never report a difference of these bags as a witness."""
+    bag: ValidatedPlan
+    interval: tuple[int, int]
+
+
+def unordered_page(validated: ValidatedPlan, *, exhaust_at=None) -> UnorderedPage | None:
+    """Expose the bag feeding a private chain of unordered result Takes.
+
+    Every subbag of the specified size is possible. Equal complete bags
+    imply equal pages for a common interval, even across duplicate copies.
+    Scalar demand is separate. If the caller needs the complete input
+    evaluated, require each Take to have strict headroom at that bound.
+    """
+    from .logical_scalar import _plain_projection
+
+    snap = validated.snapshot
+    if snap.stage_graph is not None:
+        return None
+    nodes = snap.plan.node_map()
+    uses = {s.root for s in snap.plan.subplans}
+    uses.update(key for s in snap.plan.subplans for key in s.consumers)
+    suffix, updates = set(), {}
+    start, stop = 0, None
+    node = nodes[snap.plan.root]
+    while node.id not in uses and (_plain_projection(node) or isinstance(node, Limit)):
+        suffix.add(node.id)
+        if isinstance(node, Limit):
+            if (node.phase != "undefined" or node.ensure_at_most_one
+                    or node.count.kind != "literal" or node.count.value <= 0
+                    or node.offset is not None and node.offset.kind != "literal"):
+                return None
+            start, stop = _through_slice(start, stop, node.count.value, node.offset.value if node.offset else 0)
+            updates[node.id] = _identity_map(node, validated)
+        node = nodes[node.input]
+    if (not updates or any(suffix.intersection(plan_node_inputs(n)) for n in nodes.values() if n.id not in suffix)
+            or exhaust_at is not None and not updates.keys() <= exhausting_limits(validated, exhaust_at)):
+        return None
+    plan = replace(snap.plan, nodes=tuple(updates.get(n.id, n) for n in snap.plan.nodes))
+    # A caller may observe only the bag of an ordered prefix. Check the
+    # order entering the first Take, independently of that observation.
+    bag = ValidatedPlan(replace(snap, plan=plan, unordered_result=False))
+    if analyze_validated(bag).logical_result_ordered():
+        return None
+    return UnorderedPage(bag, (start, stop))
+
+
+def _identity_map(node, validated):
+    return Project(node.id, node.input, tuple(
+        Projection(name, Expr("column", column=name)) for name in validated.schemas[node.input]
+    ), ordered=False)
+
+
 @dataclass(frozen=True, slots=True)
 class LogicalTerminal:
     bag: ValidatedPlan
@@ -283,7 +342,7 @@ def common_leading_keys(sides: tuple[ValidatedPlan, ValidatedPlan]):
 
 
 def _terminal_parts(validated: ValidatedPlan, *, stable_avg_union=False, allow_offset=False, leading_only=False):
-    from .ir import BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Limit, UnionAll, plan_node_inputs
+    from .ir import BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, UnionAll
 
     snap = validated.snapshot
     if snap.stage_graph is not None:
@@ -325,9 +384,7 @@ def _terminal_parts(validated: ValidatedPlan, *, stable_avg_union=False, allow_o
                 skip = current.offset.value
             # Walk from the output toward the sort. Translate the requested
             # interval back through each Skip/Take, clamping both endpoints.
-            count = current.count.value
-            start = skip + min(start, count)
-            limit = skip + (count if limit is None else min(limit, count))
+            start, limit = _through_slice(start, limit, current.count.value, skip)
             replaced.append(current)
         current = nodes[current.input]
     if not isinstance(current, Sort) or current.phase != "undefined" or not current.order:
@@ -335,9 +392,7 @@ def _terminal_parts(validated: ValidatedPlan, *, stable_avg_union=False, allow_o
     if current.limit is not None:
         if current.limit.kind != "literal" or current.limit.result_type != "Uint64":
             return None
-        count = current.limit.value
-        start = min(start, count)
-        limit = count if limit is None else min(limit, count)
+        start, limit = _through_slice(start, limit, current.limit.value)
     replaced.append(current)
     suffix.add(current.id)
     if any(s.root in suffix or suffix.intersection(s.consumers) for s in snap.plan.subplans):
@@ -386,9 +441,7 @@ def _terminal_parts(validated: ValidatedPlan, *, stable_avg_union=False, allow_o
         # to a different sort or filter between them and the terminal.
         from .projection_congruence import private_union_prefixes
         replaced.extend(nodes[key] for key in private_union_prefixes(snap.plan, nodes, terminal=current))
-    updates = {n.id: Project(n.id, n.input, tuple(
-        Projection(name, Expr("column", column=name)) for name in validated.schemas[n.input]
-    ), ordered=False) for n in replaced}
+    updates = {n.id: _identity_map(n, validated) for n in replaced}
     try:
         bag = ValidatedPlan(replace(snap, plan=replace(
             snap.plan, nodes=tuple(updates.get(n.id, n) for n in snap.plan.nodes))))

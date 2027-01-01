@@ -429,6 +429,15 @@ def _guarded_bags(left, right, bound, originals, sites: dict[Side, ScalarGuard])
             and not all(preserves_filter_demand(s) for s in originals)):
         return False
     try:
+        # A streaming Take can stop before a guard. Keep the evaluator's
+        # exact exclusion on the original page. On the admitted domain,
+        # compare the full bags only as a sufficient proof for both pages.
+        from .terminal_order import unordered_page
+        if a_page := unordered_page(left):
+            b_page = unordered_page(right)
+            if b_page is None or a_page.interval != b_page.interval:
+                return False
+            left, right = a_page.bag, b_page.bag
         obligations = []
         left, right = map(_filter_after_attachment, (left, right))
         for side, validated, other in (("before", left, right), ("after", right, left)):

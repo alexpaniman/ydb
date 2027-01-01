@@ -16,14 +16,16 @@ from rbo_verifier.ir import (
 from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound, proven_observation
 from rbo_verifier.scalar_inputs import (
-    closed_lookup, counted_scalar, has_only_blocking_limits, input_subtree,
+    closed_lookup, counted_scalar, input_subtree,
 )
 from rbo_verifier.relation import Database, MismatchBranch, bag_equal
 from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import TASKS
 from rbo_verifier.terminal_order import logical_terminal
 
-from .scalar_demand import _bounded, _consumer_inputs, _evaluate, _example, _lookup_tables, _sites, guarded_columns
+from .scalar_demand import (
+    _bounded, _consumer_inputs, _evaluate, _example, _lookup_tables, _sites, _timing_input, guarded_columns,
+)
 
 
 _ASSUMPTIONS = {
@@ -215,8 +217,8 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         if any(s.stage_graph is not None or s.semantic_mode is not None for s in (before, after, observation)):
             raise ValueError("scalar timing requires logical plans in the default scalar mode")
         left, right, anchor = validate_transformation(before, after, observation, bound)
-        if not all(has_only_blocking_limits(s) for s in (before, after)):
-            raise ValueError("streaming limits can suppress scalar evaluation")
+        left, right = (_timing_input(v, bound) for v in (left, right))
+        originals = left.snapshot, right.snapshot
         ordered = analyze_validated(anchor).logical_result_ordered()
         report["observation_kind"] = "sequence" if ordered else "bag"
         checks = [(v, guarded_columns(v.snapshot.plan)) for v in (left, right)]
@@ -245,7 +247,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         if timing == "consumer":
             plans = {k: _consumer_inputs(v) for k, v in plans.items()}
         sites = {k: _sites(v) for k, v in plans.items()}
-        if keyed_scalar_equivalent(*plans.values(), bound, (before, after), timing=timing):
+        if keyed_scalar_equivalent(*plans.values(), bound, originals, timing=timing):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.KEYED_DEMAND.code}
         if _structural(plans, sites, timing, bound):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.SCALAR_DEMAND.code}

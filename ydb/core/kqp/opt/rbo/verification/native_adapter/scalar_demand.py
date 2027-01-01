@@ -23,7 +23,17 @@ from rbo_verifier.relation import Database, MismatchBranch
 from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import TASKS
 from rbo_verifier.subquery_rules import fresh_names
-from rbo_verifier.terminal_order import logical_terminal
+from rbo_verifier.terminal_order import logical_terminal, unordered_page
+
+
+def _timing_input(validated, bound):
+    """Keep the original plan unless a result cap provably drains its input."""
+    if has_only_blocking_limits(validated.snapshot):
+        return validated
+    page = unordered_page(validated, exhaust_at=bound)
+    if page is not None and has_only_blocking_limits(page.bag.snapshot):
+        return page.bag
+    raise ValueError("streaming limits can suppress scalar evaluation")
 
 
 def guarded_columns(plan):
@@ -382,14 +392,14 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
             raise ValueError("scalar timing requires the default scalar mode")
         if all(_bounded(v, columns, bound) for v, columns in guards):
             return {**report, "status": "NO_CANDIDATE", "proof_method": ReportMethod.GUARD_CARDINALITY.code}
-        if not all(has_only_blocking_limits(v) for v in (before, after)):
-            raise ValueError("streaming limits can suppress scalar evaluation")
+        left, right = (_timing_input(v, bound) for v in (left, right))
         # If both plans must consume every failing group, neither timing
         # hypothesis can change their agreement, even on the paired search.
         inputs = [term.bag if (term := logical_terminal(v)) else v for v in (left, right)]
-        if keyed_scalar_equivalent(*inputs, bound, (before, after)):
+        originals = left.snapshot, right.snapshot
+        if keyed_scalar_equivalent(*inputs, bound, originals):
             return {**report, "status": "NO_CANDIDATE", "proof_method": Method.KEYED_SCALAR.code}
-        if global_scalar_equivalent(*inputs, bound, (before, after)):
+        if global_scalar_equivalent(*inputs, bound, originals):
             return {**report, "status": "NO_CANDIDATE", "proof_method": Method.GLOBAL_SCALAR.code}
         searches = [bound]
         if any(table_rows(bound, t) > 2 for t in before.tables if not t.derived_from):
