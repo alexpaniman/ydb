@@ -151,6 +151,12 @@ class _ComparisonSolver:
         # is total there for every legal execution on both sides.
         problem = self.problem
         method = problem.method if problem.method is Method.GUARDED else None
+        # A separate witness theorem may cover both possible outcomes of
+        # a checked projection. It never discharges a domain obligation.
+        if problem.scalar_separation is not None and (part := self.budget.share(2, 8000)) is not None:
+            separated = replay.confirm_scalar_separation(problem, self.solver, part, self.requested)
+            if separated is not None:
+                return separated
         if problem.requires_replay:
             # Replay rules out every exclusion, including those depending on
             # unknown functions, on the same proposed input.
@@ -445,7 +451,7 @@ def _verdict(problem: Problem, query: SolverQuery, *, fixed_input: bool) -> Resu
         raise SolverError(f"unexpected solver status {query.status!r}")
 
     replay = query.evidence if isinstance(query.evidence, WitnessMethod) else None
-    if problem.semantic_proof or not problem.witness_check.accepts(replay):
+    if problem.semantic_proof or not problem.accepts_witness(replay):
         raise SolverError("solver evidence does not establish a witness under this comparison's semantics")
     routing = query.routing
     if routing is not None and (problem.model.routes is None or not problem.model.routes.supports(routing)):

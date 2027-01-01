@@ -214,6 +214,10 @@ EXAMPLES = MappingProxyType({
         "Checking a witness with abstract functions", "ut.test_string_proof",
         "test_concat_replay_checks_outer_failure_and_keeps_inner_exclusions",
     ),
+    WitnessMethod.SCALAR_SEPARATION.code: Example(
+        "Separating results with an optional scalar error", "native_adapter.tests.test_scalar_demand",
+        "test_one_optional_failure_with_disjoint_successful_results",
+    ),
     WitnessMethod.DISJOINT_OUTCOMES.code: Example(
         "Checking a witness with abstract functions", "ut.test_schedule_proofs",
         "test_binary64_witness_needs_disjoint_nonempty_languages",

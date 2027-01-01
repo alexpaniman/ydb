@@ -516,7 +516,8 @@ def _terminal_parts(validated: ValidatedPlan, *, stable_avg_union=False, allow_o
     return bag, tuple(signature), limit, start
 
 
-def _complete(terminal, family):
+def complete_result(terminal, family):
+    """Every candidate occurrence fits in the observed terminal slice."""
     from . import smt
 
     if terminal.start:
@@ -544,7 +545,7 @@ def complete_order_mismatch(terminals, families, scalar):
 
     bags = []
     for terminal, family in zip(terminals, families, strict=True):
-        if not _complete(terminal, family) or len(family.outcomes) != 1:
+        if not complete_result(terminal, family) or len(family.outcomes) != 1:
             return None
         outcome, = family.outcomes
         if outcome.enabled != smt.TRUE or outcome.error != smt.FALSE or outcome.choices or outcome.decisions:
@@ -581,7 +582,7 @@ def observed_slices(terminals, families):
     left, right = terminals
     if left.order != right.order:
         return None
-    if all(_complete(t, f) for t, f in zip(terminals, families, strict=True)):
+    if all(complete_result(t, f) for t, f in zip(terminals, families, strict=True)):
         return families
     if {i for i, _, _ in left.order} != set(range(len(left.bag.output_schema))):
         return None

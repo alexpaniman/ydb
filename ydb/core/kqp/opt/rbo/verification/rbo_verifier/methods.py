@@ -244,6 +244,10 @@ class WitnessMethod(_Entry):
         "function_independent", "replay",
         "Rule out agreement and domain exclusions for every admitted function interpretation on the same input.",
     )
+    SCALAR_SEPARATION = (
+        "scalar_guard_separation", "replay",
+        "Show that just one result may fail a scalar count check and that even ignoring the check cannot give agreement.",
+    )
     DISJOINT_OUTCOMES = (
         "disjoint_outcomes", "replay",
         "Rule out any common outcome and domain exclusions on this input with binary64 operations left abstract.",

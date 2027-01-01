@@ -318,8 +318,11 @@ def _decode_verdict(directory: Path, process: dict, case: dict, limits: Limits, 
         method = verdict["witness_method"]
         disjoint = method in ("disjoint_outcomes", "binary64_ground_replay")
         if (status != "COUNTEREXAMPLE" or not isinstance(verdict.get("witness"), dict)
-                or (method != "function_independent" and not disjoint)):
+                or (method not in ("function_independent", "scalar_guard_separation") and not disjoint)):
             raise OfflineError("invalid function-independent witness")
+        if method == "scalar_guard_separation" and any(
+                k in verdict for k in ("witness_error_side", "witness_routing", "input_semantic_mode", "semantic_mode")):
+            raise OfflineError("invalid logical scalar separation witness")
         if disjoint and (
                 verdict.get("input_semantic_mode") != "binary64_uf_universal_v1"
                 or verdict.get("proof_obligation") != "outcome_language_equality" or "semantic_mode" in verdict):

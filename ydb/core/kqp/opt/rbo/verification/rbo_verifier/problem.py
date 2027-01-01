@@ -7,7 +7,7 @@ the mismatch is already false. A lifted check retains its SMT mismatch.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 
@@ -21,9 +21,10 @@ from .list_parameters import ListParameter, prepare_witnesses
 from .methods import Method, ReportMethod, WitnessMethod
 from .outcomes import FamilyMismatch, MismatchBranch, ScheduleProof
 from .database import Database, InputCatalog, WitnessRow
+from .rows import RelationFamily
 from .scalar import Encoder, Value
 from .stages import TASKS
-from .witness_policy import ModelSemantics, WitnessCheck
+from .witness_policy import ModelSemantics, WitnessCheck, scalar_separation
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,8 +83,10 @@ class _ProofScope:
     witness_check: WitnessCheck = field(init=False)
     semantic_mismatch: MismatchBranch = field(init=False)
     soundness_exclusion: MismatchBranch | None = field(init=False, default=None)
+    logical_results: InitVar[tuple[RelationFamily, RelationFamily] | None] = None
+    scalar_separation: smt.Term | None = field(init=False, default=None)
 
-    def __post_init__(self):
+    def __post_init__(self, logical_results):
         exclusions = tuple(self.soundness_exclusions)
         if isinstance(self.target, FamilyMismatch):
             goal = MismatchBranch("semantic_mismatch", self.target.counterexample)
@@ -110,6 +113,11 @@ class _ProofScope:
         overlap_test = isinstance(self.target, FamilyMismatch) and self.target.disjointness_blocker is not None
         check = self.model.witness_check(overlap_test=overlap_test, lists=bool(self.list_parameters))
         object.__setattr__(self, "witness_check", check)
+        if (logical_results is not None and isinstance(self.target, FamilyMismatch) and self.method is None
+                and not self.list_parameters and self.model.routes is None
+                and check in (WitnessCheck.DIRECT, WitnessCheck.FUNCTIONS)):
+            predicate = scalar_separation(logical_results, exclusions, goal.predicate)
+            object.__setattr__(self, "scalar_separation", predicate)
 
     def _check_reduction(self) -> None:
         maximum = default_rows(self.row_bound)
@@ -205,6 +213,16 @@ class Problem:
     @property
     def semantic_mismatch(self) -> MismatchBranch:
         return self._scope.semantic_mismatch
+
+    @property
+    def scalar_separation(self) -> smt.Term | None:
+        """A witness-only condition bound to the complete pair and all guard sites."""
+        return self._scope.scalar_separation
+
+    def accepts_witness(self, method: WitnessMethod | None) -> bool:
+        """Only the admitted alternative may justify a witness outside the ordinary domain."""
+        return (self.witness_check.accepts(method) or
+                self.scalar_separation is not None and WitnessCheck.OPTIONAL_COUNT.accepts(method))
 
     @property
     def diagnostic_only(self) -> bool:
@@ -440,6 +458,9 @@ class Result:
         replay = next((m for m in WitnessMethod if m.code == self.witness_method), None)
         if self.witness_method is not None and replay is None:
             raise VerificationError("unknown witness method")
+        if replay is WitnessMethod.SCALAR_SEPARATION and (
+                self.witness_error_side is not None or self.witness_routing is not None):
+            raise VerificationError("a scalar separation cannot identify an error or use staged routing")
         if self.witness_routing is not None and self.witness_routing not in {r.value for r in RoutingEvidence}:
             raise VerificationError("unknown witness routing")
         if replay and self.witness_routing == RoutingEvidence.SYMBOLIC.value:
@@ -525,6 +546,7 @@ def assemble_problem(
     solver_row_bound: int | None = None,
     compared_terminal_inputs: bool = False,
     model: ModelSemantics = ModelSemantics(),
+    logical_results: tuple[RelationFamily, RelationFamily] | None = None,
     parameters: Mapping[str, Value] | None = None,
     list_parameters: Mapping[str, ListParameter] | None = None,
 ) -> Problem:
@@ -533,6 +555,7 @@ def assemble_problem(
     problem = Problem(_scope=_ProofScope(
         script, witness, row_bound, mismatch, method=method, solver_row_bound=solver_row_bound,
         compared_terminal_inputs=compared_terminal_inputs,
+        logical_results=logical_results,
         soundness_exclusions=tuple(soundness_exclusions),
         model=model,
         parameters={} if parameters is None else parameters,

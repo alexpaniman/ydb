@@ -117,19 +117,21 @@ def literal_text(problem: Problem, *, require_present: bool = True) -> Iterator[
         yield "literal_input", smt.and_(*pins, *parameters)
 
 
-def short_text_join(problem: Problem) -> smt.Term | None:
+def short_text_join(problem: Problem, *, parsed_lookup: bool = False) -> smt.Term | None:
     """Try small join keys and unit measures alongside known text inputs.
 
     Two dates can feed separate totals in one group. Giving the leading
     integer column distinct values keeps two key rows possible. The other
     fields can still match across scans. This guesses neither a schema
-    constraint nor a relationship between the text columns.
+    constraint nor a relationship between the text columns. For a checked
+    lookup try two rows with different values in the parsed table, and
+    just one matching row per other input.
     """
     samples = dict(problem.model.text_samples)
     if not samples or not problem.model.abstract_text or problem.model.routes is not None:
         return None
     sizes = [len(rows) for rows in problem.witness.values()]
-    if sum(sizes) > MAX_PAGE_SAMPLE or sum(n > 1 for n in sizes) < 2:
+    if sum(sizes) > MAX_PAGE_SAMPLE or sum(n > 1 for n in sizes) < (1 if parsed_lookup else 2):
         return None
     literals = sample_atoms(problem.script)
     if not literals:
@@ -137,13 +139,20 @@ def short_text_join(problem: Problem) -> smt.Term | None:
     shortest = literals[0][1]
     pins = []
     for rows in problem.witness.values():
+        lookup = parsed_lookup and any(c.value in samples for r in rows for c in r.cells.values())
         for i, row in enumerate(rows, 1):
+            if parsed_lookup and i > (2 if lookup else 1):
+                pins.append(smt.not_(row.present))
+                continue
             pins.append(row.present)
             first = True
             for cell in row.cells.values():
                 pins.append(smt.not_(cell.is_null))
                 if cell.type in INTEGER_TYPES:
-                    pins.append(smt.eq(cell.value, smt.int_value(i) if first else smt.ONE))
+                    key = smt.eq(cell.value, smt.int_value(i) if first else smt.ONE)
+                    if lookup and not first:
+                        key = smt.or_(key, smt.eq(cell.value, smt.int_value(2)))
+                    pins.append(key)
                     first = False
                 elif decimal.is_type(cell.type):
                     pins.append(smt.eq(cell.value, smt.ONE))

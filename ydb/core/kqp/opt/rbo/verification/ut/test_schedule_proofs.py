@@ -14,6 +14,7 @@ except ImportError:
     yatest_common = None
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import GuardKind, ScalarGuard
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
     moment_inputs, replay as replay_checks, smt_process, solver as verdicts, witness_search,
 )
@@ -22,7 +23,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SortOrder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness_policy import ModelSemantics
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness_policy import ModelSemantics, scalar_separation
 from .test_proof_contract import fewer_strategies, one_query
 
 
@@ -56,6 +57,24 @@ def _problem(script, left, right, *, mode=None, excluded=False):
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class ScheduleProofTest(unittest.TestCase):
+    def test_optional_count_failure_requires_unique_total_results_and_only_producer_checks(self):
+        left, right = _family(smt.ZERO), _family(smt.ONE)
+        pair = left, right
+        guard = relation.MismatchBranch("count", smt.TRUE, scalar_guard=ScalarGuard("after", "project"))
+        self.assertEqual(scalar_separation(pair, (guard,), smt.TRUE), smt.TRUE)
+        self.assertIsNone(scalar_separation(pair, (guard,), smt.FALSE))
+        for other in (relation.MismatchBranch("another", smt.FALSE),
+                      replace(guard, scalar_guard=ScalarGuard("before", None)),
+                      replace(guard, scalar_guard=ScalarGuard("before", "map")),
+                      replace(guard, scalar_guard=ScalarGuard("before", "map", GuardKind.UNPROBED))):
+            self.assertIsNone(scalar_separation(pair, (guard, other), smt.TRUE))
+
+        mixed = relation.RelationFamily(left.outcomes + right.outcomes)
+        for unsafe in (mixed, _family(smt.ZERO, enabled=smt.FALSE), _family(smt.ZERO, error=smt.TRUE),
+                       _choices(smt.Script(), (0, 1))):
+            self.assertIsNone(scalar_separation((unsafe, right), (guard,), smt.TRUE))
+            self.assertIsNone(scalar_separation((left, unsafe), (guard,), smt.TRUE))
+
     @staticmethod
     def _variable_sizes(*, mode=None, overlap=False):
         script = smt.Script()

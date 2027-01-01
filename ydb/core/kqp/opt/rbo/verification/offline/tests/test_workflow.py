@@ -511,6 +511,10 @@ time.sleep(5)
             decode(1, status="COUNTEREXAMPLE", witness={"T": [{}]}, witness_error_side="both")
         witness = {"witness": {"T": [{}]}, "witness_method": "function_independent"}
         self.assertEqual(decode(1, status="COUNTEREXAMPLE", **witness)["witness_method"], "function_independent")
+        separated = {**witness, "witness_method": "scalar_guard_separation"}
+        self.assertEqual(decode(1, status="COUNTEREXAMPLE", **separated)["witness_method"], "scalar_guard_separation")
+        with self.assertRaisesRegex(OfflineError, "scalar separation"):
+            decode(1, status="COUNTEREXAMPLE", witness_error_side="after", **separated)
         for routing in ("routing_independent", "dq_hash_v2_two_tasks", "column_shard_two_tasks", "symbolic_tasks"):
             result = decode(1, status="COUNTEREXAMPLE", witness=witness["witness"], witness_routing=routing)
             self.assertEqual(result["witness_routing"], routing)

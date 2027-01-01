@@ -107,6 +107,7 @@ Replay fixes the decoded inputs and leaves the remaining admissible choices free
 | Code | Source | What it checks |
 | --- | --- | --- |
 | [`function_independent`](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions) | [rbo_verifier/replay.py](../rbo_verifier/replay.py) [test](../ut/test_string_proof.py) | Rule out agreement and domain exclusions for every admitted function interpretation on the same input. |
+| [`scalar_guard_separation`](../TRUSTED_CORE.md#separating-results-with-an-optional-scalar-error) | [rbo_verifier/replay.py](../rbo_verifier/replay.py) [test](../native_adapter/tests/test_scalar_demand.py) | Show that just one result may fail a scalar count check and that even ignoring the check cannot give agreement. |
 | [`disjoint_outcomes`](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions) | [rbo_verifier/replay.py](../rbo_verifier/replay.py) [test](../ut/test_schedule_proofs.py) | Rule out any common outcome and domain exclusions on this input with binary64 operations left abstract. |
 | [`binary64_ground_replay`](../TRUSTED_CORE.md#checking-a-witness-with-abstract-functions) | [rbo_verifier/replay.py](../rbo_verifier/replay.py) [test](../ut/test_schedule_proofs.py) | Rule out agreement and exclusions using independently evaluated binary64 operations on concrete arguments. |
 
@@ -131,6 +132,7 @@ A model suggesting a difference must satisfy the input domain. Missing replay ev
 | --- | --- | --- |
 | `DIRECT` | Direct SAT | Decode the exact input and check any remaining text limits. |
 | `FUNCTIONS` | function_independent | Fix the input and rule out agreement under every allowed function interpretation. |
+| `OPTIONAL_COUNT` | scalar_guard_separation | On a fixed input with deterministic logical results, exactly one side may fail a count check. Even ignoring it must give different results under every allowed interpretation. |
 | `DISJOINT` | disjoint_outcomes or binary64_ground_replay | Fix the input and rule out empty languages or any shared outcome across schedules. |
 | `UNAVAILABLE` | None | The model can suggest a difference. A witness needs evidence outside this comparison. |
 

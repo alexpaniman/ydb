@@ -202,6 +202,13 @@ class ModelProtocolTest(unittest.TestCase):
             with self.assertRaisesRegex(VerificationError, "diagnostic"):
                 solver._verdict(diagnostic, query, fixed_input=True)
 
+    def test_scalar_separation_requires_the_original_two_logical_results(self):
+        ordinary = one_query(smt.Script())
+        self.assertIsNone(ordinary.scalar_separation)
+        query = smt_process.SolverQuery("sat", {}, evidence=WitnessMethod.SCALAR_SEPARATION)
+        with self.assertRaisesRegex(SolverError, "does not establish"):
+            solver._verdict(ordinary, query, fixed_input=False)
+
     def test_model_choices_require_exact_flags_and_known_semantics(self):
         for options in (dict(abstract_text=1), dict(semantic_mode="missing"), dict(binary64_primitives=(("f", None),))):
             with self.subTest(options=options), self.assertRaises(VerificationError):

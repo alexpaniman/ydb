@@ -1192,6 +1192,11 @@ The witness gives no particular return value for a UDF. When
 fails for every admitted interpretation on these inputs. The direction
 can remain open even if the mismatch itself is certain.
 
+For [`scalar_guard_separation`](../TRUSTED_CORE.md#separating-results-with-an-optional-scalar-error)
+one logical result may fail a scalar count check. Even if that check
+is skipped, the results differ. The report leaves `witness_error_side`
+unset because proving the difference requires no choice of error timing.
+
 For `"witness_method": "disjoint_outcomes"` the verifier also checked
 every possible pair of execution orders on the supplied input. Both
 plans admit executions and have no common result, even a shared error.

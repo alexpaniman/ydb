@@ -126,6 +126,33 @@ def forced_on_input(
     return check.status == "unsat"
 
 
+def confirm_scalar_separation(
+    problem: Problem, solver: str | Path, budget: SolverBudget, requested: RequestedValues,
+) -> SolverQuery | None:
+    """Refute all agreement on one input, allowing an optional COUNT failure."""
+    claim = problem.scalar_separation
+    if claim is None or claim == smt.FALSE or not requested or callable(requested):
+        return None
+    observations = tuple(dict.fromkeys((*problem.witness_values(), *requested)))
+    sample = witness_search.short_text_join(problem, parsed_lookup=True)
+    if sample is None:
+        sample = next((hint for _, hint in witness_search.literal_text(problem, require_present=False)), None)
+    for hint in (sample, smt.TRUE):
+        if hint is None:
+            continue
+        part = budget if hint == smt.TRUE else budget.share(2, 4000)
+        if part is None or part.remaining_ms() == 0:
+            continue
+        branch = MismatchBranch("separate_scalar_results", smt.and_(claim, hint))
+        candidate = smt_process.query_obligation(problem.probe(branch), solver, observations, part, branch)
+        if candidate.status != "sat" or text_witness_error(problem, candidate.values):
+            continue
+        pins = input_constraints(problem, candidate.values)
+        if forced_on_input(problem, solver, budget, pins, claim):
+            return replace(candidate, evidence=WitnessMethod.SCALAR_SEPARATION)
+    return None
+
+
 def _replayed_error_side(
     problem: Problem, solver: str | Path, budget: SolverBudget, fixed_input: smt.Term,
 ) -> Side | None:

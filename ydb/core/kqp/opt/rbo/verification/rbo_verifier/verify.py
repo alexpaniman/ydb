@@ -480,7 +480,17 @@ def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) -> P
     if compared is None:
         return None
     mismatch, method = compared
+    # Only complete logical result pairs can support the optional scalar
+    # witness rule. No partial result, reduced database or stage boundary.
+    full_logical = (request.transformation and method is None and not request.observers.active
+                    and all(s.stage_graph is None for s in request.originals))
+    if full_logical and inputs.terminals is not None:
+        left, right = inputs.terminals
+        full_logical = (left.order == right.order
+                        and terminal_order.complete_result(left, families[0])
+                        and terminal_order.complete_result(right, families[1]))
     problem = state.finish(mismatch, request.bound, method=method,
+                           logical_results=families if full_logical else None,
                            compared_terminal_inputs=inputs.terminals is not None,
                            solver_row_bound=reduction.rows if reduction is not None else None)
     if request.scope is _Scope.ENDPOINT and inputs.ordered is None and families[0].sequence:

@@ -618,6 +618,60 @@ class ScalarTimingTests(unittest.TestCase):
         self.assertIsNone(reverse(joined, filtered))
 
 
+@unittest.skipUnless(SOLVER, "requires RBO_Z3")
+class ScalarSeparationTests(unittest.TestCase):
+    """A semijoin can skip the entire lookup. Do not prescribe its timing."""
+
+    @staticmethod
+    def checked(*, filtered, operator="eq"):
+        _, base = ScalarTimingTests.joined_pair()
+        lookup, probe, group, checked, alias, join = base.plan.nodes
+        zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+        keep = Filter("filter", lookup.id, Expr("gte", (col("v"), zero)) if filtered else TRUE)
+        join = replace(join, predicate=replace(join.predicate, kind=operator))
+        outer = Scan("outer", "A", (ScanColumn("k", "k"),), None, None)
+        semi = Join("semi", outer.id, join.id, "left_semi", (JoinKey("k", "p"),), TRUE)
+        nodes = outer, lookup, probe, keep, replace(group, input=keep.id), checked, alias, join, semi
+        return replace(base, plan=replace(base.plan, nodes=nodes, root=semi.id, output=("k",)))
+
+    @staticmethod
+    def replay(before, after, key, *, explicit=True):
+        data = {"T": [{"v": -1}, {"v": 2}], "P": [{"p": key if key is not None else 2}],
+                "A": [{"k": key}] if key is not None else []}
+        problem = verify.build_transformation_pair_problem(
+            before, after, 2, observation_snapshot=before, explicit_rows=explicit)
+        return verify.replay_input(problem, SOLVER, data, timeout_ms=5000)
+
+    def test_one_optional_failure_with_disjoint_successful_results(self):
+        # With the filter, one row passes and the only key is 2. Without
+        # it the check can fail. Even using the unchecked MIN of -1 would
+        # lose the row, so no successful result could match either.
+        a, b = self.checked(filtered=True), self.checked(filtered=False)
+        for before, after in ((a, b), (b, a)):
+            for explicit in (False, True):
+                result = self.replay(before, after, 2, explicit=explicit)
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                self.assertEqual(result.witness_method, "scalar_guard_separation")
+                self.assertIsNone(result.witness_error_side)
+                with self.assertRaisesRegex(ValueError, "cannot identify an error"):
+                    replace(result, witness_error_side="after")
+
+    def test_possible_common_empty_result_or_common_error_is_inconclusive(self):
+        a, b = self.checked(filtered=True), self.checked(filtered=False)
+        for key in (0, None):
+            self.assertEqual(self.replay(a, b, key).status, "UNKNOWN")
+        # Both producers fail. A different predicate can change the
+        # unchecked result while both checks still raise the same error.
+        c = self.checked(filtered=False, operator="gt")
+        self.assertEqual(self.replay(b, c, 2).status, "UNKNOWN")
+
+    def test_unconfirmed_separation_cannot_waive_the_guard(self):
+        a, b = self.checked(filtered=True), self.checked(filtered=False)
+        with mock.patch("rbo_verifier.replay.forced_on_input", return_value=False) as confirm:
+            self.assertEqual(self.replay(a, b, 2).status, "UNKNOWN")
+        confirm.assert_called_once()
+
+
 class GlobalScalarTests(unittest.TestCase):
     @staticmethod
     def returned_pair():

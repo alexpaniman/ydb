@@ -339,6 +339,13 @@ search establishes agreement only on those inputs. The overall verdict
 remains `UNKNOWN`. Standalone `SAT` of the raw disjunction does not identify
 which disjunct fired and cannot establish a counterexample.
 
+For two deterministic logical results with only producer COUNT checks,
+a separate [witness theorem](../TRUSTED_CORE.md#separating-results-with-an-optional-scalar-error)
+can show that one side must succeed while the other can only fail or
+return a different result. Replay requires both the unchecked difference
+and exactly one side with a failing count for every admitted function
+interpretation. This never changes the domain of an equivalence proof.
+
 For a checked `Unwrap` projection marked `require_total`, the default exclusion
 is an enabled, successful input execution containing a present row whose source
 column is NULL. It is observed at the actual Project input, including stage-edge

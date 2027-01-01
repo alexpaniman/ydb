@@ -11,22 +11,58 @@ from dataclasses import dataclass
 from enum import Enum, unique
 from typing import TYPE_CHECKING
 
-from . import dq_hash, floating
+from . import dq_hash, floating, smt
 from .errors import VerificationError
 from .methods import WitnessMethod
 
 if TYPE_CHECKING:
-    from . import smt
     from .database import Database
+    from .outcomes import MismatchBranch
+    from .rows import RelationFamily
     from .scalar import Encoder
+
+
+def scalar_separation(
+    results: tuple[RelationFamily, RelationFamily], exclusions: tuple[MismatchBranch, ...], different: smt.Term,
+) -> smt.Term | None:
+    """Sufficient witness condition for two deterministic logical results.
+
+    An ignored COUNT check leaves the projected value unchanged. Reading a
+    failed check can only turn that outcome into an error. If just one side
+    has a failing producer, it may return its ordinary result or fail. The
+    other side must return its ordinary result. Different ordinary results
+    therefore separate the plans under *every* choice of check timing.
+
+    This cannot justify a proof, elide an exclusion, or predict an error.
+    In particular two failing producers could have an error in common.
+    """
+    if not exclusions or different == smt.FALSE:
+        return None
+    for family in results:
+        if len(family.outcomes) != 1:
+            return None
+        outcome, = family.outcomes
+        if outcome.enabled != smt.TRUE or outcome.error != smt.FALSE or outcome.choices or outcome.decisions:
+            return None
+    failures = {"before": [], "after": []}
+    for branch in exclusions:
+        guard = branch.scalar_guard
+        if guard is None or not guard.logical_producer:
+            return None
+        failures[guard.side].append(branch.predicate)
+    before, after = (smt.or_(*failures[side]) for side in ("before", "after"))
+    claim = smt.and_(different, smt.not_(smt.eq(before, after)))
+    return None if claim == smt.FALSE else claim
 
 
 @unique
 class WitnessCheck(Enum):
-    """What remains to establish after finding an in-domain SAT difference."""
+    """What remains to establish after finding a candidate input."""
 
     DIRECT = "Decode the exact input and check any remaining text limits."
     FUNCTIONS = "Fix the input and rule out agreement under every allowed function interpretation."
+    OPTIONAL_COUNT = ("On a fixed input with deterministic logical results, exactly one side may fail a count check. "
+                      "Even ignoring it must give different results under every allowed interpretation.")
     DISJOINT = "Fix the input and rule out empty languages or any shared outcome across schedules."
     UNAVAILABLE = "The model can suggest a difference. A witness needs evidence outside this comparison."
 
@@ -35,6 +71,8 @@ class WitnessCheck(Enum):
             return method is None
         if self is WitnessCheck.FUNCTIONS:
             return method is WitnessMethod.FUNCTION_INDEPENDENT
+        if self is WitnessCheck.OPTIONAL_COUNT:
+            return method is WitnessMethod.SCALAR_SEPARATION
         if self is WitnessCheck.DISJOINT:
             return method in (WitnessMethod.DISJOINT_OUTCOMES, WitnessMethod.BINARY64_GROUND)
         return False

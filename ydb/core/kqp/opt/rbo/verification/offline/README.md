@@ -554,6 +554,9 @@ literal strings. Missing, extra or mistyped parameters invalidate replay.
 List parameters still require a separate replay model. A
 [`function_independent` witness](../native_adapter/README.md#read-a-function-independent-witness)
 must rule out agreement again with the same input and fresh function graphs.
+For [`scalar_guard_separation`](../TRUSTED_CORE.md#separating-results-with-an-optional-scalar-error),
+replay also checks that only one plan can fail its count check and that
+skipping the check would still leave different results.
 If the solver finds a difference but times out returning the rows, the runner
 can use the explicit check's witness. The report records `replay_source`.
 A missing witness on both checks or a failed replay leaves the difference

@@ -768,6 +768,38 @@ zero for an absent argument or NULL. An equivalence proof has to work for every 
 interpretation. Only [witness replay](#checking-a-witness-with-abstract-functions)
 can use the sampled values below.
 
+### Separating results with an optional scalar error
+
+The [scalar witness rule](rbo_verifier/witness_policy.py) covers one
+case where a possible error cannot hide a difference. Take complete
+logical results with no other exclusions. Reading a failing checked
+column raises an error. If the check is skipped, the unchecked projection
+retains the original value. A successful evaluation that skipped the
+check is still possible with that projection because its data, keys
+and predicates are unchanged.
+
+Require one always-enabled successful result on each side under the
+unchecked projections. Reject alternative outcomes, local choices,
+decision branches, reduced domains, routed execution and checks already
+classified as dependent on a particular probe or page. A shared terminal
+sort may be factored out only when every row fits and the orders coincide.
+Every sequence then recovers its bag.
+
+Suppose the unchecked results are `A` and `B`. When only the second
+plan has a failing producer, the first must return `A` and the second
+can return at most `B` or error. If `A` and `B` differ, those sets are
+disjoint. The reverse direction is symmetric. Two failing producers
+could share an error. Equal unchecked results could agree when the
+check is skipped. Neither case qualifies.
+
+[Replay](rbo_verifier/replay.py) fixes the input and must refute any
+way to make the results equal or make the two failure bits equal.
+All function interpretations remain free subject to their contracts.
+`scalar_guard_separation` reports no failure direction. The ordinary
+exclusions and equivalence obligation remain intact. The
+[semijoin tests](native_adapter/tests/test_scalar_demand.py) include
+the cases of an empty probe, two failing counts and a failed replay.
+
 ### Checking a witness with abstract functions
 
 A satisfying abstract mismatch gives a candidate input. The

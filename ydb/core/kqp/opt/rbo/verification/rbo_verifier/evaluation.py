@@ -221,7 +221,8 @@ class Evaluation:
 
     def finish(self, mismatch: FamilyMismatch, row_bound: RowBound, *, method: Method | None = None,
                solver_row_bound: int | None = None, returned_scalar_tables: frozenset[str] = frozenset(),
-               omitted_text_error: bool = False, compared_terminal_inputs: bool = False) -> Problem:
+               omitted_text_error: bool = False, compared_terminal_inputs: bool = False,
+               logical_results: tuple[RelationFamily, RelationFamily] | None = None) -> Problem:
         """Attach every collected exclusion and abstraction to the residual formula."""
         # A lifted pair uses uniform small support. A buffered query may
         # instead skip inputs where a certified slot always fails on both sides.
@@ -249,7 +250,7 @@ class Evaluation:
         return assemble_problem(
             scalar.script, self.database.witness, mismatch, self.domain_exclusions(),
             row_bound=row_bound, method=method, solver_row_bound=solver_row_bound,
-            compared_terminal_inputs=compared_terminal_inputs,
+            compared_terminal_inputs=compared_terminal_inputs, logical_results=logical_results,
             model=ModelSemantics.encoded(
                 self.database, scalar, omitted_text_error=omitted_text_error,
                 routes=self.router.routes() if self._staged else None,
