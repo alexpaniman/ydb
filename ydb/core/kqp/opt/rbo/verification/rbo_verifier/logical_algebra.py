@@ -1189,6 +1189,9 @@ class _Algebra:
                 columns[trait.output] = group_key(trait.input)
             elif not trait.unwrap and (
                 (trait.function in {"count", "min", "max", "sum"} and trait.state is None)
+                # Only the pre-evaluation algebra checks group cardinality.
+                or (self.before_evaluation and node.phase == "undefined" and trait.function == "some"
+                    and trait.state is None and not trait.distinct)
                 or (trait.function == "avg" and trait.state is not None
                     and trait.state.kind in {"integral_double_v1", "decimal"})
                 or (self.before_evaluation and trait.function == "stddev_samp" and trait.state is not None

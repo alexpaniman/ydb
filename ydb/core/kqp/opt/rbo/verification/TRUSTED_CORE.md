@@ -3356,6 +3356,13 @@ These use every qualifying
 occurrence and give the same result under each shared order. In
 particular, adding a count cannot give two SOME calls independent choices.
 
+The [bag proof](rbo_verifier/aggregate_stability.py) can compare a logical
+SOME as a deterministic selection if every group contains at most one
+occurrence. All lanes then observe the same sole row or an empty group.
+The [checks](ut/test_logical_reductions.py) include a required unique
+key, a nullable unique key that allows repeated NULLs and a changed
+tuple payload. A unique key with distinct NULLs alone is insufficient.
+
 The [split SOME proof](rbo_verifier/some_reduction.py) covers a global or
 grouped reduction over one scan. It checks the input columns, grouping keys
 and total filters, including predicates pushed into the scan. A serial

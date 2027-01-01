@@ -137,6 +137,10 @@ def stable_aggregate(trait, max_rows: int | None, facts: AggregateFacts):
     constant_input = facts.constant_input
     if trait.unwrap:
         return False
+    if trait.function == "some":
+        # A shared visit order cannot select a different occurrence when
+        # the entire group has at most one row, even across several lanes.
+        return max_rows is not None and max_rows <= 1 and trait.state is None and not trait.distinct
     if trait.function in {"min", "max", "distinct"} and trait.state is None:
         return trait.output_type not in FLOAT_TYPES and (not trait.distinct or trait.output_type in INTEGER_TYPES)
     if trait.function == "count":

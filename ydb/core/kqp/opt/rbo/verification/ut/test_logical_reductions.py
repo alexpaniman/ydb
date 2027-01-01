@@ -4,7 +4,8 @@ import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, endpoint_probe, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    AggregateTrait, BINARY64_SEMANTIC_MODE, SnapshotError, parse_snapshot,
+    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Plan, Project, Projection, Scan,
+    ScanColumn, Snapshot, SnapshotError, Table, UniqueKey, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_logical_kernel_problem_for_tests, query_solver
@@ -29,7 +30,38 @@ def reduction(name, *, repeated=False, distinct=False, kind="Int64"):
     return raw
 
 
+def picked(*, unique=True, nullable=False, pruned=False, swapped=False):
+    dtype = "Tuple<Int32?,Int32?>"
+    fields = (Column("id", "Int32", nullable), Column("a", "Int32", True), Column("b", "Int32", True))
+    table = Table("T", fields, (UniqueKey(("id",), True),) if unique else ())
+    scan = Scan("read", "T", tuple(ScanColumn(c.name, c.name) for c in fields), None, None)
+    a, b = (Expr("column", column=c) for c in ("a", "b"))
+    value = Expr("product", (b, a) if swapped else (a, b), result_type=dtype, nullable=False)
+    projects = (Projection("id", Expr("column", column="id")), Projection("packed", value))
+    args = Project("args", scan.id, projects if pruned else (*projects, Projection("a", a)), False)
+    first = AggregateTrait("packed", "some", "pair", dtype, False, False, False)
+    second = AggregateTrait("a", "some", "other", "Int32", True, False, False)
+    group = Aggregate("g", args.id, ("id",), (first,) if pruned else (first, second), "undefined", False)
+    return Snapshot((table,), Plan((scan, args, group), group.id, ("id", "pair"), ()), unordered_result=True)
+
+
 class LogicalReductionTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_pruning_a_some_lane_checks_the_entire_group_cardinality(self):
+        for unique, nullable in ((True, False), (False, False), (True, True)):
+            before = picked(unique=unique, nullable=nullable)
+            for swapped in (False, True):
+                after = picked(unique=unique, nullable=nullable, pruned=True, swapped=swapped)
+                proof = verify.build_transformation_pair_problem(
+                    before, after, 10**18, observation_snapshot=before, structural_only=True)
+                # A NULL-distinct unique index may still have many NULL
+                # rows in a single group. Require the singleton argument.
+                self.assertEqual(proof is not None, unique and not nullable and not swapped)
+                problem = verify.build_transformation_pair_problem(
+                    before, after, 2, 5000, observation_snapshot=before, explicit_rows=True)
+                self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status,
+                                 "COUNTEREXAMPLE" if swapped else "VERIFIED_BOUNDED")
+
     def test_some_preserves_selected_payload_in_visit_order(self):
         for kind, a, b in (("Bool", smt.FALSE, smt.TRUE), ("Utf8", smt.ZERO, smt.ONE),
                            ("Double", smt.int_value(1 << 63), smt.int_value(0x7FF800000000003F)),
