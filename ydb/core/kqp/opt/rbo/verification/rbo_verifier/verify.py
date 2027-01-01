@@ -485,6 +485,10 @@ def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) -> P
     problem = state.finish(mismatch, request.bound, method=method,
                            compared_terminal_inputs=inputs.terminals is not None,
                            solver_row_bound=reduction.rows if reduction is not None else None)
+    if request.scope is _Scope.ENDPOINT and inputs.ordered is None and families[0].sequence:
+        # family_mismatch observes the Initial sequence. Preserve it for
+        # witness search, including keys hidden from the final projection.
+        problem = replace(problem, observation_kind="sequence")
     if request.transformation:
         sequence = ordered or (inputs.terminals is not None and inputs.logical.ordered)
         problem = replace(problem, observation_kind="sequence" if sequence else "bag")

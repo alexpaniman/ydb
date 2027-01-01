@@ -4985,8 +4985,9 @@ observation. Replay tokens have no scalar semantics. A changed input,
 an unresolved native obligation or an assigned join cannot enter this
 retry. Arithmetic limits use the separate cap check above.
 
-The same small-input search can handle a logical pair that exhausted
-its row construction budget after structural checks. Keep every input
+The [small-input search](rbo_verifier/row_samples.py) can handle a
+logical pair or one routed result that exhausted its row construction
+budget after structural checks. Keep every input
 restriction and normally cap each table at two rows. For unbranched
 scans, compose literal skips and limits to reach the first differing
 boundary or the first row of a common page, up to 16 rows. The
@@ -4994,6 +4995,15 @@ boundary or the first row of a common page, up to 16 rows. The
 `LIMIT 2` with `LIMIT 3`. They agree on all two-row inputs. Three rows
 that pass the filter distinguish them. A second test compares limits of
 100 and 101 and checks that the larger claim remains open.
+
+For a routed endpoint, keep every task, stage and connection. Preserve an
+observed Initial sequence even when the sort key is hidden. Starting at
+three rows per producer, [error-free local sorts](rbo_verifier/analysis.py) feeding
+Merge prefer positions over enumerating all pairs of permutations. Both
+encodings admit the same tie orders. The [routed offset test](ut/test_cli_budget.py)
+reverses a local TopSort and its Merge together. A skipped prefix of two
+rows needs a three-row witness. A sample too small to reach the output
+leaves the claim open.
 
 [Input suggestions](rbo_verifier/witness_search.py) can give successive
 rows distinct numeric keys, leaving each integer column's starting

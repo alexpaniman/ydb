@@ -84,7 +84,7 @@ def sort_family(
 
     # Local TopSort permutations multiply across producers at Merge.
     # Bounded ordinals avoid copying those combinations into a later
-    # union or sort. Keep tiny terminal orders quantifier-free.
+    # union, merge or sort. Keep tiny terminal orders quantifier-free.
     plan = _choose_sort_encoding(source, order, compact_prefix=compact_prefix, requested=encoding, nested=nested)
     if plan.encoding == "trivial":
         return map_family(source, lambda relation: Relation(

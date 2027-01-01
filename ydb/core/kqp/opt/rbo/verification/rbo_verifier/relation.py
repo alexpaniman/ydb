@@ -410,12 +410,17 @@ class Evaluator:
         return RelationFamily(tuple(project.evaluate(item, i) for i, item in enumerate(inputs)))
 
     def _sort(self, node: Sort) -> RelationFamily:
+        source = self._input(node.id, 0, node.input)
+        # Two three-row producer languages already contribute 3! * 3!
+        # pairs to Merge. Keep tiny error alternatives quantifier-free.
+        first = source.outcomes[0]
+        compact_merge = len(source.outcomes) == 1 and len(first.relation.rows) >= 3 and first.error == smt.FALSE
         family = sort_family(
-            self._input(node.id, 0, node.input),
+            source,
             node.order,
             self.scalar.script,
             f"{self.choice_scope}:sort:{node.id}",
-            nested=node.phase == "intermediate" and self._context.feeds_another_sort_or_union(node),
+            nested=self._context.multiplies_sort_choices(node, compact_merge=compact_merge),
             compact_prefix=(
                 node.limit is not None
                 and node.phase == "intermediate"

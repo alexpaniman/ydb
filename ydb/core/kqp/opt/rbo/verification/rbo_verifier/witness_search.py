@@ -12,11 +12,8 @@ from typing import Iterator, Mapping
 
 from . import column_shard, decimal, dq_hash, floating, smt
 from .problem import Problem
+from .row_samples import MAX_PAGE_SAMPLE
 from .types import FLOAT_TYPES, INTEGER_TYPES, STRING_TYPES, TEMPORAL_LAYOUTS, integer_bounds
-
-
-# A search budget only. Larger sequences still use the ordinary solver.
-MAX_PAGE_SAMPLE = 16
 
 
 def shard_samples(problem: Problem, routes: tuple[column_shard.Routes, ...]):

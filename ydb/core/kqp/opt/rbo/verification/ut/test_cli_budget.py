@@ -20,6 +20,30 @@ from .test_join import SOLVER
 
 
 class LoweredPlanDiagnosticsTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_routed_order_witness_reaches_the_offset_without_lifting_agreement(self):
+        from .test_sort import logical_ordered_limit, order_item, staged_top_sort_merge
+
+        def compare(offset, *extra):
+            before = logical_ordered_limit([order_item("a.k1", True, True)], 1, offset)
+            after = staged_top_sort_merge([order_item("a.k1", False, False)], partial_limit=offset + 1,
+                                          final_offset=offset)
+            hashes = {"native_capture_sha256": "fixed", "native_structure_sha256": [{"before": "a", "after": "b"}]}
+            loader = mock.Mock(return_value=(((before, after),), hashes))
+            args = ["--capture", "report", "--solver", str(SOLVER), "--rows", str(10**18), *extra]
+            return cli.run(args, native_loader=object(), native_capture_loader=loader)[1]
+
+        hit = compare(2)
+        self.assertEqual((hit["status"], hit["observation_kind"]), ("COUNTEREXAMPLE", "sequence"))
+        self.assertEqual((hit["row_bound"], hit["witness_row_bound"]), (10**18, 3))
+        self.assertEqual(len(hit["witness"]["A"]), 3)
+        # A two-row table cannot reach the first output. Its own complete
+        # comparison can prove equality. A sample cannot prove it at 10**18.
+        self.assertEqual(compare(2, "--table-rows", "A=2")["status"], "VERIFIED_BOUNDED")
+        for result in (compare(32), compare(2, "--explicit-rows")):
+            self.assertEqual(result["status"], "UNSUPPORTED")
+            self.assertNotIn("witness", result)
+
     def test_endpoint_cannot_use_an_independently_anchored_logical_proof(self):
         from .test_row_lifting import plan
 

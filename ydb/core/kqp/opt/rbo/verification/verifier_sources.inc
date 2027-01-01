@@ -109,6 +109,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/returned_scalars.py
     rbo_verifier/row_cardinality.py
     rbo_verifier/row_lifting.py
+    rbo_verifier/row_samples.py
     rbo_verifier/rows.py
     rbo_verifier/scalar.py
     rbo_verifier/scalar_decision.py

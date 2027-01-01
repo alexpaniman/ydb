@@ -287,6 +287,7 @@ def _explicit_retry(request: _Comparison, solver_ms: int, failure: VerificationE
 def _endpoint_limit(request: _Comparison, solver_ms: int, error: VerificationError) -> _Inconclusive | _WitnessSearch:
     from . import endpoint_probe
     from .physical_scalar import witness_bound
+    from .row_samples import witness_sample
 
     try:
         report = endpoint_probe.explain(request.pairs, request.bound)
@@ -298,6 +299,10 @@ def _endpoint_limit(request: _Comparison, solver_ms: int, error: VerificationErr
     # A conditional proof can still be defeated on a smaller input to
     # the complete comparison. Keep the report if that search fails.
     sample = witness_bound(request.pairs, request.bound)
+    if sample is None and report is None and not request.bundle:
+        # Keep the entire stage graph and both results. A matching sample
+        # cannot establish the requested bound, even by a structural proof.
+        sample = witness_sample(request.pair, request.bound, sweep=request.options.row_bounds or ())
     if sample is not None and request.options.solver is not None:
         try:
             return _WitnessSearch(request.build(solver_ms, bound=sample), str(error), report)
@@ -475,7 +480,7 @@ def _check_sample(request: _Comparison, attempt: _WitnessSearch, solver_ms: int)
     problem = attempt.problem
     result = solve(problem, request.options.solver, problem.row_bound, solver_ms)
     if (verdict := sampled_witness(result, request.bound)) is not None:
-        if request.options.diagnostic_transformation_pair and problem.observation_kind is not None:
+        if problem.observation_kind is not None:
             verdict["observation_kind"] = problem.observation_kind
         return 1, verdict
     if attempt.fallback is not None:
