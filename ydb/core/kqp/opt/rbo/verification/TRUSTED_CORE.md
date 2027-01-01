@@ -5600,8 +5600,12 @@ cases with missing rows, ties and a one-row limit.
 
 For a single outcome on each side with several free positions or rows,
 the [solver](rbo_verifier/solver.py) can first ask whether the candidate
-row counts differ. This diagnostic can ignore ordering, enabledness,
-errors and exclusions. A SAT answer supplies only input values. The
+row counts differ on two enabled schedules. This can help even an
+unordered result when earlier windows determine which rows survive.
+For a larger vector of choices the solver can also
+sample an input that defeats the proposed pairing of row positions.
+This input may admit another pairing. The sample can ignore ordering,
+enabledness, errors and exclusions. A SAT answer supplies only input values. The
 next query normally requires the actual in-domain mismatch. For a
 binary64 input without intermediate observations, first recheck
 feasibility and then refute every exclusion, either empty language

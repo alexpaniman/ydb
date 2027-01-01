@@ -224,9 +224,9 @@ class FamilyMismatch:
     sufficient_proofs: tuple[ScheduleProof, ...] = ()
     # Optional error flags for witness reporting. They do not participate in the proof.
     witness_errors: tuple[smt.Term, smt.Term] | None = None
-    # Discovery only. A difference in two candidate row counts does not
-    # establish any discrepancy between the full execution languages.
-    count_hint: smt.Term | None = None
+    # Discovery only. Different counts or one failed schedule pairing
+    # cannot establish a discrepancy between full execution languages.
+    input_hint: smt.Term | None = None
     # For an all-schedules comparison, a fixed input distinguishes the
     # plans only if both languages exist and no observation is shared.
     disjointness_blocker: smt.Term | None = None
@@ -251,8 +251,8 @@ class FamilyMismatch:
             object.__setattr__(self, "witness_errors", tuple(self.witness_errors))
             if len(self.witness_errors) != 2 or any(flag.sort != smt.BOOL for flag in self.witness_errors):
                 raise ValueError("a witness needs one Boolean error flag per side")
-        if self.count_hint is not None and self.count_hint.sort != smt.BOOL:
-            raise ValueError("the candidate count difference must be Boolean")
+        if self.input_hint is not None and self.input_hint.sort != smt.BOOL:
+            raise ValueError("an input hint must be Boolean")
         if self.disjointness_blocker is not None and self.disjointness_blocker.sort != smt.BOOL:
             raise ValueError("the outcome overlap check must be Boolean")
 
@@ -489,12 +489,19 @@ def language_mismatch(
     differs = MismatchBranch("some_schedule_pair_differs", smt.and_(enabled, smt.not_(same)))
     if a.choices and b.choices:
         proofs = []
+        hint = None
         left_failure = _candidate_failure(a)
         if left_failure is not None:
             agreement = same if aligned_observation is None else aligned_observation
             matched = _matched_schedules(a, b, agreement, left_failure)
             if matched is not None:
                 proofs.append(matched)
+                # Changes to sort keys or payloads can preserve counts.
+                # Sample data that breaks the pairing before solving
+                # both quantified inclusions on an arbitrary database.
+                if (aligned_observation is not None and len(a.choices) >= 4
+                        and matched.checks[0].predicate != smt.FALSE):
+                    hint = matched.checks[0].predicate
 
         # A rewrite can move rows between slots while producing just one
         # observable sequence. Test every pair independently of the renaming.
@@ -502,7 +509,7 @@ def language_mismatch(
         right_failure = _candidate_failure(b)
         if same != smt.TRUE or left_failure is not None or right_failure is not None:
             proofs.append(ScheduleProof((differs, left_failure or empty[0], right_failure or empty[1])))
-        return replace(mismatch, sufficient_proofs=tuple(proofs))
+        return replace(mismatch, sufficient_proofs=tuple(proofs), input_hint=hint)
 
     # Keep the exact portfolio for fallback. In the stronger test only
     # the nondeterministic side needs a candidate execution.

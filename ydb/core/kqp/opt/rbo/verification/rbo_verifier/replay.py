@@ -63,7 +63,7 @@ def sample_input(problem: Problem, solver: str | Path, budget: SolverBudget, hin
     Only the input cells cross into the actual comparison. Recheck all
     guards, choices and function interpretations under the usual contract.
     """
-    probe = MismatchBranch("sample_counts", hint)
+    probe = MismatchBranch("sample_input", hint)
     answer = smt_process.query_obligation(problem.probe(probe), solver, problem.witness_values(),
                                          budget, probe, search_model=True)
     if answer.status != "sat" or not answer.values:

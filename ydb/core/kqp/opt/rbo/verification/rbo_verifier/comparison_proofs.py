@@ -51,7 +51,7 @@ def compare_normalized(
     return FamilyComparison(left, right, ordered, equal, mismatch)
 
 
-def _count_hint(left: Outcome, right: Outcome, ordered: bool) -> smt.Term | None:
+def _count_hint(left: Outcome, right: Outcome) -> smt.Term | None:
     """A search suggestion for expensive tie orders or wide join payloads.
 
     Counts can depend on choices or belong to a failing execution. The
@@ -59,13 +59,15 @@ def _count_hint(left: Outcome, right: Outcome, ordered: bool) -> smt.Term | None
     """
     slots = max(len(left.relation.rows), len(right.relation.rows))
     choices = max(len(left.choices), len(right.choices))
-    if slots > 36 or not (slots >= 4 or ordered and choices >= 3):
+    if slots > 36 or (slots < 4 and choices < 3):
         return None
 
     def size(o: Outcome) -> smt.Term:
         return smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in o.relation.rows))
 
-    hint = smt.not_(smt.eq(size(left), size(right)))
+    # A window can change row presence before even an unordered result.
+    # Invalid positions can suggest inputs that no execution can use.
+    hint = smt.and_(left.enabled, right.enabled, smt.not_(smt.eq(size(left), size(right))))
     return None if hint == smt.FALSE else hint
 
 
@@ -99,8 +101,8 @@ def _family_mismatch(
         proof = single or small_result.empty_results(a, b, scalar)
         if proof is not None:
             mismatch = replace(mismatch, sufficient_proofs=(proof, *mismatch.sufficient_proofs))
-        elif (hint := _count_hint(a, b, ordered)) is not None:
-            mismatch = replace(mismatch, count_hint=hint)
+        elif (hint := _count_hint(a, b)) is not None:
+            mismatch = replace(mismatch, input_hint=hint)
     if universal or mismatch.preferred_branches:
         return mismatch
     preferred = _preferred_keyed_mismatch_branches(left, right, scalar, ordered)

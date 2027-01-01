@@ -151,14 +151,33 @@ class ScheduleProofTest(unittest.TestCase):
         return assemble_problem(script, {"t": (relation.WitnessRow(present, {}),)}, comparison, [], row_bound=1,
                                 model=ModelSemantics(semantic_mode=mode))
 
+    def test_count_hint_respects_window_choices_even_for_an_unordered_bag(self):
+        script = smt.Script()
+        present = script.fresh_constant("present", smt.BOOL)
+        choices = tuple(relation.BoundedChoice(script.fresh_constant("window", smt.INT), 2)
+                        for _ in range(3))
+        keep = smt.eq(choices[0].term, smt.ONE)
+        enabled = smt.or_(present, smt.not_(keep))
+        row = relation.Row(keep, {"x": Value("Int64", smt.FALSE, smt.ZERO)})
+        rel = relation.Relation((Column("x", "Int64", False),), (row,))
+        left = relation.RelationFamily((relation.Outcome(enabled, rel, smt.FALSE, choices=choices),))
+        right = relation.RelationFamily((relation.Outcome(smt.TRUE, replace(rel, rows=()), smt.FALSE),))
+        comparison = relation.family_mismatch(left, right, Encoder(script))
+        problem = assemble_problem(script, {"t": (relation.WitnessRow(present, {}),)}, comparison, [], row_bound=1)
+        self.assertIsNotNone(comparison.input_hint)
+        branch = relation.MismatchBranch("sample", comparison.input_hint)
+        answer, = verify.query_diagnostic_obligations(problem, (branch,), SOLVER, 5000, include_inputs=True)
+        self.assertEqual(answer.status, "sat")
+        self.assertIs(answer.values[present.atom], True)
+
     def test_count_search_pins_only_the_input_and_checks_the_actual_languages(self):
         for overlap in (True, False):
             problem = self._variable_sizes(overlap=overlap)
-            self.assertIsNotNone(problem.comparison.count_hint)
+            self.assertIsNotNone(problem.comparison.input_hint)
             with patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as checks:
                 verdict = verify.solve(problem, SOLVER, 1, 5000)
             names = [c.args[4].name for c in checks.call_args_list if c.args[4] is not None]
-            self.assertEqual(names[:2], ["sample_counts", "sampled_input"])
+            self.assertEqual(names[:2], ["sample_input", "sampled_input"])
             if overlap:
                 self.assertEqual(verdict.status, "VERIFIED_BOUNDED")
             else:
@@ -175,7 +194,7 @@ class ScheduleProofTest(unittest.TestCase):
             verdict = verify.solve(problem, SOLVER, 1, 5000)
         self.assertEqual(verdict.status, "UNKNOWN")
         names = [c.args[4].name for c in checks.call_args_list if c.args[4] is not None]
-        self.assertEqual(names[:3], ["sample_counts", "sampled_input", "agreement_on_candidate"])
+        self.assertEqual(names[:3], ["sample_input", "sampled_input", "agreement_on_candidate"])
 
     def test_count_search_timeout_cannot_lose_a_counterexample(self):
         with patch.object(replay_checks, "sample_input", return_value=None):
@@ -190,7 +209,7 @@ class ScheduleProofTest(unittest.TestCase):
         source = _family(smt.ite(present, smt.ONE, smt.ZERO))
         target = _family(smt.ZERO)
         comparison = relation.family_mismatch(source, target, Encoder(script, semantic_mode=mode))
-        problem = assemble_problem(script, {"t": rows}, replace(comparison, count_hint=present), [],
+        problem = assemble_problem(script, {"t": rows}, replace(comparison, input_hint=present), [],
                                    row_bound=1, model=ModelSemantics(semantic_mode=mode))
         for pins in (smt.FALSE, smt.not_(present)):
             with self.subTest(pins=pins):
@@ -893,8 +912,40 @@ class ScheduleProofTest(unittest.TestCase):
                 outcome, = side.outcomes
                 self.assertEqual(len(outcome.choices), len(rows))
                 self.assertTrue(all(choice.candidate == smt.ZERO for choice in outcome.choices))
-            result = verify.query_solver(_problem(script, *pair), SOLVER, timeout_ms=5000)
+            problem = _problem(script, *pair)
+            if not ascending:
+                self.assertIsNotNone(problem.comparison.input_hint)
+            result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
             self.assertEqual(result.status, "unsat" if ascending else "sat")
+
+    def test_bad_pairing_of_tied_rows_cannot_supply_a_witness(self):
+        # Even opposite sort directions permit the same result when
+        # all keys are equal. Swapping the slots breaks the natural
+        # matching of the ranks, which must only suggest input values.
+        script = smt.Script()
+        present = script.fresh_constant("present", smt.BOOL)
+        rows = tuple(relation.Row(present, {
+            "k": Value("Int64", smt.FALSE, smt.ZERO),
+            "v": Value("Int64", smt.FALSE, smt.int_value(i)),
+        }) for i in range(4))
+
+        def sorted_rows(slots, asc):
+            columns = (Column("k", "Int64", False), Column("v", "Int64", False))
+            source = relation.Relation(columns, slots)
+            family = relation.RelationFamily((relation.Outcome(smt.TRUE, source, smt.FALSE),))
+            return relation.sort_family(family, (SortOrder("k", asc, False),), script, "a" if asc else "b")
+
+        left, right = sorted_rows(rows, True), sorted_rows(tuple(reversed(rows)), False)
+        mismatch = relation.family_mismatch(left, right, Encoder(script))
+        problem = assemble_problem(script, {"t": (relation.WitnessRow(present, {}),)}, mismatch, [], row_bound=1)
+        self.assertIsNotNone(mismatch.input_hint)
+        probe = relation.MismatchBranch("bad_pairing", mismatch.input_hint)
+        query, = verify.query_diagnostic_obligations(problem, (probe,), SOLVER, 5000)
+        self.assertEqual(query.status, "sat")
+        # The candidate is accepted only if an actual observation has
+        # no response on the other side.
+        session = verdicts._ComparisonSolver(problem, SOLVER, problem.witness_values(), 5000)
+        self.assertIsNone(session.try_sampled_input())
 
     def test_limit_with_ties_against_independent_permutation_enumeration(self):
         def language(data, offset):

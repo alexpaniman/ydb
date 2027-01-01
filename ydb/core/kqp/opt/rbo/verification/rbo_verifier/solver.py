@@ -184,17 +184,17 @@ class _ComparisonSolver:
             reason += " (" + reasons.pop() + ")"
         return SolverQuery("unknown", {}, reason, QueryPhase.DOMAIN, in_domain=method)
 
-    def try_count_input(self) -> SolverQuery | None:
+    def try_sampled_input(self) -> SolverQuery | None:
         """Find a promising input cheaply and check the full in-domain mismatch."""
         problem = self.problem
         comparison = problem.comparison
-        if (comparison is None or comparison.count_hint is None or problem.semantic_proof
+        if (comparison is None or comparison.input_hint is None or problem.semantic_proof
                 or callable(self.requested) or problem.list_parameters
                 or problem.witness_check is WitnessCheck.UNAVAILABLE):
             return None
         if not (budget := self.budget.share(3, 5000)):
             return None
-        pins = replay.sample_input(problem, self.solver, budget, comparison.count_hint)
+        pins = replay.sample_input(problem, self.solver, budget, comparison.input_hint)
         if pins is None or budget.remaining_ms() == 0:
             return None
         if problem.requires_replay:
@@ -231,7 +231,7 @@ class _ComparisonSolver:
             specific = (witness_search.nan_membership(problem), *witness_search.precision_collisions(problem))
             if (found := self._floating_inputs(specific)) is not None:
                 return found
-        if (found := self.try_count_input()) is not None:
+        if (found := self.try_sampled_input()) is not None:
             return found
         if (problem.witness_check in (WitnessCheck.FUNCTIONS, WitnessCheck.DISJOINT)
                 and (hint := witness_search.short_text_join(problem)) is not None
