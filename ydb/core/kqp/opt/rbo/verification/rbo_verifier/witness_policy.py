@@ -128,4 +128,6 @@ class ModelSemantics:
         if len(sources) == 1:
             return sources[0][1]
         labels = ", ".join(label for label, _ in sources)
-        return f"possible mismatch under multiple abstractions ({labels}). Exact replay is required"
+        detail = ("For integral AVG, exact binary64 replay is required"
+                  if self.abstract_integral_average else "Exact replay is required")
+        return f"possible mismatch under multiple abstractions ({labels}). {detail}"

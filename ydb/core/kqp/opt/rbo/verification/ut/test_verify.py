@@ -9576,6 +9576,7 @@ class VerificationTest(unittest.TestCase):
         )
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIn("exact binary64 replay is required", result.reason)
+        self.assertIn("symbolic task routing", result.reason)
 
     def test_integral_average_carrier_collision_is_never_a_counterexample(self):
         logical = aggregate_stage_snapshot(
