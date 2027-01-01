@@ -98,34 +98,51 @@ def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
                     *(small(c) for c in problem.parameters.values()))
 
 
-def narrowing_collision(problem: Problem) -> smt.Term | None:
-    """Try the first integer that rounds to its neighbor in the other slot.
+def precision_collisions(problem: Problem) -> Iterator[smt.Term]:
+    """Try adjacent integers which round to the same floating join key.
 
-    An integer promoted for SQL equality and a floating key converted to
-    the integer side of a join can disagree here. Restrict only discovery.
-    Neither the width nor the chosen row count constrains the proof.
+    Both a narrowing cast on a sided join and transitive closure through
+    a promoted key can lose a match here. The exact conversion and all
+    rows remain in the comparison. Only discovery uses these pins.
     """
-    pairs = problem.model.floating_to_integer
-    if not pairs:
-        return None
+    narrowing = problem.model.floating_to_integer
+    promotions = problem.model.integer_promotions
+    if not narrowing and not promotions:
+        return
     first = [rows[0] for rows in problem.witness.values() if rows]
     cells = [c for row in first for c in row.cells.values()]
     cells.extend(problem.parameters.values())
     slots = {c.type for c in cells}
+    one_row = smt.and_(*(row.present for row in first),
+                       *(smt.not_(row.present) for rows in problem.witness.values() for row in rows[1:]))
+
+    def pin(matches):
+        return smt.and_(*(smt.and_(smt.not_(cell.is_null), smt.eq(cell.value, value)) for cell, value in matches))
+
     alternatives = []
-    for floating_type, integer in sorted(pairs):
+    for floating_type, integer in sorted(narrowing):
         if not {floating_type, integer} <= slots:
             continue
         base = 1 << (24 if floating_type == "Float" else 53)
-        if integer_bounds(integer)[1] <= base + 1:
-            continue
-        sample = {integer: smt.int_value(base + 1), floating_type: floating.exact_bits(base, floating_type)}
-        alternatives.append(smt.and_(*(smt.and_(smt.not_(cell.is_null), smt.eq(cell.value, sample[cell.type]))
-                                      for cell in cells if cell.type in sample)))
-    if not alternatives:
-        return None
-    return smt.and_(smt.or_(*alternatives), *(row.present for row in first),
-                    *(smt.not_(row.present) for rows in problem.witness.values() for row in rows[1:]))
+        if integer_bounds(integer)[1] > base + 1:
+            sample = {integer: smt.int_value(base + 1), floating_type: floating.exact_bits(base, floating_type)}
+            alternatives.append(pin((c, sample[c.type]) for c in cells if c.type in sample))
+    if alternatives:
+        yield smt.and_(one_row, smt.or_(*alternatives))
+
+    alternatives = []
+    for target in sorted({t for _, _, t in promotions}):
+        base = 1 << (24 if target == "Float" else 53)
+        # Keep unrelated columns of the same integer type free. They
+        # can carry additional equalities in a composite join.
+        converted = [c for c in cells if (c.value, c.type, target) in promotions
+                     and integer_bounds(c.type)[1] > base + 1]
+        if len(converted) >= 2:
+            matches = [(cell, smt.int_value(base + i % 2)) for i, cell in enumerate(converted)]
+            matches.extend((c, floating.exact_bits(base, target)) for c in cells if c.type == target)
+            alternatives.append(pin(matches))
+    if alternatives:
+        yield smt.and_(one_row, smt.or_(*alternatives))
 
 
 def integer_precision(problem: Problem) -> smt.Term | None:

@@ -9,47 +9,54 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from . import decimal, smt
+from . import decimal, floating_casts, smt
 
 
 @dataclass(frozen=True, slots=True)
-class _Division:
+class _Call:
     result: smt.Term
-    operands: tuple[smt.Term, smt.Term]
-    result_type: str
-    right_type: str
+    operands: tuple[smt.Term, ...]
+    signature: tuple[str, ...]
 
 
 class ArithmeticProof:
-    """Track only calls to the exact Decimal kernel made by this encoder."""
+    """Track pure operations as this encoder expands them to exact terms."""
 
     def __init__(self) -> None:
-        self._divisions: dict[int, _Division] = {}
+        self._calls: dict[int, _Call] = {}
+        self.promotions: set[tuple[smt.Term, str, str]] = set()
 
     @property
     def has_divisions(self) -> bool:
-        return bool(self._divisions)
+        return any(call.signature[0] == "DecimalDiv" for call in self._calls.values())
+
+    def _record(self, result: smt.Term, operands: tuple[smt.Term, ...], *signature: str) -> smt.Term:
+        # Retain the root for identity lookup. Unrecorded occurrences can
+        # keep their exact expansions without affecting the implication.
+        if len(self._calls) < 4096 and result.arguments and all(result is not t for t in operands):
+            self._calls[id(result)] = _Call(result, operands, signature)
+        return result
 
     def divide(
         self, left: smt.Term, right: smt.Term, result_type: str, right_type: str,
     ) -> smt.Term:
         result = decimal.divide(left, right, result_type, right_type)
-        # Keep the root alive for the identity lookup. Unrecorded occurrences
-        # can retain their expansions without affecting the implication.
-        if (len(self._divisions) < 4096 and result.arguments
-                and result is not left and result is not right):
-            self._divisions[id(result)] = _Division(result, (left, right), result_type, right_type)
-        return result
+        return self._record(result, (left, right), "DecimalDiv", result_type, right_type)
 
-    def abstract_mismatch(self, script: smt.Script, predicate: smt.Term) -> smt.Term | None:
+    def promote_integer(self, value: smt.Term, source: str, target: str) -> smt.Term:
+        result = floating_casts.from_integer(value, source, target)
+        if value.operation == "symbol":
+            self.promotions.add((value, source, target))
+        return self._record(result, (value,), "IntegerToFloat", source, target)
+
+    def abstract_mismatch(self, script: smt.Script, predicate: smt.Term, *, calls_only: bool = False) -> smt.Term | None:
         """Replace pure operations in a separate, quantifier-free copy.
 
-        Keep both Decimal types in the signature. Changing either precision
-        or divisor type can change the result for identical integer inputs.
-        All other replacements are integer operations keyed by name and arity.
-        Do not add any assumptions to the original script.
+        Preserve both source and destination types. In the Decimal portfolio
+        also abstract integer operations keyed by name and arity. Add no
+        assumptions to the original script.
         """
-        if not self._divisions:
+        if not self._calls:
             return None
         functions: dict[tuple[str, ...], smt.Function] = {}
         rewritten: dict[int, smt.Term] = {}
@@ -62,16 +69,16 @@ class ArithmeticProof:
             if len(pending) + len(rewritten) > 262144 or term.operation in {"exists", "forall"}:
                 return None
 
-            division = self._divisions.get(id(term))
-            children = division.operands if division else term.arguments
+            call = self._calls.get(id(term))
+            children = call.operands if call else term.arguments
             missing = [child for child in children if id(child) not in rewritten]
             if missing:
                 pending.extend(missing)
                 continue
             args = tuple(rewritten[id(child)] for child in children)
-            if division:
-                key = ("DecimalDiv", division.result_type, division.right_type)
-            elif term.operation in {"+", "-", "*", "div", "mod"}:
+            if call:
+                key = call.signature
+            elif not calls_only and term.operation in {"+", "-", "*", "div", "mod"}:
                 key = (term.operation, str(len(args)))
             else:
                 rewritten[id(term)] = (

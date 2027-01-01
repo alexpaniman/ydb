@@ -6,7 +6,7 @@ failure becomes an exclusion to prove unreachable, never an input assumption.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, TypeAlias
 
 from . import logical_scalar, smt
@@ -16,7 +16,7 @@ from .errors import RelationError, VerificationError
 from .ir import Aggregate, Project, Snapshot, query_parameters
 from .methods import Method
 from .problem import Problem, assemble_problem
-from .outcomes import FamilyMismatch, MismatchBranch, ScalarGuard, Side
+from .outcomes import FamilyMismatch, MismatchBranch, ScalarGuard, ScheduleProof, Side
 from .database import Database
 from .family_comparison import successful_family_reachable
 from .relation import Evaluator
@@ -226,6 +226,15 @@ class Evaluation:
         if self.database.row_bound != expected:
             raise VerificationError("encoded database does not match the comparison domain")
         scalar = self.scalar
+        # For a join reorder the same rounded keys can occur on both
+        # sides. First try to prove the entire mismatch impossible for
+        # any shared conversion. SAT here cannot supply a witness.
+        if scalar.arithmetic_proof.promotions:
+            abstract = scalar.arithmetic_proof.abstract_mismatch(
+                scalar.script, mismatch.counterexample, calls_only=True)
+            if abstract is not None:
+                proof = ScheduleProof((MismatchBranch("shared_arithmetic_calls", abstract),))
+                mismatch = replace(mismatch, sufficient_proofs=(proof, *mismatch.sufficient_proofs))
         if scalar.text_functions:
             from .text_facts import constrain_literals
             constrain_literals(scalar.script, scalar.text_functions, date_literals=scalar.date_literals)

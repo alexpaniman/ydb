@@ -9,7 +9,7 @@ import unittest
 from offline.corpus import OfflineError, read_json
 from offline.history.outcome import _structural_check
 from offline.history.runner import cases, classify, run_history
-from rbo_verifier import bundle
+from rbo_verifier import bundle, verify
 from rbo_verifier.conditional_proofs import verify_logical_inputs
 from rbo_verifier.conditions import Condition
 from rbo_verifier.ir import SnapshotError, validate_snapshot
@@ -99,6 +99,20 @@ class HistoricalMutationsTest(unittest.TestCase):
             changed = dict(pair, **{field: dict(result, witness_routing="symbolic_tasks")})
             self.assertEqual(classify(target, changed), "UNCONFIRMED")
         self.assertEqual(classify(target, dict(pair, replay_routing=None)), "UNCONFIRMED")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_lossy_join_closure_has_exact_witness_with_two_slots_available(self):
+        case = next(c for c in cases() if c.name == "lossy-closure")
+        p = verify.build_transformation_pair_problem(case.before, case.after, 2, 5000,
+                                                     observation_snapshot=case.before, explicit_rows=True)
+        self.assertIn("shared_arithmetic_calls", [b.name for proof in p.sufficient_proofs for b in proof.checks])
+        result = verify.solve(p, SOLVER, timeout_ms=5000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(result.witness_method, "disjoint_outcomes")
+        a, b, c = (result.witness[name] for name in ("a", "b", "c"))
+        self.assertEqual((len(a), len(b), len(c)), (1, 1, 1))
+        self.assertEqual({a[0]["ak"], c[0]["ck"]}, {2**53, 2**53 + 1})
+        self.assertEqual(b[0]["bk"], {"bits": "4340000000000000"})
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_historical_ledger_and_fixed_inputs(self):

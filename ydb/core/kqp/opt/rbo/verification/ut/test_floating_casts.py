@@ -6,6 +6,7 @@ import struct
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, floating_casts, smt, smt_process
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.arithmetic_proof import ArithmeticProof
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import infer_expression
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SnapshotError, ValueType
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import INTEGER_TYPES, integer_bounds
@@ -24,6 +25,29 @@ def _narrow(value):
 
 
 class FloatingCastTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_promotion_abstraction_is_one_way_and_respects_both_slots(self):
+        def query(abstract, source, target, *, constant=False):
+            proof = ArithmeticProof()
+            script = smt.Script()
+            x, y = (script.fresh_constant(k, smt.INT) for k in ("x", "y"))
+            left = proof.promote_integer(x, "Int64", "Double")
+            right = floating.exact_bits(1) if constant else proof.promote_integer(y, source, target)
+            mismatch = smt.not_(smt.eq(left, right))
+            if abstract:
+                mismatch = proof.abstract_mismatch(script, mismatch, calls_only=True)
+            script.assert_term(smt.and_(smt.eq(x, smt.ONE), smt.eq(x, y)))
+            script.assert_obligation(mismatch)
+            return smt_process.run_solver(SOLVER, script.render(timeout_ms=3000), 5).stdout.strip()
+
+        self.assertEqual(query(True, "Int64", "Double"), "unsat")
+        self.assertEqual(query(True, "Int64", "Float"), "sat")
+        self.assertEqual(query(True, "Uint64", "Double"), "sat")
+        # A made-up conversion is allowed to disagree on 1. The exact
+        # query cannot do so, even if the solver selected that model.
+        self.assertEqual(query(True, "Int64", "Double", constant=True), "sat")
+        self.assertEqual(query(False, "Int64", "Double", constant=True), "unsat")
+
     def test_explicit_cast_slots_and_optionality_are_checked_before_evaluation(self):
         x = Expr("column", column="x")
         for target, other in (("Float", "Double"), ("Double", "Float")):

@@ -16,6 +16,7 @@ from .errors import VerificationError
 from .methods import WitnessMethod
 
 if TYPE_CHECKING:
+    from . import smt
     from .database import Database
     from .scalar import Encoder
 
@@ -55,11 +56,12 @@ class ModelSemantics:
     routes: dq_hash.Functions | None = None
     # Discovery only. A cast can reverse the promotion used by a comparison.
     floating_to_integer: frozenset[tuple[str, str]] = frozenset()
+    integer_promotions: frozenset[tuple[smt.Term, str, str]] = frozenset()
 
     def __post_init__(self):
         if self.semantic_mode not in (None, floating.SEMANTIC_MODE):
             raise VerificationError("unknown scalar model semantics")
-        if (self.binary64_primitives or self.floating_to_integer) and self.semantic_mode is None:
+        if (self.binary64_primitives or self.floating_to_integer or self.integer_promotions) and self.semantic_mode is None:
             raise VerificationError("binary64 replay facts require binary64 semantics")
         if any(type(flag) is not bool for flag in (
             self.abstract_udf, self.abstract_text, self.abstract_integral_average, self.omitted_text_error,
@@ -69,6 +71,7 @@ class ModelSemantics:
         if self.routes is not None:
             object.__setattr__(self, "routes", tuple((tuple(slots), f) for slots, f in self.routes))
         object.__setattr__(self, "floating_to_integer", frozenset(self.floating_to_integer))
+        object.__setattr__(self, "integer_promotions", frozenset(self.integer_promotions))
 
     @classmethod
     def encoded(cls, database: Database, scalar: Encoder, *, omitted_text_error: bool = False,
@@ -82,6 +85,7 @@ class ModelSemantics:
             binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
             routes=routes,
             floating_to_integer=scalar.binary64.integer_destinations if scalar.binary64 is not None else frozenset(),
+            integer_promotions=scalar.arithmetic_proof.promotions,
         )
 
     def witness_check(self, *, overlap_test: bool, lists: bool) -> WitnessCheck:

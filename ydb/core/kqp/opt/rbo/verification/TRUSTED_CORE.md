@@ -1191,6 +1191,18 @@ The [tests](ut/test_schedule_proofs.py) include a spurious mismatch when
 commutativity is forgotten and genuine differences from changing scale
 or the divisor type.
 
+The same argument applies when a join compares promoted integers.
+The [encoder](rbo_verifier/evaluation.py) can try a separate copy of the
+complete, quantifier-free mismatch with each integer-to-floating
+conversion replaced by a shared function of its operand. Its signature
+keeps both the source and destination types. This check can prove a
+reordering without inverting the rounding circuit. It never assumes
+injectivity. In particular two distinct integers can have the same
+floating key. [Witness search](rbo_verifier/witness_search.py) tries
+adjacent input values at `2^24` and `2^53`. Discovery and replay always
+use the exact casts. The [function tests](ut/test_floating_casts.py) and
+[join regression](offline/tests/test_history.py) cover both directions.
+
 ### Structural proofs and binary64
 
 A structural proof can use a bijection of choices. The [pair builder](rbo_verifier/verify.py)

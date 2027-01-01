@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Callable, Mapping, NamedTuple, TypeAlias
 
-from . import decimal, floating, floating_casts, products, smt, stable_pickle, temporal, text_facts
+from . import decimal, floating, products, smt, stable_pickle, temporal, text_facts
 from .arithmetic_proof import ArithmeticProof
 from .ir import Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
@@ -747,7 +747,7 @@ class Encoder:
             if argument.type in FLOAT_TYPES:
                 bits = self.binary64.convert_width(self._floating_operand(argument)).bits
             else:
-                bits = floating_casts.from_integer(argument.value, argument.type, target)
+                bits = self.arithmetic_proof.promote_integer(argument.value, argument.type, target)
             return Value(target, argument.is_null, bits)
         else:
             number = self._binary64_value(argument)

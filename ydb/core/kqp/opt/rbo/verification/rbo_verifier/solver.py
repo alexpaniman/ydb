@@ -152,7 +152,7 @@ class _ComparisonSolver:
             return None
         problem = self.problem
         if problem.witness_check is WitnessCheck.DISJOINT:
-            hints = [witness_search.narrowing_collision(problem)]
+            hints = list(witness_search.precision_collisions(problem))
             if {"div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys():
                 # One contributing row can expose a changed AVG argument.
                 hints.append(witness_search.single_double(problem))
