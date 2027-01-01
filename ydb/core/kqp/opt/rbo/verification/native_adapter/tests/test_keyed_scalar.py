@@ -150,6 +150,18 @@ def take(snapshot, size, *, skip=None, name="take"):
     return replace(snapshot, plan=replace(snapshot.plan, nodes=(*snapshot.plan.nodes, page), root=name))
 
 
+def hidden_key_page(s, *, top, unique):
+    if unique:
+        p, t = s.tables
+        s = replace(s, tables=(p, replace(t, unique_keys=(UniqueKey(("k",), False),))))
+    order = Sort("order", s.plan.root, (SortOrder("z", True, True),), ONE if top else None, "undefined")
+    s = replace(s, unordered_result=False, plan=replace(s.plan, nodes=(*s.plan.nodes, order), root=order.id))
+    if not top:
+        s = take(s, 1)
+    project = Project("visible", s.plan.root, (Projection("p", col("p")),), True)
+    return replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, project), root=project.id))
+
+
 def self_lookup_page(cutoff, skip, *, cap=None, count=1):
     """Only ids 1 and 2 can contribute to the lookup. Earlier ids can hide them."""
     for snapshot in self_lookup(cutoff=cutoff):
@@ -897,6 +909,50 @@ class AssignedScalarTests(unittest.TestCase):
 
 
 class KeyedScalarTests(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_hidden_sort_key_keeps_demand_and_is_private_to_the_proof(self):
+        from rbo_verifier.terminal_order import logical_terminal
+        before, after = pair(domain=False)
+        for unique in (False, True):
+            a = hidden_key_page(before, top=False, unique=unique)
+            b = hidden_key_page(after, top=True, unique=unique)
+            # The public terminal comparison still cannot observe z.
+            self.assertIsNone(logical_terminal(ValidatedPlan(a)))
+            for left, right in ((a, b), (b, a)):
+                proof = verify.build_transformation_pair_problem(
+                    left, right, 10**18, observation_snapshot=a, structural_only=True)
+                if unique:
+                    self.assertEqual((proof.proof_method, proof.observation_kind), ("logical_bag_congruence", "sequence"))
+                else:
+                    self.assertIsNone(proof)
+                    self.assertIsNotNone(guard_probe.prepare(left, right, a, 10**18, 5000))
+                for explicit in (True, False):
+                    problem = verify.build_transformation_pair_problem(
+                        left, right, 2, 5000, observation_snapshot=a, explicit_rows=explicit)
+                    self.assertEqual(problem.observation_kind, "sequence")
+                    self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status,
+                                     "VERIFIED_BOUNDED" if unique else "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_hidden_order_mutations_need_a_public_counterexample(self):
+        before, after = pair(domain=False)
+        a = hidden_key_page(before, top=False, unique=True)
+        b = hidden_key_page(after, top=True, unique=True)
+        for changes in (dict(order=(SortOrder("z", False, True),)), dict(order=(SortOrder("p", True, True),)),
+                        dict(limit=replace(ONE, value=2))):
+            wrong = change(b, "order", **changes)
+            self.assertIsNone(verify.build_transformation_pair_problem(
+                a, wrong, 10**18, observation_snapshot=a, structural_only=True))
+            for explicit in (True, False):
+                problem = verify.build_transformation_pair_problem(
+                    a, wrong, 2, 5000, observation_snapshot=a, explicit_rows=explicit)
+                self.assertEqual(verify.solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
+                if "order" in changes:
+                    # The hidden ranks can differ while both pages still return p=1.
+                    rows = {"P": [dict(p=1, z=2), dict(p=1, z=3)], "T": [dict(k=1, v=0)]}
+                    result = verify.replay_input(problem, SOLVER, rows, timeout_ms=5000)
+                    self.assertEqual(result.status, "WITNESS_NOT_REPRODUCED")
+
     def test_unordered_pages_keep_the_actual_interval_and_the_input_order(self):
         from rbo_verifier.terminal_order import unordered_page
         a, b = pair(domain=False, output=True)

@@ -1089,6 +1089,16 @@ solver paths in [outcomes.py](rbo_verifier/outcomes.py).
 
 ### Comparing different sort keys
 
+A correlated lookup can be ordered by a field the final projection
+drops. For a sufficient proof, [carry the sort keys](rbo_verifier/terminal_order.py)
+in fresh columns through the private copy and slice chain. Compare the
+full bags of output tuples together with their keys, including duplicates.
+Require the same key types, directions, NULL placement and interval.
+The same tie permutations then yield the same visible results after
+projection. The original plans still determine every read of a checked
+scalar. The row evaluator never sees the extra fields, so a change to
+one of them alone cannot establish a counterexample.
+
 Suppose one result orders by `a` and the other by `a, b`. Matching bags
 alone would miss a tie on `a` with different `b` values. If either order
 permits two visible values in a sequence that the other forbids, the

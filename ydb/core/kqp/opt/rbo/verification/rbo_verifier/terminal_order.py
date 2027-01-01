@@ -18,7 +18,7 @@ from .ir import (
     StageEdge, StageOutput, plan_node_inputs,
 )
 from .output_contract import without_optional_lift
-from .types import DOUBLE, is_ordered_type
+from .types import DOUBLE, INTEGER_TYPES, is_ordered_type
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +318,63 @@ def logical_terminal(validated: ValidatedPlan, *, stable_avg_union=False, allow_
     """
     parts = _terminal_parts(validated, stable_avg_union=stable_avg_union, allow_offset=allow_offset)
     return LogicalTerminal(*parts) if parts else None
+
+
+def _include_order_keys(validated: ValidatedPlan) -> LogicalTerminal | None:
+    """Make each sort key a private column alongside the visible result."""
+    from .subquery_rules import copy_column, fresh_names
+
+    snapshot = validated.snapshot
+    if snapshot.stage_graph is not None or snapshot.semantic_mode is not None:
+        return None
+    plan = snapshot.plan
+    nodes = plan.node_map()
+    current = nodes[plan.root]
+    projects = []
+    while isinstance(current, (Project, Limit)):
+        if isinstance(current, Project):
+            projects.append(current)
+        current = nodes[current.input]
+    if not isinstance(current, Sort) or not current.order:
+        return None
+    schema = validated.schemas[current.input]
+    if any(k.comparison is not None or schema[k.column].type not in INTEGER_TYPES for k in current.order):
+        return None
+    fresh = fresh_names(validated)
+    keys = tuple(k.column for k in current.order)
+    updates = {}
+    for node in reversed(projects):
+        names = tuple(fresh("order") for _ in keys)
+        updates[node.id] = replace(node, columns=(*node.columns, *map(copy_column, names, keys)))
+        keys = names
+    # A Sort can itself be the root. Use fresh output positions even for
+    # a repeated key or one also present in the original result.
+    output = (*plan.output, *(fresh("key") for _ in keys))
+    expose = Project(fresh("observe"), plan.root, tuple(map(copy_column, output, (*plan.output, *keys))), True)
+    revised = replace(plan, nodes=(*(updates.get(n.id, n) for n in plan.nodes), expose), root=expose.id, output=output)
+    try:
+        # Reuse all the visibility, privacy and interval checks, including
+        # the prohibition on subplans observing the replaced suffix.
+        return logical_terminal(ValidatedPlan(replace(snapshot, plan=revised)), allow_offset=True)
+    except SnapshotError:
+        return None
+
+
+def matching_lookup_orders(roots: tuple[ValidatedPlan, ValidatedPlan]):
+    """A sufficient proof target for scalar lookups, never a row observation.
+
+    Equal bags of (output, order keys) give the same possible ordered
+    pages after dropping the extra fields. Inequality need not survive
+    projection. The original plans still determine every demand check.
+    """
+    a, b = map(_include_order_keys, roots)
+    if a is None or b is None or (a.start, a.limit, a.order) != (b.start, b.limit, b.order):
+        return None
+    if a.limit is not None and a.start >= a.limit:
+        return None
+    if tuple(c.value_type for c in a.bag.output_schema) != tuple(c.value_type for c in b.bag.output_schema):
+        return None
+    return a, b
 
 
 def common_leading_keys(sides: tuple[ValidatedPlan, ValidatedPlan]):

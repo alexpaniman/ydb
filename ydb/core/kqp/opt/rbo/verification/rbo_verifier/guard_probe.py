@@ -6,7 +6,7 @@ from . import smt, verify
 from .analysis import ValidatedPlan
 from .bounds import RowBound, at_most_rows, bound_json, default_rows
 from .ir import Project, Snapshot
-from .logical_proofs import LogicalComparison, guarded_inputs
+from .logical_proofs import LogicalComparison
 from .methods import Method
 from .outcomes import GuardKind
 from .restricted_proof import prove_restricted_pair
@@ -118,9 +118,7 @@ def _prove_at_bound(before, after, problem, sample, bound):
     # Use the same comparison of order, start and end as the original proof.
     ordered = problem.observation_kind != "bag"
     pair = LogicalComparison((ValidatedPlan(before), ValidatedPlan(after)), bound, ordered)
-    if not pair.can_lift_bag_proof or (ordered and pair.terminals is None):
-        return None
-    if not guarded_inputs(*pair.inputs, bound, (before, after), problem.soundness_exclusions):
+    if not pair.guarded_result(problem.soundness_exclusions):
         return None
     return GuardProbe(problem, problem.observation_kind, bound, bound_json(sample))
 

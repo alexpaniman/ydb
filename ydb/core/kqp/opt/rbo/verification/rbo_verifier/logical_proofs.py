@@ -21,7 +21,7 @@ from .bounds import RowBound
 from .evidence import Step, step
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE
 from .methods import Method
-from .terminal_order import LogicalTerminal, logical_terminal
+from .terminal_order import LogicalTerminal, logical_terminal, matching_lookup_orders
 
 if TYPE_CHECKING:
     from .logical_scalar import GuardReduction
@@ -36,7 +36,7 @@ class Proof:
     check: Step
 
 
-def guarded_inputs(left, right, bound, originals, exclusions):
+def _guarded_inputs(left, right, bound, originals, exclusions):
     """All exclusions must still be checked after this in-domain proof."""
     guards = [g for b in exclusions if (g := b.scalar_guard) is not None]
     if not guards:
@@ -119,9 +119,11 @@ class LogicalComparison:
             return self._root_proof(method, observation, check)
         if not self.can_lift_bag_proof:
             return None
+        return self._ordered_proof(method, check, self.terminals[0])
+
+    def _ordered_proof(self, method: Method, check: Step, terminal: LogicalTerminal) -> Proof | None:
         # The same bag permits exactly the same peer permutations. Applying
         # the same interval preserves equality of the resulting languages.
-        terminal = self.terminals[0]
         order = tuple(f"{pos} {'ASC' if asc else 'DESC'} NULLS {'FIRST' if first else 'LAST'}"
                       for pos, asc, first in terminal.order)
         end = terminal.limit if terminal.limit is not None else "unbounded"
@@ -198,6 +200,18 @@ class LogicalComparison:
 
         if proof := self._prove_directed_bags(reverse=False):
             return proof
+
+        # A projected-away key is useful for proving a total lookup. Keep
+        # it private to the sufficient proof, never the evaluator or its
+        # demand analysis. This rule must discharge every scalar check.
+        if self.terminals is None and (before.plan.subplans or after.plan.subplans):
+            if pages := matching_lookup_orders(self.roots):
+                from .subquery_congruence import subquery_observation
+                for reverse in (False, True):
+                    source, target = pages[::-1] if reverse else pages
+                    if subquery_observation(source.bag, target.bag.snapshot, target.bag.schemas, bound) == "bag":
+                        check = step("correlated_bag_with_order_keys", reverse=reverse, keys=len(source.order))
+                        return self._ordered_proof(Method.BAG, check, source)
 
         # Scalar errors may be hidden by an enclosing LIMIT. Check demand
         # against the original plans even when proving the inputs as bags.
@@ -301,6 +315,19 @@ class LogicalComparison:
                 or keyed_scalar.guard_reduction(*self.inputs, self.row_bound, originals)
                 or returned_scalars.guard_reduction(*self.inputs, self.row_bound, originals))
 
+    def guarded_result(self, exclusions: list[MismatchBranch]) -> bool:
+        """Check the same original observation at the full and diagnostic bounds."""
+        if not exclusions or not self.can_lift_bag_proof:
+            return False
+        originals = tuple(root.snapshot for root in self.roots)
+        if not self.input_order and _guarded_inputs(*self.inputs, self.row_bound, originals, exclusions):
+            return True
+        if self.terminals is None and all(e.scalar_guard is not None for e in exclusions):
+            if pages := matching_lookup_orders(self.roots):
+                from .keyed_scalar import guarded_keyed_scalar
+                return guarded_keyed_scalar(pages[0].bag, pages[1].bag, self.row_bound, originals, exclusions)
+        return False
+
     def in_domain_method(
         self,
         families: tuple[RelationFamily, RelationFamily],
@@ -315,8 +342,7 @@ class LogicalComparison:
         left, right = self.inputs
         if not self.can_lift_bag_proof or left.snapshot.stage_graph is not None or right.snapshot.stage_graph is not None:
             return None
-        originals = self.roots[0].snapshot, self.roots[1].snapshot
-        if not ordered and guarded_inputs(left, right, self.row_bound, originals, exclusions):
+        if ordered == self.input_order and self.guarded_result(exclusions):
             return Method.GUARDED
 
         # The complete evaluations retain the type, aggregate headroom and
