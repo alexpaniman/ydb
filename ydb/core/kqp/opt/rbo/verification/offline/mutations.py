@@ -12,6 +12,7 @@ from rbo_verifier.ir import (
 )
 
 from .corpus import OfflineError, atomic_json, digest, load_corpus
+from .join_checks import null_key_check
 from .mutation_checks import Trial, check, outcome as _outcome
 from .mutation_inputs import Mutation, load_seed, mutations, schema as _schema
 from .runner import source_identity
@@ -174,7 +175,15 @@ def _audit_case(case, *, root, solver, rows, proof_bound, timeout_ms):
         if proof is None:
             skipped["no structural proof"] += 1
         elif proof["status"] == "VERIFIED_BOUNDED" and proof.get("proof_method"):
-            results.append(_record(case, trial.compare(rows, primary=proof), proof=True))
+            record = _record(case, trial.compare(rows, primary=proof), proof=True)
+            if record["outcome"] == "INCONCLUSIVE" and mutant.kind == "allow_null":
+                # This explains a local proof when guards, rounding or
+                # visit order prevent a full explicit cross-check. Keep
+                # both verdicts and the original audit failure intact.
+                local = null_key_check(base, mutant.after, mutant.node, rows, solver, timeout_ms)
+                if local is not None:
+                    record["join_key_check"] = local
+            results.append(record)
         else:
             skipped["structural check failed"] += 1
             results.append(_record(case, {"kind": mutant.kind, "node": mutant.node, "change": mutant.detail,

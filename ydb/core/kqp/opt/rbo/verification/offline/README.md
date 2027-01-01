@@ -599,6 +599,13 @@ python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
   checks succeeded. The explicit test alone establishes nothing at a
   larger bound. See `captured.skipped` for invalid edits, changes to
   output types and cases without a structural proof.
+  An inconclusive NULL policy edit also gets a `join_key_check`.
+  An `arbitrary_key_pair` compares the two match conditions on one
+  unconstrained row per input using the actual key types. If those can
+  differ, `join_inputs` compares an inner join on the edited key alone,
+  retaining the captured input subtrees at `--rows`. A local difference
+  can be hidden downstream. A local agreement leaves the full explicit
+  verdict, `INCONCLUSIVE` count and audit exit status unchanged.
 
 The audit fails on an uncovered result, an inconclusive cross-check or
 an empty set of checks, as well as on the failures listed above. Check

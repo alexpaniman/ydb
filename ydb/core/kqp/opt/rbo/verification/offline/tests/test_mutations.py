@@ -1,6 +1,7 @@
 """Cross-check injected bugs against fresh row models."""
 
 from collections import Counter
+from dataclasses import replace
 import os
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ import unittest
 from unittest import mock
 
 from offline.corpus import OfflineError, import_case, atomic_json, read_json
+from offline.join_checks import null_key_check
 from offline.mutation_checks import Trial
 from offline.mutation_inputs import schema
 from offline.mutations import check, control_difference, controls, mutations, run_mutations, _outcome
@@ -15,7 +17,7 @@ from offline.witness import bind_witness
 from native_adapter.lower import lower
 from native_adapter.tests.test_adapter import Fixture, row_type
 from native_adapter.tests.test_udfs import Calls
-from rbo_verifier.ir import parse_snapshot
+from rbo_verifier.ir import Expr, Filter, parse_snapshot
 from rbo_verifier.verify import Result, build_transformation_pair_problem, replay_input, solve
 
 
@@ -78,6 +80,11 @@ class MutationTest(unittest.TestCase):
         _, seed, _ = next(c for c in controls() if c[0] == "Int32" and c[2].kind == "join_kind")
         original = Trial.evaluate
 
+        def inconclusive(trial, rows, **options):
+            if options.get("explicit") and trial.mutant.kind == "allow_null":
+                return {"status": "UNKNOWN", "row_bound": rows, "reason": "timeout"}
+            return original(trial, rows, **options)
+
         def faulty(trial, rows, **options):
             if options.get("structural") and trial.mutant.kind == "join_kind":
                 return {"status": "VERIFIED_BOUNDED", "row_bound": rows, "proof_method": "forged"}
@@ -91,7 +98,7 @@ class MutationTest(unittest.TestCase):
                         scope="native-pair", before=source, after=source, observation=source)
             with (mock.patch("offline.mutations.controls", return_value=()),
                   mock.patch("offline.mutations.load_seed", return_value=(seed, seed, schema(seed)))):
-                for checker in (original, faulty):
+                for checker in (original, faulty, inconclusive):
                     target = path / (checker.__name__ + ".json")
                     with mock.patch.object(Trial, "evaluate", checker):
                         summary = run_mutations(target, Path(SOLVER), root=root, rows=2,
@@ -99,6 +106,12 @@ class MutationTest(unittest.TestCase):
                     self.assertEqual(summary["passed"], checker is original)
                     results = read_json(target)["captured"]["results"]
                     agreed, = [r for r in results if r["kind"] == "allow_null"]
+                    if checker is inconclusive:
+                        self.assertEqual(agreed["outcome"], "INCONCLUSIVE")
+                        self.assertEqual(agreed["explicit"]["status"], "UNKNOWN")
+                        self.assertEqual(agreed["join_key_check"]["scope"], "arbitrary_key_pair")
+                        self.assertEqual(agreed["join_key_check"]["status"], "VERIFIED_BOUNDED")
+                        continue
                     self.assertEqual(agreed["outcome"], "AGREES_AT_BOUND")
                     self.assertEqual(agreed["verdict"]["row_bound"], 10**18)
                     self.assertEqual(agreed["explicit"]["row_bound"], 2)
@@ -106,6 +119,27 @@ class MutationTest(unittest.TestCase):
                         conflict, = [r for r in results if r["outcome"] == "CONFLICT"]
                         self.assertEqual(conflict["kind"], "join_kind")
                         self.assertEqual(conflict["replay"], "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_join_check_uses_real_nullable_producers_and_rejects_an_extra_edit(self):
+        _, seed, _ = next(c for c in controls() if c[0] == "Int32?" and c[2].kind == "join_kind")
+        scan, other, join = seed.plan.nodes
+        key, = join.keys
+        plain = replace(join, keys=(replace(key, equal_nulls=False),))
+
+        def check_one(prefix, before, after):
+            def query(node):
+                return replace(seed, plan=replace(seed.plan, nodes=(*prefix, node)))
+            return null_key_check(query(before), query(after), join.id, 2, Path(SOLVER), 5000)
+
+        result = check_one((scan, other), plain, join)
+        self.assertEqual(result["scope"], "join_inputs")
+        self.assertEqual(result["status"], "COUNTEREXAMPLE")
+        keep = Filter("keep", scan.id, Expr("exists", (Expr("column", column="k"),)))
+        result = check_one((scan, keep, other), replace(plain, left=keep.id), replace(join, left=keep.id))
+        self.assertEqual(result["arbitrary_pair"], "COUNTEREXAMPLE")
+        self.assertEqual((result["status"], result["row_bound"]), ("VERIFIED_BOUNDED", 2))
+        self.assertIsNone(check_one((scan, other), plain, replace(join, kind="left_anti")))
 
     def test_incompatible_audit_options_are_rejected(self):
         for options in ({"per_case": True}, {"workers": 2}, {"progress": print}, {"root": Path("."), "workers": 0},
