@@ -18,7 +18,7 @@ from rbo_verifier.ir import (
 )
 from rbo_verifier.keyed_scalar import GroupedProbe, filter_after_attachment, grouped_probe, keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound
-from rbo_verifier.logical_scalar import matched_failure
+from rbo_verifier.logical_scalar import matched_failure, unordered_inputs
 from rbo_verifier.scalar_inputs import counted_scalar, has_only_blocking_limits
 from rbo_verifier.relation import Database, MismatchBranch
 from rbo_verifier.scalar import Encoder
@@ -248,7 +248,9 @@ def _evaluate(plans, sites, database, scalar, *, independent=False):
 
     evaluation = Evaluation(database, scalar, exclusions)
     for side, plan in plans.items():
-        roots[side] = evaluation.boundary(plan, side, observe(side), choice_scope=side)
+        # A private complete sort cannot change scalar cardinality or
+        # the only successful value. Keep any TopSort, slice or fanout.
+        roots[side] = evaluation.boundary(unordered_inputs(plan), side, observe(side), choice_scope=side)
 
     def report(key, term):
         value = scalar.script.fresh_constant("scalar demand", smt.BOOL)
@@ -304,7 +306,10 @@ def _evaluate(plans, sites, database, scalar, *, independent=False):
         report((side, "consumer"), smt.or_(*consumer))
         if independent:
             report((side, "independent"), smt.or_(*selected))
-    return symbols, {side: _outcome(family) for side, family in roots.items()}
+    outcomes = {side: _outcome(family) for side, family in roots.items()}
+    if scalar.text_functions and any(o.enabled != smt.TRUE for o in outcomes.values()):
+        raise ValueError("text replay requires an unconditionally enabled outcome")
+    return symbols, outcomes
 
 
 def _lookup_tables(plans):
@@ -331,6 +336,32 @@ def _lookup_tables(plans):
             pending.extend(plan_node_inputs(node))
             pending.extend(calls.get(key, ()))
     return tables
+
+
+def confirm_timing_flags(problem, symbols, *, compare_results):
+    """Recheck every exposed bit for all text interpretations on this input.
+
+    Only the chosen placement may be held fixed. Neither observed error
+    flags nor the result of a text call can become replay assumptions.
+    """
+    if not problem.model.abstract_text or not problem.can_confirm_scalar_input:
+        return None
+
+    def claim(model):
+        placements, required = [], []
+        for key, flag in symbols.items():
+            value = verify.term_value(flag, model)
+            if type(value) is not bool:
+                raise verify.SolverError("invalid scalar timing flag")
+            bucket = placements if key[-1] == "eager" else required
+            bucket.append(flag if value else smt.not_(flag))
+        # A demand example only reports guard bits. For a full verdict,
+        # success on both sides must still force different returned bags.
+        if compare_results:
+            required.append(problem.semantic_mismatch.predicate)
+        return smt.or_(smt.not_(smt.and_(*placements)), smt.and_(*required))
+
+    return claim
 
 
 def _paired_condition(sites, populated, sparse):
@@ -469,8 +500,10 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
         except (ConstructionTimeout, ValueError) as error:
             report["attempts"].append({**bound_json(search), "status": "UNKNOWN", "reason": str(error)})
             continue
+        replay = confirm_timing_flags(problem, symbols, compare_results=False)
         queries = verify.query_diagnostic_obligations(
-            problem, branches, solver, timeout_ms, include_inputs=True, extra_values=tuple(symbols.values()))
+            problem, branches, solver, timeout_ms, include_inputs=True, extra_values=tuple(symbols.values()),
+            confirm_input=replay)
         for branch, query in zip(branches, queries, strict=True):
             attempt = {**bound_json(search), "search": branch.name, "status": query.status.upper()}
             report["attempts"].append(attempt)
@@ -478,13 +511,15 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
                 attempt["reason"] = query.reason
             if query.status != "sat":
                 continue
-            if problem.model.abstract_udf or problem.model.abstract_text:
+            if problem.model.abstract_udf or problem.model.abstract_text and replay is None:
                 return {**report, "status": "UNKNOWN", "reason": "candidate uses abstract functions"}
             candidate = verify.decode_model_inputs(problem, query.values)
             values = {k: verify.term_value(v, query.values) for k, v in symbols.items()}
             if any(type(value) is not bool for value in values.values()):
                 raise verify.SolverError("invalid scalar timing flag")
             result = {**report, "status": "CANDIDATE", **_example(sites, values, candidate)}
+            if replay is not None:
+                result["timing_replay"] = "function_independent"
             if paired or branch.name == "paired":
                 result["scope"] = "logical_scalar_demand_pair"
                 tables = {t: rows if t in shared else [] for t, rows in candidate["witness"].items()}

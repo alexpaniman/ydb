@@ -4418,6 +4418,16 @@ agree, but checking only one side eagerly changes success to error.
 These hypotheses still leave short-circuit evaluation and lazy result
 projection outside their scope.
 
+The checker can ignore a [private full integer sort](rbo_verifier/logical_scalar.py)
+inside a scalar call. A permutation changes neither the row count nor
+the only possible successful nonempty value. A TopSort can change both.
+For abstract text functions, [replay](native_adapter/scalar_demand.py)
+fixes the decoded inputs and any selected check placements. It must
+refute a change in **any** reported guard or error bit while leaving the
+function results free. For a full conditional counterexample it must
+also refute agreement of the original results. An arbitrary answer from
+a text function is insufficient to show a difference.
+
 For a keyed lookup, consumer timing considers exactly the matched groups.
 The solver tests presence, a non-NULL count and a count above one on the
 **same joined row**. A probe that matched a good group cannot trigger the

@@ -23,7 +23,8 @@ from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import TASKS
 
 from .scalar_demand import (
-    RESULT_DEMAND, _bounded, _consumer_inputs, _evaluate, _example, _lookup_tables, _sites, guarded_columns, timing_inputs,
+    RESULT_DEMAND, _bounded, _consumer_inputs, _evaluate, _example, _lookup_tables, _sites,
+    confirm_timing_flags, guarded_columns, timing_inputs,
 )
 
 
@@ -293,8 +294,10 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
             if sample == bound:
                 raise
             continue
+        replay = confirm_timing_flags(problem, flags, compare_results=True)
         queries = verify.query_diagnostic_obligations(
-            problem, branches, solver, timeout_ms, include_inputs=True, extra_values=tuple(flags.values()))
+            problem, branches, solver, timeout_ms, include_inputs=True, extra_values=tuple(flags.values()),
+            confirm_input=replay)
         unknown = None
         for branch, query in zip(branches, queries, strict=True):
             if query.status == "unsat":
@@ -302,7 +305,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
             if query.status != "sat":
                 unknown = query.reason or "inconclusive scalar timing check"
                 continue
-            if problem.model.abstract_udf or problem.model.abstract_text:
+            if problem.model.abstract_udf or problem.model.abstract_text and replay is None:
                 return {**report, "status": "UNKNOWN", "reason": "candidate uses abstract functions"}
             values = {k: verify.term_value(v, query.values) for k, v in flags.items()}
             if any(type(value) is not bool for value in values.values()):
@@ -315,6 +318,8 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
                         "reason": "the terminal limit or projection might hide the bag difference"}
             candidate = verify.decode_model_inputs(problem, query.values)
             example = _example(sites, values, candidate)
+            if replay is not None:
+                report["witness_method"] = "function_independent"
             return {**report, "status": "COUNTEREXAMPLE_CONDITIONAL", "sample_bounds": bound_json(sample),
                     "witness_error_side": errors[0] if errors else None, "outcomes": example["outcomes"][timing],
                     "guards": example["guards"], **candidate}

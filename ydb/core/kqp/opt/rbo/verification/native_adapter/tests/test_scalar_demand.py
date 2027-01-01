@@ -224,6 +224,48 @@ class ScalarTimingTests(unittest.TestCase):
         self.assertIsNone(report["witness_error_side"])
         self.assertEqual(len(report["witness"]["T"]), 1)
 
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_only_a_complete_private_scalar_sort_can_discard_ties(self):
+        a, b = pair()
+        lookup, probe, test = a.plan.nodes
+        sub, = a.plan.subplans
+
+        def ordered(limit=None):
+            order = Sort("sorted", lookup.id, (SortOrder("v", True, True),), limit, "undefined")
+            return replace(a, plan=replace(a.plan, nodes=(lookup, order, probe, test),
+                                           subplans=(replace(sub, root=order.id),)))
+
+        self.assertEqual(self.check(ordered(), b, "consumer")["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+        self.assertEqual(self.check(ordered(), b, "producer")["witness_error_side"], "after")
+        self.assertEqual(search(ordered(), b)["status"], "CANDIDATE")
+        # A top may drop the second lookup row and eliminate the error.
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        self.assertEqual(search(ordered(one), b)["status"], "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_timing_replay_leaves_text_results_free(self):
+        text = Expr("parameter", parameter="$s", result_type="String", nullable=False)
+        suffix = Expr("literal", result_type="String", nullable=False, value="!@")
+        ends = Expr("text_call", (text, suffix), result_type="Bool", nullable=False, fingerprint="EndsWith")
+
+        def label(s, test):
+            project = Project("visible", s.plan.root, (Projection("label", test),), False)
+            return replace(s, plan=replace(s.plan, nodes=(*s.plan.nodes, project), root=project.id, output=("label",)))
+
+        a, b = pair()
+        before, after = label(a, ends), label(b, ends)
+        self.assertEqual(search(before, after)["timing_replay"], "function_independent")
+        hit = self.check(before, after, "independent")
+        self.assertEqual((hit["witness_method"], hit["witness_error_side"]), ("function_independent", "after"))
+        self.assertEqual(hit["guards"][0]["timing"], "producer")
+        # Both plans can succeed. An arbitrary TRUE from EndsWith cannot
+        # establish an actual difference from an always-false result.
+        false = Expr("literal", result_type="Bool", nullable=False, value=False)
+        changed = label(b, Expr("and", (ends, false)))
+        report = self.check(before, changed, "consumer")
+        self.assertEqual(report["status"], "UNKNOWN")
+        self.assertNotIn("witness", report)
+
     def test_matching_probe_and_lookup_avoid_row_expansion_in_both_directions(self):
         a, b = pair()
         for before, after in ((a, b), (b, a)):
