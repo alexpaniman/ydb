@@ -13,7 +13,7 @@ from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .ir import Aggregate, Expr, Filter, Project, Projection, Scan, SnapshotError, UnionAll, _total_probe_expression, plan_node_inputs
 from .output_contract import padded_column
 from .scan_matching import filtered_scan, rename_predicate
-from .types import DOUBLE, INTEGER_TYPES
+from .types import INTEGER_TYPES
 
 
 class _OutsideSplit(Exception):
@@ -87,7 +87,7 @@ def order_insensitive_split_arms(context, union: UnionAll) -> dict[str, Aggregat
         return {}
     final = context.nodes[next(iter(parents))]
     if (not isinstance(final, Aggregate) or final.phase != "final" or final.distinct_all
-            or any(context.schemas[union.id][key].type == DOUBLE for key in final.keys)):
+            or final.has_floating_keys(context.schemas[union.id])):
         return {}
     seen = set()
 

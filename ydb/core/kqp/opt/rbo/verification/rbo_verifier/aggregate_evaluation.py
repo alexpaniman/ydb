@@ -22,7 +22,7 @@ from .rows import (
 )
 from .scalar import DecimalSumState, Encoder as ScalarEncoder, IntegralAverageState, Value
 from .sorting import visitation_family
-from .types import DOUBLE
+from .types import FLOAT_TYPES
 from .value_transport import validated_decimal_sum_state as _validated_decimal_sum_state
 
 
@@ -67,16 +67,16 @@ class AggregateEvaluator:
             # All lanes see the same visit order. Enumerate tiny bags and
             # use bounded symbolic ordinals for larger ones, as for LIMIT.
             source = ordering.as_sequence_family(source, self.scalar.script, f"{self.choice_scope}:some:{node.id}")
-        if self._has_double_keys(node):
+        if node.has_floating_keys(self.context.schemas[node.input]):
             # Choosing the returned key payload needs no permutation of
             # the whole group. Keep any SOME visitation above intact.
-            return RelationFamily(tuple(self._double_outcome(node, outcome) for outcome in source.outcomes))
+            return RelationFamily(tuple(self._floating_outcome(node, outcome) for outcome in source.outcomes))
         return map_family(
             source,
             lambda relation: self.reduce(node, relation),
         )
 
-    def _double_outcome(self, node: Aggregate, outcome: Outcome, original: Relation | None = None) -> Outcome:
+    def _floating_outcome(self, node: Aggregate, outcome: Outcome, original: Relation | None = None) -> Outcome:
         """Allocate shared reduction trees and independent tied-payload choices."""
         size = len(outcome.relation.rows)
         totals = [t for t in node.aggregates if t.floating_reduction and t.function in {"sum", "avg"}]
@@ -185,7 +185,7 @@ class AggregateEvaluator:
             source = map_family(source, lambda r: Relation(r.columns, r.rows))
         original = source
         source = visitation_family(source, self.scalar.script, f"{self.choice_scope}:visit:{node.id}")
-        return RelationFamily(tuple(self._double_outcome(node, visit, raw.relation)
+        return RelationFamily(tuple(self._floating_outcome(node, visit, raw.relation)
                                     for visit, raw in zip(source.outcomes, original.outcomes, strict=True)))
 
     def _floating_partials(self, node: Aggregate, outcome: Outcome, schedule: FloatingSchedule) -> Outcome:
@@ -434,9 +434,6 @@ class AggregateEvaluator:
             )
         return tuple(rows)
 
-    def _has_double_keys(self, node: Aggregate) -> bool:
-        return any(self.context.schemas[node.input][k].type == DOUBLE for k in node.keys)
-
     def _group_keys(
         self, node: Aggregate, source: Relation, matches: tuple[smt.Term, ...],
         candidate: Row | None, schedule: FloatingSchedule | None,
@@ -446,11 +443,11 @@ class AggregateEvaluator:
         keys = {key: candidate.values[key] for key in node.keys}
         # A physical combiner may have added a flush epoch to the keys.
         # The evaluated row includes that private field, the input schema does not.
-        floating_keys = tuple(name for name, value in keys.items() if value.type == DOUBLE)
+        floating_keys = tuple(name for name, value in keys.items() if value.type in FLOAT_TYPES)
         if not floating_keys or len(source.rows) < 2:
             return keys
         if schedule is None:
-            raise RelationError("Double group keys require a choice of representative")
+            raise RelationError("floating group keys require a choice of representative")
         # The candidate carries the bits of a member whenever this group
         # is emitted. A nonmember choice falls back to those bits. Use
         # one index for the tuple to keep multiple key fields correlated.
@@ -464,7 +461,7 @@ class AggregateEvaluator:
             take = smt.and_(match, smt.eq(preferred, smt.int_value(i)))
             for key in floating_keys:
                 value = keys[key]
-                keys[key] = Value(DOUBLE, value.is_null, smt.ite(take, row.values[key].value, value.value))
+                keys[key] = Value(value.type, value.is_null, smt.ite(take, row.values[key].value, value.value))
         return keys
 
     def _aggregate_values(

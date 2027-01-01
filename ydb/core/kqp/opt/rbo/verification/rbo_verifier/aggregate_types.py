@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Mapping
 
 from . import decimal, products
 from .types import (
-    DOUBLE, FLOAT, INTEGER_TYPES, OPAQUE_INPUT_TYPES, VOID, integer_bounds, is_exact_group_type, sum_result_type,
+    DOUBLE, FLOAT, FLOAT_TYPES, INTEGER_TYPES, OPAQUE_INPUT_TYPES, VOID, integer_bounds, is_exact_group_type, sum_result_type,
 )
 from .model import (
     AGGREGATE_FUNCTIONS, AGGREGATE_STATES,
@@ -62,12 +62,12 @@ def infer_aggregate_schema(
                  and not t.unwrap and t.state is None for t in node.aggregates)
     # DistinctAll returns aliases of the chosen tuple, validated below.
     staged_keys = snapshot.stage_graph is not None and count_op is not None and (node.distinct_all or counts)
-    double_keys = binary64_mode and (logical_group or staged_keys)
     for key in node.keys:
         if key not in input_schema:
             _fail(f"node {node.id!r}.keys", f"column {key!r} is not available")
         key_type = input_schema[key].type
-        if key_type in OPAQUE_INPUT_TYPES or key_type == FLOAT or key_type == DOUBLE and not double_keys:
+        floating_keys = binary64_mode and (logical_group or key_type == DOUBLE and staged_keys)
+        if key_type in OPAQUE_INPUT_TYPES or key_type in FLOAT_TYPES and not floating_keys:
             _fail(f"node {node.id!r}.keys", f"aggregate keys may not consume {key_type}")
     if not node.aggregates:
         if node.distinct_all:

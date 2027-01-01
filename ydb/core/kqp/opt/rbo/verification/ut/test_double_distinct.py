@@ -140,6 +140,32 @@ class DoubleDistinctTest(unittest.TestCase):
                               for r in result.rows if r.present == smt.TRUE],
                              [pairs[1 if index == 1 else 0], pairs[3]])
 
+    def test_float_and_double_keys_keep_one_representative_and_both_widths(self):
+        raw = double_average()
+        raw["schema"]["tables"][0]["columns"][0]["type"] = "Float"
+        raw["plan"]["nodes"][-1].update(keys=["k", "v"], aggregates=[])
+        raw["plan"]["output"] = ["k", "v"]
+        plan = parse_snapshot(raw)
+        node = plan.plan.nodes[-1]
+        evaluator = _evaluator(plan)
+        # A mixed-width key must not mix fields from different rows.
+        pairs = ((1 << 31, NAN_A), (0, NAN_B), (1, NAN_B))
+        rows = tuple(Row(smt.TRUE, {"k": Value("Float", smt.FALSE, smt.int_value(x)), "v": _value(y)})
+                     for x, y in pairs)
+        source = Relation(plan.tables[0].columns, rows)
+        for index in range(len(rows)):
+            schedule = FloatingSchedule((), (), lambda: smt.int_value(index))
+            result = evaluator.aggregates.reduce(node, source, schedule)
+            actual = [r for r in result.rows if r.present == smt.TRUE]
+            self.assertEqual([tuple(r.values[k].value.atom for k in node.keys) for r in actual],
+                             [pairs[1 if index == 1 else 0], pairs[2]])
+            for row in actual:
+                self.assertEqual(tuple(row.values[k].type for k in node.keys), ("Float", "Double"))
+
+        # The same choice can be coupled across identical logical plans.
+        problem = build_transformation_pair_problem(plan, plan, 10**18, 2000, observation_snapshot=plan)
+        self.assertEqual(problem.proof_method, "logical_projection_congruence")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_signed_zero_uses_one_surviving_payload_even_after_sort(self):
         for op in ("min", "max", "sum"):

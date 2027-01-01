@@ -462,6 +462,13 @@ value cannot be projected or sent through a shuffle. The
 [binary32 tests](ut/test_binary32.py) check every exponent boundary,
 extremum winners and the routing equivalence classes.
 
+Logical grouping on `Float` and `Double` selects one original key tuple
+per peer class. All its fields come from the same member, including
+mixed widths. A proof that treats group outputs as fixed must either
+exclude [floating keys](rbo_verifier/model.py) or account for that choice.
+The [representative tests](ut/test_double_distinct.py) exercise the
+two zeros and different NaN payloads together.
+
 Logical `MIN` and `MAX` may return any original payload in the winning
 peer class, with NaNs last. A structural match must preserve the entire
 reduction and its choices. Independent schedules can still disagree on

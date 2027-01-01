@@ -18,7 +18,6 @@ from .methods import ReportMethod
 from .projection_congruence import _total_at_site, projected_observation
 from .row_lifting import _pure_project
 from .split_aggregate_inputs import order_insensitive_split_arms
-from .types import DOUBLE
 
 
 class _OutsideExpansion(Exception):
@@ -72,7 +71,7 @@ def order_independent_groups(context, bound, work_limit):
     def stable_group(key):
         n = nodes[key]
         schema = context.schemas[n.input]
-        if n.may_flush or any(schema[k].type == DOUBLE for k in n.keys):
+        if n.may_flush or n.has_floating_keys(schema):
             return False
 
         def stable(rows):

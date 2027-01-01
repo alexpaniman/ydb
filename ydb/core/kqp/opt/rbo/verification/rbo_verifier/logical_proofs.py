@@ -233,8 +233,10 @@ class LogicalComparison:
         # when both plans are identical. Its full signature preserves
         # the visit, peer and merge choices. Match those choices even
         # with an unchanged layout before trying independent schedules.
-        has_schedule = any(isinstance(n, Aggregate) and n.uses_floating_schedule
-                           for n in roots[0].snapshot.plan.nodes)
+        has_schedule = any(
+            isinstance(n, Aggregate) and (n.uses_floating_schedule or n.has_floating_keys(roots[0].schemas[n.input]))
+            for n in roots[0].snapshot.plan.nodes
+        )
         match = projection_match(*roots, require_layout_change=not has_schedule)
         if match is not None:
             return self._root_proof(Method.PROJECTION, match.observation, match.check)

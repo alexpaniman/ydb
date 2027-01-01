@@ -464,6 +464,10 @@ class Aggregate:
     phase: str
     distinct_all: bool
 
+    def has_floating_keys(self, source: Mapping[str, Column]) -> bool:
+        """A group may choose among different payloads for a single key."""
+        return any(source[key].type in FLOAT_TYPES for key in self.keys)
+
     @property
     def uses_floating_schedule(self) -> bool:
         return any(t.uses_floating_schedule for t in self.aggregates)

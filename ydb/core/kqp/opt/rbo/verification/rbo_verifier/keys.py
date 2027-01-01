@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Iterable
 from .errors import RelationError
 from .ir import Aggregate, Expr, Filter, Join, Project, Scan, SortOrder, Table
 from .join import Payload, shape
-from .types import DOUBLE, is_decimal_type
+from .types import FLOAT_TYPES, is_decimal_type
 
 if TYPE_CHECKING:
     from .analysis import AnalyzedPlan
@@ -42,7 +42,7 @@ def scan_unique_key(scan: Scan, table: Table) -> Key | None:
     columns = table.column_map()
     for key in table.unique_keys:
         if all(name in aliases and (not key.nulls_distinct or not columns[name].nullable)
-               and columns[name].type != DOUBLE and not is_decimal_type(columns[name].type)
+               and columns[name].type not in FLOAT_TYPES and not is_decimal_type(columns[name].type)
                for name in key.columns):
             return frozenset(aliases[name] for name in key.columns)
     return None
@@ -106,7 +106,7 @@ def lookup_side(node: Join, lhs: Key | None, rhs: Key | None, left_columns, righ
     ltypes = {c.name: c.type for c in left_columns}
     rtypes = {c.name: c.type for c in right_columns}
     exact = [k for k in node.keys if ltypes[k.left] == rtypes[k.right]
-             and ltypes[k.left] != DOUBLE and not is_decimal_type(ltypes[k.left])]
+             and ltypes[k.left] not in FLOAT_TYPES and not is_decimal_type(ltypes[k.left])]
     if node.kind in {"inner", "left"} and rhs and _covered(context, node.right, rhs, {k.right for k in exact}, right):
         return "right"
     if node.kind in {"inner", "right"} and lhs and _covered(context, node.left, lhs, {k.left for k in exact}, left):

@@ -22,7 +22,7 @@ from .scalar_inputs import (
 )
 from .subquery_congruence import subquery_observation
 from .subquery_rules import is_key_only_group, simplify_probe_inputs
-from .types import DOUBLE, STRING_TYPES
+from .types import STRING_TYPES
 
 
 def single_row_endpoint(before, after, row_bound):
@@ -1043,7 +1043,7 @@ def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_
     for node in after.snapshot.plan.nodes:
         if isinstance(node, Aggregate) and (
             any(t.floating_reduction or t.interval_sum for t in node.aggregates)
-            or any(after.schemas[node.input][k].type == DOUBLE for k in node.keys)
+            or node.has_floating_keys(after.schemas[node.input])
         ):
             return None
     if staged_some(after.snapshot):
