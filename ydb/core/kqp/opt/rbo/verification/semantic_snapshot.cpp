@@ -14039,6 +14039,14 @@ private:
     };
 
 public:
+    // Native structure records the connection. Only the semantic snapshot
+    // exporter chooses a comparator before the offline type check.
+    enum class EMergeOrder {
+        Native,
+        Semantic,
+        SemanticBinary64,
+    };
+
     TStageGraphExporter(
         TOpRoot& root,
         const TSemanticSnapshotCatalogV1& catalog, TStringBuf cluster,
@@ -14053,7 +14061,7 @@ public:
             TDecimalAverageCarrierTypes>&
             decimalAverageCarrierOutputs,
         TString rootNodeId,
-        bool binary64Mode)
+        EMergeOrder mergeOrder)
         : Root(root)
         , Graph(root.PlanProps.StageGraph)
         , Catalog(catalog)
@@ -14065,7 +14073,7 @@ public:
         , DecimalAverageCarrierOutputs(
             decimalAverageCarrierOutputs)
         , RootNodeId(std::move(rootNodeId))
-        , Binary64Mode(binary64Mode)
+        , MergeOrder(mergeOrder)
     {
     }
 
@@ -14790,7 +14798,7 @@ private:
             const auto* certifiedIntegralAverages =
                 IntegralAverageOrderingOutputs.FindPtr(
                     boundary.ProducerNode);
-            if (!certifiedIntegralAverages) {
+            if (MergeOrder != EMergeOrder::Native && !certifiedIntegralAverages) {
                 Unsupported(
                     "StageGraph Merge producer has no integral avg "
                     "ordering provenance");
@@ -14807,43 +14815,12 @@ private:
                         "StageGraph Decimal avg carrier must not be a "
                         "Merge ordering column");
                 }
-                const auto* orderingType =
-                    OutputType(*boundary.ProducerNode, column);
-                const bool binary64Ordering = Binary64Mode && (
-                    IsExactDataAnnotation(orderingType, NUdf::EDataSlot::Double, false) ||
-                    IsExactDataAnnotation(orderingType, NUdf::EDataSlot::Double, true));
-                const bool integralAverageOrdering =
-                    !binary64Ordering && (
-                        IsExactDataAnnotation(orderingType, NUdf::EDataSlot::Double, false) ||
-                        IsExactDataAnnotation(orderingType, NUdf::EDataSlot::Double, true));
-                if (integralAverageOrdering &&
-                    !certifiedIntegralAverages->contains(column))
-                {
-                    Unsupported(TStringBuilder()
-                        << "StageGraph Merge ordering column " << column
-                        << " is Optional<Double> without completed "
-                           "integral avg provenance");
-                }
-                if (!integralAverageOrdering && !binary64Ordering) {
-                    const TString type = TypeName(orderingType);
-                    if (!IsModeledOrderingType(type)) {
-                        Unsupported(TStringBuilder()
-                            << "StageGraph Merge ordering column "
-                            << column << " has unsupported type "
-                            << type
-                            << "; modeled types are integers, Date, "
-                               "String, Utf8, and Decimal");
-                    }
-                }
                 auto item = JsonMap();
                 item["column"] = column;
                 item["ascending"] = sort.Ascending;
                 item["nulls_first"] = sort.NullsFirst;
-                if (binary64Ordering) {
-                    item["comparison"] = TString(Binary64OrderingComparison);
-                } else if (integralAverageOrdering) {
-                    item["comparison"] =
-                        TString(IntegralAverageOrderingComparisonV1);
+                if (MergeOrder != EMergeOrder::Native) {
+                    CheckSemanticMergeOrder(item, *boundary.ProducerNode, column, *certifiedIntegralAverages);
                 }
                 order.AppendValue(std::move(item));
             }
@@ -14855,6 +14832,26 @@ private:
         }
         Unsupported(TStringBuilder()
             << "StageGraph has unsupported connection type " << connection.Type);
+    }
+
+    void CheckSemanticMergeOrder(NJson::TJsonValue& item, IOperator& producer, const TString& column,
+                                 const TIntegralAverageOrderingColumns& averages) const {
+        const auto* type = OutputType(producer, column);
+        if (IsExactDataAnnotation(type, NUdf::EDataSlot::Double, false) ||
+            IsExactDataAnnotation(type, NUdf::EDataSlot::Double, true)) {
+            if (MergeOrder == EMergeOrder::SemanticBinary64) {
+                item["comparison"] = TString(Binary64OrderingComparison);
+            } else if (averages.contains(column)) {
+                item["comparison"] = TString(IntegralAverageOrderingComparisonV1);
+            } else {
+                Unsupported(TStringBuilder() << "StageGraph Merge ordering column " << column
+                    << " is Optional<Double> without completed integral avg provenance");
+            }
+        } else if (const TString name = TypeName(type); !IsModeledOrderingType(name)) {
+            Unsupported(TStringBuilder() << "StageGraph Merge ordering column " << column
+                << " has unsupported type " << name
+                << "; modeled types are integers, Date, String, Utf8, and Decimal");
+        }
     }
 
     void BuildEdgesAndInputs() {
@@ -14988,7 +14985,7 @@ private:
     const THashMap<const IOperator*, TDecimalAverageCarrierTypes>&
         DecimalAverageCarrierOutputs;
     TString RootNodeId;
-    bool Binary64Mode = false;
+    EMergeOrder MergeOrder;
     size_t StageCount = 0;
     ui32 RootStageId = 0;
     TVector<TVector<IOperator*>> StageNodes;
@@ -15124,7 +15121,8 @@ TString SerializeSnapshot(
             planExporter.GetIntegralAverageOrderingOutputs(),
             planExporter.GetDecimalAverageCarrierOutputs(),
             planExporter.GetRootId(),
-            planExporter.UsesBinary64Semantics());
+            planExporter.UsesBinary64Semantics() ? TStageGraphExporter::EMergeOrder::SemanticBinary64
+                                                : TStageGraphExporter::EMergeOrder::Semantic);
         snapshot["stage_graph"] = stageGraphExporter.Export();
         planExporter.ValidateStageProperties();
     } else {

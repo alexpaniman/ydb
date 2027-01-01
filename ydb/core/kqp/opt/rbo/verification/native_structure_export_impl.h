@@ -126,7 +126,7 @@ private:
         ValidateSnapshotTopology(Root);
         TPlanExporter reads(Root, *Catalog, Context.Cluster, true);
         TVector<IOperator*> order;
-        THashMap<const IOperator*, TIntegralAverageOrderingColumns> averages;
+        const THashMap<const IOperator*, TIntegralAverageOrderingColumns> averages;
         const THashMap<const IOperator*, TDecimalAverageCarrierTypes> carriers;
         auto storage = JsonMap();
         THashSet<const IOperator*> visited;
@@ -137,16 +137,12 @@ private:
                 storage[id] = reads.ExportStorageRead(static_cast<TOpRead&>(op), id);
             }
             order.push_back(&op);
-            // Double ordering needs a separately established physical contract.
-            averages.emplace(&op, TIntegralAverageOrderingColumns{});
         });
         CheckSnapshotProperties(Root, false);
         order.push_back(&Root);
-        averages.emplace(&Root, TIntegralAverageOrderingColumns{});
-        // Native Double order uses the runtime binary64 comparator, including
-        // completed integral AVG. The offline reader checks its scalar producer.
+        // The adapter binds Merge keys to the checked output of the producer.
         TStageGraphExporter stages(Root, *Catalog, Context.Cluster, OperatorIds, order, averages,
-            carriers, OperatorIds.at(&Root), true);
+            carriers, OperatorIds.at(&Root), TStageGraphExporter::EMergeOrder::Native);
         auto execution = JsonMap();
         execution["graph"] = stages.Export();
         execution["reads"] = std::move(storage);

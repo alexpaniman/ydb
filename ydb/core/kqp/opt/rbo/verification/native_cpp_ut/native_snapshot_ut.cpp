@@ -5139,6 +5139,52 @@ Y_UNIT_TEST_SUITE(TNativeSemanticSnapshot) {
         CheckNativeSortNullPlacement(true);
     }
 
+    Y_UNIT_TEST(NativeStructureRecordsFloatingMergeWithoutChoosingAComparator) {
+        for (const TString& type : {TString("Float"), TString("Double")}) {
+            TFixture f("String", false, type);
+            auto read = f.Read();
+            const TSortIUs keys{{f.Other, {false, true}}};
+            const auto pos = TPositionHandle();
+            auto sort = MakeIntrusive<TOpSort>(read, pos, keys);
+            sort->Type = read->Type;
+            auto take = MakeIntrusive<TOpLimit>(sort, pos,
+                MakeConstant("Uint64", "2", pos, &f.Expr), EOpPhase::Undefined);
+            take->Type = read->Type;
+            TOpRoot root(take, pos, {{f.Key, "key"}});
+            root.PlanProps.InfoUnitRegistry = f.Registry;
+            TNativeCaptureSink sink;
+            sink.NativeStructure = true;
+            TSemanticSnapshotPairCaptureV1 capture(&sink);
+            capture.CaptureInitial(root, f.Rbo);
+            f.StageSerial(root);
+            auto& graph = root.PlanProps.StageGraph;
+            const auto& producer = graph.GetStage(*sort->Props.StageId);
+            const auto& consumer = graph.AddStage();
+            take->Props.StageId = consumer.Id();
+            root.PlanProps.BindStageInput(*take, 0,
+                graph.Connect(producer, consumer, MakeIntrusive<TMergeConnection>(keys, graph.AllocateOutput(producer))));
+            capture.CaptureFinal(root, f.Rbo);
+            UNIT_ASSERT_VALUES_EQUAL(sink.Results.size(), 2);
+            const auto& result = sink.Results.back();
+            UNIT_ASSERT_C(result.NativeStructureError.empty(), result.NativeStructureError);
+            NJson::TJsonValue raw;
+            UNIT_ASSERT(NJson::ReadJsonTree(result.NativeStructureJson, &raw, true));
+            UNIT_ASSERT_C(raw.Has("execution"), raw["execution_error"].GetStringSafe());
+            size_t merges = 0;
+            for (const auto& edge : raw["execution"]["graph"]["edges"].GetArraySafe()) {
+                if (edge["kind"].GetStringSafe() == "merge") {
+                    ++merges;
+                    const auto& key = edge["order"][0];
+                    UNIT_ASSERT_VALUES_EQUAL(key["column"].GetStringSafe(), ToString(f.Other));
+                    UNIT_ASSERT(!key["ascending"].GetBooleanSafe());
+                    UNIT_ASSERT(!key["nulls_first"].GetBooleanSafe());
+                    UNIT_ASSERT(!key.Has("comparison"));
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(merges, 1);
+        }
+    }
+
     Y_UNIT_TEST(InitialBoundaryMaterializesNativeFilterTypes) {
         CheckNativeInitialScalarTypes(true);
     }
