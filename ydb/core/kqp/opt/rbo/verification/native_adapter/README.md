@@ -841,10 +841,12 @@ For a larger search use [`find-scalar-input --paired`](#testing-whether-any-fixe
 The diagnostic never changes the ordinary exit code or verdict.
 
 For a `producer` or `consumer` conflict, the verifier also tries to
-prove equivalence under the other timing. A `scalar_timing_proof`
+prove equivalence under the other timing. Without a conflict it can
+check each projection's timing independently. A `scalar_timing_proof`
 with status `VERIFIED_BOUNDED_CONDITIONAL` covers both errors and
 successful results at its own `row_bound`, including your input
-restrictions. The two-row limit applies only to the example search.
+restrictions. Automatic SMT checks use up to two rows. A structural
+proof may cover a larger bound.
 In a sweep, `implied_by_row_bound` identifies a larger proof reused
 at a smaller bound. To replay the proof, run
 [`verify-scalar-timing`](#checking-when-a-logical-rewrite-demands-a-scalar)
@@ -1387,10 +1389,16 @@ This command never changes the verdict from `verify`.
 
 #### Comparing complete results under a timing assumption
 
-`verify-scalar-timing` checks both successful results and errors under
-one of the two rules above. Use the same rule for all checked COUNT/MIN
-projections on both sides. Original scalar subplans keep their usual
-consumer demand. For example, try TPC-DS Q6 from the
+`verify-scalar-timing` checks successful results and errors. The options
+`--timing producer` and `--timing consumer` apply the same rule to every
+checked COUNT/MIN projection on both sides. With `--timing independent`
+each projection in each plan may use either rule. A counterexample then
+shows the selected `timing` on each guard. Differing choices can even
+distinguish two copies of the same plan. This measures sensitivity to
+timing. It says nothing about which choice the engine made.
+
+Original scalar subplans keep their usual consumer demand. For example,
+try TPC-DS Q6 from the
 [stage corpus](../BENCHMARK_COVERAGE.md#offline-stage-release).
 
 ```bash

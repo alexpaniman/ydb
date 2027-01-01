@@ -374,12 +374,12 @@ def _explain_scalar_timing(options, results, load, explain):
                                  options.timeout_ms, options.construction_timeout_ms)
     except (ValueError, SolverError, ConstructionTimeout, DeadlineUnavailable):
         return  # An optional diagnostic cannot erase the original reason.
-    if example is not None:
-        for size, verdict in eligible.items():
+    for size, verdict in eligible.items():
+        if example is not None:
             verdict["scalar_timing_example"] = example
-            if proof is not None and size <= proof["row_bound"]:
-                # Only a larger proof implies another result in this sweep.
-                verdict["scalar_timing_proof"] = implied_proof(proof, size)
+        if proof is not None and size <= proof["row_bound"]:
+            # Only a larger proof implies another result in this sweep.
+            verdict["scalar_timing_proof"] = implied_proof(proof, size)
 
 
 def _scalar_witness(options, results, load, check):

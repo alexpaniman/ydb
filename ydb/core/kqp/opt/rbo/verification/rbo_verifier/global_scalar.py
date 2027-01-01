@@ -202,15 +202,15 @@ def offset_use(original: Snapshot) -> GlobalUse | None:
     return global_use(original, ValidatedPlan(original).schemas)
 
 
-def _must_probe(comparison: GlobalUse, schemas, bound) -> bool:
+def lookup_forces_probe(lookup: Snapshot, probe_input: Snapshot, schemas, bound) -> bool:
     """Does a multirow lookup imply a probe even without an exclusion?"""
-    nodes = comparison.probe.plan.node_map()
-    probe = nodes[comparison.probe.plan.root]
+    nodes = probe_input.plan.node_map()
+    probe = nodes[probe_input.plan.root]
     while isinstance(probe, Project):
         probe = nodes[probe.input]
     # EmptySource denotes the single empty tuple, e.g. SELECT 1.
     return isinstance(probe, EmptySource) or (
-        isinstance(probe, Scan) and lookup_survives_probe(comparison.lookup, probe, (), schemas, bound))
+        isinstance(probe, Scan) and lookup_survives_probe(lookup, probe, (), schemas, bound))
 
 
 def _covers_checked_probes(a, b, bound, schemas):
@@ -333,7 +333,7 @@ def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tupl
             if maximum is None or maximum >= 1 << 64:
                 return {}
             if require_probe and (comp.skip or comp.conditions
-                                  or not _must_probe(comp, plan.schemas, bound)):
+                                  or not lookup_forces_probe(comp.lookup, comp.probe, plan.schemas, bound)):
                 return {}
         schemas = (left.schemas, right.schemas)
         if not _covers_checked_probes(a, b, bound, schemas):

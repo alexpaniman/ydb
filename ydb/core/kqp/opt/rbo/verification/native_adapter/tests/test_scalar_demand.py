@@ -195,6 +195,35 @@ class ScalarTimingTests(unittest.TestCase):
     def check(self, before, after, timing, bound=2):
         return verify_timing(before, after, before, bound, SOLVER, 5000, 5000, timing)
 
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_uniform_timing_cannot_certify_independent_placements(self):
+        before, after = self.joined_pair()
+        for timing in ("producer", "consumer"):
+            self.assertEqual(self.check(before, after, timing)["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+        # A filter moved into a product still has no probe on empty P.
+        # Either plan can raise if only that plan checks the producer.
+        report = self.check(before, after, "independent")
+        self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertEqual(report["witness"]["P"], [])
+        self.assertEqual(len(report["witness"]["T"]), 2)
+        self.assertEqual({g["timing"] for g in report["guards"]}, {"producer", "consumer"})
+        for guard in report["guards"]:
+            self.assertEqual(report["outcomes"][guard["side"]], "error" if guard["timing"] == "producer" else "success")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_independent_placements_keep_all_successful_values(self):
+        before, after = map(GlobalScalarTests.same_table, pair())
+        with mock.patch("native_adapter.scalar_timing._structural", return_value=False):
+            proof = self.check(before, after, "independent")
+        self.assertEqual(proof["proof_method"], "scalar_timing_smt")
+        *prefix, test = after.plan.nodes
+        mutation = replace(test, predicate=replace(test.predicate, kind="lt"))
+        changed = replace(after, plan=replace(after.plan, nodes=(*prefix, mutation)))
+        report = self.check(before, changed, "independent")
+        self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertIsNone(report["witness_error_side"])
+        self.assertEqual(len(report["witness"]["T"]), 1)
+
     def test_matching_probe_and_lookup_avoid_row_expansion_in_both_directions(self):
         a, b = pair()
         for before, after in ((a, b), (b, a)):
@@ -1144,6 +1173,35 @@ class GlobalScalarTests(unittest.TestCase):
 
 
 class ScalarDemandTests(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_conditional_proof_without_a_conflict_keeps_short_circuiting_open(self):
+        from native_adapter.cli import check_pair
+
+        def guarded(s):
+            s = GlobalScalarTests.same_table(s)
+            *others, test = s.plan.nodes
+            skip = Expr("lte", (col("p"), Expr("literal", result_type="Int64", nullable=False, value=2)))
+            test = replace(test, predicate=Expr("or", (skip, test.predicate)))
+            return replace(s, plan=replace(s.plan, nodes=(*others, test)))
+
+        a, b = map(guarded, pair())
+        def load(path, **kwargs):
+            return (a, "a") if str(path) == "left" else (b, "b")
+
+        # Both timing hypotheses demand the check on a nonempty filter
+        # input. A lazy implementation could still skip the second term.
+        args = ["left", "right", "--observation", "left", "--solver", SOLVER,
+                "--row-bounds", "2", str(10**18), "--search-scalar-witness"]
+        rc, data = check_pair(args, load)
+        self.assertEqual(rc, 2)
+        for result in data["results"]:
+            self.assertEqual(result["status"], "UNKNOWN")
+            self.assertNotIn("scalar_timing_example", result)
+            proof = result["scalar_timing_proof"]
+            self.assertEqual(proof["timing"], "independent")
+            self.assertEqual(proof["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+            self.assertEqual(proof["row_bound"], result["row_bound"])
+
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_witness_search_explains_timing_once_without_changing_the_verdict(self):
         from native_adapter.cli import check_pair

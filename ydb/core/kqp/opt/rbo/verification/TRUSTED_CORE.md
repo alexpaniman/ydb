@@ -2010,9 +2010,11 @@ example or inability to model the check implies no conclusion.
 After a conflict under one timing, [`explain_timing`](native_adapter/scalar_timing.py)
 uses the example only to select the other timing to check. It revalidates
 the original plans and observation at the requested bound, preserving
-all input restrictions. Only a structural proof covering errors and
-successful results can produce `scalar_timing_proof` here. This check
-runs no further solver search. A sweep tries the largest bound first
+all input restrictions. Without a conflict it checks independent
+placements. Only a proof covering errors and successful results can
+produce `scalar_timing_proof`. The automatic check uses structural proofs
+and can also use SMT at a requested two-row bound.
+A sweep tries the largest bound first
 and reuses a proof only at smaller bounds in the same domain. For
 example, a proof that depends on a nonwrapping COUNT at two rows
 cannot justify agreement at 2⁶⁴ rows. All such proofs remain conditional
@@ -4387,7 +4389,7 @@ error on the side without grouping.
 #### Comparing scalar timing hypotheses
 
 [The timing checker](native_adapter/scalar_timing.py) compares two logical
-plans under one fixed assumption about checked COUNT/MIN projections.
+plans under an explicit assumption about checked COUNT/MIN projections.
 The [demand analysis](native_adapter/scalar_demand.py) traces aliases and
 retains the original scalar subplans. Under producer timing, each checked
 projection checks its count when produced. Under consumer timing, a check
@@ -4400,6 +4402,21 @@ the maximum successful input is strictly smaller at the requested bound.
 Stopping at exactly the cap could leave a later error unread. The checker
 declines other streaming limits. An ordered observation
 requires matching terminal order and limit for the bag proof.
+
+With `--timing independent` the solver assigns one fresh Boolean to each
+guard in each plan. Each Boolean selects the producer or consumer failure
+bit for that projection. The query fails if any selected bit or the
+original query error is true. Every invocation of one projection shares
+the choice. A successful result retains the same rows and values. UNSAT
+must exclude both differing failures and differing successful bags for
+all choices. A global structural check can instead prove that any failing
+lookup forces a nonempty consumer input on its own side, then compare
+the two demands and successful bags. A proof under a common fixed choice
+alone cannot justify independent choices. The [counterexample](native_adapter/tests/test_scalar_demand.py)
+moves a predicate into a join with an empty probe. Both uniform checks
+agree, but checking only one side eagerly changes success to error.
+These hypotheses still leave short-circuit evaluation and lazy result
+projection outside their scope.
 
 For a keyed lookup, consumer timing considers exactly the matched groups.
 The solver tests presence, a non-NULL count and a count above one on the

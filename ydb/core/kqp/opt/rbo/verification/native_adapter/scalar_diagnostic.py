@@ -158,7 +158,8 @@ def main(arguments, load_endpoint, load_logical, *, compare=False):
         "Compare logical results assuming one explicit timing for checked scalars." if compare else __doc__))
     if compare:
         parser.set_defaults(capture=None, paired=False)
-        parser.add_argument("--timing", choices=("producer", "consumer"), required=True)
+        from .scalar_timing import TIMING_ASSUMPTIONS
+        parser.add_argument("--timing", choices=tuple(TIMING_ASSUMPTIONS), required=True)
     else:
         parser.add_argument("--capture", type=Path, help="buffered Initial/Final capture")
         parser.add_argument("--paired", action="store_true",

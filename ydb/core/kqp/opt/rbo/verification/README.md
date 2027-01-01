@@ -248,10 +248,12 @@ to check the count. If `conflict` is `every_fixed_placement`, compare
 the results for `candidate` and `lookup_only`. Each fixed choice of
 check timing fails on one of those inputs. The ordinary verdict stays
 inconclusive because the capture leaves actual check timing open.
-When one timing fails, look for `scalar_timing_proof` as well. A
-`VERIFIED_BOUNDED_CONDITIONAL` result proves that both plans agree
-on errors and successful results up to the reported bound under the
-other timing assumption.
+Look for `scalar_timing_proof` even without a conflict. It covers errors
+and successful results at its own bound. If one timing fails, the
+verifier checks the other. With `timing: independent` each check on
+each side can use either rule. All these proofs remain conditional.
+For example, short-circuit evaluation can skip a check that the
+modeled consumer would run.
 
 Use [`find-scalar-input`](native_adapter/README.md#checking-when-a-logical-rewrite-demands-a-scalar)
 on the same pair. It looks for a small input where the point of evaluation

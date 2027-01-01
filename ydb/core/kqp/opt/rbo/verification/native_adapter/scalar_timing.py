@@ -9,7 +9,7 @@ from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table
 from rbo_verifier.methods import Method, ReportMethod
 from rbo_verifier.problem import diagnostic_problem
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
-from rbo_verifier.global_scalar import global_use, guarded_logical_bags
+from rbo_verifier.global_scalar import global_use, guarded_logical_bags, lookup_forces_probe
 from rbo_verifier.ir import (
     Aggregate, Expr, Filter, Join, Project, ScalarSubplan, _plan_descendants, query_parameters,
 )
@@ -27,14 +27,16 @@ from .scalar_demand import (
 )
 
 
-_ASSUMPTIONS = {
+_CONSUMER = ("A checked COUNT/MIN projection checks cardinality only on input to a filter or inner join "
+             "testing the value, after any recognized leading two-valued membership test, or on direct output. "
+             "Grouped lookups check groups matched on the parameter keys before any test of the checked "
+             "value, even when that test is itself a join key.")
+TIMING_ASSUMPTIONS = {
     "producer": "Every checked COUNT/MIN projection checks cardinality at its producer, even without probe rows. "
                 + RESULT_DEMAND,
-    "consumer": "A checked COUNT/MIN projection checks cardinality only on input to a filter or inner join "
-                "testing the value, after any recognized leading two-valued membership test, or on direct output. "
-                "Grouped lookups check groups matched on the parameter keys before any test of the checked "
-                "value, even when that test is itself a join key. "
-                + RESULT_DEMAND,
+    "consumer": _CONSUMER + " " + RESULT_DEMAND,
+    "independent": "Each check in each plan independently runs either at its producer, even without probe "
+                   "rows, or at its consumer. The consumer rule is as follows. " + _CONSUMER + " " + RESULT_DEMAND,
 }
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
@@ -139,7 +141,8 @@ def _demands(plan, sites, timing, bound):
 
 def _structural(plans, sites, timing, bound):
     left, right = plans.values()
-    a, b = (_demands(plan, sites[side], timing, bound) for side, plan in plans.items())
+    demand = "consumer" if timing == "independent" else timing
+    a, b = (_demands(plan, sites[side], demand, bound) for side, plan in plans.items())
     if a is None or b is None:
         return False
 
@@ -147,8 +150,14 @@ def _structural(plans, sites, timing, bound):
         return proven_observation(x, y, before_evaluation=True, row_bound=bound,
                                   schemas=(left.schemas, right.schemas), preserve_scan_order=False) == "bag"
 
-    if timing == "consumer" and not equal(a[1], b[1]):
+    if demand == "consumer" and not equal(a[1], b[1]):
         return False
+    if timing == "independent":
+        # A guard's producer and consumer can disagree only if the
+        # producer has many rows but the common probe has none.
+        for (side, plan), (lookups, probe) in zip(plans.items(), (a, b), strict=True):
+            if sites[side] and not all(lookup_forces_probe(x, probe, plan.schemas, bound) for x in lookups):
+                return False
     # A duplicate check at the same demand site cannot change the OR of
     # cardinality failures. Cover every lookup in both directions.
     if (not all(any(equal(x, y) for y in b[0]) for x in a[0])
@@ -167,7 +176,7 @@ def _problem(plans, sites, bound, timing, timeout_ms, *, errors_only):
     for plan in plans.values():
         scalar.register_parameters(query_parameters(plan.snapshot))
     db = Database(plans["before"].snapshot, bound, script, logical_key_compaction=True)
-    flags, results = _evaluate(plans, sites, db, scalar)
+    flags, results = _evaluate(plans, sites, db, scalar, independent=timing == "independent")
     if any(outcome.enabled != smt.TRUE for outcome in results.values()):
         raise ValueError("timing proof requires unconditionally enabled results")
     before, after = (flags[side, timing] for side in plans)
@@ -189,22 +198,25 @@ def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms
 
     sample = at_most_rows(domain, 2)
     example = timing_example(before, after, observation, sample, solver, timeout_ms, construction_ms)
-    if example is None or example["conflict"] == "every_fixed_placement":
+    if example is not None and example["conflict"] == "every_fixed_placement":
         return example, None
 
-    # A single example rules out one hypothesis. It provides no positive
-    # evidence for the other. Check the original plans again, including
-    # all successful values, at the actual requested bounds.
-    alternative = "consumer" if example["conflict"] == "producer" else "producer"
+    # Neither a conflict nor its absence proves anything about agreement.
+    # Without a conflict check every independent placement. Otherwise,
+    # the example selects the remaining uniform hypothesis to check.
+    alternative = "independent" if example is None else (
+        "consumer" if example["conflict"] == "producer" else "producer")
     for size in sorted(sizes, reverse=True):
         bound = at_most_rows(domain, size)
         try:
-            proof = verify_timing(before, after, observation, bound, solver, timeout_ms,
-                                  construction_ms, alternative, structural_only=True)
+            # Keep automatic diagnostics small. Only at a requested
+            # two-row bound may the full proof use row-level SMT.
+            proof = verify_timing(before, after, observation, bound, solver, min(timeout_ms, 2000),
+                                  construction_ms, alternative, structural_only=size != 2)
         except ValueError:
             # A client Take may drain the full input only at smaller bounds.
             continue
-        except ConstructionTimeout:
+        except (ConstructionTimeout, verify.SolverError):
             break
         if proof is not None and proof["status"] == "VERIFIED_BOUNDED_CONDITIONAL":
             return example, proof
@@ -215,8 +227,9 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
                   structural_only=False):
     """A verdict under an explicit timing contract never changes the ordinary verdict."""
     bound = as_table_bounds(bound)
-    report = {"scope": "logical_pair_with_scalar_timing", "timing": timing, "assumption": _ASSUMPTIONS[timing],
-              "assumptions": [{"kind": "scalar_timing", "timing": timing, "premise": _ASSUMPTIONS[timing]}],
+    assumption = TIMING_ASSUMPTIONS[timing]
+    report = {"scope": "logical_pair_with_scalar_timing", "timing": timing, "assumption": assumption,
+              "assumptions": [{"kind": "scalar_timing", "timing": timing, "premise": assumption}],
               "comparison_scope": "OPTIMIZER_TRANSFORMATION_PAIR", **bound_json(bound), "task_bound": TASKS}
     with construction_deadline(construction_ms):
         if any(s.stage_graph is not None or s.semantic_mode is not None for s in (before, after, observation)):
@@ -235,10 +248,10 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         # leading membership gate, left input or checked range.
         strict = verify.build_transformation_pair_problem(
             before, after, bound, timeout_ms, observation_snapshot=observation, structural_only=True)
+        fixed_timing = timing != "independent"
+        matched = {Method.MEMBERSHIP, Method.CHECKED_FILTER, Method.KEYED_SCALAR, Method.GLOBAL_SCALAR}
         if (strict is not None and strict.unconditional_certificate
-                and (strict.method in {Method.MEMBERSHIP, Method.CHECKED_FILTER,
-                                       Method.KEYED_SCALAR, Method.GLOBAL_SCALAR}
-                     or all(_bounded(v, columns, bound) for v, columns in checks))):
+                and (fixed_timing and strict.method in matched or all(_bounded(v, columns, bound) for v, columns in checks))):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": strict.proof_method}
         if ordered and not inputs.matching_order:
             raise ValueError("scalar timing requires a matching terminal order and limit")
@@ -249,10 +262,10 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         # A filtered group can be matched on parameters for the consumer
         # diagnostic. The same form also exposes every original producer
         # with its unchanged count when checking the producer hypothesis.
-        normalize = _consumer_inputs if timing == "consumer" else filter_after_attachment
+        normalize = filter_after_attachment if timing == "producer" else _consumer_inputs
         plans = {"before": normalize(left), "after": normalize(right)}
         sites = {k: _sites(v) for k, v in plans.items()}
-        if keyed_scalar_equivalent(*plans.values(), bound, demand_roots, timing=timing):
+        if fixed_timing and keyed_scalar_equivalent(*plans.values(), bound, demand_roots, timing=timing):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.KEYED_DEMAND.code}
         if _structural(plans, sites, timing, bound):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.SCALAR_DEMAND.code}

@@ -229,8 +229,8 @@ def _outcome(family):
     return family.outcomes[0]
 
 
-def _evaluate(plans, sites, database, scalar):
-    """Evaluate both error hypotheses and retain the original successful rows."""
+def _evaluate(plans, sites, database, scalar, *, independent=False):
+    """Keep the original successful rows. Timing changes only the error bits."""
     roots, inputs, symbols = {}, {}, {}
     exclusions = []
 
@@ -268,6 +268,7 @@ def _evaluate(plans, sites, database, scalar):
     for side in sites:
         root = _outcome(roots[side])
         producer, consumer = [root.error], [root.error]
+        selected = [root.error]
         for node, site in sites[side].items():
             uses = site.uses
             if (side, node) not in failures or any((side, i) not in inputs for port in uses.values() for i in port):
@@ -292,8 +293,17 @@ def _evaluate(plans, sites, database, scalar):
                 consumed = smt.and_(failed, reached)
             report((side, node, "demanded"), reached)
             consumer.append(consumed)
+            if independent:
+                # The two plans need not contain the same checks. Give
+                # each producer on each side its own choice, shared by
+                # every invocation of that check on this input.
+                eager = scalar.script.fresh_constant("check at producer", smt.BOOL)
+                symbols[side, node, "eager"] = eager
+                selected.append(smt.ite(eager, failed, consumed))
         report((side, "producer"), smt.or_(*producer))
         report((side, "consumer"), smt.or_(*consumer))
+        if independent:
+            report((side, "independent"), smt.or_(*selected))
     return symbols, {side: _outcome(family) for side, family in roots.items()}
 
 
@@ -407,11 +417,15 @@ def _search(left, right, bound, timeout_ms, *, paired=False, prefer_pair=False):
 
 def _example(sites, values, candidate):
     outcomes = {mode: {s: "error" if values[s, mode] else "success" for s in sites}
-                for mode in ("producer", "consumer")}
+                for mode in ("producer", "consumer", "independent") if ("before", mode) in values}
     checks = [{"side": s, "node": n, "column": site.field, "consumers": sorted(site.uses),
                "count_exceeded": values[s, n, "failed"], "has_consumer_input": values[s, n, "demanded"],
                **({"failing_group_consumed": values[s, n, "matched_failure"]} if site.grouped else {})}
               for s, group in sites.items() for n, site in group.items()]
+    if "independent" in outcomes:
+        for check in checks:
+            eager = values[check["side"], check["node"], "eager"]
+            check["timing"] = "producer" if eager else "consumer"
     return {"candidate": candidate, "outcomes": outcomes, "guards": checks}
 
 
