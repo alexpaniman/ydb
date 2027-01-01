@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
 
 MAX_OUTCOME_COMPARISONS = 4096
+# Each candidate can create a bounded, substituted copy of its guard.
+_MAX_CANDIDATES_PER_SIDE = 16
 # Up to 64 response assignments. The separate DAG budget in binary_exists
 # applies at each step, including the results of earlier substitutions.
 MAX_BINARY_RESPONSE_CHOICES = 6
@@ -355,6 +357,24 @@ def _candidate_failure(outcome: Outcome) -> MismatchBranch | None:
     return MismatchBranch("candidate_schedule_disabled", smt.not_(feasible))
 
 
+def _no_candidate(outcomes: tuple[Outcome, ...]) -> MismatchBranch | None:
+    """Try one legal schedule per alternative for a nonemptiness proof.
+
+    The enabled alternative can depend on the input. If every candidate
+    fails on some input, revert to the complete existential check. Omitting
+    an alternative without a guess only makes this proof harder.
+    """
+    failures = []
+    for outcome in outcomes:
+        if not outcome.choices:
+            failures.append(smt.not_(outcome.enabled))
+        elif (failure := _candidate_failure(outcome)) is not None:
+            failures.append(failure.predicate)
+    if not failures:
+        return None
+    return MismatchBranch("candidate_schedule_disabled", smt.and_(*failures))
+
+
 def _matched_schedules(
     left: Outcome, right: Outcome, equal: smt.Term, failure: MismatchBranch,
 ) -> ScheduleProof | None:
@@ -413,14 +433,6 @@ def language_mismatch(
         )
         branches = empty + differences
         proofs = ()
-        if len(left) == len(right) == 1 and len(left[0].choices) >= 3 and len(right[0].choices) >= 3:
-            # A legal candidate on each side rules out only the two empty
-            # languages. Retain the original independent choices in every
-            # difference check, even for syntactically identical plans.
-            a_failure = _candidate_failure(left[0])
-            b_failure = _candidate_failure(right[0])
-            if a_failure is not None and b_failure is not None:
-                proofs = (ScheduleProof((a_failure, b_failure), differences),)
         # A pair of enabled schedules can disprove the universal claim
         # without solving either quantified nonemptiness obligation. Keep
         # both obligations for UNSAT, even if all pairs agree vacuously.
@@ -428,6 +440,15 @@ def language_mismatch(
         if any(o.choices for o in (*left, *right)):
             disagreement = smt.or_(*(b.predicate for b in differences))
             preferred = (MismatchBranch("any_schedule_pair_differs", disagreement), *empty)
+            if (max(len(left), len(right)) <= _MAX_CANDIDATES_PER_SIDE
+                    and any(len(o.choices) >= 3 for o in (*left, *right))):
+                # Only discharge nonemptiness. Keep every pair with the
+                # original independent choices, including non-candidates.
+                a_failure = _no_candidate(left)
+                b_failure = _no_candidate(right)
+                if a_failure is not None and b_failure is not None:
+                    residual = differences if len(differences) == 1 else (preferred[0],)
+                    proofs = (ScheduleProof((a_failure, b_failure), residual),)
         # A SAT difference can be just two visits to the same bag.
         # For witness replay leave both choice vectors free and look
         # for *any* agreeing pair, including two errors. Empty languages

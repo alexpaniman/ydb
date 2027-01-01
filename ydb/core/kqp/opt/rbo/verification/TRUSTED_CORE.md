@@ -1279,6 +1279,16 @@ schedules still uses simultaneous substitution.
 One possible ordering only proves existence. The remaining check must
 cover all choices, including ties that change a LIMIT result.
 
+When the explicit binary64 check compares multiple alternatives, each
+alternative may propose its own schedule. The verifier rules out an input
+on which **all** proposed schedules are disabled, separately for each
+side. Different inputs may use different alternatives. A missing guess
+contributes nothing to this proof of existence. The remaining check
+still compares **every** pair of enabled executions, including alternatives
+without a guess and schedules other than the proposals.
+
+For ordinary language equality the verifier can also match schedules.
+
 * With a deterministic side, check that it can execute and that every
   enabled pair agrees.
 * With two equal-length vectors of distinct, disjoint choice symbols

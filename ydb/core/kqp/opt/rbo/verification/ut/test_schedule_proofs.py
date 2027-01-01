@@ -705,6 +705,34 @@ class ScheduleProofTest(unittest.TestCase):
                     else:
                         self.assertEqual(result.status, "unsat")
 
+    def test_nonempty_family_can_choose_a_different_alternative_per_input(self):
+        for change in ("same", "other_choice", "missing", "no_guess"):
+            with self.subTest(change=change):
+                script = smt.Script()
+                flag = script.fresh_constant("input", smt.BOOL)
+                choices = tuple(relation.BoundedChoice(
+                    script.fresh_constant("rank", smt.INT), 3,
+                    None if change == "no_guess" else smt.int_value(i),
+                ) for i in range(3))
+                ranks = tuple(c.term for c in choices)
+                guard = smt.and_(flag, smt.distinct(*ranks))
+                value = ranks[0] if change == "other_choice" else smt.ZERO
+                first, = _family(value, enabled=guard, choices=choices).outcomes
+                second, = _family(smt.ZERO, enabled=flag if change == "missing" else smt.not_(flag)).outcomes
+                mode = floating.SEMANTIC_MODE
+                mismatch = relation.family_mismatch(
+                    relation.RelationFamily((first, second)), _family(smt.ZERO), Encoder(script, semantic_mode=mode),
+                )
+                item = assemble_problem(script, {}, mismatch, [], row_bound=2,
+                                        model=ModelSemantics(semantic_mode=mode))
+                proof, = item.sufficient_proofs
+                self.assertEqual(len(item.mismatch_branches), 4)
+                selected = verdicts._schedule_residual(item, SOLVER, smt_process.SolverBudget.start(5000))
+                self.assertEqual(selected, None if change in {"missing", "no_guess"} else proof.residual)
+                for problem in (item, fewer_strategies(item, proofs=0)):
+                    result = verify.query_solver(problem, SOLVER, timeout_ms=5000)
+                    self.assertEqual(result.status, "unknown" if change in {"missing", "other_choice"} else "unsat")
+
     def test_alignment_implies_sequence_equality_for_arbitrary_ordinals(self):
         script = smt.Script()
         scalar = Encoder(script)
