@@ -212,7 +212,7 @@ EXAMPLES = MappingProxyType({
 
     WitnessMethod.FUNCTION_INDEPENDENT.code: Example(
         "Checking a witness with abstract functions", "ut.test_string_proof",
-        "test_concat_replay_keeps_the_overflow_exclusion",
+        "test_concat_replay_checks_outer_failure_and_keeps_inner_exclusions",
     ),
     WitnessMethod.DISJOINT_OUTCOMES.code: Example(
         "Checking a witness with abstract functions", "ut.test_schedule_proofs",

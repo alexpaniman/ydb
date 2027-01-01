@@ -2053,7 +2053,8 @@ class AdapterTest(unittest.TestCase):
         from rbo_verifier import cli, driver
         args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
                 "--solver", "z3", "--rows", "10", "--construction-timeout-ms", "60000"]
-        loader = mock.Mock(side_effect=lambda path: (object(), str(path)))
+        snapshot = parse_snapshot(lower(Fixture().raw))
+        loader = mock.Mock(side_effect=lambda path: (snapshot, str(path)))
         from rbo_verifier.methods import Method
         problem = mock.Mock(observation_kind="bag", method=Method.SINGLE_ROW_BAG, evidence=None,
                             proof_method="single_row_bag_smt", solver_row_bound=1)
@@ -2080,7 +2081,8 @@ class AdapterTest(unittest.TestCase):
         from rbo_verifier.deadline import ConstructionTimeout
         args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
                 "--solver", "z3", "--row-bounds", "0", "100", "4", "1", "4"]
-        loader = mock.Mock(side_effect=lambda path: (object(), str(path)))
+        snapshot = parse_snapshot(lower(Fixture().raw))
+        loader = mock.Mock(side_effect=lambda path: (snapshot, str(path)))
         anchor = mock.Mock(return_value=(object(), "original"))
         prover = mock.Mock(return_value=None)
         problem = mock.Mock(observation_kind="bag", method=None, proof_method=None, solver_row_bound=None, evidence=None)
