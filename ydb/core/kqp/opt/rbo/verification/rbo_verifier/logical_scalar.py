@@ -22,7 +22,7 @@ from .outcomes import GuardKind, MismatchBranch, ScalarGuard, Side
 from .rows import Relation
 from .scalar_decision import ReadConditions, ScalarDecision, supports_decision
 from .scalar_inputs import bounded_page, has_only_blocking_limits
-from .types import INTEGER_TYPES
+from .types import INTEGER_TYPES, is_exact_group_type
 
 
 def _bag_input(node: PlanNode) -> str | None:
@@ -470,46 +470,77 @@ def _requires_read(row, scalar, conditions):
     return smt.and_(row.present, smt.or_(changed, forced))
 
 
-def filtered_lookup(snapshot, checked, field):
-    """Find a private checked group filtered before a keyed inner join.
+@dataclass(frozen=True)
+class FilteredLookup:
+    """The parameter match before testing the checked scalar value."""
+    match: Join
+    predicate: Expr
+    filter_id: str | None
 
-    Only the probe is visible. A strict comparison on the checked field
-    rejects a NULL-padded row, so for bags we may equivalently attach
-    every count by left join before testing this same predicate.
+    def demand(self, field: Column) -> ReadConditions | None:
+        if self.filter_id is not None:
+            return read_conditions(self.predicate, field, {})
+        # A same-type ordinary equality can accept a present copy of
+        # this probe and reject another value. Neither a missing probe
+        # nor a Decimal NaN gives that evidence.
+        probe, _ = self.predicate.args
+        return (Expr("eq", (probe, probe)),)
+
+
+def _rejects_missing(term: Expr, field: str) -> bool:
+    # NOT UNKNOWN stays UNKNOWN. Do not descend through OR or through a
+    # null-safe comparison, either of which could admit the padded row.
+    while term.kind == "not":
+        term, = term.args
+    return (term.kind in _COMPARISONS and not term.null_safe
+            and Expr("column", column=field) in term.args)
+
+
+def filtered_lookup(snapshot, checked, field, schemas) -> FilteredLookup | None:
+    """Separate the parameter match from a strict test of a private lookup.
+
+    The test may have been pushed into the right input or absorbed into
+    one additional inner join key. It rejects a NULL-padded row, so for
+    bags we may attach every count by left join before that same test.
     """
     plan = snapshot.plan
     if snapshot.stage_graph or snapshot.semantic_mode or plan.subplans or not snapshot.unordered_result:
         return None
     nodes = plan.node_map()
-    join = nodes[plan.root]
-    visible = set(plan.output)
-    while _plain_projection(join):
-        visible = _visible_inputs(join, visible)
-        join = nodes[join.input]
+    join, visible, _ = result_source(nodes, plan)
     if (not isinstance(join, Join) or join.kind != "inner" or not join.keys
-            or join.predicate != Expr("literal", result_type="Bool", nullable=False, value=True)):
-        return None
-    test = nodes[join.right]
-    if not isinstance(test, Filter) or test.input != checked.id:
-        return None
-    if any(n.id not in {join.id, test.id} and {test.id, checked.id}.intersection(plan_node_inputs(n))
-           for n in plan.nodes):
-        return None
-    if join.left in {test.id, checked.id} or visible.intersection(c.output for c in checked.columns):
+            or join.predicate != Expr("literal", result_type="Bool", nullable=False, value=True)
+            or visible.intersection(c.output for c in checked.columns)):
         return None
     group = nodes[checked.input]
     if not isinstance(group, Aggregate) or not group.keys:
         return None
-    keys = {c.output for c in checked.columns if c.expression.kind == "column" and c.expression.column in group.keys}
-    if any(k.right not in keys for k in join.keys):
+    keys = {c.output for c in checked.columns
+            if c.expression.kind == "column" and c.expression.column in group.keys}
+    test = nodes[join.right]
+    private = {test.id, checked.id}
+    if join.left in private or any(
+            n.id not in {join.id, test.id} and private.intersection(plan_node_inputs(n)) for n in plan.nodes):
         return None
-    predicate = test.predicate
-    if not _total_probe_expression(predicate) or expression_columns(predicate) != {field}:
+    if isinstance(test, Filter) and test.input == checked.id:
+        if (any(k.right not in keys for k in join.keys)
+                or not _total_probe_expression(test.predicate) or expression_columns(test.predicate) != {field}
+                or not any(_rejects_missing(t, field) for t in _conjuncts(test.predicate))):
+            return None
+        return FilteredLookup(replace(join, right=checked.id), test.predicate, test.id)
+    if test.id != checked.id:
         return None
-    if not any(t.kind in _COMPARISONS and not t.null_safe and Expr("column", column=field) in t.args
-               for t in _conjuncts(predicate)):
+    matches = tuple(k for k in join.keys if k.right in keys)
+    tests = [k for k in join.keys if k.right not in keys]
+    if not matches or len(tests) != 1:
         return None
-    return join, test
+    key, = tests
+    dtype = schemas[checked.id][field].type
+    if (key.right != field or not key.sql_equality or not is_exact_group_type(dtype)
+            or dtype != schemas[join.left][key.left].type):
+        return None
+    predicate = Expr("eq", (Expr("column", column=key.left), Expr("column", column=field)))
+    return FilteredLookup(replace(join, keys=matches), predicate, None)
 
 
 def matched_failure(relation: Relation, count: str, scalar, conditions: ReadConditions = ()):

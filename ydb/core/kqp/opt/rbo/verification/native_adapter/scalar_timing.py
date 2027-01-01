@@ -13,7 +13,7 @@ from rbo_verifier.global_scalar import global_use, guarded_logical_bags
 from rbo_verifier.ir import (
     Aggregate, Expr, Filter, Join, Project, ScalarSubplan, _plan_descendants, query_parameters,
 )
-from rbo_verifier.keyed_scalar import keyed_scalar_equivalent
+from rbo_verifier.keyed_scalar import filter_after_attachment, keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound, proven_observation
 from rbo_verifier.scalar_inputs import (
     closed_lookup, counted_scalar, input_subtree,
@@ -32,7 +32,8 @@ _ASSUMPTIONS = {
                 + RESULT_DEMAND,
     "consumer": "A checked COUNT/MIN projection checks cardinality only on input to a filter or inner join "
                 "testing the value, after any recognized leading two-valued membership test, or on direct output. "
-                "Grouped lookups check only groups matched at the comparison or output projection. "
+                "Grouped lookups check groups matched on the parameter keys before any test of the checked "
+                "value, even when that test is itself a join key. "
                 + RESULT_DEMAND,
 }
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
@@ -245,9 +246,11 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         # is demanded. No ordinary proof may use these stripped roots.
         left, right = inputs.bags
         demand_roots = left.snapshot, right.snapshot
-        plans = {"before": left, "after": right}
-        if timing == "consumer":
-            plans = {k: _consumer_inputs(v) for k, v in plans.items()}
+        # A filtered group can be matched on parameters for the consumer
+        # diagnostic. The same form also exposes every original producer
+        # with its unchanged count when checking the producer hypothesis.
+        normalize = _consumer_inputs if timing == "consumer" else filter_after_attachment
+        plans = {"before": normalize(left), "after": normalize(right)}
         sites = {k: _sites(v) for k, v in plans.items()}
         if keyed_scalar_equivalent(*plans.values(), bound, demand_roots, timing=timing):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.KEYED_DEMAND.code}

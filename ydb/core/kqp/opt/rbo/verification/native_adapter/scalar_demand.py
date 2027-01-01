@@ -16,7 +16,7 @@ from rbo_verifier.ir import (
     Aggregate, Expr, Filter, InSubplan, Join, Limit, PointLookup, Project, Scan, expression_columns,
     plan_node_inputs, query_parameters,
 )
-from rbo_verifier.keyed_scalar import GroupedProbe, grouped_probe, keyed_scalar_equivalent
+from rbo_verifier.keyed_scalar import GroupedProbe, filter_after_attachment, grouped_probe, keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound
 from rbo_verifier.logical_scalar import matched_failure
 from rbo_verifier.scalar_inputs import counted_scalar, has_only_blocking_limits
@@ -192,7 +192,8 @@ def _sites(validated):
 
 
 def _consumer_inputs(validated):
-    """Expose the input to a second conjunct after a two-valued membership test."""
+    """Expose the candidate rows required by the consumer timing hypothesis."""
+    validated = filter_after_attachment(validated)
     plan = validated.snapshot.plan
     nodes = plan.node_map()
     fresh = fresh_names(validated)

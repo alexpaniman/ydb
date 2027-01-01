@@ -3894,9 +3894,24 @@ on the original probes joined to the groups **before** filtering. It
 requires an unordered result containing only probe fields, a private
 lookup, copied group keys, a TRUE join residual and a total filter on
 the checked field alone. At least one strict comparison must reject
-a NULL-padded row. Under those conditions, attaching the groups by left
+a NULL-padded row. A negated strict comparison works as well because
+`NOT UNKNOWN` stays unknown. Under those conditions, attaching the groups by left
 join and then applying the filter preserves the successful bag. A match
 tests the same value and an unmatched probe contributes no row.
+
+An extra ordinary inner join key `probe.x = checked.value` can encode
+the same test. Separate **one** such key from the nonempty list of
+parameter matches. Require identical exact types, ordinary equality
+and no other computation or use of the checked fields. Match probes
+on all remaining keys before testing the value. In particular a group
+of two zeros must still fail when `x = 1`. A read of the value is
+necessary only when a possible value could match. Testing `x = x`
+excludes both NULL and Decimal NaN. A null-safe key is ineligible
+because it can accept a padded NULL. Under the explicit consumer
+timing hypothesis every parameter match is checked before the value
+test, even for an ineligible probe value. The ordinary proof makes
+no such timing assumption.
+
 [The guarded comparison](rbo_verifier/keyed_scalar.py) uses that form to
 compare attached counts and successful bags and bound the required rows.
 The ordinary evaluator still runs the original plan. A failing group

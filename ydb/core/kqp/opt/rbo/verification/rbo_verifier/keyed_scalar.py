@@ -393,7 +393,7 @@ def guarded_keyed_scalar(left, right, bound, originals, exclusions):
     return _guarded_bags(left, right, bound, originals, sites)
 
 
-def _filter_after_attachment(validated: ValidatedPlan) -> ValidatedPlan:
+def filter_after_attachment(validated: ValidatedPlan) -> ValidatedPlan:
     """Expose the count on each probe for bag comparison and support bounds.
 
     A missing match still fails the strict filter. On matches the same
@@ -405,13 +405,14 @@ def _filter_after_attachment(validated: ValidatedPlan) -> ValidatedPlan:
     if len(guards) != 1:
         return validated
     (checked, column), = guards
-    lookup = filtered_lookup(snapshot, checked, column.output)
+    lookup = filtered_lookup(snapshot, checked, column.output, validated.schemas)
     if lookup is None:
         return validated
-    join, test = lookup
+    join = lookup.match
+    match = lookup.filter_id or fresh_names(validated)("match")
     nodes = snapshot.plan.node_map()
-    nodes[test.id] = replace(join, id=test.id, right=checked.id, kind="left")
-    nodes[join.id] = replace(test, id=join.id, input=test.id)
+    nodes[match] = replace(join, id=match, kind="left")
+    nodes[join.id] = Filter(join.id, match, lookup.predicate)
     try:
         return ValidatedPlan(replace(snapshot, plan=replace(snapshot.plan, nodes=tuple(nodes.values()))))
     except SnapshotError:
@@ -439,7 +440,7 @@ def _guarded_bags(left, right, bound, originals, sites: dict[Side, ScalarGuard])
                 return False
             left, right = a_page.bag, b_page.bag
         obligations = []
-        left, right = map(_filter_after_attachment, (left, right))
+        left, right = map(filter_after_attachment, (left, right))
         for side, validated, other in (("before", left, right), ("after", right, left)):
             plan = validated.snapshot.plan
             guards = [n.id for n, _ in _guards(plan)]
@@ -513,7 +514,7 @@ def unprobed_key_bound(validated: ValidatedPlan) -> tuple[str, int] | None:
     to establish totality, demand and equality at the original bound.
     """
     from .global_scalar import unprobed_bound
-    validated = _filter_after_attachment(validated)
+    validated = filter_after_attachment(validated)
     snapshot = validated.snapshot
     guards = _guards(snapshot.plan)
     if len(guards) != 1:

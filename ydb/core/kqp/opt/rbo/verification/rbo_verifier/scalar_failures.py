@@ -64,17 +64,17 @@ def _can_avoid_failure(evaluator, checked, side, complete_output, page, global_p
         return successful_family_reachable(
             evaluator.node(join.id), evaluator.scalar.script, f"{side}:returned_page:{join.id}",
             lambda relation: slice_can_avoid(relation, order, page.skip, page.count, fails))
-    if lookup := filtered_lookup(evaluator.snapshot, checked, value):
+    if lookup := filtered_lookup(evaluator.snapshot, checked, value, evaluator.schemas):
         # Evaluate the original plan for its output. For demand only,
         # match probes with the producer *before* its filter. The MIN
         # of two rows could otherwise erase the failing match itself.
-        join, test = lookup
-        conditions = read_conditions(test.predicate, evaluator.schemas[checked.id][value], {})
+        join = lookup.match
+        conditions = lookup.demand(evaluator.schemas[checked.id][value])
         if conditions is None:
             return None
         matches = combine_families(
             (evaluator.node(join.left), evaluator.node(checked.id)),
-            lambda pair: evaluator._join(replace(join, right=checked.id), *pair, encoding="baseline"),
+            lambda pair: evaluator._join(join, *pair, encoding="baseline"),
         )
         return successful_family_reachable(
             matches, evaluator.scalar.script, f"{side}:unfiltered_matches:{join.id}",

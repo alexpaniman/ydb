@@ -128,6 +128,19 @@ def filtered_pair(*, domain):
     return a, replace(b, plan=replace(b.plan, root="attach"))
 
 
+def value_key_pair(*, domain=False, payload="Int64", nullable=False):
+    """Absorb z = scalar into an additional key of an inner join."""
+    a, b = pair(domain=domain, payload=payload)
+    p, t = a.tables
+    z = replace(p.columns[1], type=payload, nullable=nullable)
+    tables = (replace(p, columns=(p.columns[0], z)), t)
+    a = change(a, "use", predicate=Expr("eq", (col("z"), col("s"))))
+    match = b.plan.node_map()["attach"]
+    b = change(b, "attach", kind="inner", keys=(JoinKey("z", "s"), *match.keys))
+    plan = replace(b.plan, nodes=tuple(n for n in b.plan.nodes if n.id != "use"), root=match.id)
+    return replace(a, tables=tables), replace(b, tables=tables, plan=plan)
+
+
 def deduplicate_lookup(before):
     group = before.plan.node_map()["group"]
     dedup = Aggregate("dedup", group.input, (*group.keys, "v", "one"), (), "undefined", False)
@@ -1880,19 +1893,73 @@ class KeyedScalarTests(unittest.TestCase):
 
         _, lookup = filtered_pair(domain=False)
         checked = lookup.plan.node_map()["checked"]
-        self.assertIsNotNone(filtered_lookup(lookup, checked, "s"))
+        schemas = ValidatedPlan(lookup).schemas
+        self.assertIsNotNone(filtered_lookup(lookup, checked, "s", schemas))
         missing = Expr("not", (Expr("exists", (col("s"),)),))
         either = Expr("or", (missing, lookup.plan.node_map()["use"].predicate))
         null_safe = Expr("eq", (col("s"), col("s")), null_safe=True)
         for altered in (
             change(lookup, "use", predicate=either),
             change(lookup, "use", predicate=null_safe),
+            change(lookup, "use", predicate=Expr("not", (null_safe,))),
+            change(lookup, "use", predicate=Expr("not", (either,))),
             change(lookup, "attach", predicate=Expr("exists", (col("s"),))),
             change(lookup, "attach", keys=(JoinKey("p", "s", False),)),
             replace(lookup, plan=replace(lookup.plan, output=("p", "s"))),
             replace(lookup, unordered_result=False),
         ):
-            self.assertIsNone(filtered_lookup(altered, checked, "s"))
+            self.assertIsNone(filtered_lookup(altered, checked, "s", schemas))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_strict_negation_and_value_key_both_check_before_rejecting_the_minimum(self):
+        test = Expr("not", (Expr("eq", (col("s"), replace(ONE, result_type="Int64", value=0))),))
+        negated = tuple(change(q, "use", predicate=test) for q in filtered_pair(domain=False))
+        for a, b in (negated, value_key_pair()):
+            for left, right in ((a, b), (b, a)):
+                problem = verify.build_transformation_pair_problem(left, right, 10**18, 5000, observation_snapshot=a)
+                self.assertEqual(problem.solver_row_bound, 2)
+                self.assertEqual(verify.solve(problem, SOLVER, 10**18, 5000).status, "UNKNOWN")
+                report = verify_timing(left, right, a, 10**18, None, 5000, 5000, "consumer")
+                self.assertEqual(report["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+                self.assertEqual(report["proof_method"], "keyed_scalar_demand_congruence")
+            # Both comparisons reject MIN(0, 0). The duplicate must
+            # still raise for a probe of this group.
+            problem = verify.build_transformation_pair_problem(
+                b, deduplicate_lookup(b), 2, 5000, observation_snapshot=a, explicit_rows=True)
+            rows = {"P": [dict(p=1, z=1)], "T": [dict(k=1, v=0)] * 2}
+            result = verify.replay_input(problem, SOLVER, rows, timeout_ms=5000)
+            self.assertEqual((result.status, result.witness_error_side), ("COUNTEREXAMPLE", "before"))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_value_key_demand_needs_a_possible_equality_match(self):
+        a, b = value_key_pair(payload="Decimal(12,2)", nullable=True)
+        for z, status in ((None, "UNKNOWN"), (decimal.NAN, "UNKNOWN"), (42, "COUNTEREXAMPLE")):
+            problem = verify.build_transformation_pair_problem(
+                b, deduplicate_lookup(b), 2, 5000, observation_snapshot=a, explicit_rows=True)
+            rows = {"P": [dict(p=1, z=z)], "T": [dict(k=1, v=0)] * 2}
+            self.assertEqual(verify.replay_input(problem, SOLVER, rows, timeout_ms=5000).status, status)
+        for dtype in ("Bool", "Date", "Utf8", "Decimal(12,2)"):
+            a, b = value_key_pair(payload=dtype, nullable=True)
+            probe = guard_probe.prepare(a, b, a, 10**18, 5000)
+            self.assertIsNotNone(probe)
+            self.assertEqual(guard_probe.check(probe, SOLVER, 10**18, 5000)["in_domain_proof_method"],
+                             "logical_guarded_congruence")
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_value_key_keeps_the_complete_parameter_match_and_sql_equality(self):
+        a, b = value_key_pair(domain=True, nullable=True)
+        match = b.plan.node_map()["attach"]
+        value, key = match.keys
+        for keys in ((value,), (value, value, key), (replace(value, equal_nulls=True), key)):
+            altered = change(b, "attach", keys=keys)
+            self.assertIsNone(unprobed_key_bound(ValidatedPlan(altered)))
+        # A null-safe test can admit two NULLs and must never be treated
+        # as an ordinary equality on this attachment.
+        bad = change(b, "attach", keys=(replace(value, equal_nulls=True), key))
+        self.assertIsNone(guard_probe.prepare(a, bad, a, 10**18, 5000))
+        problem = verify.build_transformation_pair_problem(a, bad, 2, 5000, observation_snapshot=a, explicit_rows=True)
+        rows = {"P": [dict(p=1, z=None)], "T": [dict(k=1, v=None)]}
+        self.assertEqual(verify.replay_input(problem, SOLVER, rows, timeout_ms=5000).status, "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_duplicate_group_must_be_checked_before_filtering_the_minimum(self):
