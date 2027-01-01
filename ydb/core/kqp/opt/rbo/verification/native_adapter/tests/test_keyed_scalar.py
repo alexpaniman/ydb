@@ -945,8 +945,8 @@ class KeyedScalarTests(unittest.TestCase):
                 self.assertEqual(hit["witness_error_side"], side)
             plans = {"before": ValidatedPlan(left), "after": ValidatedPlan(right)}
             sites = {k: _sites(v) for k, v in plans.items()}
-            problem, branches, _ = _problem(plans, sites, 2, "producer", 5000, errors_only=False)
-            checks = verify.query_diagnostic_obligations(problem, branches, SOLVER, 5000)
+            trial = _problem(plans, sites, 2, "producer", 5000, errors_only=False)
+            checks = verify.query_diagnostic_obligations(trial.problem, trial.branches, SOLVER, 5000)
             self.assertEqual([q.status for q in checks], ["unsat", "unsat"])
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")

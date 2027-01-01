@@ -859,11 +859,14 @@ class ScheduleProofTest(unittest.TestCase):
         left, right = sequence("a"), sequence("b")
         aligned = ordinal_proof.aligned_sequences(left, right)
         exact = relation.sequence_equal(left, right, scalar)
+        slots = ordinal_proof.aligned_bag(left, right)
+        same_bag = relation.bag_equal(left, right, scalar)
         # No input assumptions, including no ordinal range or uniqueness.
-        query = one_query(script, smt.and_(aligned, smt.not_(exact)))
+        query = one_query(script, smt.or_(smt.and_(aligned, smt.not_(exact)), smt.and_(slots, smt.not_(same_bag))))
         result = verify.query_solver(query, SOLVER, timeout_ms=5000)
         self.assertEqual(result.status, "unsat")
         self.assertIsNone(ordinal_proof.aligned_sequences(left, replace(right, ordinals=None)))
+        self.assertIsNone(ordinal_proof.aligned_bag(left, replace(right, rows=(), ordinals=None)))
 
     def test_different_slot_layouts_can_still_prove_agreement_of_every_pair(self):
         script = smt.Script()

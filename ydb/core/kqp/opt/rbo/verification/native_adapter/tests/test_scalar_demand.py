@@ -188,13 +188,75 @@ class ScalarTimingTests(unittest.TestCase):
             for candidate, different in ((after, False), (changed, True)):
                 plans = {"before": ValidatedPlan(before), "after": ValidatedPlan(candidate)}
                 sites = {k: _sites(v) for k, v in plans.items()}
-                problem, branches, _ = _problem(plans, sites, 2, timing, 5000, errors_only=False)
-                errors, values = verify.query_diagnostic_obligations(problem, branches, SOLVER, 5000)
+                trial = _problem(plans, sites, 2, timing, 5000, errors_only=False)
+                errors, values = verify.query_diagnostic_obligations(trial.problem, trial.branches, SOLVER, 5000)
                 self.assertEqual(errors.status, "unsat")
                 self.assertEqual(values.status, "sat" if different else "unsat")
 
     def check(self, before, after, timing, bound=2):
         return verify_timing(before, after, before, bound, SOLVER, 5000, 5000, timing)
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_paired_timing_slots_only_transfer_refutations_at_the_requested_bound(self):
+        dtype = "Decimal(12,2)"
+        before, after = pair()
+        zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+
+        def prices(snapshot, divisor, *, changed=False):
+            t, p, a = snapshot.tables
+            p = replace(p, columns=(*p.columns, Column("amount", dtype, True)))
+            nodes = []
+            for n in snapshot.plan.nodes:
+                if n.id == "probe":
+                    n = replace(n, columns=(*n.columns, ScanColumn("amount", "amount")))
+                if n.id == "test" and changed:
+                    n = replace(n, predicate=replace(n.predicate, kind="lt"))
+                nodes.append(n)
+            ratio = Expr("div", (col("amount"), divisor), result_type=dtype, nullable=True)
+            nodes.append(Project("prices", snapshot.plan.root, (Projection("price", ratio),), False))
+            plan = replace(snapshot.plan, nodes=tuple(nodes), root="prices", output=("price",))
+            return replace(snapshot, tables=(t, p, a), plan=plan)
+
+        # An arbitrary common division function still agrees on equal arguments.
+        branch = Expr("if", (Expr("eq", (col("p"), zero)), zero, col("p")), result_type="Int64", nullable=False)
+        left, right = prices(before, col("p")), prices(after, branch)
+        proof = self.check(left, right, "consumer")
+        self.assertEqual(proof["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+        self.assertEqual(proof["sufficient_check"], "paired_timing_rows")
+
+        # Forgetting integer addition permits a different divisor. Only
+        # the ordinary comparison can prove that adding zero is harmless.
+        shifted = Expr("add", (col("p"), zero), result_type="Int64", nullable=False)
+        with mock.patch.object(verify, "query_diagnostic_obligations", wraps=verify.query_diagnostic_obligations) as probes:
+            exact = self.check(left, prices(after, shifted), "consumer")
+        self.assertEqual(exact["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+        self.assertNotIn("sufficient_check", exact)
+        self.assertIn("paired_timing_rows", [b.name for call in probes.call_args_list for b in call.args[1]])
+
+        # Equal results on success cannot hide a guard error, and equal
+        # guard flags cannot hide a different set of successful rows.
+        error = self.check(left, right, "producer")
+        self.assertEqual(error["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertEqual(error["witness_error_side"], "after")
+        difference = self.check(left, prices(after, branch, changed=True), "consumer")
+        self.assertEqual(difference["status"], "COUNTEREXAMPLE_CONDITIONAL")
+        self.assertIsNone(difference["witness_error_side"])
+        self.assertNotIn("sufficient_check", difference)
+        # A two-row sample cannot discharge the requested three-row check.
+        attempted = []
+
+        def partial(problem, branches, *args, **kwargs):
+            names = tuple(b.name for b in branches)
+            attempted.append(names)
+            for _ in names:
+                status = "unknown" if len(attempted) >= 2 else "unsat"
+                yield SolverQuery(status, {}, "timeout" if status == "unknown" else None)
+
+        with mock.patch.object(verify, "query_diagnostic_obligations", partial):
+            small = self.check(left, right, "consumer", bound=3)
+        ordinary = ("different_errors", "different_successful_bags")
+        self.assertEqual(attempted, [ordinary, ("paired_timing_rows",), ordinary])
+        self.assertEqual(small["status"], "UNKNOWN")
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_self_read_can_force_raw_call_before_a_pushed_filter(self):

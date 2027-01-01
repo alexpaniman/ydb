@@ -4,9 +4,11 @@ from dataclasses import dataclass, replace
 
 from rbo_verifier import smt, verify
 from rbo_verifier.admission import observation_ordered, validate_transformation
+from rbo_verifier.arithmetic_proof import Abstraction
 from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
 from rbo_verifier.methods import Method, ReportMethod
-from rbo_verifier.problem import diagnostic_problem
+from rbo_verifier.ordinal_proof import aligned_bag
+from rbo_verifier.problem import Problem, diagnostic_problem
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
 from rbo_verifier.global_scalar import global_use, guarded_logical_bags
 from rbo_verifier.ir import (
@@ -21,6 +23,7 @@ from rbo_verifier.scalar_inputs import (
 from rbo_verifier.relation import Database, MismatchBranch, bag_equal
 from rbo_verifier.returned_scalars import compare_returned
 from rbo_verifier.scalar import Encoder
+from rbo_verifier.smt_process import SolverBudget
 from rbo_verifier.stages import TASKS
 from rbo_verifier.subquery_rules import is_scalar_group
 
@@ -207,7 +210,25 @@ def _global_demands(plans, sites, timing, bound):
     return guarded_logical_bags(left, right, bound, guards, allow_branches=True)
 
 
-def _problem(plans, sites, bound, timing, timeout_ms, *, errors_only):
+@dataclass(frozen=True, slots=True)
+class _TimingProblem:
+    problem: Problem
+    branches: tuple[MismatchBranch, ...]
+    flags: dict[tuple[str, ...], smt.Term]
+    sufficient: MismatchBranch | None
+
+    def try_paired(self, solver, budget: SolverBudget) -> str | None:
+        """Only refutation of the stronger mismatch can settle the comparison."""
+        if self.sufficient is None:
+            return None
+        part = budget.share(3, 4000)
+        if part is None or not (ms := part.remaining_ms()):
+            return None
+        answer, = verify.query_diagnostic_obligations(self.problem, (self.sufficient,), solver, ms)
+        return self.sufficient.name if answer.status == "unsat" else None
+
+
+def _problem(plans, sites, bound, timing, timeout_ms, *, errors_only, pair_slots=False):
     script = smt.Script(timeout_ms)
     scalar = Encoder(script, text_size_exclusions={})
     for plan in plans.values():
@@ -217,16 +238,27 @@ def _problem(plans, sites, bound, timing, timeout_ms, *, errors_only):
     if any(outcome.enabled != smt.TRUE for outcome in results.values()):
         raise ValueError("timing proof requires unconditionally enabled results")
     before, after = (flags[side, timing] for side in plans)
-    branches = [MismatchBranch("different_errors", smt.not_(smt.eq(before, after)))]
+    errors = smt.not_(smt.eq(before, after))
+    branches = [MismatchBranch("different_errors", errors)]
+    sufficient = None
     if not errors_only:
-        same = bag_equal(results["before"].relation, results["after"].relation, scalar)
-        different = smt.and_(smt.not_(before), smt.not_(after), smt.not_(same))
+        left, right = results["before"].relation, results["after"].relation
+        success = smt.and_(smt.not_(before), smt.not_(after))
+        different = smt.and_(success, smt.not_(bag_equal(left, right, scalar)))
         branches.append(MismatchBranch("different_successful_bags", different))
+        # These are deterministic executions. Equal error bits and equal
+        # slots on success suffice even when exact decimal divisions are
+        # expensive. Preserve every timing choice in the stronger check.
+        if pair_slots and scalar.arithmetic_proof.has_divisions and (aligned := aligned_bag(left, right)) is not None:
+            mismatch = smt.or_(errors, smt.and_(success, smt.not_(aligned)))
+            abstract = scalar.arithmetic_proof.abstract_mismatch(script, mismatch, Abstraction.INTEGER)
+            if abstract is not None:
+                sufficient = MismatchBranch("paired_timing_rows", abstract)
     if scalar.uses_abstract_integral_average or scalar.list_parameters or scalar.text_size_exclusions:
         raise ValueError("timing proof requires exact aggregate, parameter and text domains")
     goal = MismatchBranch("scalar_timing", smt.or_(*(b.predicate for b in branches)))
     problem = diagnostic_problem(db, scalar, goal)
-    return problem, branches, flags
+    return _TimingProblem(problem, tuple(branches), flags, sufficient)
 
 
 def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms, construction_ms, *, candidate_rows=2):
@@ -330,14 +362,25 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
     for sample, errors_only in searches:
         try:
             with construction_deadline(construction_ms):
-                problem, branches, flags = _problem(plans, sites, sample, timing, timeout_ms, errors_only=errors_only)
+                trial = _problem(plans, sites, sample, timing, timeout_ms,
+                                 errors_only=errors_only, pair_slots=sample == bound)
         except (ValueError, ConstructionTimeout):
             if sample == bound:
                 raise
             continue
+        budget = SolverBudget.start(timeout_ms)
+        if sample == bound and not errors_only and (check := trial.try_paired(solver, budget)):
+            return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.TIMING_SMT.code,
+                    "sufficient_check": check}
+        remaining = budget.remaining_ms()
+        if remaining == 0:
+            if sample == bound:
+                return {**report, "status": "UNKNOWN", "reason": "scalar timing deadline exceeded"}
+            continue
+        problem, branches, flags = trial.problem, trial.branches, trial.flags
         replay = confirm_timing_flags(problem, flags, compare_results=True)
         queries = verify.query_diagnostic_obligations(
-            problem, branches, solver, timeout_ms, include_inputs=True, extra_values=tuple(flags.values()),
+            problem, branches, solver, remaining, include_inputs=True, extra_values=tuple(flags.values()),
             confirm_input=replay)
         unknown = None
         for branch, query in zip(branches, queries, strict=True):

@@ -1,7 +1,7 @@
-"""Optional solver checks for sequences represented by bounded ordinals.
+"""Candidate positions and optional proofs by pairing output slots.
 
-The candidate ranks below are guesses. The aligned sequence predicate is a
-sufficient condition for equality. Neither changes the original row model.
+Candidate ranks are guesses. Equal slots suffice for bags. Sequences
+additionally require a valid common order on all live occurrences.
 """
 
 from __future__ import annotations
@@ -48,6 +48,23 @@ def sort_candidates(
     return tuple(replace(choice, candidate=rank(i)) for i, choice in zip(live, choices, strict=True))
 
 
+def aligned_bag(left: Relation, right: Relation) -> smt.Term | None:
+    """Same presence and visible values at each position imply equal multiplicities."""
+    if len(left.rows) != len(right.rows) or len(left.rows) > 2 * _MAX_ORDINALS:
+        return None
+    if tuple(c.type for c in left.columns) != tuple(c.type for c in right.columns):
+        return None
+
+    constraints = []
+    columns = tuple(zip(left.columns, right.columns, strict=True))
+    cell_equal = memoized_comparison(Encoder.not_distinct)
+    for a, b in zip(left.rows, right.rows, strict=True):
+        constraints.append(smt.eq(a.present, b.present))
+        same = smt.and_(*(cell_equal(a.values[x.name], b.values[y.name]) for x, y in columns))
+        constraints.append(smt.or_(smt.not_(a.present), same))
+    return smt.and_(*constraints)
+
+
 def aligned_sequences(left: Relation, right: Relation) -> smt.Term | None:
     """Return a sufficient condition for equality after compressing absent rows.
 
@@ -59,22 +76,12 @@ def aligned_sequences(left: Relation, right: Relation) -> smt.Term | None:
     """
     if not left.sequence or not right.sequence or left.ordinals is None or right.ordinals is None:
         return None
-    if len(left.rows) != len(right.rows) or len(left.rows) > 2 * _MAX_ORDINALS:
+    same = aligned_bag(left, right)
+    if same is None:
         return None
-    if tuple(c.type for c in left.columns) != tuple(c.type for c in right.columns):
-        return None
-
-    constraints = []
-    columns = tuple(zip(left.columns, right.columns, strict=True))
-    cell_equal = memoized_comparison(Encoder.not_distinct)
-    for a, b, i, j in zip(left.rows, right.rows, left.ordinals, right.ordinals, strict=True):
-        constraints.append(smt.eq(a.present, b.present))
-        same = smt.and_(
-            smt.eq(i, j),
-            *(cell_equal(a.values[x.name], b.values[y.name]) for x, y in columns),
-        )
-        constraints.append(smt.or_(smt.not_(a.present), same))
-
+    constraints = [same]
+    for row, i, j in zip(left.rows, left.ordinals, right.ordinals, strict=True):
+        constraints.append(smt.or_(smt.not_(row.present), smt.eq(i, j)))
     for i, j in combinations(range(len(left.rows)), 2):
         constraints.append(smt.not_(smt.and_(
             left.rows[i].present, left.rows[j].present, smt.eq(left.ordinals[i], left.ordinals[j]),

@@ -4947,6 +4947,18 @@ agree, but checking only one side eagerly changes success to error.
 These hypotheses still leave short-circuit evaluation and lazy result
 projection outside their scope.
 
+For deterministic results involving Decimal division, `paired_timing_rows`
+is a sufficient SMT check at the requested bound. It compares each
+plan's error outcome and, on joint success, requires equal presence
+and equal payloads in [corresponding slots](rbo_verifier/ordinal_proof.py).
+This pairing preserves every duplicate. The [arithmetic check](rbo_verifier/arithmetic_proof.py)
+can forget integer operations and division calls. Every exact mismatch
+still has a model of this stronger comparison. Only UNSAT proves
+conditional agreement. A failed pairing, SAT or a timeout leaves the
+exact error and bag checks in charge of the remaining budget. A
+[two-row success](native_adapter/tests/test_scalar_demand.py) never
+certifies a three-row comparison.
+
 The checker can ignore a [private full integer sort](rbo_verifier/logical_scalar.py)
 inside a scalar call. A permutation changes neither the row count nor
 the only possible successful nonempty value. A TopSort can change both.
