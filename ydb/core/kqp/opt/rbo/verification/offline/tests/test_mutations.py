@@ -54,13 +54,18 @@ class MutationTest(unittest.TestCase):
                 import_case(root, name, {"export_kind": "synthetic", "description": "same result bytes"},
                             scope="native-pair", before=source, after=source, observation=source)
             with mock.patch("offline.mutations.controls", return_value=()):
-                summary = run_mutations(report, Path(SOLVER), root=root, workers=2, per_case=True)
+                progress = []
+                summary = run_mutations(report, Path(SOLVER), root=root, workers=2, per_case=True, progress=progress.append)
+            self.assertEqual([p["completed"] for p in progress], [1, 2])
+            self.assertCountEqual([p["case"] for p in progress], ["left", "right"])
+            for p in progress:
+                self.assertEqual((p["edits"], p["total"], p["outcomes"]), (1, 2, {"DETECTED": 1}))
             self.assertTrue(summary["passed"])
             results = read_json(report)["captured"]
             self.assertEqual(results["cases"], 2)
             self.assertEqual(results["counts"], {"DETECTED": 2})
             self.assertEqual(results["without_candidate"], [])
-            self.assertCountEqual([r["case"] for r in results["results"]], ["left", "right"])
+            self.assertEqual([r["case"] for r in results["results"]], ["left", "right"])
             for record in results["results"]:
                 self.assertEqual(record["kind"], "remove_filter")
                 self.assertEqual(record["replay"], "COUNTEREXAMPLE")
@@ -103,7 +108,7 @@ class MutationTest(unittest.TestCase):
                         self.assertEqual(conflict["replay"], "COUNTEREXAMPLE")
 
     def test_incompatible_audit_options_are_rejected(self):
-        for options in ({"per_case": True}, {"workers": 2}, {"root": Path("."), "workers": 0},
+        for options in ({"per_case": True}, {"workers": 2}, {"progress": print}, {"root": Path("."), "workers": 0},
                         {"root": Path("."), "proof_bound": 1},
                         {"root": Path("."), "per_case": True, "proof_bound": 10}):
             with self.subTest(options=options), self.assertRaises(OfflineError):

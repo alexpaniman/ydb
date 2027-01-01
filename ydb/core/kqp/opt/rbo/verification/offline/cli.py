@@ -72,6 +72,7 @@ def parser():
     sampling.add_argument("--audit-proofs-at", dest="proof_bound", type=int, metavar="N",
                           help="check structural proofs at N against explicit rows at --rows")
     mutate.add_argument("--workers", type=int, default=1, help="parallel cases for --per-case or --audit-proofs-at")
+    mutate.add_argument("--progress", action="store_true", help="print one JSON line per completed audit case to stderr")
     mutate.add_argument("--timeout-ms", type=int, default=10000)
     history = commands.add_parser("history", help="inject historical optimizer faults into typed or captured plans")
     history.add_argument("--native-captures", type=Path, help="directory of optimizer-history SQL and native captures")
@@ -91,6 +92,10 @@ def parser():
     compare.add_argument("before", type=Path)
     compare.add_argument("after", type=Path)
     return result
+
+
+def _progress(record):
+    print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True)
 
 
 def main(arguments=None):
@@ -130,7 +135,7 @@ def main(arguments=None):
             result = run_mutations(options.output, options.solver, root=options.corpus, rule=options.rule,
                                    rows=options.rows, per_kind=options.per_kind, timeout_ms=options.timeout_ms,
                                    per_case=options.per_case, proof_bound=options.proof_bound, workers=options.workers,
-                                   selected=options.selected)
+                                   selected=options.selected, progress=_progress if options.progress else None)
         elif options.command == "check":
             corpus = load_corpus(options.corpus)
             result = {"status": "INTEGRITY_OK", "cases": len(corpus["cases"]),

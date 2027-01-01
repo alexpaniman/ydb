@@ -1,7 +1,7 @@
 """Mutation checks on lowered logical plans. A mutant verdict is never a finding against YDB."""
 
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -182,15 +182,30 @@ def _audit_case(case, *, root, solver, rows, proof_bound, timeout_ms):
     return skipped, sampled, results
 
 
-def _audit(root, cases, solver, rows, timeout_ms, workers, proof_bound):
+def _audit(root, cases, solver, rows, timeout_ms, workers, proof_bound, progress):
     job = partial(_audit_case, root=root, solver=solver, rows=rows, timeout_ms=timeout_ms, proof_bound=proof_bound)
+    responses = {}
+
+    def finished(index, response):
+        responses[index] = response
+        if progress is not None:
+            _, kinds, records = response
+            progress({"completed": len(responses), "total": len(cases), "case": cases[index]["id"],
+                      "edits": sum(kinds.values()), "outcomes": Counter(r["outcome"] for r in records)})
+
     if workers == 1:
-        responses = list(map(job, cases))
+        for index, case in enumerate(cases):
+            finished(index, job(case))
     else:
         with ProcessPoolExecutor(max_workers=min(len(cases), workers)) as pool:
-            responses = list(pool.map(job, cases))
+            pending = {pool.submit(job, case): i for i, case in enumerate(cases)}
+            for future in as_completed(pending):
+                finished(pending[future], future.result())
+
+    # Report in corpus order even when work completes out of order.
     skipped, sampled, results, uncovered = Counter(), Counter(), [], []
-    for case, (rejected, kinds, records) in zip(cases, responses, strict=True):
+    for index, case in enumerate(cases):
+        rejected, kinds, records = responses[index]
         skipped.update(rejected)
         sampled.update(kinds)
         if not kinds:
@@ -203,7 +218,7 @@ def _audit(root, cases, solver, rows, timeout_ms, workers, proof_bound):
 
 
 def run_mutations(output, solver, *, root=None, rule=None, rows=2, per_kind=4, timeout_ms=10000,
-                  per_case=False, proof_bound=None, workers=1, selected=None):
+                  per_case=False, proof_bound=None, workers=1, selected=None, progress=None):
     if rows < 2 or timeout_ms <= 0 or per_kind <= 0 or workers < 1:
         raise OfflineError("require at least two rows and positive mutation, worker and time budgets")
     bulk = per_case or proof_bound is not None
@@ -213,6 +228,8 @@ def run_mutations(output, solver, *, root=None, rule=None, rows=2, per_kind=4, t
         raise OfflineError("a proof audit requires a bound at least as large as --rows and excludes --per-case")
     if workers > 1 and not bulk:
         raise OfflineError("parallel workers require --per-case or --audit-proofs-at")
+    if progress is not None and not bulk:
+        raise OfflineError("progress requires --per-case or --audit-proofs-at")
     if output.exists():
         raise OfflineError("use a new mutation report file")
     verifier_root = Path(__file__).resolve().parents[1]
@@ -242,7 +259,7 @@ def run_mutations(output, solver, *, root=None, rule=None, rows=2, per_kind=4, t
                  and (not rule or case["provenance"].get("event", {}).get("name") == rule)]
         if not cases or selected and set(selected) != {case["id"] for case in cases}:
             raise OfflineError("select native pair cases present in the requested corpus and rule")
-        report["captured"] = (_audit(root, cases, solver, rows, timeout_ms, workers, proof_bound) if bulk
+        report["captured"] = (_audit(root, cases, solver, rows, timeout_ms, workers, proof_bound, progress) if bulk
                               else _captured(root, cases, per_kind, solver, rows, timeout_ms))
         if digest(manifest) != report["corpus_sha256"]:
             raise OfflineError("corpus changed during mutation testing")

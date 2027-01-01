@@ -574,9 +574,12 @@ An existing difference from the initial plan cannot count as a detection.
 python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
   --per-case --rows 2 --workers 2 --output edits.json
 python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
-  --audit-proofs-at 1000000000000000000 --rows 2 --workers 2 --output proofs.json
+  --audit-proofs-at 1000000000000000000 --rows 2 --workers 2 --progress --output proofs.json
 ```
 
+* `--progress` writes one JSON line to stderr as each case finishes in
+  either audit mode. The report keeps corpus order. Only the final report
+  includes the completed integrity checks and witness replays.
 * `--per-case` chooses one type-preserving edit before seeing a verdict.
   It prefers filter removal, a dropped join key, removing DISTINCT,
   reversing a sort key, switching an extremum and then rejecting a scan.
