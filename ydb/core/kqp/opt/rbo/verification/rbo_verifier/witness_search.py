@@ -115,6 +115,42 @@ def literal_text(problem: Problem) -> Iterator[tuple[str, smt.Term]]:
         yield "literal_input", smt.and_(*pins, *parameters)
 
 
+def short_text_join(problem: Problem) -> smt.Term | None:
+    """Try small join keys and unit measures alongside known text inputs.
+
+    Two dates can feed separate totals in one group. Giving the leading
+    integer column distinct values keeps two key rows possible. The other
+    fields can still match across scans. This guesses neither a schema
+    constraint nor a relationship between the text columns.
+    """
+    samples = dict(problem.model.text_samples)
+    if not samples or not problem.model.abstract_text or problem.model.routes is not None:
+        return None
+    sizes = [len(rows) for rows in problem.witness.values()]
+    if sum(sizes) > MAX_PAGE_SAMPLE or sum(n > 1 for n in sizes) < 2:
+        return None
+    literals = sample_atoms(problem.script)
+    if not literals:
+        return None
+    shortest = literals[0][1]
+    pins = []
+    for rows in problem.witness.values():
+        for i, row in enumerate(rows, 1):
+            pins.append(row.present)
+            first = True
+            for cell in row.cells.values():
+                pins.append(smt.not_(cell.is_null))
+                if cell.type in INTEGER_TYPES:
+                    pins.append(smt.eq(cell.value, smt.int_value(i) if first else smt.ONE))
+                    first = False
+                elif decimal.is_type(cell.type):
+                    pins.append(smt.eq(cell.value, smt.ONE))
+                elif cell.type in STRING_TYPES:
+                    choices = samples.get(cell.value, (shortest,))
+                    pins.append(smt.or_(*(smt.eq(cell.value, value) for value in choices)))
+    return smt.and_(*pins)
+
+
 def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
     """Search hint only. The replay query uses the decoded inputs instead."""
     # Avoid a spurious difference between two unspecified NaN payloads

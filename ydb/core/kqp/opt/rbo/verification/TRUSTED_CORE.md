@@ -5308,6 +5308,14 @@ with identical result sets and a floating comparison with an overlapping
 empty result.
 
 [Input suggestions](rbo_verifier/witness_search.py) can give successive
+rows of joined tables small integer keys and unit measures, together
+with known text inputs. Two dates can then select different rows in
+a shared group. The [join test](ut/test_string_proof.py) also checks
+that a required value of seven survives the failed unit sample.
+The [replay checker](rbo_verifier/replay.py) selects the permitted
+primitive facts separately from each search predicate.
+
+Other [input suggestions](rbo_verifier/witness_search.py) give successive
 rows distinct numeric keys, leaving each integer column's starting
 value free. All filters, input constraints and ordering choices still
 apply. If the requested domain already fits, solve the full problem.

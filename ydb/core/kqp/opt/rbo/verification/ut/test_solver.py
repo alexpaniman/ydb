@@ -31,7 +31,8 @@ class ModelProtocolTest(unittest.TestCase):
             replay._Trial(replace(answer, evidence=WitnessMethod.BINARY64_GROUND), True)
         problem = one_query(smt.Script(), model=ModelSemantics(abstract_udf=True))
         with self.assertRaisesRegex(VerificationError, "require binary64"):
-            replay.confirm_witness(problem, "unused", (), smt_process.SolverBudget.start(5000), ground_hint=smt.TRUE)
+            hint = replay.Suggestion(replay.SearchKind.FLOATING, smt.TRUE)
+            replay.confirm_witness(problem, "unused", (), smt_process.SolverBudget.start(5000), suggestion=hint)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_bad_search_hints_cannot_manufacture_or_hide_a_witness(self):

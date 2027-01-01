@@ -8,9 +8,9 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import regexp, smt, witness_search
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import regexp, replay, smt, smt_process, witness_search
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder,
+    Aggregate, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder,
     StageEdge, SnapshotError, Table, UniqueKey, _total_probe_expression, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Row
@@ -232,6 +232,37 @@ class TextFunctionTest(unittest.TestCase):
         self.assertNotEqual(first["id"], second["id"])
         self.assertEqual(first["v"], second["v"])
         self.assertTrue(first["v"].startswith("a"))
+
+    def test_short_join_sample_still_checks_the_date_and_the_measure(self):
+        sales = Table("A", (Column("id", "Int32", False), Column("v", "Int32", False)),
+                      (UniqueKey(("id",), False),))
+        days = Table("B", (Column("d", "Int32", False), Column("day", "Utf8", False)),
+                     (UniqueKey(("d",), False),))
+        source = (
+            Scan("a", "A", (ScanColumn("id", "id"), ScanColumn("v", "v")), None, None),
+            Scan("b", "B", (ScanColumn("d", "d"), ScanColumn("day", "day")), None, None),
+            Join("j", "a", "b", "inner", (JoinKey("id", "d", False),), _literal(True, "Bool")),
+        )
+
+        def plan(test):
+            return Snapshot((sales, days), Plan((*source, Filter("f", "j", test)), "f", ("id",), ()))
+
+        date = _text_call("ParseDate", Expr("column", column="day"), kind="Date", nullable=True)
+        match = Expr("eq", (date, _literal(11334, "Date")), null_safe=True)
+        for value in (1, 7):
+            measure = Expr("eq", (Expr("column", column="v"), _literal(value, "Int32")))
+            a, b = plan(Expr("and", (match, measure))), plan(_literal(False, "Bool"))
+            p = build_transformation_pair_problem(a, b, 2, 5000, observation_snapshot=a, explicit_rows=True)
+            hint = witness_search.short_text_join(p)
+            self.assertIsNotNone(hint)
+            suggestion = replay.Suggestion(replay.SearchKind.TEXT_JOIN, hint)
+            sampled = replay.confirm_witness(p, SOLVER, p.witness_values(), smt_process.SolverBudget.start(5000),
+                                             suggestion=suggestion)
+            self.assertEqual(sampled is not None, value == 1)
+            verdict = solve(p, SOLVER, 2, 5000)
+            self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+            dates = {row["d"] for row in verdict.witness["B"] if row["day"] == "2001-01-12"}
+            self.assertTrue(any(row["id"] in dates and row["v"] == value for row in verdict.witness["A"]))
 
     def test_integer_round_trip_requires_destination_range(self):
         x = Expr("column", column="x")

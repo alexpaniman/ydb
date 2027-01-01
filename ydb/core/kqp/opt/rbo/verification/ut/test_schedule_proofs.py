@@ -114,8 +114,9 @@ class ScheduleProofTest(unittest.TestCase):
                                    row_bound=1, model=ModelSemantics(semantic_mode=mode))
         for pins in (smt.FALSE, smt.not_(present)):
             with self.subTest(pins=pins):
+                hint = replay_checks.Suggestion(replay_checks.SearchKind.SAMPLED_INPUT, pins)
                 result = replay_checks.confirm_witness(problem, SOLVER, problem.witness_values(),
-                                                      smt_process.SolverBudget.start(5000), input_hint=pins)
+                                                      smt_process.SolverBudget.start(5000), suggestion=hint)
                 self.assertIsNone(result)
         result = verify.solve(problem, SOLVER, 1, 5000)
         self.assertEqual(result.status, "COUNTEREXAMPLE")
@@ -169,7 +170,8 @@ class ScheduleProofTest(unittest.TestCase):
                 budget = smt_process.SolverBudget.start(5000)
                 with (patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as checks,
                       patch.object(floating, "replay_facts", wraps=floating.replay_facts) as facts):
-                    result = replay_checks.confirm_witness(problem, SOLVER, (), budget, ground_hint=hint)
+                    suggestion = replay_checks.Suggestion(replay_checks.SearchKind.FLOATING, hint)
+                    result = replay_checks.confirm_witness(problem, SOLVER, (), budget, suggestion=suggestion)
                 names = [call.args[4].name for call in checks.call_args_list]
                 self.assertEqual(names, ["single_double_input", "agreement_on_candidate"])
                 facts.assert_called_once_with(kernel.primitives)

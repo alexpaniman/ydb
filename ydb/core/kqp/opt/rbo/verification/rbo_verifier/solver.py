@@ -136,7 +136,8 @@ class _ComparisonSolver:
         hint = witness_search.integer_mean_triple(problem, fixed_group=True)
         if hint is None or not (budget := self.budget.share(2, 6800)):
             return None
-        return replay.confirm_witness(problem, self.solver, self.requested, budget, ground_hint=hint, first_visit=True)
+        suggestion = replay.Suggestion(replay.SearchKind.INTEGER_MEAN, hint)
+        return replay.confirm_witness(problem, self.solver, self.requested, budget, suggestion=suggestion)
 
     def _reachable_exclusion(self) -> SolverQuery:
         # A failing guard on one database rules out a universal proof.
@@ -177,7 +178,8 @@ class _ComparisonSolver:
         if pins is None or budget.remaining_ms() == 0:
             return None
         if problem.requires_replay:
-            return replay.confirm_witness(problem, self.solver, self.requested, budget, input_hint=pins)
+            suggestion = replay.Suggestion(replay.SearchKind.SAMPLED_INPUT, pins)
+            return replay.confirm_witness(problem, self.solver, self.requested, budget, suggestion=suggestion)
         answer = self._probe_mismatch("sampled_input", pins, budget)
         if answer and answer.status == "sat" and answer.values:
             return self._classify(answer)
@@ -190,6 +192,12 @@ class _ComparisonSolver:
         problem = self.problem
         if (found := self.try_count_input()) is not None:
             return found
+        if (problem.witness_check in (WitnessCheck.FUNCTIONS, WitnessCheck.DISJOINT)
+                and (hint := witness_search.short_text_join(problem)) is not None
+                and (budget := self.budget.share(3, 4000)) is not None):
+            suggestion = replay.Suggestion(replay.SearchKind.TEXT_JOIN, hint)
+            if (found := replay.confirm_witness(problem, self.solver, self.requested, budget, suggestion=suggestion)):
+                return found
         if problem.witness_check is WitnessCheck.DISJOINT:
             hints = [witness_search.nan_membership(problem), *witness_search.precision_collisions(problem),
                      witness_search.separated_numeric_rows(problem)]
@@ -199,7 +207,8 @@ class _ComparisonSolver:
             for hint in hints:
                 if hint is None or not (budget := self.budget.share(3, 2000)):
                     continue
-                witness = replay.confirm_witness(problem, self.solver, self.requested, budget, ground_hint=hint)
+                suggestion = replay.Suggestion(replay.SearchKind.FLOATING, hint)
+                witness = replay.confirm_witness(problem, self.solver, self.requested, budget, suggestion=suggestion)
                 if witness is not None:
                     return witness
         hints = tuple(witness_search.exact_hints(problem))

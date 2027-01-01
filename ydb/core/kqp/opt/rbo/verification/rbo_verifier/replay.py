@@ -7,6 +7,7 @@ An abstract candidate needs a second query with only the inputs fixed.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from enum import Enum
 from functools import cached_property
 from pathlib import Path
 from typing import Iterator, Mapping
@@ -190,6 +191,21 @@ def _decodable_inputs(problem: Problem) -> smt.Term | None:
     return smt.and_(*nulls)
 
 
+class SearchKind(Enum):
+    SAMPLED_INPUT = "sampled_input"
+    TEXT_JOIN = "short_join_input"
+    FLOATING = "single_double_input"
+    INTEGER_MEAN = "integer_mean_input"
+
+
+@dataclass(frozen=True, slots=True)
+class Suggestion:
+    """A search restriction. Only the replay code can select ground facts."""
+
+    kind: SearchKind
+    predicate: smt.Term
+
+
 @dataclass(frozen=True, slots=True)
 class _Trial:
     """Discovery can request known primitive facts. It cannot supply any."""
@@ -320,13 +336,24 @@ class _Search:
         choices = self.problem.script.quantified_choice_dependencies((self.predicate,))
         return tuple(smt.eq(c, v) for c, v in initial_schedule(choices, self.predicate).items())
 
-    def trials(self, ground_hint: smt.Term | None, *, first_visit=False) -> Iterator[_Trial]:
-        if ground_hint is not None:
-            visit = self.initial_schedule if first_visit else ()
-            kind = "integer_mean_input" if first_visit else "single_double_input"
-            yield self._trial(kind, ground_hint, *visit, ground=True)
-            return
+    def suggested(self, hint: Suggestion, decodable: smt.Term) -> _Trial:
+        """Only a concrete input can use the separate feasibility check."""
+        problem = self.problem
+        if (hint.kind is SearchKind.SAMPLED_INPUT and problem.witness_check is WitnessCheck.DISJOINT
+                and self.observations == problem.witness_values()):
+            # Replay rules out either empty language and any shared result.
+            # First show feasibility, without asking for a particular differing
+            # execution. A trace would still need its own observation terms.
+            branch = MismatchBranch(hint.kind.value, smt.and_(hint.predicate, decodable))
+            feasible = smt_process.query_obligation(
+                problem.probe(branch), self.solver, self.observations, self.budget, branch,
+            )
+            return _Trial(feasible, False)
+        ground = hint.kind in (SearchKind.FLOATING, SearchKind.INTEGER_MEAN)
+        visit = self.initial_schedule if hint.kind is SearchKind.INTEGER_MEAN else ()
+        return self._trial(hint.kind.value, hint.predicate, *visit, ground=ground)
 
+    def trials(self) -> Iterator[_Trial]:
         problem = self.problem
         binary64 = problem.witness_check is WitnessCheck.DISJOINT
         for name, hint in witness_search.literal_text(problem):
@@ -397,7 +424,7 @@ class _Search:
 
 def confirm_witness(
     problem: Problem, solver: str | Path, requested: RequestedValues, budget: SolverBudget,
-    *, ground_hint: smt.Term | None = None, first_visit: bool = False, input_hint: smt.Term | None = None,
+    *, suggestion: Suggestion | None = None,
 ) -> SolverQuery | None:
     """Prove that a concrete input distinguishes the plans for every interpretation.
 
@@ -421,25 +448,17 @@ def confirm_witness(
     inputs = problem.witness_values()
     observations = tuple(dict.fromkeys((*inputs, *requested)))
     search = _Search(problem, solver, budget, predicate, observations)
-    if input_hint is not None:
-        if problem.witness_check is WitnessCheck.DISJOINT and observations == inputs:
-            # The replay checks every interpretation and rules out both an
-            # empty language and any shared result. First show the input is
-            # feasible, without asking for a particular differing execution.
-            # A trace would still need to read its own observation terms.
-            branch = MismatchBranch("sampled_input", smt.and_(input_hint, decodable))
-            feasible = smt_process.query_obligation(problem.probe(branch), solver, inputs, budget, branch)
-            return search.confirm(_Trial(feasible, False))
-        return search.confirm(search._trial("sampled_input", input_hint))
+    if suggestion is not None:
+        return search.confirm(search.suggested(suggestion, decodable))
     first = None
-    for trial in search.trials(ground_hint, first_visit=first_visit):
+    for trial in search.trials():
         if witness := search.confirm(trial):
             return witness
         if first is None and trial.answer.status == "sat":
             first = trial.answer.values
         if budget.remaining_ms() == 0:
             return None
-    if first is not None and ground_hint is None:
+    if first is not None:
         return search.replay_routes(first)
     return None
 
