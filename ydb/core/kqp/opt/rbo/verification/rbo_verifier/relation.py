@@ -64,7 +64,7 @@ __all__ = [
 
 
 @dataclass(frozen=True, slots=True)
-class _DirectUniqueRhs:
+class _UniqueLookup:
     """A checked key certifies at most one matching RHS row for each probe."""
 
     node: Join
@@ -106,8 +106,8 @@ class _DelayedCrossPlan:
     columns: tuple[Column, ...]
 
 
-def _live_join_input(relation: Relation) -> Relation:
-    """Erase join input slots whose presence guard is literally false."""
+def _live_join_rows(relation: Relation) -> Relation:
+    """Erase join slots whose presence guard is literally false."""
 
     indices = live_row_indices(relation.rows)
     return (
@@ -118,6 +118,7 @@ def _live_join_input(relation: Relation) -> Relation:
             tuple(relation.rows[index] for index in indices),
             null_safe_unique_key=relation.null_safe_unique_key,
             task_partition_key=relation.task_partition_key,
+            matched_key=relation.matched_key,
         )
     )
 
@@ -283,7 +284,16 @@ class Evaluator:
         if isinstance(node, Join):
             left = self._input(node.id, 0, node.left)
             right = self._input(node.id, 1, node.right)
-            return combine_families((left, right), lambda inputs: self._join(node, *inputs))
+
+            def joined(inputs):
+                result = self._join(node, *inputs)
+                # Literal false guards cannot contribute to an aggregate,
+                # a sort alternative or a later join. Keep all family errors.
+                if self.database.logical_key_compaction and self.snapshot.stage_graph is None:
+                    return _live_join_rows(result)
+                return result
+
+            return combine_families((left, right), joined)
         if isinstance(node, UnionAll):
             return self._union_all(node)
         raise AssertionError(f"unknown plan node {type(node).__name__}")
@@ -668,6 +678,7 @@ class Evaluator:
                 ),
                 null_safe_unique_key=None,
                 task_partition_key=None,
+                matched_key=None,
             ),
         )
 
@@ -1045,8 +1056,8 @@ class Evaluator:
 
         if encoding not in {"auto", "baseline", "compact"}:
             raise RelationError(f"unknown join encoding {encoding!r}")
-        left = _live_join_input(left)
-        right = _live_join_input(right)
+        left = _live_join_rows(left)
+        right = _live_join_rows(right)
         matching_rows = len(left.rows) * len(right.rows)
         construction.require_row_pairs(matching_rows, "join matching")
         admission = (
@@ -1056,29 +1067,28 @@ class Evaluator:
                 node, right, left_schema=compact_left_schema,
             )
         )
+        columns = self._columns(node.id) if output_columns is None else output_columns
         # A grouped relation is unique within one task. Across a stage
         # boundary use only the key carried by the actual routed input.
         staged = self.snapshot.stage_graph is not None and self.snapshot.semantic_mode is None
         if encoding == "auto" and (self.database.logical_key_compaction or staged):
             context = self._context if self.snapshot.stage_graph is None else None
             side = key_facts.unique_lookup_side(node, left, right, context)
-            if side == "right":
-                admission = admission or _DirectUniqueRhs(node, right)
+            if side == node.kind:  # LEFT on a unique left input or RIGHT on a unique right input.
+                if context is not None and admission is None:
+                    return self._preserved_lookup(node, left, right, columns)
+            elif side == "right":
+                admission = admission or _UniqueLookup(node, right)
             elif side == "left":
-                reversed_node = replace(
-                    node, left=node.right, right=node.left,
-                    kind="inner" if node.kind == "inner" else "left",
-                    keys=tuple(replace(k, left=k.right, right=k.left) for k in node.keys))
-                return self._compact_direct_unique_rhs_join(
-                    self._admit_direct_unique_rhs(reversed_node, left) or _DirectUniqueRhs(reversed_node, left),
-                    right, self._join_conditions(reversed_node, right, left),
-                    self._columns(node.id) if output_columns is None else output_columns)
+                reversed_node = self._reverse_lookup(node, "inner" if node.kind == "inner" else "left")
+                return self._lookup_rows(
+                    self._admit_direct_unique_rhs(reversed_node, left) or _UniqueLookup(reversed_node, left),
+                    right, self._join_conditions(reversed_node, right, left), columns)
         if encoding == "compact" and admission is None:
             raise RelationError("compact join requires a provenance-checked unique RHS")
-        columns = self._columns(node.id) if output_columns is None else output_columns
         if admission is not None:
             construction.require_rows(len(left.rows), "join output")
-            return self._compact_direct_unique_rhs_join(
+            return self._lookup_rows(
                 admission,
                 left,
                 self._join_conditions(node, left, right),
@@ -1103,6 +1113,37 @@ class Evaluator:
         names = tuple(column.name for column in columns)
         return Relation(columns, rows, null_safe_unique_key=key_facts.retained_key(key, names),
                         task_partition_key=key_facts.retained_key(partition, names))
+
+    @staticmethod
+    def _reverse_lookup(node: Join, kind: str) -> Join:
+        return replace(node, left=node.right, right=node.left, kind=kind,
+                       keys=tuple(replace(k, left=k.right, right=k.left) for k in node.keys))
+
+    def _preserved_lookup(self, node: Join, left: Relation, right: Relation, columns) -> Relation:
+        """One matched pair per probe plus every unmatched preserved row.
+
+        A preserved row can match many probes. The anti-join test needs
+        the entire column of the match matrix, including probe presences.
+        No uniqueness fact about a probe holds on the padded rows.
+        """
+        construction.require_rows(len(left.rows) + len(right.rows), "outer lookup output")
+        reverse = node.kind == "left"
+        probe, stored = (right, left) if reverse else (left, right)
+        inner = self._reverse_lookup(node, "inner") if reverse else replace(node, kind="inner")
+        conditions = self._join_conditions(inner, probe, stored)
+        matches = self._lookup_rows(_UniqueLookup(inner, stored), probe, conditions, columns)
+        rows = list(matches.rows)
+        for j, row in enumerate(stored.rows):
+            any_match = smt.or_(*(smt.and_(p.present, test[j])
+                                  for p, test in zip(probe.rows, conditions, strict=True)))
+            miss = join_kernel.Emission(smt.and_(row.present, smt.not_(any_match)),
+                                        j if reverse else None, None if reverse else j)
+            rows.append(self._join_emission(node, left, right, columns, miss))
+        partition = key_facts.join_partition_key(node.kind, left.task_partition_key, right.task_partition_key)
+        names = tuple(c.name for c in columns)
+        key = key_facts.retained_key(probe.null_safe_unique_key, names)
+        return Relation(columns, tuple(rows), task_partition_key=key_facts.retained_key(partition, names),
+                        matched_key=key_facts.MatchedKey(node.id, key) if key else None)
 
     def _join_emission(
         self,
@@ -1151,7 +1192,7 @@ class Evaluator:
         a mark key is NULL. Within a tuple FALSE dominates UNKNOWN. Across
         tuples TRUE dominates UNKNOWN. The empty disjunction is FALSE.
         """
-        left, right = _live_join_input(left), _live_join_input(right)
+        left, right = _live_join_rows(left), _live_join_rows(right)
         construction.require_row_pairs(len(left.rows) * len(right.rows), "mark join matching")
         construction.require_rows(len(left.rows), "mark join output")
         rows = []
@@ -1201,7 +1242,7 @@ class Evaluator:
         right: Relation,
         *,
         left_schema: Mapping[str, Column] | None = None,
-    ) -> _DirectUniqueRhs | None:
+    ) -> _UniqueLookup | None:
         right_node = direct_unique_rhs_scan(self._context, node, left_schema)
         if right_node is None:
             return None
@@ -1244,24 +1285,26 @@ class Evaluator:
         # direct_unique_rhs_scan checks one complete, non-null stored
         # key with no coercions. Local uniqueness alone cannot tell us
         # whether a match in another task is possible.
-        return _DirectUniqueRhs(node, right, tuple(guards) if len(guards) == len(right.rows) else ())
+        return _UniqueLookup(node, right, tuple(guards) if len(guards) == len(right.rows) else ())
 
-    def _compact_direct_unique_rhs_join(
+    def _lookup_rows(
         self,
-        admission: _DirectUniqueRhs,
+        admission: _UniqueLookup,
         left: Relation,
         conditions: tuple[tuple[smt.Term, ...], ...],
         columns: tuple[Column, ...],
     ) -> Relation:
-        """One slot per LHS, valid only after uniqueness/provenance admission.
+        """One result per present LHS at most, after uniqueness admission.
 
         For routed copies selectors omit LHS presence so they can coalesce.
-        For small logical inner lookups include it to normalize chains of
+        For small logical match slots include it to normalize chains of
         equality. On an absent left row the output and payload are unobservable.
         """
 
         node, right = admission.node, admission.right
-        combine_keys = (self.snapshot.stage_graph is None and node.kind == "inner"
+        separate_misses = self._separate_misses(node, left)
+        match_only = node.kind == "inner" or separate_misses
+        combine_keys = (self.snapshot.stage_graph is None and match_only
                         and bool(node.keys) and len(right.rows) <= 8)
         rows: list[Row] = []
         for left_index, left_row in enumerate(left.rows):
@@ -1286,7 +1329,7 @@ class Evaluator:
             }
             rows.append(
                 Row(
-                    matched if node.kind == "inner" else left_row.present,
+                    matched if match_only else left_row.present,
                     dict(left_row.values) | selected,
                     derived_occurrence(
                         f"join_{node.kind}_unique_rhs",
@@ -1296,12 +1339,31 @@ class Evaluator:
                     left_row.partition_facts | admission.routing_facts(conditions[left_index]),
                 )
             )
+            if separate_misses:
+                # Adjacent alternatives preserve the driving order. Exactly
+                # one survives on a present probe, even on a NULL-safe key.
+                miss = join_kernel.Emission(smt.and_(left_row.present, smt.not_(matched)), left_index, None)
+                rows.append(self._join_emission(node, left, right, columns, miss))
         partition = key_facts.join_partition_key(node.kind, left.task_partition_key, right.task_partition_key)
         names = tuple(c.name for c in columns)
         unique = left.null_safe_unique_key if self.database.logical_key_compaction else None
         return Relation(columns, tuple(rows),
                         null_safe_unique_key=key_facts.retained_key(unique, names),
                         task_partition_key=key_facts.retained_key(partition, names))
+
+    def _separate_misses(self, node: Join, left: Relation) -> bool:
+        """Cost hint only. The next join still evaluates both alternatives."""
+        if (node.kind != "left" or len(left.rows) > 16 or self.snapshot.stage_graph is not None
+                or not self.database.logical_key_compaction):
+            return False
+        consumers = self._context.parents[node.id]
+        if len(consumers) != 1:
+            return False
+        consumer = self.nodes[next(iter(consumers))]
+        if not isinstance(consumer, Join) or consumer.kind != "inner":
+            return False
+        padding = self.schemas[node.right]
+        return any(not key.equal_nulls and (key.left in padding or key.right in padding) for key in consumer.keys)
 
     def _columns(self, node_id: str) -> tuple[Column, ...]:
         return tuple(self.schemas[node_id].values())

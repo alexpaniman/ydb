@@ -441,6 +441,118 @@ class JoinEncodingTest(unittest.TestCase):
                                     timeout=30, check=True)
             self.assertEqual(result.stdout.strip(), "unsat", result.stderr)
 
+    @unittest.skipUnless(SOLVER, "set RBO_Z3 to audit the preserved side of outer lookups")
+    def test_preserved_lookup_keeps_every_probe_and_emits_only_misses(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import analyze_snapshot
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.join_traversal import VisitChange, traversal_changes
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.observation import sequence_equal
+
+        for (kind, unique), null_safe in product((("left", "L"), ("right", "R")), (False, True)):
+            original = _snapshot(kind, unique=False)
+            tables = tuple(
+                replace(t, columns=(Column("k", "Int64", True), Column("v", "Int64", True)),
+                        unique_keys=(UniqueKey(("k",), False),) if t.name == unique else ())
+                for t in original.tables
+            )
+            scans = tuple(replace(n, columns=n.columns + (ScanColumn("v", n.id + ".v"),))
+                          for n in original.plan.nodes[:-1])
+            residual = Expr("gt", (Expr("column", column="L.v"), Expr("column", column="R.v")))
+            node = replace(original.plan.nodes[-1], predicate=residual, keys=(JoinKey("L.k", "R.k", null_safe),))
+            plan = Snapshot(tables, Plan((*scans, node), node.id, ("L.k", "L.v", "R.k", "R.v"), ()))
+            context = analyze_snapshot(plan)
+            changes = traversal_changes(context)
+            # A left lookup can reverse the order of two matched pairs.
+            self.assertEqual(changes, {"join": VisitChange.RIGHT_FIRST_WHEN_COMPACT} if kind == "left" else {})
+            script = smt.Script()
+            scalar = Encoder(script)
+            evaluator = Evaluator(plan, Database(plan, 2, script, logical_key_compaction=True), scalar)
+            inputs = tuple(evaluator.node(n.id).certain() for n in scans)
+            reference = evaluator._join(node, *inputs, encoding="baseline")
+            compact = evaluator._join(node, *inputs)
+            self.assertEqual((len(reference.rows), len(compact.rows)), (6, 4))
+            self.assertIsNone(compact.null_safe_unique_key)
+            agree = bag_equal(reference, compact, scalar)
+            same_order = sequence_equal(replace(reference, sequence=True), replace(compact, sequence=True), scalar)
+            script.assert_obligation(smt.not_(agree))
+            for equality, expected in ((agree, "unsat"), (same_order, "sat" if kind == "left" else "unsat")):
+                with self.subTest(kind=kind, null_safe=null_safe, expected=expected):
+                    query = script.render_branch(smt.not_(equality))
+                    result = subprocess.run([SOLVER, "-in"], input=query, text=True, capture_output=True,
+                                            timeout=30, check=True)
+                    self.assertEqual(result.stdout.strip(), expected, result.stderr)
+
+    @unittest.skipUnless(SOLVER, "set RBO_Z3 to audit the key remaining on matches")
+    def test_only_a_strict_following_join_can_use_the_matched_key(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import analyze_snapshot
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.join_traversal import VisitChange, traversal_changes
+
+        key = Column("id", "Int64", False)
+        fk = Column("fk", "Int64", True)
+        unique = (UniqueKey(("id",), False),)
+        tables = (Table("base", (key,), unique), Table("detail", (key, fk), unique), Table("tag", (fk,), ()))
+        scans = tuple(Scan(t.name, t.name, tuple(ScanColumn(c.name, t.name + c.name) for c in t.columns), None, None)
+                      for t in tables)
+        yes = Expr("literal", result_type="Bool", nullable=False, value=True)
+        outer = Join("outer", "base", "detail", "left", (JoinKey("baseid", "detailfk"),), yes)
+        for null_safe in (False, True):
+            parent = Join("parent", "outer", "tag", "inner", (JoinKey("detailid", "tagfk", null_safe),), yes)
+            plan = Snapshot(tables, Plan((*scans, outer, parent), parent.id, ("baseid", "detailid"), ()))
+            visits = traversal_changes(analyze_snapshot(plan))
+            self.assertEqual(visits.get(parent.id), None if null_safe else VisitChange.RIGHT_FIRST_WHEN_COMPACT)
+            script = smt.Script()
+            scalar = Encoder(script)
+            ev = Evaluator(plan, Database(plan, 2, script, logical_key_compaction=True), scalar)
+            lhs, rhs = (ev.node(name).certain() for name in (outer.id, "tag"))
+            self.assertIsNone(lhs.null_safe_unique_key)
+            self.assertEqual(lhs.matched_key.columns, {"detailid"})
+            self.assertIsNone(lhs.matched_key.for_join("unrelated", ("detailid",)))
+            self.assertIsNone(lhs.matched_key.for_join(outer.id, ("baseid",)))
+            baseline = ev._join(parent, lhs, rhs, encoding="baseline")
+            compact = ev._join(parent, lhs, rhs)
+            self.assertEqual(len(compact.rows), 8 if null_safe else 2)
+            script.assert_term(smt.not_(bag_equal(baseline, compact, scalar)))
+            result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
+                                    timeout=30, check=True)
+            self.assertEqual(result.stdout.strip(), "unsat", result.stderr)
+
+    @unittest.skipUnless(SOLVER, "set RBO_Z3 to audit explicit outer misses")
+    def test_adjacent_miss_slots_preserve_the_driving_order(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.observation import sequence_equal
+
+        for kind, null_safe in product(("left", "right"), (False, True)):
+            base = _snapshot(kind, unique=False)
+            saved, probe = ("R", "L") if kind == "left" else ("L", "R")
+            tables = tuple(replace(t, columns=(Column("k", "Int64", True),),
+                                   unique_keys=(UniqueKey(("k",), False),) if t.name == saved else ())
+                           for t in base.tables)
+            tables += (Table("tag", (Column("k", "Int64", True),), ()),)
+            scan = Scan("tag", "tag", (ScanColumn("k", "tag.k"),), None, None)
+            outer = replace(base.plan.nodes[-1], keys=(JoinKey("L.k", "R.k", null_safe),))
+            inner = Join("consume", outer.id, scan.id, "inner", (JoinKey(saved + ".k", "tag.k"),), outer.predicate)
+            plan = Snapshot(tables, Plan((*base.plan.nodes[:-1], outer, scan, inner), inner.id, (probe + ".k",), ()))
+            script = smt.Script()
+            scalar = Encoder(script)
+            ev = Evaluator(plan, Database(plan, 2, script, logical_key_compaction=True), scalar)
+            inputs = tuple(ev.node(n).certain() for n in ("L", "R"))
+            split = ev._join(outer, *inputs)
+            with patch.object(ev, "_separate_misses", return_value=False):
+                folded = ev._join(outer, *inputs)
+            self.assertEqual((len(split.rows), len(folded.rows)), (4, 2))
+            script.assert_term(smt.not_(sequence_equal(replace(split, sequence=True),
+                                                       replace(folded, sequence=True), scalar)))
+            result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
+                                    timeout=30, check=True)
+            self.assertEqual(result.stdout.strip(), "unsat", result.stderr)
+
+    def test_nulls_distinct_is_insufficient_for_a_preserved_lookup(self):
+        plan = _snapshot("left", unique=False)
+        tables = replace(plan.tables[0], unique_keys=(UniqueKey(("k",), True),)), plan.tables[1]
+        node = replace(plan.plan.nodes[-1], keys=(JoinKey("L.k", "R.k", True),))
+        plan = Snapshot(tables, replace(plan.plan, nodes=(*plan.plan.nodes[:-1], node)))
+        script = smt.Script()
+        ev = Evaluator(plan, Database(plan, 2, script, logical_key_compaction=True), Encoder(script))
+        self.assertEqual(len(ev.node(node.id).certain().rows), 6)
+
     @unittest.skipUnless(SOLVER, "set RBO_Z3 to audit routed probes")
     def test_broadcast_probe_recovers_only_a_matched_global_key_route(self):
         for kind in ("inner", "left"):

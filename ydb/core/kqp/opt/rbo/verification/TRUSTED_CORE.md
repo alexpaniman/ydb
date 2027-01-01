@@ -3109,6 +3109,39 @@ symbols against the unsimplified formula, compare the compact output to
 the pairwise product and require a counterexample after dropping a
 necessary key.
 
+#### Looking up the preserved side of an outer join
+
+The [logical evaluator](rbo_verifier/relation.py) can use a covered
+unique key even when it belongs to the preserved side. A probe still
+selects at most one stored row. Each probe with a match contributes
+that pair, including repeated probes. Each stored row separately
+contributes a padded row exactly when it is present and **no present
+probe** satisfies the keys and residual. An absent probe cannot suppress
+a miss. A guard equal to literal false may drop its slot after the join.
+Family errors and choices remain in force.
+
+The probe key identifies matching pairs. Two misses may have identical
+all-NULL probe keys. [MatchedKey](rbo_verifier/keys.py) can be used
+only by the immediate consuming join, which must cover the entire
+key and compare at least one component by strict equality. No padded
+miss can pass that comparison. Grouping and sorting never use this
+conditional fact as a uniqueness guarantee.
+
+When the lookup side can supply NULL padding and the probe is
+preserved, the compact encoding can use two adjacent slots for one
+probe. Their guards are `matched` and `present AND NOT matched`.
+Exactly one is active per present probe, in driving order. The
+second slot contains the original probe and literal NULLs. A strict
+key in the next join suggests this layout for small inputs. Every
+match test in that join still runs on both alternatives.
+
+The [traversal check](rbo_verifier/join_traversal.py) records a possible
+reversal of the order of pairs when the left input is looked up.
+Misses follow the matches in preserved input order. The [join
+tests](ut/test_join.py) compare both orientations with the complete
+matrix of candidate pairs and exhibit a difference in visit order
+even when the two bags agree. Routing uses its existing per-task rules.
+
 #### Projecting the support of joined extrema
 
 The [explicit evaluator](rbo_verifier/join_extrema.py) can compute a global

@@ -12,6 +12,7 @@ from typing import Callable, Mapping, TypeAlias
 from . import construction, smt
 from .errors import RelationError
 from .ir import Column, SortOrder
+from .keys import MatchedKey
 from .observation import live_row_indices
 from .scalar import Value
 
@@ -69,15 +70,22 @@ class Relation:
     # and deliberately never enter the snapshot wire format.
     null_safe_unique_key: frozenset[str] | None = None
     task_partition_key: frozenset[str] | None = None
+    matched_key: MatchedKey | None = None
 
     def __post_init__(self) -> None:
         construction.require_rows(len(self.rows), "relation")
         if type(self.sequence) is not bool or type(self.present_prefix) is not bool:
             raise ValueError("relation sequence and present-prefix flags must be Boolean")
         column_names = frozenset(column.name for column in self.columns)
+        if self.matched_key is not None and (
+            not isinstance(self.matched_key, MatchedKey) or not self.matched_key.producer
+            or self.null_safe_unique_key is not None
+        ):
+            raise ValueError("a matched key requires a producer and no unconditional key")
         for name, key in (
             ("null-safe unique key", self.null_safe_unique_key),
             ("task partition key", self.task_partition_key),
+            ("matched key", self.matched_key.columns if self.matched_key is not None else None),
         ):
             if key is None:
                 continue

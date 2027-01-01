@@ -8,6 +8,7 @@ These facts belong to a single enabled outcome, for fixed choices.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterable
 
 from .errors import RelationError
@@ -21,6 +22,23 @@ if TYPE_CHECKING:
 
 
 Key = frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class MatchedKey:
+    """The probe key identifies matches. Every miss has all its fields NULL.
+
+    Only the immediate consuming join can use this fact. One strict
+    comparison on a component excludes every padded miss from its matches.
+    """
+
+    producer: str
+    columns: Key
+
+    def for_join(self, source: str, strict: Iterable[str]) -> Key | None:
+        if self.producer == source and not self.columns.isdisjoint(strict):
+            return self.columns
+        return None
 
 
 def direct_equalities(conjuncts: Iterable[Expr]) -> list[tuple[str, str]]:
@@ -89,11 +107,13 @@ def _covered(context, source, key, compared, rows):
 
 def unique_lookup_side(node: Join, left: Relation, right: Relation, context: AnalyzedPlan | None = None) -> str | None:
     return lookup_side(node, left.null_safe_unique_key, right.null_safe_unique_key, left.columns, right.columns,
-                       context=context, left=left, right=right)
+                       context=context, left=left, right=right,
+                       matched_left=left.matched_key, matched_right=right.matched_key)
 
 
 def lookup_side(node: Join, lhs: Key | None, rhs: Key | None, left_columns, right_columns,
-                *, context: AnalyzedPlan | None = None, left=None, right=None) -> str | None:
+                *, context: AnalyzedPlan | None = None, left=None, right=None,
+                matched_left: MatchedKey | None = None, matched_right: MatchedKey | None = None) -> str | None:
     """A probe fixes every component of one input's null-safe unique key.
 
     Ordinary equality can only remove NULL matches. A residual may only
@@ -101,16 +121,24 @@ def lookup_side(node: Join, lhs: Key | None, rhs: Key | None, left_columns, righ
     """
     if node.kind not in {"inner", "left", "right"}:
         return None
+    if matched_left is not None:
+        lhs = lhs or matched_left.for_join(node.left, (k.left for k in node.keys if not k.equal_nulls))
+    if matched_right is not None:
+        rhs = rhs or matched_right.for_join(node.right, (k.right for k in node.keys if not k.equal_nulls))
     if not (lhs or rhs):
         return None
     ltypes = {c.name: c.type for c in left_columns}
     rtypes = {c.name: c.type for c in right_columns}
     exact = [k for k in node.keys if ltypes[k.left] == rtypes[k.right]
              and ltypes[k.left] not in FLOAT_TYPES and not is_decimal_type(ltypes[k.left])]
-    if node.kind in {"inner", "left"} and rhs and _covered(context, node.right, rhs, {k.right for k in exact}, right):
-        return "right"
-    if node.kind in {"inner", "right"} and lhs and _covered(context, node.left, lhs, {k.left for k in exact}, left):
-        return "left"
+    # Prefer keeping the ordinary driving order. Looking up the preserved
+    # side of an outer join requires a separate set of unmatched rows.
+    order = ("left", "right") if node.kind == "right" else ("right", "left")
+    for side in order:
+        if side == "right" and rhs and _covered(context, node.right, rhs, {k.right for k in exact}, right):
+            return side
+        if side == "left" and lhs and _covered(context, node.left, lhs, {k.left for k in exact}, left):
+            return side
     return None
 
 

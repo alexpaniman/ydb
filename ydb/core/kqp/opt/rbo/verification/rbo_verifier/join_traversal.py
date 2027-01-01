@@ -24,7 +24,7 @@ class VisitChange(Enum):
 _UNKNOWN = object()
 
 
-def _join(context, node, left, right, changes):
+def _join(context, node, left, right, changes, matched):
     if node.kind not in {"inner", "left", "right"}:
         if node.kind in {"full", "exclusion"}:
             return None
@@ -37,8 +37,20 @@ def _join(context, node, left, right, changes):
         return _UNKNOWN
 
     side = keys.lookup_side(node, left, right, context.schemas[node.left].values(),
-                            context.schemas[node.right].values(), context=context)
+                            context.schemas[node.right].values(), context=context,
+                            matched_left=matched.get(node.left), matched_right=matched.get(node.right))
     direct = direct_unique_rhs_scan(context, node) is not None
+    if side == node.kind:  # The preserved side is the lookup table.
+        if not direct:
+            # One match slot per opposite row, then the preserved
+            # misses in their original order. No unconditional key.
+            if side == "left":
+                changes[node.id] = VisitChange.RIGHT_FIRST_WHEN_COMPACT
+            probe = right if side == "left" else left
+            if probe:
+                matched[node.id] = keys.MatchedKey(node.id, probe)
+            return None
+        side = None
     if node.kind == "inner":
         # Looking up the right key visits matches in reference order.
         if side == "left":
@@ -78,6 +90,7 @@ def traversal_changes(context) -> dict[str, VisitChange | None]:
     """
     tables = context.snapshot.table_map()
     propagated = {}
+    matched = {}
     changes = {}
     for name in context.schemas:
         node = context.nodes[name]
@@ -95,7 +108,7 @@ def traversal_changes(context) -> dict[str, VisitChange | None]:
         elif isinstance(node, Filter):
             key = _filtered(context, node, propagated[node.input], changes)
         elif isinstance(node, Join):
-            key = _join(context, node, propagated[node.left], propagated[node.right], changes)
+            key = _join(context, node, propagated[node.left], propagated[node.right], changes, matched)
         else:
             key = _UNKNOWN
         propagated[name] = key
