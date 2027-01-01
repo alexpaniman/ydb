@@ -5235,6 +5235,19 @@ HAVING must keep different parameter tuples separate. Independent sibling
 lookups can be compared after each expansion. Each candidate still needs
 a validated comparison of the entire result.
 
+For an unordered `UNION ALL` with private arms, the
+[lateral expansion](rbo_verifier/lateral_expansion.py) carries the
+distinct parameter tuple through every grouping set. It follows the
+actual member's position on every port. An empty grouping set emits
+one row even when there were no inputs. Grouping by parameters instead
+loses that row. This is safe only when its tested value is a literal
+NULL, the sole reader is a semi or anti join on ordinary member equality,
+and no other inner field can affect the test. A NULL cannot supply a
+match. [Negative controls](ut/test_boolean_lookup.py) change the value,
+test existence or compare NULLs by identity. Reviewed native pure UDFs
+in the input are total under their [contract](contracts/EXTERNAL_ASSUMPTIONS.md#native-pure-udf-contracts).
+The proof retains their arguments and uses no property of the result.
+
 Nested lookups retain their invocation site. An IN inside a scalar
 aggregate's input filter tests the original inner row. A top-level
 scalar body can invoke a correlated scalar leaf. Each leaf binds only

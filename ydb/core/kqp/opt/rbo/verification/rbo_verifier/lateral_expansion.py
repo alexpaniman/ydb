@@ -24,24 +24,16 @@ from .types import INTEGER_TYPES, STRING_TYPES
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 
-def _presence_probes(nodes, schemas):
-    """Find private applications observed only through existence of a match.
-
-    All returned rows of the invocation agree on the outer fields. A
-    positive prefix or a GROUP BY with keys preserves nonemptiness.
-    A test of a right payload could distinguish which row survived.
-    """
+def _private_probes(nodes, schemas):
+    """Which inner fields can affect the sole semi or anti join using this invocation?"""
     uses = Counter(child for n in nodes.values() for child in plan_node_inputs(n))
     for join in nodes.values():
         if (not isinstance(join, Join) or join.kind not in {"left_semi", "left_anti"}
                 or join.predicate != _TRUE or uses[join.right] != 1):
             continue
         apply = nodes[join.right]
-        if not isinstance(apply, LateralApply) or any(k.right not in schemas[apply.left] for k in join.keys):
-            continue
-        root = nodes[apply.right]
-        if positive_prefix(root) or is_key_only_group(root):
-            yield apply.id
+        if isinstance(apply, LateralApply):
+            yield apply.id, tuple(k for k in join.keys if k.right not in schemas[apply.left])
 
 
 def _closed_join_input(validated, nodes, root, row_bound):
@@ -78,7 +70,7 @@ def expand_lateral_joins(validated, *, reduce_exists=False, row_bound=None):
         return validated
     nodes = plan.node_map()
     safe = bag_observed_nodes(validated, nodes, checked_counts=True, allow_row_number=True)
-    presence_only = set(_presence_probes(nodes, validated.schemas)) if reduce_exists else set()
+    probes = dict(_private_probes(nodes, validated.schemas))
     fresh = fresh_names(validated)
     rewritten = {}
 
@@ -87,14 +79,22 @@ def expand_lateral_joins(validated, *, reduce_exists=False, row_bound=None):
 
     for node in plan.nodes:
         if isinstance(node, LateralApply) and safe[node.id]:
-            if node.id in presence_only:
+            keys = probes.get(node.id)
+            right = nodes[node.right]
+            changes = ()
+            if reduce_exists and keys == () and (positive_prefix(right) or is_key_only_group(right)):
+                # Only outer fields are observed. A positive prefix or
+                # a GROUP BY with keys preserves nonemptiness.
                 # The remaining lookup must still pass the same totality
                 # and repeatability checks after removing this operator.
-                lookup = replace(node, right=nodes[node.right].input)
+                lookup = replace(node, right=right.input)
                 changes = _lateral_row_lookup(lookup, nodes, validated.schemas, fresh)
-            elif isinstance(nodes[node.right], UnionAll):
+            elif keys and len(keys) == 1 and not keys[0].equal_nulls:
+                # Only this ordinary member equality tests an inner field.
+                changes = _lateral_union(node, nodes, validated.schemas, fresh, member=keys[0].right)
+            elif isinstance(right, UnionAll):
                 changes = _lateral_union(node, nodes, validated.schemas, fresh)
-            else:
+            if not changes:
                 changes = (_lateral_aggregate(node, nodes, validated.schemas, fresh, closed_right)
                            or _lateral_row_lookup(node, nodes, validated.schemas, fresh, closed_right))
             rewritten.update((n.id, n) for n in changes)
@@ -123,7 +123,8 @@ def _closed_group_input(inner, nodes, stable_group):
 
 def _total_body_expression(expr):
     # COUNT(*) can use a Void marker. It is constant on every input row.
-    return expr.kind == "void" or _total_probe_expression(expr)
+    # A validated native pure UDF denotes one total function of its inputs.
+    return expr.kind == "void" or _total_probe_expression(expr, native_udfs=True)
 
 
 def lateral_body(apply, inner, nodes, *, drop_sorts=False, stable_group=None, distinct_outer=False,
@@ -369,7 +370,29 @@ def _lateral_row_lookup(apply, nodes, schemas, fresh, closed_right=None):
     return _expand_rows(apply, parsed, schemas, fresh, schemas[apply.id], selection)
 
 
-def _lateral_union(apply, nodes, schemas, fresh):
+def _union_body(branch, nodes, distinct, member):
+    """An empty grouping set may emit a NULL member even with no input.
+
+    Grouping by the carried tuple instead loses that row on an empty
+    invocation. It cannot change a semi/anti test of just the member by
+    ordinary equality. This argument never applies to a returned IN,
+    a NULL-safe key or an existence test.
+    """
+    result = nodes[branch.right]
+    if distinct and member is not None and isinstance(result, Project) and bag_consumer(result):
+        group = nodes[result.input]
+        if (isinstance(group, Aggregate) and group.phase == "undefined" and not group.distinct_all
+                and not group.keys and not group.aggregates
+                and any(c.output == member and c.expression.kind == "null" for c in result.columns)):
+            parsed = lateral_body(branch, nodes[group.input], nodes, distinct_outer=True)
+            if parsed is None:
+                return None
+            inner, local, body = parsed
+            return inner, local, (*body, group, result)
+    return lateral_body(branch, result, nodes, distinct_outer=distinct)
+
+
+def _lateral_union(apply, nodes, schemas, fresh, *, member=None):
     """Distribute a repeatable outer bag over each arm of UNION ALL.
 
     An outer occurrence contributes each arm's rows with their original
@@ -377,11 +400,21 @@ def _lateral_union(apply, nodes, schemas, fresh):
     unions and arms with their own execution choices to the row model.
     """
     union = nodes[apply.right]
+    index = None
+    if member is not None:
+        origin, aliases = copy_origins(union, nodes, schemas)
+        union = nodes[origin]
+        if isinstance(union, UnionAll):
+            index = union.output.index(aliases[member])
+    if not isinstance(union, UnionAll):
+        return ()
+    outputs = (member,) if member is not None else union.output
     left = nodes[apply.left]
     source = left.input if is_key_only_group(left) else left.id
     columns = tuple(schemas[apply.left])
-    if union.ordered or set(columns).intersection(union.output) or not _closed_probe_input(source, nodes, {}):
+    if union.ordered or set(columns).intersection(outputs) or not _closed_probe_input(source, nodes, {}):
         return ()
+    distinct = _distinct_outer(left, nodes, schemas)
     steps, arms = [], []
     for arm in union.inputs:
         if set(columns).intersection(schemas[arm.node]):
@@ -389,13 +422,14 @@ def _lateral_union(apply, nodes, schemas, fresh):
         inside = _plan_descendants(nodes, arm.node)
         bindings = tuple(pair for pair in apply.bindings if pair[0] in inside)
         branch = LateralApply(fresh("arm"), apply.left, arm.node, bindings)
-        parsed = lateral_body(branch, nodes[branch.right], nodes)
+        item = arm.columns[index] if index is not None else None
+        parsed = _union_body(branch, nodes, distinct, item)
         if parsed is None:
             return ()
-        fields = columns + arm.columns
+        fields = columns + ((item,) if item is not None else arm.columns)
         steps.extend(_expand_rows(branch, parsed, schemas, fresh, dict.fromkeys(fields)))
         arms.append(UnionInput(branch.id, fields))
-    steps.append(UnionAll(apply.id, tuple(arms), columns + union.output, False))
+    steps.append(UnionAll(apply.id, tuple(arms), columns + outputs, False))
     return steps
 
 

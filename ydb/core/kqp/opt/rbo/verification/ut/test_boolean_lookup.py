@@ -9,9 +9,13 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.boolean_lookup import (
     bound_boolean_filters, membership_values, sibling_probes,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Column, Expr, Filter, InSubplan, Join, JoinKey, OuterBind, Plan, Project, Projection, Scan, ScanColumn,
-    Snapshot, SubplanOutput, Table, UnionAll, UnionInput,
+    Aggregate, Column, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, OuterBind, Plan, Project, Projection,
+    Scan, ScanColumn, Snapshot, SubplanOutput, Table, UnionAll, UnionInput,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import (
+    expand_lateral_joins, parameter_invocations,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_rules import fresh_names
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, replay_input, solve,
 )
@@ -71,6 +75,27 @@ def source(*, bound=False, read_needle=False, lookup="Int32", member="Int32", pr
 def change(snapshot, node, **updates):
     nodes = tuple(replace(n, **updates) if n.id == node.id else n for n in snapshot.plan.nodes)
     return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes))
+
+
+def grouped_members(*, constant=False, projected=False):
+    """Two grouping sets returning NULL and the actual member through different ports."""
+    initial = source(bound=True, projected=projected)
+    nodes = initial.plan.node_map()
+    body = tuple(nodes[k] for k in ("a", "b", "key", "needle", "yes", "use"))
+    empty = Aggregate("global", "yes", (), (), "undefined", False)
+    value = Expr("null", result_type="Int32", nullable=True)
+    if constant:
+        yes = Expr("literal", result_type="Bool", nullable=False, value=True)
+        five = Expr("literal", result_type="Int32", nullable=False, value=5)
+        value = Expr("if", (yes, five, value), result_type="Int32", nullable=True)
+    pad = Project("pad", empty.id, (Projection("missing", value),), False)
+    keyed = replace(empty, id="keys", keys=("v", "p"))
+    union = UnionAll("both", (UnionInput(pad.id, ("missing", "missing")),
+                              UnionInput(keyed.id, ("p", "v"))), ("extra", "name"), False)
+    alias = Project("member", union.id, (Projection("out", field("name")),), False)
+    call = replace(initial.plan.subplans[0], root=alias.id)
+    plan = replace(initial.plan, nodes=(*body, empty, pad, keyed, union, alias), subplans=(call,))
+    return replace(initial, plan=plan)
 
 
 @unittest.skipUnless(SOLVER, "requires Z3")
@@ -133,6 +158,45 @@ class BooleanLookupTest(unittest.TestCase):
         self.assertEqual(len(list(bound_boolean_filters(ValidatedPlan(active), row_bound=LARGE))), 1)
         witness = {"A": [{"k": 1, "v": 2}], "B": [{"k": 1, "v": 2}], "C": [{"k": 1, "v": 0}]}
         self.check(active, compact.snapshot, witness=witness)
+
+    def test_grouping_set_can_omit_an_unmatchable_null_only(self):
+        initial = grouped_members()
+        _, compact = bound_boolean_filters(ValidatedPlan(initial), row_bound=LARGE)
+        self.check(initial, compact.snapshot)
+        non_null = grouped_members(constant=True)
+        self.assertFalse(list(bound_boolean_filters(ValidatedPlan(non_null), row_bound=LARGE)))
+        self.check(non_null, compact.snapshot, witness={"A": [{"k": 1, "v": 5}], "B": []})
+        # A returned IN distinguishes an empty RHS from one NULL.
+        self.assertFalse(list(bound_boolean_filters(ValidatedPlan(grouped_members(projected=True)))))
+        # EXISTS also sees the row from the empty grouping set.
+        call, = initial.plan.subplans
+        exists = ExistsSubplan(call.binding, call.root, None, call.dependencies, call.consumers, bound_body=True)
+        present = replace(initial, plan=replace(initial.plan, subplans=(exists,)))
+        attach, = (n for n in compact.snapshot.plan.nodes if isinstance(n, Join) and n.kind == "left_semi")
+        wrong = change(compact.snapshot, attach, keys=attach.keys[:-1])
+        self.check(present, wrong, witness={"A": [{"k": 1, "v": 5}], "B": []})
+
+    def test_null_safe_probe_can_match_the_empty_grouping_set(self):
+        initial = grouped_members()
+        context = ValidatedPlan(initial)
+        call, = initial.plan.subplans
+        nodes = initial.plan.node_map()
+        use = nodes.pop("use")
+        params, domain, apply, keys = parameter_invocations(context, call, use, nodes, fresh_names(context))
+        match = (*keys, JoinKey("x", "out"))
+        predicate = Expr("literal", result_type="Bool", nullable=False, value=True)
+        join = Join("probe", use.input, apply.id, "left_semi", match, predicate)
+        plan = Plan((*nodes.values(), params, domain, apply, join), join.id, initial.plan.output, ())
+        literal = replace(initial, plan=plan)
+        expanded = expand_lateral_joins(ValidatedPlan(literal)).snapshot
+        self.assertIsInstance(expanded.plan.node_map()[apply.id], UnionAll)
+        self.check(literal, expanded)
+        safe = (*keys, replace(match[-1], equal_nulls=True))
+        changed = change(literal, join, keys=safe)
+        target = ValidatedPlan(changed)
+        self.assertIs(expand_lateral_joins(target), target)
+        wrong = change(expanded, join, keys=safe)
+        self.check(changed, wrong, witness={"A": [{"k": 1, "v": None}], "B": []})
 
     def test_prior_membership_can_stay_direct(self):
         initial = source(projected=True)
