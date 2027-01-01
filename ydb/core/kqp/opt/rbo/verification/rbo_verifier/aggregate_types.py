@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Mapping
 
-from . import decimal
+from . import decimal, products
 from .types import (
     DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, VOID, integer_bounds, is_exact_group_type, sum_result_type,
 )
@@ -297,7 +297,8 @@ def _result_column(
         function = trait.function
         if function == "some" and node.phase != "undefined" and not staged:
             _fail(trait_path, "partial some requires a validated stage graph")
-        if not double_some and not is_exact_group_type(input_column.type):
+        product_some = function == "some" and products.parse_type(input_column.type)
+        if not double_some and not product_some and not is_exact_group_type(input_column.type):
             _fail(
                 trait_path,
                 f"{function} does not support {input_column.type!r}; "

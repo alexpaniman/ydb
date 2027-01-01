@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Callable, Mapping, NamedTuple, TypeAlias
 
-from . import decimal, floating, smt, stable_pickle, temporal, text_facts
+from . import decimal, floating, products, smt, stable_pickle, temporal, text_facts
 from .arithmetic_proof import ArithmeticProof
 from .ir import Expr, ValueType
 from .list_parameters import LIST_TYPES, ListParameter
@@ -712,6 +712,12 @@ class Encoder:
             )
         raise smt.SmtError(f"unknown expression kind {expression.kind!r}")
 
+    def _encode_product(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
+        fields = products.parse_type(expression.result_type)
+        assert fields
+        values = (self._evaluate(arg, row, bindings) for arg in expression.args)
+        return Value(expression.result_type, smt.FALSE, products.encode(fields, values))
+
     def _encode_pickle(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
         argument = self._evaluate(expression.args[0], row, bindings)
         if argument.type != expression.source_type:
@@ -1141,6 +1147,10 @@ class Encoder:
             if kind in {"lte", "gte"}:
                 compared = smt.or_(equal, compared)
             return Value(BOOL, smt.or_(left.is_null, right.is_null), compared)
+        if not null_safe and (fields := products.parse_type(left.type)):
+            assert left.type == right.type and kind == "eq"
+            unknown, value = products.equality(fields, left.value, right.value)
+            return Value(BOOL, smt.or_(left.is_null, right.is_null, unknown), value)
         decimal_operands = decimal.is_type(left.type) or decimal.is_type(right.type)
         left_value, right_value = (
             decimal.align(left.value, left.type, right.value, right.type)
@@ -1239,6 +1249,7 @@ VALUE_HANDLERS: Mapping[str, Callable[[Encoder, Expr, RowValues, _Bindings], Val
     Rule.BITWISE: Encoder._encode_bitwise,
     Rule.CONVERSION: Encoder._encode_conversion,
     Rule.PICKLE: Encoder._encode_pickle,
+    Rule.PRODUCT: Encoder._encode_product,
     Rule.BINARY64: Encoder._encode_binary64,
     Rule.TEMPORAL: Encoder._encode_temporal,
     Rule.TEXT: Encoder._encode_text,

@@ -110,6 +110,7 @@ def _registry(expected, groups):
 # Review the proof permissions alongside the scalar grammar. The default probe
 # policy declines even some total expressions whose semantics need more context.
 EFFECTS = _registry(OPERATIONS, (
+    ({"product"}, Effects(Nulls.NEVER, probe=Probe.ALWAYS)),
     ({"column"}, Effects(Nulls.INPUT, Evaluation.INPUT, probe=Probe.ALWAYS, structural=False)),
     ({"literal", "null", "void", "parameter", "bound"}, Effects(Nulls.INPUT, Evaluation.INPUT, probe=Probe.ALWAYS)),
     ({"and", "or"}, Effects(Nulls.SQL, Evaluation.BOOLEAN, probe=Probe.ALWAYS)),

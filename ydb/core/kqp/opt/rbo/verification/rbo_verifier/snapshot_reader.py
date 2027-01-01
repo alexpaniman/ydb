@@ -433,6 +433,12 @@ def parse_expression(
             nullable=_bool(obj["nullable"], f"{path}.nullable"),
         )
 
+    if kind == "product":
+        _keys(obj, {"kind", "type", "args"}, path)
+        args = _array(obj["args"], f"{path}.args")
+        return Expr(kind=kind, args=tuple(parse_child(a, f"{path}.args[{i}]") for i, a in enumerate(args)),
+                    result_type=_scalar_type(obj["type"], f"{path}.type"), nullable=False)
+
     if kind == "text_call":
         _keys(obj, {"kind", "name", "type", "nullable", "args"}, path)
         name = _string(obj["name"], f"{path}.name")

@@ -26,6 +26,8 @@ class TypeCatalogTest(unittest.TestCase):
         self.assertEqual(types.FIXED_SCALAR_TYPES, set().union(*groups.values()))
         groups[types.ScalarKind.DECIMAL] = {f"Decimal({p},{s})" for p in range(1, 36) for s in range(p + 1)}
         groups[types.ScalarKind.UNIT] = {"Void"}
+        derived = {"Tuple<Uint64,Int8?>", "Struct<'v':Bool?>", "Optional<Bool>"}
+        groups[types.ScalarKind.PRODUCT] = derived
         self.assertEqual(set(groups), set(types.ScalarKind))
         for kind, names in groups.items():
             for dtype in names:
@@ -35,14 +37,14 @@ class TypeCatalogTest(unittest.TestCase):
                     sort = smt.BOOL if dtype in {"Bool", "Void"} else smt.INT
                     self.assertEqual(types.smt_sort(dtype), sort)
                     self.assertEqual(Encoder(smt.Script()).null(dtype).value.sort, sort)
-                    if dtype in {"Void", "TzTimestamp"}:
+                    if dtype in {"Void", "TzTimestamp"} | derived:
                         with self.assertRaises(smt.SmtError):
                             input_payload(smt.Script(), "value", dtype)
                     else:
                         self.assertEqual(input_payload(smt.Script(), "value", dtype).sort, sort)
                     encoder = Encoder(smt.Script())
                     parameter = {"$p": ValueType(dtype, True)}
-                    if dtype in {"Double", "Float", "DyNumber", "JsonDocument", "Void", "TzTimestamp"}:
+                    if dtype in {"Double", "Float", "DyNumber", "JsonDocument", "Void", "TzTimestamp"} | derived:
                         with self.assertRaises(smt.SmtError):
                             encoder.register_parameters(parameter)
                     else:
@@ -50,7 +52,9 @@ class TypeCatalogTest(unittest.TestCase):
                         self.assertEqual(encoder.parameters["$p"].value.sort, sort)
 
     def test_nearby_names_never_alias_a_type(self):
-        for name in ("", "Int", "uint32", "Int08", "Int128", "UInt8", "Uint-8", "int16", "Date64", "Optional<Bool>",
+        for name in ("", "Int", "uint32", "Int08", "Int128", "UInt8", "Uint-8", "int16", "Date64", "Optional<Bool?>",
+                     "Optional<Bool,Bool>", "Tuple<>", "Tuple<Int32??>", "Tuple<Int32, Uint64>",
+                     "Tuple<Double>", "Struct<'x':Int32,'x':Int32>", "Struct<'v':Tuple<Bool>>",
                      "Decimal", "Decimal(0,0)", "Decimal(2,3)", "Decimal(36,1)", "Decimal(2,01)", "Decimal(2, 1)"):
             with self.subTest(name=name):
                 self.assertFalse(types.is_scalar_type(name))

@@ -11,7 +11,7 @@ import textwrap
 from dataclasses import dataclass, fields
 from typing import get_args
 
-from . import construction, decimal, effects, ir, join, operations, types
+from . import construction, decimal, effects, ir, join, operations, products, types
 from .conditions import Condition
 from .expression_types import TYPE_HANDLERS
 from .input_options import RESTRICTIONS
@@ -194,12 +194,13 @@ def _type_row(name: str) -> tuple[str, ...]:
 def _types():
     fixed = sorted(types.FIXED_SCALAR_TYPES, key=lambda name: (types.scalar_kind(name).label, name))
     decimal_row = ("Decimal(p,s)", *_type_row("Decimal(1,0)")[1:])
+    product_row = ("Tuple, Struct, inner Optional", *_type_row("Tuple<Bool>")[1:])
     yield Table(
         "Scalar types",
         "NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Double storage requires explicit "
         "binary64 semantics and Double ordering needs a checked comparison tag. Opaque values support transport only.",
         ("Type", "Meaning", "SMT", "Stored", "Parameter", "Sort", "NULL-equal join", "StablePickle"),
-        (*map(_type_row, fixed), decimal_row, _type_row(types.VOID)),
+        (*map(_type_row, fixed), decimal_row, product_row, _type_row(types.VOID)),
     )
     yield Table(
         "Other input rules",
@@ -207,6 +208,8 @@ def _types():
         ("Form", "Scope"),
         (("Decimal(p,s)", f"1 <= p <= {decimal.MAX_PRECISION}, 0 <= s <= p. Scaled integer or a special value "
           f"({_names(decimal.LITERAL_KINDS - {decimal.FINITE})})."),
+         ("Products", f"Derived values with 1..{products.MAX_FIELDS} integer or Bool fields. "
+          "A missing field and a missing product differ. Physical key packing is unsupported."),
          (_names(LIST_TYPES), "External IN membership only. A list is never a stored scalar."),
          ("Double", "Derived passive carrier in default mode. Explicit binary64 mode checks its own arithmetic contract."),
          ("String, Utf8", "Integer ranks encode byte order. Some operations also track lengths or abstract functions.")),
@@ -451,6 +454,8 @@ def _describe_type(name: str) -> str:
         lines.append("Stored Double requires explicit binary64 semantics. ORDER BY requires a checked comparison tag.")
     if types.scalar_kind(name) is types.ScalarKind.OPAQUE:
         lines.append("Opaque token. The row model can transport it without interpreting its payload.")
+    if fields := products.parse_type(name):
+        lines.append(f"Derived product with {len(fields)} fields. Field NULLs are distinct from an outer NULL.")
     if name in types.STRING_TYPES:
         lines.append("Integer ranks encode byte order. Length and function constraints depend on the expression.")
     if name in types.MICROS_PER_UNIT:

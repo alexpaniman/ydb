@@ -86,6 +86,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/predicate_facts.py
     rbo_verifier/problem.py
     rbo_verifier/product_reduction.py
+    rbo_verifier/products.py
     rbo_verifier/project_evaluation.py
     rbo_verifier/projection_congruence.py
     rbo_verifier/reduction_projection.py

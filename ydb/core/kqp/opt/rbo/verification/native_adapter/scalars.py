@@ -7,7 +7,7 @@ import math
 import re
 import struct
 
-from rbo_verifier import decimal
+from rbo_verifier import decimal, products
 from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import (
     ASCII_PREDICATES,
@@ -83,7 +83,8 @@ def _comparison(name, args):
         expression["null_safe"] = True
     if name in {"!=", "IsDistinctFrom", "AggrNotEquals"}:
         expression = {"kind": "not", "arg": expression}
-    return Scalar(expression, "Bool", not null_safe and any(arg.nullable for arg in args))
+    nullable = any(arg.nullable for arg in args) or products.has_nullable_field(args[0].type)
+    return Scalar(expression, "Bool", not null_safe and nullable)
 
 
 def tuple_comparison(name, left, right):

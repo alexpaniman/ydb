@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence, TypeAlias
 from . import decimal, join
 from .list_parameters import LIST_TYPES
 from .types import (
-    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES,
+    BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TZ_TIMESTAMP,
     integer_bounds, is_scalar_type, key_matches_itself, partition_reduction_type,
     scalar_kind, supports_parameter,
 )
@@ -1287,8 +1287,10 @@ def _validate_stored_column(table: str, column: Column, binary64_mode: bool) -> 
         _fail(path, "stored column nullability must be Boolean")
     if column.integral_avg_rank is not False:
         _fail(path, "only an inferred aggregate result can carry an integral AVG rank")
-    if not scalar_kind(column.type).stored:
+    if column.type == TZ_TIMESTAMP:
         _fail(path, "stored TzTimestamp has no verified timezone")
+    if not scalar_kind(column.type).stored:
+        _fail(path, f"{column.type} is a derived value and cannot be stored")
     if column.type == DOUBLE and not binary64_mode:
         _fail(path, "base-table Double needs explicit binary64 semantics; the default mode admits only a derived passive carrier")
 

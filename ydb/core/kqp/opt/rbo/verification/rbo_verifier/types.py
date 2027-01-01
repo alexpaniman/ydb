@@ -7,7 +7,7 @@ partition and packing predicates below express independent runtime contracts.
 from enum import Enum, unique
 from types import MappingProxyType
 
-from . import decimal, integer, regexp, smt
+from . import decimal, integer, products, regexp, smt
 from .integer import (
     INTEGER_TYPES, integer_bounds, integer_comparison_compatible, ordinary_integer_comparison_compatible,
 )
@@ -188,6 +188,7 @@ class ScalarKind(Enum):
     DOUBLE = ("Double", smt.INT)
     OPAQUE = ("opaque input", smt.INT)
     ZONED_TIME = ("derived UTC timestamp", smt.INT)
+    PRODUCT = ("derived product", smt.INT)
     UNIT = ("unit marker", smt.BOOL)
 
     @property
@@ -239,6 +240,8 @@ def scalar_kind(name: str) -> ScalarKind:
     try:
         return _KINDS[name]
     except KeyError:
+        if products.parse_type(name):
+            return ScalarKind.PRODUCT
         raise ValueError(f"unsupported scalar type {name!r}") from None
 
 
@@ -246,7 +249,7 @@ def smt_sort(name: str) -> str:
     try:
         return _SORTS[name]
     except KeyError:
-        raise ValueError(f"unsupported scalar type {name!r}") from None
+        return scalar_kind(name).sort
 
 
 def supports_parameter(name: str) -> bool:
@@ -273,8 +276,8 @@ def supports_stable_pickle(scalar_type: str | None) -> bool:
 
 
 def supports_null_equal_join(scalar_type: str) -> bool:
-    """BlockHashJoin compares the stored key including Decimal NaN."""
-    return scalar_type in NULL_EQUAL_JOIN_TYPES or is_decimal_type(scalar_type)
+    """Logical NULL-safe keys use grouping equality. Stage packing has its own check."""
+    return scalar_type in NULL_EQUAL_JOIN_TYPES or is_decimal_type(scalar_type) or bool(products.parse_type(scalar_type))
 
 
 def key_matches_itself(scalar_type: str, nullable: bool, *, equal_nulls: bool) -> bool:
@@ -288,7 +291,7 @@ def key_matches_itself(scalar_type: str, nullable: bool, *, equal_nulls: bool) -
 
 
 def is_scalar_type(scalar_type: str) -> bool:
-    return scalar_type != VOID and scalar_type in _KINDS
+    return scalar_type != VOID and (scalar_type in _KINDS or bool(products.parse_type(scalar_type)))
 
 
 def partition_reduction_type(function: str, dtype: str, nullable: bool, *, explicit_frame=False) -> tuple[str, bool] | None:
@@ -329,7 +332,7 @@ def equality_comparison_compatible(left: str, right: str) -> bool:
 def static_in_comparison_compatible(left: str, right: str) -> bool:
     """Static IN admits lossless integers and raw-byte String/Utf8 equality."""
 
-    if DOUBLE in {left, right} or OPAQUE_INPUT_TYPES.intersection((left, right)):
+    if DOUBLE in {left, right} or OPAQUE_INPUT_TYPES.intersection((left, right)) or products.parse_type(left):
         return False
     return (
         left == right

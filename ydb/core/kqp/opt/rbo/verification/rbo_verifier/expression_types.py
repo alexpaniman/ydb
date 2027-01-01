@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from typing import Callable, Mapping, NamedTuple
 
-from . import decimal, regexp
+from . import decimal, products, regexp
 from .list_parameters import LIST_TYPES
 from .operations import COMPARISONS, Rule, bind_handlers, check_shape
 from .types import (
@@ -148,7 +148,8 @@ class _Scope(NamedTuple):
             _fail(path, "null-safe Decimal equality requires exactly matching types")
         if expr.kind != "eq" and not ordering_comparison_compatible(left.name, right.name):
             _fail(path, f"{expr.kind} requires integer, String/Utf8, Date, or Decimal arguments")
-        return ValueType(BOOL, False if expr.null_safe else left.nullable or right.nullable)
+        nullable = left.nullable or right.nullable or products.has_nullable_field(left.name)
+        return ValueType(BOOL, nullable and not expr.null_safe)
 
     def _check_membership(self, expr: Expr, path: str) -> ValueType:
         if expr.kind == "in_parameter":
@@ -370,6 +371,15 @@ class _Scope(NamedTuple):
             return ValueType(expr.result_type, True)
         _fail(path, f"unsupported expression kind {expr.kind!r}")
 
+    def _check_product(self, expr: Expr, path: str) -> ValueType:
+        fields = products.parse_type(expr.result_type)
+        if not fields or len(fields) != len(expr.args) or expr.nullable is not False:
+            _fail(path, "product requires a non-optional constructor and matching arity")
+        for i, (arg, field) in enumerate(zip(expr.args, fields, strict=True)):
+            if self.infer(arg, f"{path}.args[{i}]") != ValueType(field.type, field.nullable):
+                _fail(path, f"product field {i} has the wrong type or nullability")
+        return ValueType(expr.result_type, False)
+
     def _check_pickle(self, expr: Expr, path: str) -> ValueType:
         if (not supports_stable_pickle(expr.source_type)
                 or expr.result_type != "String" or expr.nullable is not False):
@@ -587,6 +597,8 @@ class _Scope(NamedTuple):
 
     def _check_opaque(self, expr: Expr, path: str) -> ValueType:
         if expr.kind == "opaque":
+            if products.parse_type(expr.result_type):
+                _fail(path, "product values require an explicit constructor")
             if expr.result_type == TZ_TIMESTAMP:
                 _fail(path, "TzTimestamp requires a checked UTC period boundary")
             _string(expr.fingerprint, f"{path}.fingerprint")
@@ -642,6 +654,7 @@ TYPE_HANDLERS: Mapping[str, Callable[[_Scope, Expr, str], ValueType]] = bind_han
     Rule.BITWISE: _Scope._check_bitwise,
     Rule.CONVERSION: _Scope._check_conversion,
     Rule.PICKLE: _Scope._check_pickle,
+    Rule.PRODUCT: _Scope._check_product,
     Rule.BINARY64: _Scope._check_binary64,
     Rule.TEMPORAL: _Scope._check_temporal,
     Rule.TEXT: _Scope._check_text,

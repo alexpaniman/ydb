@@ -5,7 +5,7 @@ import weakref
 from collections import Counter
 from dataclasses import replace
 
-from rbo_verifier import decimal
+from rbo_verifier import decimal, products
 from rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, Column, NativeContextBoundary, ResultObservation, ValueType, parse_catalog, parse_snapshot_with_schemas,
 )
@@ -273,6 +273,34 @@ class Lowerer:
                 "comparison tuple annotation differs from its items")
         return items
 
+    def product(self, node, operand):
+        """Construct one value so grouping, SOME and padding keep all fields together."""
+        self.safe(node)
+        name, nullable = scalar_type(node["type"])
+        fields = products.parse_type(name)
+        children = node["children"]
+        require(fields and len(fields) == len(children), "product annotation and constructor disagree")
+        if node["kind"] == "List":
+            require(name.startswith("Tuple<") and not nullable, "expected a tuple value")
+        elif unhex(node["content_hex"]) == "AsStruct":
+            require(name.startswith("Struct<") and not nullable, "expected a struct value")
+            values = []
+            for field, child in zip(fields, children, strict=True):
+                pair = self.archive.expressions[child]
+                self.safe(pair)
+                require(pair["kind"] == "List" and len(pair["children"]) == 2
+                        and self.atom(pair["children"][0]) == field.name, "struct constructor field mismatch")
+                values.append(pair["children"][1])
+            children = values
+        else:
+            require(nullable and name.startswith("Optional<") and unhex(node["content_hex"]) == "Just",
+                    "expected an explicitly present nested optional")
+        args = [operand(child) for child in children]
+        require(all(a.signature == (f.type, f.nullable) for a, f in zip(args, fields, strict=True)),
+                "product field differs from its annotation")
+        value = Scalar({"kind": "product", "type": name, "args": [a.expression for a in args]}, name, False)
+        return DEFAULT_SCALAR_HANDLERS["Just"]("Just", [value]) if nullable else value
+
     def scalar(self, node_id, row_argument, scope, depth=0, bindings=(), column_arguments=None, *, allow_float=False):
         self.scalar_budget += 1
         require(depth <= 64 and self.scalar_budget <= 4096, "scalar lowering budget exceeded")
@@ -287,8 +315,8 @@ class Lowerer:
                 if node_id == parameter:
                     return Scalar({"kind": "bound", "depth": index}, item_type, False)
             raise AdapterError("scalar references a free argument")
-        require(node["kind"] == "Callable", "free argument or non-callable scalar")
-        name = unhex(node["content_hex"])
+        require(node["kind"] in {"Callable", "List"}, "free argument or non-callable scalar")
+        name = unhex(node["content_hex"]) if node["kind"] == "Callable" else "List"
         self.safe(node, unordered=name in EQUALITY_CALLS or name in {"And", "Or", "Min", "Max"})
         children = node["children"]
         member = self.atom(children[1]) if name == "Member" and len(children) == 2 else None
@@ -326,7 +354,10 @@ class Lowerer:
             return self.scalar(child, row_argument, scope, depth + 1, bindings, column_arguments,
                                allow_float=arithmetic or name in COMPARISON_CALLS)
 
-        if name == "Member":
+        if (node["kind"] == "List" or name == "AsStruct"
+                or name == "Just" and annotated and annotated[0].startswith("Optional<")):
+            result = self.product(node, operand)
+        elif name == "Member":
             require(len(children) == 2 and children[0] == row_argument,
                     "Member does not reference this lambda's row argument")
             column = self.atom(children[1])

@@ -1,5 +1,6 @@
 """Decode native type annotations, including checked Decimal AVG carriers."""
 
+from rbo_verifier import products
 from rbo_verifier.types import DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, TZ_TIMESTAMP, is_decimal_type
 
 from . import decimal_states
@@ -21,6 +22,31 @@ def scalar_type(raw, *, allow_float=False):
         return "Void", False
     nullable = raw["kind"] == 8
     item = raw["item"] if nullable else raw
+    if item["kind"] in (2, 3):
+        name = item["text"]
+        fields = products.parse_type(name)
+        expected = "Tuple<" if item["kind"] == 2 else "Struct<"
+        require(fields and name.startswith(expected), "unreviewed scalar type")
+        if item["kind"] == 3:
+            require(len(fields) == len(item["items"]), "struct type arity differs from its fields")
+            for field, part in zip(fields, item["items"], strict=True):
+                require(part["type"]["kind"] == (8 if field.nullable else 6)
+                        and (not field.nullable or part["type"]["item"]["kind"] == 6)
+                        and field.name == unhex(part["name_hex"])
+                        and (field.type, field.nullable) == scalar_type(part["type"]),
+                        "struct type text and fields disagree")
+        if nullable:
+            require(raw["text"] in {f"Optional<{name}>", f"{name}?"}, "Optional type text/structure disagree")
+        return name, nullable
+    if nullable and item["kind"] == 8:
+        # A present outer Optional can itself hold a missing value.
+        require(item["item"]["kind"] == 6, "unreviewed nested optional type")
+        dtype, _ = scalar_type(item)
+        box = f"Optional<{dtype}>"
+        require(products.parse_type(box) and raw["text"] in {
+            f"{dtype}??", f"Optional<{dtype}?>", f"Optional<{box}>", f"{box}?",
+        }, "unreviewed nested optional type")
+        return box, True
     require(item["kind"] == 6 and (supported_type(item["text"]) or item["text"] == TZ_TIMESTAMP
                                    or allow_float and item["text"] == "Float"),
             "unreviewed scalar type")

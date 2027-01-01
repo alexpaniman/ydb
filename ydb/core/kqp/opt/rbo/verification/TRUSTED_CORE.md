@@ -370,9 +370,32 @@ each reviewed Unicode UDF. The verifier never infers platform-specific
 character classifications from Python. A candidate counterexample
 must survive the [independent check](#checking-a-witness-with-abstract-functions).
 
+### Derived tuples, structs and nested optionals
+
+The [product encoding](rbo_verifier/products.py) represents a flat tuple or
+struct as one value. Each required integer or Boolean occupies a digit
+from zero through the size of its domain minus one. For a nullable field,
+the radix increases by one, zero denotes NULL and present codes shift up
+by one. Division and remainder by the successive radices recover every
+digit. This makes equality of the integer codes equivalent to equality
+of all the fields, including their NULL bits. The type checker compares
+field types, order and struct labels before comparing codes.
+
+The outer NULL bit is independent. A left join can therefore distinguish
+padding from a matching tuple whose fields are all NULL. The same rule
+distinguishes a missing nested optional from `Just(NULL)`. Grouping and
+NULL-safe keys use the whole code. Ordinary equality is FALSE on any
+definite mismatch and otherwise NULL if a comparison is unknown.
+`SOME` selects one whole payload from its shared visit order.
+
+These are derived logical values with up to 32 integer or Boolean
+components. They have no storage, ordering, parameter or physical
+join-key packing contract. The [tests](ut/test_products.py) compare
+the encoding with fieldwise equality at both ends of Int64 and Uint64.
+
 ### Tuple comparisons and ColumnShard filters
 
-The [logical reader](native_adapter/lower.py) checks each tuple annotation
+For two literal tuples the [logical reader](native_adapter/lower.py) checks each tuple annotation
 against its fields. It accepts equal nonempty widths up to 32 and only
 stable inputs whose evaluation can be skipped or repeated safely.
 The [expansion](native_adapter/scalars.py) follows

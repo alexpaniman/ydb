@@ -31,6 +31,7 @@ TEST_SRCS(
     test_physical_congruence.py
     test_proof_contract.py
     test_product_reduction.py
+    test_products.py
     test_scalar_visits.py
     test_projection_congruence.py
     test_key_only_aggregate.py

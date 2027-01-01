@@ -162,6 +162,7 @@ NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Double storage 
 | `Float` | opaque input | Int | yes | no | no | no | no |
 | `JsonDocument` | opaque input | Int | yes | no | no | no | no |
 | `Decimal(p,s)` | scaled Decimal | Int | yes | yes | yes | yes | yes |
+| `Tuple, Struct, inner Optional` | derived product | Int | no | no | no | yes | no |
 | `Void` | unit marker | Bool | no | no | no | no | no |
 
 ## Other input rules
@@ -171,13 +172,14 @@ Type identity matters even when two payloads have the same SMT sort.
 | Form | Scope |
 | --- | --- |
 | `Decimal(p,s)` | 1 <= p <= 35, 0 <= s <= p. Scaled integer or a special value (nan, neg_inf, pos_inf). |
+| `Products` | Derived values with 1..32 integer or Bool fields. A missing field and a missing product differ. Physical key packing is unsupported. |
 | `List<Optional<String>>, List<String>` | External IN membership only. A list is never a stored scalar. |
 | `Double` | Derived passive carrier in default mode. Explicit binary64 mode checks its own arithmetic contract. |
 | `String, Utf8` | Integer ranks encode byte order. Some operations also track lengths or abstract functions. |
 
 ## Canonical expression kinds
 
-118 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/operations.py](../rbo_verifier/operations.py).
+119 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/operations.py](../rbo_verifier/operations.py).
 
 | Group | Rule | Arity | Result | Kinds |
 | --- | --- | --- | --- | --- |
@@ -197,6 +199,7 @@ Type identity matters even when two payloads have the same SMT sort.
 | `Bit complement` | bitwise | 1 | declared | bit_not |
 | `Conversions` | conversion | 1 | declared | cast_decimal, cast_integral, decimal_to_int, utf8_bytes, widen_integral, wrap_integral |
 | `Stable serialization` | pickle | 1 | declared | stable_pickle |
+| `Product constructor` | product | 1..32 | declared | product |
 | `Double conversions` | binary64 | 1 | declared | cast_double, double_to_int |
 | `Double operations` | binary64 | 1 | declared | abs_double, ceil_double, floor_double, is_finite_double, is_inf_double, is_nan_double, negate_double, sqrt_double, trunc_double |
 | `Double rounding` | binary64 | 2 | declared | round_double |
@@ -228,6 +231,7 @@ Each rule checks an expression before symbolic execution. A window value comes f
 | `bitwise` | `_Scope._check_bitwise` | `Encoder._encode_bitwise` |
 | `conversion` | `_Scope._check_conversion` | `Encoder._encode_conversion` |
 | `pickle` | `_Scope._check_pickle` | `Encoder._encode_pickle` |
+| `product` | `_Scope._check_product` | `Encoder._encode_product` |
 | `binary64` | `_Scope._check_binary64` | `Encoder._encode_binary64` |
 | `temporal` | `_Scope._check_temporal` | `Encoder._encode_temporal` |
 | `text` | `_Scope._check_text` | `Encoder._encode_text` |
@@ -250,11 +254,11 @@ Read each row after type checking. Effects describe a single operation. Reusing 
 
 | Evaluation | NULL | Error check | Repeatability | Probe | Structural term | Operations |
 | --- | --- | --- | --- | --- | --- | --- |
+| `row expression` | required | no local error | same inputs | admit | yes | exists, product |
 | `binding or value` | input declaration | no local error | same inputs | admit | no | column |
 | `binding or value` | input declaration | no local error | same inputs | admit | yes | bound, literal, null, parameter, void |
 | `three-valued fold` | three-valued logic | no local error | same inputs | admit | yes | and, or |
 | `row expression` | propagate | no local error | same inputs | admit | yes | cast_decimal, in, not |
-| `row expression` | required | no local error | same inputs | admit | yes | exists |
 | `row expression` | required | no local error | same inputs | admit | no | decimal_column_lt, decimal_row_lt |
 | `row expression` | required if null-safe | no local error | same inputs | admit | yes | eq, gt, gte, lt, lte |
 | `row expression` | lookup and list mode | no local error | same inputs | decline | no | in_parameter |

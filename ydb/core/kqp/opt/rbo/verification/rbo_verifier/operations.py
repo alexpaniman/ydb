@@ -10,6 +10,7 @@ from enum import Enum, auto
 from types import MappingProxyType
 from typing import Mapping, TypeVar
 
+from . import products
 from .model import (
     BINARY64_ORDER_COMPARISON, DECIMAL_KEY_ORDERS, DOUBLE_UNARY, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS,
     WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS,
@@ -61,6 +62,7 @@ class Rule(Enum):
     BITWISE = auto()
     CONVERSION = auto()
     PICKLE = auto()
+    PRODUCT = auto()
     BINARY64 = auto()
     TEMPORAL = auto()
     TEXT = auto()
@@ -99,6 +101,7 @@ SIGNATURES = (
     Signature(Rule.BITWISE, "Bit complement", frozenset({"bit_not"}), 1, 1),
     Signature(Rule.CONVERSION, "Conversions", CONVERSIONS - DOUBLE_CONVERSIONS, 1, 1),
     Signature(Rule.PICKLE, "Stable serialization", frozenset({"stable_pickle"}), 1, 1),
+    Signature(Rule.PRODUCT, "Product constructor", frozenset({"product"}), 1, products.MAX_FIELDS),
     Signature(Rule.BINARY64, "Double conversions", DOUBLE_CONVERSIONS, 1, 1),
     Signature(Rule.BINARY64, "Double operations", DOUBLE_UNARY, 1, 1),
     Signature(Rule.BINARY64, "Double rounding", frozenset({"round_double"}), 2, 2),

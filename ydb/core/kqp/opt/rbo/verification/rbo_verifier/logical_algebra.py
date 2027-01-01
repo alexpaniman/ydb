@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Mapping, NamedTuple
 
-from . import decimal, window_lookup
+from . import decimal, products, window_lookup
 from .aggregate_inputs import fold_argument_deduplication
 from .aggregate_stability import common_rounded_integer, power_of_two_divisor, stable_decimal_sum
 from .bounds import (
@@ -853,7 +853,8 @@ class _Algebra:
                         for side, name in ((node.left, k.left), (node.right, k.right))]
             if any(decimal.is_type(c.type) or c.type == DOUBLE for c in operands):
                 raise OutsideAlgebra
-            value = self.terms.membership(right, keys, pairs, any(c.nullable for c in operands))
+            nullable = any(c.nullable or products.has_nullable_field(c.type) for c in operands)
+            value = self.terms.membership(right, keys, pairs, nullable)
             return replace(left, columns=left.columns | {node.output: value})
         columns = left.columns | right.columns
         matches = keys | self.terms.conjuncts(node.predicate, columns)

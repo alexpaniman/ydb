@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Mapping, Sequence
 
 from .effects import total_probe_expression
-from . import decimal
+from . import decimal, products
 from .types import (
     BOOL, DOUBLE, INTEGER_TYPES, VOID, equality_comparison_compatible, integer_cast_is_complete,
     integer_comparison_compatible, ordinary_integer_comparison_compatible, supports_null_equal_join,
@@ -479,6 +479,10 @@ def _packed_key(key, left, right, kind, *, mark=False):
     equality, so it drops NaNs and all inexact candidates before matching.
     """
     lhs, rhs = left[key.left].type, right[key.right].type
+    if products.parse_type(lhs) or products.parse_type(rhs):
+        # A tuple with a NULL field can be present as a whole. Neither
+        # its packed equality nor its hash follows from scalar SQL '='.
+        _fail("join key", "physical product key packing is not modeled")
     if ordinary_integer_comparison_compatible(lhs, rhs):
         # A failed StrictCast cannot create an ordinary match. It CAN
         # match a NULL group key or change a FALSE mark to UNKNOWN.
