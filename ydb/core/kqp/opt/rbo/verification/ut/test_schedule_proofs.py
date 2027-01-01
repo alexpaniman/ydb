@@ -54,6 +54,35 @@ def _problem(script, left, right, *, mode=None, excluded=False):
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class ScheduleProofTest(unittest.TestCase):
+    def test_early_mean_candidate_cannot_hide_overlap_or_a_domain_exclusion(self):
+        for overlap in (False, True):
+            script = smt.Script()
+            present = script.fresh_constant("present", smt.BOOL)
+            mode = floating.SEMANTIC_MODE
+            encoder = Encoder(script, semantic_mode=mode)
+            if overlap:
+                # The initial visit differs, but choice 1 can match.
+                left = _choices(script, (0, 1))
+                outside = smt.FALSE
+            else:
+                left = _family(smt.ZERO)
+                # A solver can avoid this exclusion in discovery.
+                # The fresh replay cannot rule it out for every call.
+                bits = encoder.binary64.from_integer(smt.int_value(7), "Int64").bits
+                outside = smt.eq(bits, smt.ZERO)
+            mismatch = relation.family_mismatch(left, _family(smt.ONE), encoder)
+            model = ModelSemantics(semantic_mode=mode, binary64_primitives=encoder.binary64.primitives)
+            data = {"T": (relation.WitnessRow(present, {}),)}
+            problem = assemble_problem(script, data, mismatch, [relation.MismatchBranch("guard", outside)],
+                                       row_bound=1, model=model)
+            with (self.subTest(overlap=overlap), patch.object(witness_search, "integer_mean_triple", return_value=present),
+                  patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as calls):
+                result = verify.solve(problem, SOLVER, 1, 5000)
+                names = [call.args[4].name for call in calls.call_args_list]
+                self.assertEqual(names[:2], ["integer_mean_input", "agreement_on_candidate"])
+                self.assertEqual(result.status, "UNKNOWN")
+                self.assertIsNone(result.witness)
+
     def test_replay_drops_a_hint_that_assigns_a_function_result(self):
         # Replay has independent facts for 2, but no facts for 3. In
         # both cases the hint selects a difference. Keeping the hint

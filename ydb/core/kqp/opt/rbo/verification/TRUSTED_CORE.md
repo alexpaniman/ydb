@@ -878,7 +878,7 @@ distinguish two filters that compare these results with zero.
   have spacing two. At offsets 1 and 3 ties round to even, giving offsets
   0 and 4 respectively. Every other sampled conversion, addition,
   subtraction, product, quotient and remainder with a finite result is
-  exact. Nonzero divisors are powers of two apart from `6 / 3`. Finite square root inputs
+  exact. Nonzero divisors are powers of two apart from `6 / 3` and `3 / 3`. Finite square root inputs
   are +0, 1 and 4. Cancellation gives +0 under round-to-nearest.
 * For a Double mean, adding a key to DISTINCT can admit duplicate copies
   of a value. With only two equal inputs the exact mean can stay the same.
@@ -886,6 +886,20 @@ distinguish two filters that compare these results with zero.
   conversion of the count 3, `5 / 2` and `6 / 3`. Every grouping of the
   three terms gives 2, while reducing the two distinct values gives 2.5.
   The agreement check still chooses visits and merges freely.
+* For an integer AVG the compact encoding can convert the final integer
+  subtotal directly. Replay covers Int64 totals 3 and 6 and the additional
+  exact division `3 / 3`. A three-row input can also use `1, 2, 3` as
+  its primary keys. The [sample size](rbo_verifier/row_samples.py) looks
+  for DISTINCT on AVG or a separate deduplication feeding an average.
+  At large bounds only a confirmed witness can transfer. A failure to
+  distinguish the plans at three rows gives no proof at a larger bound.
+
+  A [fast probe](rbo_verifier/solver.py) can try a fixed group before the
+  general domain test. It checks the mismatch inside the model domain.
+  The independent replay must refute both any domain exclusion and
+  any shared result for the chosen data. In particular it drops all
+  suggested visit orders. The ordinary proof path still needs the
+  original universal domain check.
 * Floor, ceiling and truncation preserve both zeros, 1, 2 and 4. The
   fractional samples ±0.5 and ±1.5 distinguish all three functions.
   At −0.5, floor returns −1 while ceiling and truncation return −0.

@@ -7,7 +7,7 @@ Only a concrete difference on the unmodified plans can be lifted.
 from __future__ import annotations
 
 from .bounds import RowBound, at_most_rows, default_rows, table_rows
-from .ir import Filter, Limit, Project, Scan, Snapshot, Sort
+from .ir import Aggregate, Filter, Limit, Project, Scan, Snapshot, Sort
 from .terminal_order import through_slice
 
 
@@ -42,8 +42,31 @@ def _page_interval(snapshot):
     return None
 
 
+def _distinct_mean(snapshot):
+    """A retained DISTINCT or a deduplication feeding a separate AVG."""
+    nodes = snapshot.plan.node_map()
+    for group in nodes.values():
+        if not isinstance(group, Aggregate):
+            continue
+        means = [t for t in group.aggregates if t.function == "avg"]
+        if not means:
+            continue
+        if any(t.distinct for t in means):
+            return True
+        source = nodes[group.input]
+        while isinstance(source, (Filter, Project)):
+            source = nodes[source.input]
+        if isinstance(source, Aggregate) and not source.aggregates:
+            return True
+    return False
+
+
 def _sample_rows(snapshots) -> int:
-    """Reach a differing page boundary, or the first row of a common page."""
+    """Reach the first distinguishing bag size or page boundary."""
+    # One value twice still has the same mean. Add a third value
+    # to distinguish a changed deduplication key or a missing DISTINCT.
+    if any(_distinct_mean(s) for s in snapshots):
+        return 3
     left, right = map(_page_interval, snapshots)
     if left is None or right is None:
         return 2

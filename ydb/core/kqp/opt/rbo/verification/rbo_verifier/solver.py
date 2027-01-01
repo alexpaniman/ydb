@@ -1,6 +1,6 @@
 """Interpret the residual proof obligations and classify the evidence.
 
-Check the model domain first, then the semantic mismatch. A heuristic
+Check the model domain before proving agreement. A heuristic
 may provide a concrete witness or a sufficient proof, never a verdict
 from a failed attempt. Each exact portfolio must cover the full mismatch.
 """
@@ -121,6 +121,23 @@ class _ComparisonSolver:
         reason = "could not rule out a model-domain exclusion: " + (answer.reason or "solver returned unknown")
         return SolverQuery("unknown", {}, reason, QueryPhase.DOMAIN)
 
+    def try_mean_witness(self) -> SolverQuery | None:
+        """A fixed input can discharge its own rounding guard much faster.
+
+        A grouped AVG can make even the all-input domain check expensive.
+        As in _reachable_exclusion, replay must rule out every exclusion
+        and any shared outcome on the same input. A failed trial conveys
+        no information about the domain or the mismatch.
+        """
+        problem = self.problem
+        if (not self.requested or problem.semantic_proof or problem.witness_check is not WitnessCheck.DISJOINT
+                or not problem.soundness_exclusions):
+            return None
+        hint = witness_search.integer_mean_triple(problem, fixed_group=True)
+        if hint is None or not (budget := self.budget.share(2, 6800)):
+            return None
+        return replay.confirm_witness(problem, self.solver, self.requested, budget, ground_hint=hint, first_visit=True)
+
     def _reachable_exclusion(self) -> SolverQuery:
         # A failing guard on one database rules out a universal proof.
         # Another database can still witness a mismatch if every guard
@@ -228,6 +245,8 @@ def query_solver(
     """Check the current script, including any extra assumptions, without issuing a verdict."""
     problem.require_comparison()
     session = _ComparisonSolver(problem, solver, requested_values, timeout_ms)
+    if (answer := session.try_mean_witness()) is not None:
+        return answer
     if (answer := session.check_domain()) is not None:
         return answer
     if problem.semantic_proof:

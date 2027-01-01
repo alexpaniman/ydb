@@ -302,9 +302,11 @@ class _Search:
         choices = self.problem.script.quantified_choice_dependencies((self.predicate,))
         return tuple(smt.eq(c, v) for c, v in initial_schedule(choices, self.predicate).items())
 
-    def trials(self, ground_hint: smt.Term | None) -> Iterator[_Trial]:
+    def trials(self, ground_hint: smt.Term | None, *, first_visit=False) -> Iterator[_Trial]:
         if ground_hint is not None:
-            yield self._trial("single_double_input", ground_hint, ground=True)
+            visit = self.initial_schedule if first_visit else ()
+            kind = "integer_mean_input" if first_visit else "single_double_input"
+            yield self._trial(kind, ground_hint, *visit, ground=True)
             return
 
         problem = self.problem
@@ -316,6 +318,10 @@ class _Search:
                 if budget := self.budget.share(4, 2000):
                     probe = replace(self, budget=budget)
                     yield probe._trial(name, pins, *self.initial_schedule, ground=True)
+        if binary64 and (triple := witness_search.integer_mean_triple(problem)) is not None:
+            if budget := self.budget.share(2, 4000):
+                probe = replace(self, budget=budget)
+                yield probe._trial("integer_mean_input", triple, *self.initial_schedule, ground=True)
         if binary64 and (pair := witness_search.double_pair(problem)) is not None:
             initial = self.initial_schedule
             # AVG already got a separate one-row search budget. For
@@ -369,7 +375,7 @@ class _Search:
 
 def confirm_witness(
     problem: Problem, solver: str | Path, requested: RequestedValues, budget: SolverBudget,
-    *, ground_hint: smt.Term | None = None,
+    *, ground_hint: smt.Term | None = None, first_visit: bool = False,
 ) -> SolverQuery | None:
     """Prove that a concrete input distinguishes the plans for every interpretation.
 
@@ -390,7 +396,7 @@ def confirm_witness(
     observations = tuple(dict.fromkeys((*problem.witness_values(), *requested)))
     search = _Search(problem, solver, budget, predicate, observations)
     first = None
-    for trial in search.trials(ground_hint):
+    for trial in search.trials(ground_hint, first_visit=first_visit):
         if witness := search.confirm(trial):
             return witness
         if first is None and trial.answer.status == "sat":

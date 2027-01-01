@@ -226,6 +226,12 @@ def replay_facts(primitives: Primitives) -> smt.Term:
             facts.append(smt.eq(functions["add"](exact_bits(x), exact_bits(y)), exact_bits(6)))
         for x, y in ((5, 2), (6, 3)):
             facts.append(smt.eq(functions["div"](exact_bits(x), exact_bits(y)), exact_bits(x / y)))
+        # An integer AVG with exact proper subtotals converts the sum
+        # once. The probes (1,1,1), (1,1,4) and (1,2,3) use sums 3 or 6.
+        if "from_Int64" in functions:
+            for total in (3, 6):
+                facts.append(smt.eq(functions["from_Int64"](smt.int_value(total)), exact_bits(total)))
+            facts.append(smt.eq(functions["div"](exact_bits(3), exact_bits(3)), exact_bits(1)))
     if "sqrt" in functions and "div" in functions:
         # A singleton Welford state finishes with sqrt(+0 / +0).
         # Two copies of the same small integer instead give sqrt(+0).

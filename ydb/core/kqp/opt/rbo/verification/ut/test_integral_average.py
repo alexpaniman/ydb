@@ -56,6 +56,53 @@ def snapshot(source_type, nullable, grouped=False, split=False, binary64=False):
 
 
 class IntegralAverageTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_integer_distinct_loss_needs_three_contributions(self):
+        from .test_logical_congruence import split_distinct_pair
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.solver import replay_input
+
+        original, split = split_distinct_pair(False, distinct="avg")
+        scan, group = original.plan.nodes
+        mean, companion = group.aggregates
+        changed = replace(group, aggregates=(replace(mean, distinct=False), companion))
+        faulty = replace(original, plan=replace(original.plan, nodes=(scan, changed)))
+
+        def problem(rows):
+            return build_transformation_pair_problem(
+                faulty, split, rows, observation_snapshot=original, explicit_rows=True)
+
+        # With one or two contributions removing DISTINCT preserves
+        # the mean, even when both arguments are the same integer.
+        self.assertIsNone(build_transformation_pair_problem(
+            faulty, split, 10**18, observation_snapshot=original, structural_only=True))
+        verdict = solve(problem(3), SOLVER, 3, 10000)
+        self.assertEqual(verdict.status, "COUNTEREXAMPLE", verdict.reason)
+        self.assertEqual(sorted(row["x"] for row in verdict.witness["t"]), [1, 1, 4])
+        self.assertEqual(verdict.witness_method, "binary64_ground_replay")
+        check = replay_input(problem(3), SOLVER, verdict.witness, timeout_ms=10000)
+        self.assertEqual(check.status, "COUNTEREXAMPLE", check.reason)
+
+        # A fixed database outside the compact model cannot borrow
+        # the small trial or bypass its own proper-subtotal check.
+        rounded = [{"x": n, "k": None, "v": None} for n in (1, 1, 1 << 53)]
+        blocked = replay_input(problem(3), SOLVER, {"t": rounded}, timeout_ms=10000)
+        self.assertEqual(blocked.status, "UNKNOWN")
+        self.assertIsNone(blocked.witness)
+
+        # Neither side now has a DISTINCT flag. The deduplication
+        # feeding a partial AVG must also trigger a three-row sample.
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
+        plans = {"before": faulty, "after": split, "anchor": original}
+        args = ["before", "after", "--observation", "anchor", "--diagnostic-transformation-pair",
+                "--rows", str(10**18), "--timeout-ms", "12000", "--solver", str(SOLVER)]
+        _, report = cli.run(args, native_loader=lambda path: (plans[path.name], path.name))
+        self.assertEqual(report["status"], "COUNTEREXAMPLE", report)
+        self.assertEqual(report["witness_row_bound"], 3)
+        self.assertEqual(report["row_bound"], 10**18)
+        _, limited = cli.run([*args, "--table-rows", "t=2"], native_loader=lambda path: (plans[path.name], path.name))
+        self.assertNotEqual(limited["status"], "COUNTEREXAMPLE")
+        self.assertNotIn("witness", limited)
+
     def test_equal_average_inputs_can_round_differently_at_five_rows(self):
         x = (1 << 54) // 5 + 3
         for value in (x, -x, x - 1, 0):
