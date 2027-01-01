@@ -8,8 +8,17 @@ SAT says nothing about the exact arithmetic, even on a concrete database.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 
 from . import decimal, floating_casts, smt
+
+
+class Abstraction(Enum):
+    """Which integer operators to forget in addition to recorded calls."""
+
+    CALLS = frozenset()
+    NONLINEAR = frozenset(("*", "div", "mod"))
+    INTEGER = frozenset(("+", "-", "*", "div", "mod"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,14 +58,16 @@ class ArithmeticProof:
             self.promotions.add((value, source, target))
         return self._record(result, (value,), "IntegerToFloat", source, target)
 
-    def abstract_mismatch(self, script: smt.Script, predicate: smt.Term, *, calls_only: bool = False) -> smt.Term | None:
+    def abstract_mismatch(
+        self, script: smt.Script, predicate: smt.Term, abstraction: Abstraction,
+    ) -> smt.Term | None:
         """Replace pure operations in a separate, quantifier-free copy.
 
-        Preserve both source and destination types. In the Decimal portfolio
-        also abstract integer operations keyed by name and arity. Add no
-        assumptions to the original script.
+        Preserve both source and destination types. Integer operators use
+        different functions by name and arity. Add no assumptions to the
+        original script.
         """
-        if not self._calls:
+        if not self._calls and abstraction is Abstraction.CALLS:
             return None
         functions: dict[tuple[str, ...], smt.Function] = {}
         rewritten: dict[int, smt.Term] = {}
@@ -78,7 +89,7 @@ class ArithmeticProof:
             args = tuple(rewritten[id(child)] for child in children)
             if call:
                 key = call.signature
-            elif not calls_only and term.operation in {"+", "-", "*", "div", "mod"}:
+            elif term.operation in abstraction.value:
                 key = (term.operation, str(len(args)))
             else:
                 rewritten[id(term)] = (

@@ -6,7 +6,7 @@ import struct
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, floating_casts, smt, smt_process
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.arithmetic_proof import ArithmeticProof
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.arithmetic_proof import Abstraction, ArithmeticProof
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import infer_expression
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SnapshotError, ValueType
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import INTEGER_TYPES, integer_bounds
@@ -58,7 +58,7 @@ class FloatingCastTest(unittest.TestCase):
             right = floating.exact_bits(1) if constant else proof.promote_integer(y, source, target)
             mismatch = smt.not_(smt.eq(left, right))
             if abstract:
-                mismatch = proof.abstract_mismatch(script, mismatch, calls_only=True)
+                mismatch = proof.abstract_mismatch(script, mismatch, Abstraction.CALLS)
             script.assert_term(smt.and_(smt.eq(x, smt.ONE), smt.eq(x, y)))
             script.assert_obligation(mismatch)
             return smt_process.run_solver(SOLVER, script.render(timeout_ms=3000), 5).stdout.strip()

@@ -11,6 +11,7 @@ from typing import Callable, TypeAlias
 
 from . import logical_scalar, smt
 from .analysis import AnalyzedPlan, ValidatedPlan, analyze_validated
+from .arithmetic_proof import Abstraction
 from .bounds import RowBound, at_most_rows, cap_tables_at_one
 from .errors import RelationError, VerificationError
 from .ir import Aggregate, Project, Snapshot, query_parameters, snapshot_expressions
@@ -231,15 +232,19 @@ class Evaluation:
         if self.database.row_bound != expected:
             raise VerificationError("encoded database does not match the comparison domain")
         scalar = self.scalar
-        # For a join reorder the same rounded keys can occur on both
-        # sides. First try to prove the entire mismatch impossible for
-        # any shared conversion. SAT here cannot supply a witness.
+        # A join can preserve the arguments of expensive operations.
+        # Prove the whole mismatch impossible for every interpretation
+        # of those operations. SAT here cannot supply a witness.
+        abstract = None
         if scalar.arithmetic_proof.promotions:
             abstract = scalar.arithmetic_proof.abstract_mismatch(
-                scalar.script, mismatch.counterexample, calls_only=True)
-            if abstract is not None:
-                proof = ScheduleProof((MismatchBranch("shared_arithmetic_calls", abstract),))
-                mismatch = replace(mismatch, sufficient_proofs=(proof, *mismatch.sufficient_proofs))
+                scalar.script, mismatch.counterexample, Abstraction.CALLS)
+        elif len(self.database.witness) > 1 and not mismatch.sufficient_proofs:
+            abstract = scalar.arithmetic_proof.abstract_mismatch(
+                scalar.script, mismatch.counterexample, Abstraction.NONLINEAR)
+        if abstract is not None:
+            proof = ScheduleProof((MismatchBranch("shared_arithmetic_calls", abstract),))
+            mismatch = replace(mismatch, sufficient_proofs=(proof, *mismatch.sufficient_proofs))
         if scalar.text_functions:
             scalar.text_literals.constrain(scalar.script, scalar.text_functions, self.database.witness, scalar.parameters)
         return assemble_problem(

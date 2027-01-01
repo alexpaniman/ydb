@@ -10,6 +10,7 @@ from itertools import combinations
 from typing import TYPE_CHECKING
 
 from . import smt
+from .arithmetic_proof import Abstraction
 from .outcomes import MismatchBranch, ScheduleProof
 from .value_transport import select_scalar
 
@@ -144,7 +145,7 @@ def empty_results(left: Outcome, right: Outcome, scalar: Encoder) -> SchedulePro
     if left.error != smt.FALSE or right.error != smt.FALSE:
         return None
     present = smt.or_(*(row.present for outcome in (left, right) for row in outcome.relation.rows))
-    abstract = scalar.arithmetic_proof.abstract_mismatch(scalar.script, present, calls_only=True)
+    abstract = scalar.arithmetic_proof.abstract_mismatch(scalar.script, present, Abstraction.CALLS)
     if abstract is None:
         return None
     a, b = _zero_schedule(left), _zero_schedule(right)
@@ -188,7 +189,7 @@ def single_row_comparison(left: Outcome, right: Outcome, scalar: Encoder) -> Sch
 
     residual = _optional_row_mismatch(left, right, scalar)
     abstract = scalar.arithmetic_proof.abstract_mismatch(
-        scalar.script, smt.or_(*(b.predicate for b in residual)),
+        scalar.script, smt.or_(*(b.predicate for b in residual)), Abstraction.INTEGER,
     )
     return ScheduleProof(
         checks, residual,

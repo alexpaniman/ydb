@@ -7,6 +7,7 @@ FORK_SUBTESTS()
 SPLIT_FACTOR(4)
 
 TEST_SRCS(
+    test_arithmetic_proof.py
     test_average_limits.py
     test_boolean_lookup.py
     test_cardinality_projection.py

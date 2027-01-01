@@ -1398,6 +1398,15 @@ adjacent input values at `2^24` and `2^53`. Discovery and replay always
 use the exact casts. The [function tests](ut/test_floating_casts.py) and
 [join regression](offline/tests/test_history.py) cover both directions.
 
+For multi-table comparisons the verifier can also forget integer
+products, quotients and remainders in the complete mismatch. It keeps
+addition, subtraction and comparisons, and uses distinct functions for
+`*`, `div` and `mod`. Equal arguments therefore suffice to prove the same
+derived value without expanding nonlinear arithmetic. This check also
+requires UNSAT. The [arithmetic tests](ut/test_arithmetic_proof.py) cover
+an arbitrary function that breaks commutativity and real changes in the
+operator or divisor. Only the exact check can yield a witness.
+
 ### Boolean comparisons and ordering
 
 The strict order on present Boolean values is `FALSE < TRUE`. Both
