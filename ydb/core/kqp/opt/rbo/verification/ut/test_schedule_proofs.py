@@ -17,7 +17,9 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_prob
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
     replay as replay_checks, smt_process, solver as verdicts, witness_search,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, ordinal_proof, relation, smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
+    family_comparison, floating, ordinal_proof, relation, small_result, smt, verify,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SortOrder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness_policy import ModelSemantics
@@ -817,6 +819,63 @@ class ScheduleProofTest(unittest.TestCase):
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class SingleRowScheduleProofTest(unittest.TestCase):
+    @patch.object(family_comparison, "_MIN_ENDPOINT_BAG_COMPARISON_PAIRS", 0)
+    def test_sparse_bag_proof_preserves_multiplicity_and_nulls(self):
+        for change in ("same", "duplicate", "missing", "null", "value"):
+            with self.subTest(change=change):
+                script = smt.Script()
+                flag = script.fresh_constant("live", smt.BOOL)
+                one = Value("Int64", smt.FALSE, smt.ONE)
+                primary = relation.Row(flag, {"x": one})
+                other = relation.Row(smt.not_(flag), {"x": replace(one, is_null=smt.TRUE)})
+                first = primary
+                if change == "missing":
+                    first = replace(primary, present=smt.FALSE)
+                elif change in ("null", "value"):
+                    different = replace(one, value=smt.ZERO, is_null=smt.bool_value(change == "null"))
+                    first = replace(primary, values={"x": different})
+
+                def bag(*rows):
+                    return relation.single(relation.Relation((Column("x", "Int64", True),), rows))
+
+                right = bag(other, first, first) if change == "duplicate" else bag(other, first)
+                mismatch = family_comparison.endpoint_bag_mismatch(bag(primary, other), right, Encoder(script))
+                item = assemble_problem(script, {}, mismatch, [], row_bound=2)
+                proof, = item.sufficient_proofs
+                self.assertEqual(proof.checks[0].name, "multiple_rows")
+                self.assertFalse(proof.residual)
+                result = self._compare(item, "unsat" if change == "same" else "sat")
+                if change == "same":
+                    self.assertEqual(result.phase, "all_schedules")
+
+    def test_empty_result_requires_success_and_enabledness_and_keeps_real_division(self):
+        for change in ("empty", "error", "disabled", "visible", "opaque_only"):
+            with self.subTest(change=change):
+                script = smt.Script()
+                scalar = Encoder(script)
+                x = script.fresh_constant("x", smt.INT)
+                script.assert_global(smt.eq(x, smt.ZERO))
+                quotient = scalar.arithmetic_proof.divide(x, smt.int_value(3), "Decimal(7,2)", "Int32")
+                gate = smt.eq(quotient, smt.ZERO)
+                if change == "opaque_only":
+                    # The relaxed division may choose a nonzero result.
+                    gate = smt.not_(gate)
+                elif change != "visible":
+                    gate = smt.and_(gate, smt.lt(x, smt.ZERO))
+                one = Value("Int64", smt.FALSE, smt.ONE)
+                left = self._sorted(script, (gate,) * 4, (one,) * 4,
+                                    error=smt.bool_value(change == "error"))
+                if change == "disabled":
+                    left = relation.RelationFamily((replace(left.outcomes[0], enabled=smt.FALSE),))
+                right = self._sorted(script, (smt.FALSE,) * 4, (one,) * 4)
+                comparison = relation.family_mismatch(left, right, scalar)
+                item = assemble_problem(script, {}, comparison, [], row_bound=2)
+                if change != "error":
+                    self.assertEqual(item.sufficient_proofs[0].checks[0].name, "nonempty_abstract_result")
+                result = self._compare(item, "unsat" if change in ("empty", "opaque_only") else "sat")
+                if change == "empty":
+                    self.assertEqual(result.phase, "all_schedules")
+
     @staticmethod
     def _sorted(script, guards, payloads, *, error=smt.FALSE, reverse=False):
         rows = tuple(relation.Row(g, {"x": v}) for g, v in zip(guards, payloads, strict=True))
@@ -831,7 +890,7 @@ class SingleRowScheduleProofTest(unittest.TestCase):
         self.assertEqual(result.status, expected)
         return result
 
-    @patch.object(ordinal_proof, "_MAX_ORDINALS", 2)
+    @patch.object(small_result, "_SMALL_SORT_LIMIT", 2)
     def test_exact_residual_for_sparse_reordered_nullable_rows_and_errors(self):
         for change in ("same", "absence", "value", "null", "error", "both_error", "empty"):
             with self.subTest(change=change):
@@ -858,7 +917,7 @@ class SingleRowScheduleProofTest(unittest.TestCase):
                 if change in {"absence", "null", "value"}:
                     self.assertEqual(result.values, {flag.atom: True})
 
-    @patch.object(ordinal_proof, "_MAX_ORDINALS", 2)
+    @patch.object(small_result, "_SMALL_SORT_LIMIT", 2)
     def test_two_live_rows_or_missing_zero_execution_rejects_reduction(self):
         for change in ("multiple", "other_execution", "no_execution"):
             with self.subTest(change=change):
@@ -936,12 +995,12 @@ class SingleRowScheduleProofTest(unittest.TestCase):
         guard = smt.or_(partial, smt.eq(outcome.choices[0].term, smt.ONE))
         outcome = replace(outcome, enabled=smt.and_(outcome.enabled, guard))
         exact = smt.instantiate_choices(outcome.enabled, {c.term: smt.ZERO for c in outcome.choices})
-        reduced = ordinal_proof._zero_schedule(outcome)
+        reduced = small_result._zero_schedule(outcome)
         count = smt.add(*(smt.ite(p, smt.ONE, smt.ZERO) for p in present))
         different = smt.and_(smt.lt(count, smt.int_value(2)), smt.not_(smt.eq(exact, reduced)))
         self.assertEqual(verify.query_solver(one_query(script, different), SOLVER, timeout_ms=5000).status, "unsat")
 
-    @patch.object(ordinal_proof, "_MAX_ORDINALS", 2)
+    @patch.object(small_result, "_SMALL_SORT_LIMIT", 2)
     def test_stronger_arithmetic_can_only_prove_and_never_report_a_witness(self):
         for change in ("congruent", "commute", "different", "scale", "divisor_type"):
             with self.subTest(change=change):

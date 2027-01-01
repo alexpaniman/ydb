@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Mapping
 
-from . import ordinal_proof, smt
+from . import ordinal_proof, small_result, smt
 from .observation import live_row_indices, outcome_equal_matrix, same_observation
 from .outcomes import FamilyMismatch, MismatchBranch, language_mismatch
 
@@ -48,20 +48,25 @@ def compare_normalized(
     """Bind the proof and the diagnostic matrix to the same executions."""
     equal = outcome_equal_matrix(left, right, scalar, ordered)
     mismatch = _family_mismatch(left, right, scalar, ordered, equal)
-    if len(left.outcomes) == len(right.outcomes) == 1:
-        a, b = left.outcomes[0], right.outcomes[0]
-        if (ordered and max(len(a.choices), len(b.choices)) >= 3
-                or max(len(a.relation.rows), len(b.relation.rows)) >= 4):
-            # Finding a different number of rows often avoids a search over
-            # tie orders or wide join payloads. Even the counts may depend on
-            # choices or belong to a failing execution. This is only a hint.
-            def size(o: Outcome) -> smt.Term:
-                return smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in o.relation.rows))
-
-            hint = smt.not_(smt.eq(size(a), size(b)))
-            if hint != smt.FALSE:
-                mismatch = replace(mismatch, count_hint=hint)
     return FamilyComparison(left, right, ordered, equal, mismatch)
+
+
+def _count_hint(left: Outcome, right: Outcome, ordered: bool) -> smt.Term | None:
+    """A search suggestion for expensive tie orders or wide join payloads.
+
+    Counts can depend on choices or belong to a failing execution. The
+    solver must check the actual mismatch on any proposed input.
+    """
+    slots = max(len(left.relation.rows), len(right.relation.rows))
+    choices = max(len(left.choices), len(right.choices))
+    if slots > 36 or not (slots >= 4 or ordered and choices >= 3):
+        return None
+
+    def size(o: Outcome) -> smt.Term:
+        return smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in o.relation.rows))
+
+    hint = smt.not_(smt.eq(size(left), size(right)))
+    return None if hint == smt.FALSE else hint
 
 
 def _family_mismatch(
@@ -76,7 +81,7 @@ def _family_mismatch(
     single = None
     if ordered and not universal and len(left.outcomes) == len(right.outcomes) == 1:
         a, b = left.outcomes[0], right.outcomes[0]
-        single = ordinal_proof.single_row_comparison(a, b, scalar)
+        single = small_result.single_row_comparison(a, b, scalar)
         if a.choices and b.choices and all(c.candidate is not None for c in a.choices):
             same_rows = ordinal_proof.aligned_sequences(a.relation, b.relation, scalar)
             if same_rows is not None:
@@ -84,8 +89,13 @@ def _family_mismatch(
     mismatch = language_mismatch(
         left.outcomes, right.outcomes, left_to_right_equal, universal=universal, aligned_observation=aligned,
     )
-    if single is not None:
-        mismatch = replace(mismatch, sufficient_proofs=(single, *mismatch.sufficient_proofs))
+    if len(left.outcomes) == len(right.outcomes) == 1:
+        a, b = left.outcomes[0], right.outcomes[0]
+        proof = single or small_result.empty_results(a, b, scalar)
+        if proof is not None:
+            mismatch = replace(mismatch, sufficient_proofs=(proof, *mismatch.sufficient_proofs))
+        elif (hint := _count_hint(a, b, ordered)) is not None:
+            mismatch = replace(mismatch, count_hint=hint)
     if universal or mismatch.preferred_branches:
         return mismatch
     preferred = _preferred_keyed_mismatch_branches(left, right, scalar, ordered)

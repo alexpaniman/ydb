@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Callable
 
-from . import construction, floating, ordering, smt
+from . import construction, floating, ordering, small_result, smt
 from .comparison_proofs import FamilyComparison, compare_normalized
 from .errors import RelationError
 from .observation import outcome_equal_matrix, relations_equal
@@ -262,7 +262,8 @@ def endpoint_bag_mismatch(
     # a differing count necessarily identifies an existing present row value.
     predicate = smt.not_(smt.eq(multiplicity(lrel, lrows), multiplicity(rrel, rrows)))
     branch = MismatchBranch("endpoint_bag_multiplicity", predicate)
-    return FamilyMismatch((branch,), preferred_branches=(branch,))
+    sparse = small_result.sparse_bags(left.outcomes[0], right.outcomes[0], scalar)
+    return FamilyMismatch((branch,), preferred_branches=(branch,), sufficient_proofs=(sparse,) if sparse else ())
 
 
 def family_mismatch(

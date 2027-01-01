@@ -1321,9 +1321,9 @@ Positions can contain gaps, so LIMIT and OFFSET still count present
 predecessors. [Sort tests](ut/test_sort.py) compare the complete
 sequence and page languages with direct permutation enumeration.
 
-### When a sort can return at most one row
+### Empty and single-row results
 
-The [single-row comparison](rbo_verifier/ordinal_proof.py) checks three
+The [single-row comparison](rbo_verifier/small_result.py) checks three
 facts before replacing a sequence comparison with an optional row.
 
 1. The error flag, slot presence, NULL flags and payloads have no
@@ -1354,6 +1354,21 @@ rules out an exact mismatch. SAT or UNKNOWN requires the exact branches.
 The [tests](ut/test_schedule_proofs.py) include a spurious mismatch when
 commutativity is forgotten and genuine differences from changing scale
 or the divisor type.
+
+Two related checks can only prove equivalence. If either check fails,
+the original comparison remains intact.
+
+* For two unconditional, choice-free bags, the verifier can first rule
+  out multiple rows and then compare status, presence and payload. The
+  bound counts slots before selecting a payload, so even two identical
+  rows prevent this reduction. The original multiplicity query keeps
+  its private tuple variables. No such variable occurs in the proof.
+* For one always-successful outcome per side, the verifier can ask if
+  any slot can be present on either side under **any** choices, even
+  ignoring schedule guards and abstracting registered arithmetic calls.
+  UNSAT means every execution returns the empty result. It must still
+  prove that the zero assignment enables an execution on **both** sides.
+  An empty set of executions does not establish an empty result.
 
 The same argument applies when a join compares promoted integers.
 The [encoder](rbo_verifier/evaluation.py) can try a separate copy of the
@@ -1656,6 +1671,7 @@ unchanged; the proof still must rule them out. Counterexample output includes a
 | [value_transport.py](rbo_verifier/value_transport.py), [stages.py](rbo_verifier/stages.py) | Explicit scalar/physical-state/proof-hint transport, task execution, routing, locality, and occurrence/certificate propagation. |
 | [sort_strategy.py](rbo_verifier/sort_strategy.py) | Pure cost/certificate-based encoding selection; choosing an encoding still affects the trusted proof path. |
 | [ordinal_proof.py](rbo_verifier/ordinal_proof.py), [outcomes.py](rbo_verifier/outcomes.py) | Candidate execution checks, slot alignment, choice correspondence and comparison of outcome languages. |
+| [small_result.py](rbo_verifier/small_result.py) | Prerequisites and residual comparisons for empty and single-row results. |
 | [Sort network](rbo_verifier/sort_network.py), [typed terms](rbo_verifier/smt.py), [SMT renderer](rbo_verifier/smt_render.py) | Exact network topology, term ownership, local bindings, structural sharing and SMT serialization. |
 | [Admission](rbo_verifier/admission.py), [bounds](rbo_verifier/bounds.py), [methods](rbo_verifier/methods.py) | Check the observation and the input domain. Distinguish reductions, diagnostics and replay. |
 | [Pair construction](rbo_verifier/verify.py), [bundles](rbo_verifier/bundle.py), [evaluation](rbo_verifier/evaluation.py) | Select reductions or explicit evaluation. Share inputs and collect mandatory exclusions for every result slot. |
