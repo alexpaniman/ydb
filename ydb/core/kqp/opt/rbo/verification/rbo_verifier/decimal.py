@@ -734,6 +734,18 @@ def alignment_supported(left_type: str, right_type: str) -> bool:
     return conversion is None or _cast_supported(conversion[1], conversion[2])
 
 
+def exact_alignment(left_type: str, right_type: str) -> bool:
+    """Whether comparison can align the operands without rounding or saturation."""
+    try:
+        conversion = _alignment_conversion(left_type, right_type)
+    except ValueError:
+        return False
+    if conversion is None:
+        return True
+    _, source, target = conversion
+    return target.integral_digits >= source.integral_digits and target.scale >= source.scale
+
+
 def _alignment_conversion(left_type: str, right_type: str) -> tuple[int, Type, Type] | None:
     left_decimal = parse_type(left_type)
     right_decimal = parse_type(right_type)

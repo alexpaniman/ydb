@@ -5210,6 +5210,23 @@ The reduced body must still be repeatable for the smaller parameter tuple.
 The final membership test compares each occurrence's own `x` to the
 selected values using ordinary equality.
 
+For a projected `IN`, a left join to distinct eligible elements must
+match **at most one** element per probe. [Decimal alignment](rbo_verifier/decimal.py)
+can saturate two distinct coefficients to the same infinity. The
+[marker proof](rbo_verifier/boolean_lookup.py) requires exact alignment
+when the marker is unique by element. A mark join or semijoin can
+consume multiple hits without multiplying the outer row. Their comparisons
+still use the actual alignment, including any saturation.
+
+On a miss, the result is NULL if any eligible member is NULL or a NULL
+needle sees a nonempty set. An ordinary `x = x` can test presence only
+when every present input compares equal to itself. For a Decimal needle
+the proof traces copies to an integer cast, which can return infinity
+but never NaN. Otherwise the proof uses a direct presence test. A NaN
+needle is present and may miss every member. A copied NaN **parameter**
+must still retrieve its own group. The [row checks](ut/test_boolean_lookup.py)
+exercise all three distinctions.
+
 A grouped Boolean lookup can carry the parameters as inner columns if
 every disjunct that passes the filter fixes the same complete tuple by
 equality. The [expansion](rbo_verifier/boolean_lookup.py) retains

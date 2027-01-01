@@ -3,6 +3,7 @@
 import unittest
 from dataclasses import replace
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.boolean_lookup import (
     bound_boolean_filters, membership_values, sibling_probes,
@@ -149,3 +150,66 @@ class BooleanLookupTest(unittest.TestCase):
         self.check(initial, direct, bound=1)
         wrong = change(direct, both, columns=(both.columns[0], Projection("extra", field(first.binding))))
         self.check(initial, wrong, witness={"A": [{"k": 1, "v": 2}], "B": [], "C": [{"k": 1, "v": 2}]})
+
+    def test_present_decimal_nan_is_a_miss_even_against_a_nonempty_set(self):
+        initial = source(lookup="Decimal(5,2)", member="Decimal(8,3)", projected=True)
+        after, = membership_values(ValidatedPlan(initial), LARGE, compact=True)
+        self.check(initial, after)
+        computed = next(n for n in after.plan.nodes if isinstance(n, Project)
+                        and any(c.output == "hit" for c in n.columns))
+
+        def incorrect(term):
+            if term == Expr("exists", (field("x"),)):
+                equality = Expr("eq", (field("x"), field("x")))
+                fallback = Expr("literal", result_type="Bool", nullable=False, value=False)
+                return Expr("if_present", (equality, Expr("bound", depth=0), fallback),
+                            result_type="Bool", nullable=False)
+            return replace(term, args=tuple(incorrect(a) for a in term.args))
+
+        fields = tuple(replace(c, expression=incorrect(c.expression)) for c in computed.columns)
+        wrong = change(after, computed, columns=fields)
+        self.check(initial, wrong, witness={"A": [{"k": 1, "v": decimal.NAN}], "B": [{"k": 1, "v": 0}]})
+
+    def test_required_decimal_parameter_can_still_be_nan(self):
+        initial = source(projected=True)
+        key = Column("k", "Decimal(7,1)", False)
+        tables = tuple(replace(t, columns=(key, t.columns[1])) for t in initial.tables)
+        initial = replace(initial, tables=tables)
+        after, = membership_values(ValidatedPlan(initial), LARGE, compact=True)
+        self.check(initial, after)
+        hit, = (n for n in after.plan.nodes if isinstance(n, Join) and n.kind == "left" and len(n.keys) == 2)
+        link, member = hit.keys
+        self.assertTrue(link.equal_nulls)
+        self.assertFalse(member.equal_nulls)
+        wrong = change(after, hit, keys=(replace(link, equal_nulls=False), member))
+        rows = {name: [{"k": decimal.NAN, "v": 7}] for name in ("A", "B")}
+        self.check(initial, wrong, witness=rows)
+
+    def test_integer_cast_to_decimal_is_reflexive_even_on_overflow(self):
+        initial = source(lookup="Decimal(5,2)", member="Decimal(8,2)", projected=True)
+        a = read("A", "k", "input")
+        value = Expr("cast_decimal", (field("input"),), source_type="Int64", result_type="Decimal(5,2)", nullable=True)
+        cast = Project("cast", a.id, (Projection("k", field("k")), Projection("x", value)), False)
+        _, b, use = initial.plan.nodes
+        initial = replace(initial, tables=(table("A", "Int64"), initial.tables[1]),
+                          plan=replace(initial.plan, nodes=(a, cast, b, replace(use, input=cast.id))))
+        after, = membership_values(ValidatedPlan(initial), LARGE, compact=True)
+        self.check(initial, after)
+
+    def test_saturated_members_are_not_unique_matches(self):
+        # With one integral digit after alignment, 10 and 11 both
+        # compare equal to positive infinity. DISTINCT keeps both.
+        lookup, narrow, wide = "Decimal(35,34)", "Decimal(1,0)", "Decimal(34,0)"
+        self.assertTrue(decimal.exact_alignment(lookup, narrow))
+        self.assertFalse(decimal.exact_alignment(lookup, wide))
+        small = source(lookup=lookup, member=narrow, projected=True)
+        initial = source(lookup=lookup, member=wide, projected=True)
+        self.assertFalse(list(membership_values(ValidatedPlan(initial), LARGE, compact=True)))
+        left, = membership_values(ValidatedPlan(small), LARGE, compact=True)
+        wrong = replace(left, tables=initial.tables)
+        rows = {"A": [{"k": 1, "v": decimal.INF}], "B": [{"k": 1, "v": n} for n in (10, 11)]}
+        self.check(initial, wrong, witness=rows)
+        # A semijoin emits the probe only once, even on multiple hits.
+        positive = source(lookup=lookup, member=wide)
+        semi, = membership_values(ValidatedPlan(positive), LARGE, compact=True)
+        self.check(positive, semi)

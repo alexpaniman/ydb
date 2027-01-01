@@ -10,6 +10,7 @@ Every candidate must be validated and compared with the complete target.
 
 from dataclasses import replace
 
+from . import decimal
 from .analysis import ValidatedPlan
 from .grouped_lookup import bind_inner, filtered_parameter_rows, inner_group_key
 from .ir import (
@@ -22,9 +23,10 @@ from .lateral_expansion import (
 )
 from .logical_congruence import input_cardinality_bound
 from .subquery_rules import (
-    bag_consumer, bag_observed_nodes, conjunction, copy_column, fresh_names, inline_binding, terminal_lookup_slice,
+    bag_consumer, bag_observed_nodes, conjunction, copy_column, fresh_names, inline_binding,
+    parameter_keys, terminal_lookup_slice,
 )
-from .types import BOOL, INTEGER_TYPES, STRING_TYPES, is_decimal_type, key_matches_itself
+from .types import BOOL, INTEGER_TYPES, STRING_TYPES, equality_comparison_compatible, is_decimal_type, is_exact_group_type
 
 
 _TRUE = Expr("literal", result_type=BOOL, nullable=False, value=True)
@@ -71,7 +73,7 @@ def closed_boolean_input(validated, root, nodes, consumers):
             return False
         if isinstance(node, Aggregate):
             if (node.phase != "undefined" or node.distinct_all
-                    or any(validated.schemas[node.input][k].type not in INTEGER_TYPES | STRING_TYPES | {BOOL} for k in node.keys)
+                    or any(not is_exact_group_type(validated.schemas[node.input][k].type) for k in node.keys)
                     or any(t.function != "count" or t.distinct or t.unwrap or t.state is not None for t in node.aggregates)):
                 return False
         elif isinstance(node, Scan):
@@ -170,6 +172,35 @@ def _false_on_missing(optional):
     return Expr("if_present", branches, result_type=BOOL, nullable=False)
 
 
+def _member_equality(sub, *, unique_hit=False):
+    """A marker joined by element must match at most one distinct stored value."""
+    left, right = sub.lookup.type, sub.output.type
+    if not (is_exact_group_type(left) and is_exact_group_type(right) and equality_comparison_compatible(left, right)):
+        return False
+    # DataCompare can saturate many different finite values to infinity.
+    # A semijoin or a mark can observe all hits. A left join to DISTINCT
+    # elements would instead duplicate the probe for each matching value.
+    if unique_hit and (is_decimal_type(left) or is_decimal_type(right)):
+        return decimal.exact_alignment(left, right)
+    return True
+
+
+def _reflexive_needle(nodes, source, lookup):
+    """A Decimal cast of an integer can overflow to infinity, never NaN."""
+    if not is_decimal_type(lookup.type):
+        return True
+    name = lookup.column
+    node = nodes[source]
+    while isinstance(node, (Project, Filter)):
+        if isinstance(node, Project):
+            term = next(c.expression for c in node.columns if c.output == name)
+            if term.kind != "column":
+                return term.kind == "cast_decimal" and term.source_type in INTEGER_TYPES
+            name = term.column
+        node = nodes[node.input]
+    return False
+
+
 def _boolean_consumer(validated, nodes, consumer):
     # A total Boolean lookup is single-valued even for a missing group.
     # An unordered scan can thus feed a terminal slice after this consumer.
@@ -203,12 +234,11 @@ def domain_mark_probes(validated):
     used = expression_columns(sub.predicate)
     parameters = tuple(k for k in sub.dependencies if k in used)
     if (not parameters or not set(parameters).isdisjoint(validated.schemas[sub.root])
-            or any(outer[k].type not in INTEGER_TYPES | STRING_TYPES for k in parameters)):
+            or any(not is_exact_group_type(outer[k].type) for k in parameters)):
         return
     mark_keys = ()
     if isinstance(sub, InSubplan):
-        if (sub.element is not None or sub.lookup.type != sub.output.type
-                or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES
+        if (sub.element is not None or not _member_equality(sub)
                 or not sub.nullable and (sub.lookup.nullable or sub.output.nullable)):
             return
         mark_keys = (JoinKey(sub.lookup.column, sub.output.column),)
@@ -218,7 +248,7 @@ def domain_mark_probes(validated):
     steps = _matching_parameters(validated, sub, outer, names, fresh, inner_keys=False)
     # Reattach NULL parameter tuples by identity. Only the comparison of
     # a needle with an eligible element can contribute SQL UNKNOWN.
-    groups = tuple(JoinKey(k, v, outer[k].nullable) for k, v in names.items())
+    groups = parameter_keys(outer, names)
     optional = isinstance(sub, InSubplan) and sub.nullable
     flag = sub.binding if optional else fresh("flag")
     mark = MarkJoin(fresh("mark"), consumer.input, steps[-1].id, groups, mark_keys, flag)
@@ -252,7 +282,7 @@ def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domai
         return
     sub = sub or plan.subplans[0]
     if (not isinstance(sub, InSubplan) or sub.bound_body or len(sub.consumers) != 1
-            or sub.lookup.type != sub.output.type or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES
+            or not _member_equality(sub)
             or not sub.nullable and (sub.output.nullable or sub.lookup.nullable)
             or any(expr is not None and not _total_probe_expression(expr) for expr in (sub.predicate, sub.element))
             or not sub.dependencies and (sub.predicate or sub.element)):
@@ -276,7 +306,7 @@ def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domai
             return
         parameters = active
     if (not set(sub.dependencies).isdisjoint(validated.schemas[sub.root])
-            or any(outer[k].type not in INTEGER_TYPES | STRING_TYPES for k in parameters)):
+            or any(not is_exact_group_type(outer[k].type) for k in parameters)):
         return
 
     def col(name):
@@ -294,7 +324,7 @@ def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domai
         element = bind_inner(sub.element, names) if sub.element is not None else col(sub.output.column)
         items = Project(fresh("elements"), eligible.id, (*(copy_column(k, k) for k in keys), Projection(member, element)), False)
         hits = Aggregate(fresh("hits"), items.id, (*keys, member), (), "undefined", False)
-        match_keys = tuple(JoinKey(k, v, outer[k].nullable) for k, v in names.items()) + (JoinKey(needle, member),)
+        match_keys = parameter_keys(outer, names) + (JoinKey(needle, member),)
         steps.extend((items, hits))
         counted, groups = hits.id, keys
     else:
@@ -325,6 +355,8 @@ def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domai
             filtered = replace(consumer, input=probe.id, predicate=conjunction([t for t in terms if t != uses[0]]))
             yield inline_binding(validated, sub, nodes | {n.id: n for n in (*steps, probe, filtered)}, fresh)
 
+    if sub.dependencies and not _member_equality(sub, unique_hit=True):
+        return
     if sub.nullable:
         # Even with correlations, a parameter tuple sees at most the original
         # inner rows. The NULL test below compares two exact Uint64 counts.
@@ -369,8 +401,13 @@ def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domai
         steps.append(stats)
         source = stats.id
         if sub.lookup.nullable:
-            # For these reflexive types x = x is TRUE for every present x.
-            missing = Expr("not", (_false_on_missing(Expr("eq", (col(needle), col(needle)))),))
+            if _reflexive_needle(nodes, consumer.input, sub.lookup):
+                present = _false_on_missing(Expr("eq", (col(needle), col(needle))))
+            else:
+                # A present NaN is a miss. Only an actual NULL needle
+                # contributes UNKNOWN on a nonempty right-hand side.
+                present = Expr("exists", (col(needle),))
+            missing = Expr("not", (present,))
             unknown = Expr("or", (unknown, Expr("and", (missing, nonempty))))
         result = Expr("or", (result, Expr("and", (unknown, Expr("null", result_type=BOOL, nullable=True)))))
     bound = Project(fresh("membership"), source, (*(copy_column(k, k) for k in outer), Projection(sub.binding, result)), False)
@@ -397,8 +434,7 @@ def domain_exists_probes(validated, sub=None, *, inner_keys=False):
     if not (closed_boolean_input(validated, consumer.input, nodes, sites) and closed_boolean_input(validated, sub.root, nodes, sites)):
         return
     columns = validated.schemas[consumer.input]
-    if any(columns[d].type not in INTEGER_TYPES | STRING_TYPES and not is_decimal_type(columns[d].type)
-           for d in sub.dependencies):
+    if any(not is_exact_group_type(columns[d].type) for d in sub.dependencies):
         return
     terms = _conjuncts(consumer.predicate) if isinstance(consumer, Filter) else ()
     uses = [term for term in terms if sub.binding in expression_columns(term)]
@@ -415,8 +451,7 @@ def domain_exists_probes(validated, sub=None, *, inner_keys=False):
     matched = steps[-1]
     # A domain is grouped by identity. Even required Decimal keys need
     # identity equality here when the parameter is NaN.
-    attach_keys = tuple(JoinKey(d, k, inner_keys or not key_matches_itself(
-        columns[d].type, columns[d].nullable, equal_nulls=False)) for d, k in names.items())
+    attach_keys = parameter_keys(columns, names, null_safe=inner_keys)
     if direct_test:
         attach = Join(fresh("attach"), consumer.input, matched.id, "left_semi" if uses[0] == binding else "left_anti",
                       attach_keys, _TRUE)
@@ -536,14 +571,14 @@ def _bound_filters(validated, sub, row_bound):
     snapshot = validated.snapshot
     member = ()
     if isinstance(sub, InSubplan):
-        if sub.lookup.type != sub.output.type or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES or sub.element is not None:
+        if not _member_equality(sub) or sub.element is not None:
             return
         member = (JoinKey(sub.lookup.column, sub.output.column),)
     nodes = snapshot.plan.node_map()
     consumer = nodes[sub.consumers[0]]
     if (not isinstance(consumer, Filter) or not bag_consumer(consumer)
             or not bag_observed_nodes(validated, nodes).get(consumer.id)
-            or any(validated.schemas[consumer.input][k].type not in INTEGER_TYPES | STRING_TYPES for k in sub.dependencies)):
+            or any(not is_exact_group_type(validated.schemas[consumer.input][k].type) for k in sub.dependencies)):
         return
     terms = list(_conjuncts(consumer.predicate))
     binding = Expr("column", column=sub.binding)

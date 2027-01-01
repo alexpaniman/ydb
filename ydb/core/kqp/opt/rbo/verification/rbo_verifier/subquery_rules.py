@@ -11,11 +11,11 @@ from itertools import count
 from .analysis import project_effects
 from .effects import row_local
 from .ir import (
-    Aggregate, AggregateTrait, Expr, Filter, Join, LateralApply, Limit, MarkJoin, Project, Projection, Scan, Sort, UnionAll,
+    Aggregate, AggregateTrait, Expr, Filter, Join, JoinKey, LateralApply, Limit, MarkJoin, Project, Projection, Scan, Sort, UnionAll,
     _closed_probe_input, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .join import Payload, shape
-from .types import BOOL, INTEGER_TYPES, STRING_TYPES
+from .types import BOOL, INTEGER_TYPES, STRING_TYPES, key_matches_itself
 
 
 def conjunction(terms):
@@ -26,6 +26,16 @@ def conjunction(terms):
 
 def copy_column(name, source):
     return Projection(name, Expr("column", column=source))
+
+
+def parameter_keys(columns, aliases, *, null_safe=False):
+    """Reattach a copied parameter even when its value is NULL or Decimal NaN."""
+    def match(name, alias):
+        source = columns[name]
+        ordinary = key_matches_itself(source.type, source.nullable, equal_nulls=False)
+        return JoinKey(name, alias, equal_nulls=null_safe or not ordinary)
+
+    return tuple(match(name, alias) for name, alias in aliases.items())
 
 
 def counted_minimum(fresh, source, keys, minimum):

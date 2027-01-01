@@ -323,7 +323,7 @@ def partition_reduction_type(function: str, dtype: str, nullable: bool, *, expli
 
 
 def equality_comparison_compatible(left: str, right: str) -> bool:
-    """Whether ordinary equality compares both scalar values without loss."""
+    """Whether the model can evaluate ordinary equality, including Decimal alignment."""
 
     if FLOAT_TYPES.intersection((left, right)) or OPAQUE_INPUT_TYPES.intersection((left, right)):
         return False
