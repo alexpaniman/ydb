@@ -45,13 +45,13 @@ applicable [conditional entry points](offline/tests/test_history.py).
 
 ## Typed plan results
 
-On 2026-12-30 with Z3 4.16.0, one or two rows per table and up to two
-tasks, 54 cases had these outcomes. All 54 controls passed in both modes.
-Sixteen use a corrected plan, the other 38 compare the original to itself.
+On 2027-01-01 with Z3 4.16.0, one or two rows per table and up to two
+tasks, 56 cases had these outcomes. All 56 controls passed in both modes.
+Eighteen use a corrected plan, the other 38 compare the original to itself.
 
 | Outcome | Cases | Evidence |
 | --- | ---: | --- |
-| `DETECTED` | 41 | Normal and explicit evaluation both found a difference. A fresh explicit model confirmed the normal witness. Another confirmed a separately chosen input. |
+| `DETECTED` | 43 | Normal and explicit evaluation both found a difference. A fresh explicit model confirmed the normal witness. Another confirmed a separately chosen input. |
 | `SCHEMA_MISMATCH` | 2 | The public result type changed. |
 | `REJECTED` | 5 | A missing field, unresolved binding or duplicate name failed the expected admission check. |
 | `OUTSIDE` | 3 | The IR cannot express the necessary evaluation guarantee or storage placement. |
@@ -65,6 +65,14 @@ tables and allows a routing consistent with the model. For an actual hash
 implementation one also needs routing evidence. For example, the
 [Decimal routing test](routing_ut/decimal_shuffle_ut.cpp) checks that the
 coefficients of `1` and `1.0` reach different tasks with two outputs.
+
+Two [optimizer team cases](OPTIMIZER_AUDIT.md) also have typed controls.
+
+* `narrow-null-key` (#65348) narrows a nullable Int64 before NULL-safe
+  matching. At `x = NULL` and `y = -2147483649` the new NULL creates a
+  match. The control widens the Int32 key to Int64.
+* `distinct-hidden-key` (#63065) adds a hidden group key to DISTINCT on
+  a struct and a computed value. The control reorders the visible keys.
 
 ## Inject before native lowering
 
@@ -165,8 +173,8 @@ Two cases record specific gaps. Neither counts as a detection.
 
 Every confirmed difference also tests the structural prover at three
 and 10¹⁸ rows per table. Both domains contain the counterexample. An
-equivalence proof at either bound would contradict it. All 91 pairs
-(41 typed and 50 native) declined a direct proof at both bounds. The
+equivalence proof at either bound would contradict it. All 93 pairs
+(43 typed and 50 native) declined a direct proof at both bounds. The
 33 staged pairs also declined the separate bundle proof at both bounds.
 The report keeps these checks in `structural_checks` and fails the run
 on a contradiction or an incomplete check. No large table is instantiated.

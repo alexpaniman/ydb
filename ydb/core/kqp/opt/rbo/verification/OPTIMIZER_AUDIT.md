@@ -20,7 +20,16 @@ The historical table below describes the original run.
 
 Three of the five translation problems in this set became visible with
 an independent reference plan. For a fourth, a one-sided change detected
-the failure mechanism. The remaining struct case needs more type support.
+the failure mechanism. The struct case can now be tested the same way.
+
+**Replay after adding derived structs.** Both archived #63065 examples
+kept the correct DISTINCT keys in their captured logical plans. They
+pass at two rows. Adding the hidden `b` key to just one side now produces
+a counterexample in both. For the keyed example, `(k,b,c) = (0,1,0)` and
+`(0,0,1)` form separate groups and project the same struct and sum.
+Including `b` counts them twice. This is a controlled injection. The
+archived exporter and the December 14 engine that returned two rows
+come from different builds.
 
 ## Direct findings
 

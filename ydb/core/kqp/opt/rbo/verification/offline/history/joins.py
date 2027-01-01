@@ -109,6 +109,21 @@ def outer_keys():
 
 
 def type_closure():
+    # #65348. Compare keys in a common domain. Casting to the retained
+    # side can manufacture a NULL that matches a real NULL.
+    a = table("a", ("x", "Int32", True))
+    b = table("b", ("y", "Int64", True))
+    left, right = scan(a), scan(b)
+    original = join("pairs", left, right, "left", ("x", "y", True))
+    wide = project("widen", left, x=Expr("widen_integral", (col("x"),), result_type="Int64", nullable=True))
+    narrow = project("narrow", right, y=col("y"),
+                     key=Expr("cast_integral", (col("y"),), result_type="Int32", nullable=True))
+    yield Case("narrow-null-key", "pr/65348", "Narrow a NULL-safe key before matching and keep the original payload",
+               plan((a, b), ("y",), left, right, original),
+               plan((a, b), ("y",), left, right, narrow, join("pairs", left, narrow, "left", ("x", "key", True))),
+               rows=1, control=plan((a, b), ("y",), left, right, wide,
+                                    join("pairs", wide, right, "left", ("x", "y", True))))
+
     # Int64 -> Double is not injective. The original comparisons use the
     # converted values, while a transitive A.k = C.k uses the exact integers.
     a = table("a", ("ak", "Int64", False))

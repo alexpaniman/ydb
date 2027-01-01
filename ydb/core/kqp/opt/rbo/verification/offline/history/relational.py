@@ -112,6 +112,22 @@ def grouping():
     yield Case("distinct-group-expression", "issue/63176", "Drop DISTINCT on b + SUM(c) after EXISTS and GROUP BY",
                before, after)
 
+    # #63065. SELECT DISTINCT AsStruct(k AS v), b + SUM(c) GROUP BY k, b.
+    # The unselected b is needed to compute x but cannot distinguish outputs.
+    src = table("t", ("k", "Int64", False), ("b", "Int64", False), ("c", "Int64", False))
+    rows = scan(src)
+    grouped = replace(group, input=rows.id, keys=("k", "b"))
+    record = Expr("product", (col("k"),), result_type="Struct<'v':Int64>", nullable=False)
+    result = project("compute", grouped, record=record, x=x, b=col("b"))
+
+    def distinct_result(*fields):
+        dedup = distinct(result, *fields)
+        return plan((src,), ("n",), rows, grouped, result, dedup, match, count(match, (), "x"))
+
+    yield Case("distinct-hidden-key", "pr/63065", "Keep a hidden group key in DISTINCT on a struct and a sum",
+               distinct_result("record", "x"), distinct_result("record", "x", "b"),
+               control=distinct_result("x", "record"))
+
     # Grand total arm of ROLLUP. With two different b and the same c, a
     # single value can be counted once per b. Detail arms are unchanged.
     by_pair = distinct(left, "b", "c")
