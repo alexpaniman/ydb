@@ -9,10 +9,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from .ir import (
-    Aggregate, Expr, Filter, Join, OuterBind, PlanNode, Project, ScalarSubplan, _conjuncts,
+    Aggregate, Expr, Filter, Join, JoinKey, OuterBind, PlanNode, Project, ScalarSubplan, _conjuncts,
     _disjuncts, expression_columns,
 )
-from .subquery_rules import copy_column, is_scalar_group, null_on_empty_group, projection_chain, repeatable_lookup_group
+from .subquery_rules import (
+    copy_column, empty_group_columns, is_scalar_group, null_on_empty_group, projection_chain, repeatable_lookup_group,
+)
 from .types import INTEGER_TYPES
 
 
@@ -149,6 +151,7 @@ def lookup_body(call: ScalarSubplan, nodes) -> LookupBody | None:
 class LookupRows:
     """One domain row per eligible tuple and the matching rows for each group."""
 
+    eligible: Filter
     domain: Aggregate
     keys: tuple[str, ...]
     steps: tuple[PlanNode, ...]
@@ -179,4 +182,25 @@ def parameter_rows(body: LookupBody, outer, inner_schema, keys, fresh, eligibili
         source, keys = product.id, inner_keys
     steps.extend(filtered_parameter_rows(body.where, (), inner_schema, source,
                                          dict(zip(body.locals, keys)), inner_keys, fresh))
-    return LookupRows(domain, inner_keys, tuple(steps))
+    return LookupRows(eligible, domain, inner_keys, tuple(steps))
+
+
+def restored_group_result(body: LookupBody, rows: LookupRows, grouped: Aggregate, fresh):
+    """Supply NULL or zero for missing groups *before* computing the result."""
+    keys = rows.domain.keys
+    fields = tuple(copy_column(k, k) for k in keys)
+    match = tuple(JoinKey(d, k, True) for d, k in zip(keys, rows.keys))
+    lookup = Join(fresh("lookup"), rows.domain.id, grouped.id, "left", match, _TRUE)
+    steps = [grouped, lookup]
+    traits = body.group.aggregates
+    if any(t.function == "count" for t in traits):
+        steps.append(Project(fresh("defaults"), lookup.id, empty_group_columns(traits, fields), False))
+    for project in body.outputs:
+        steps.append(replace(project, input=steps[-1].id, columns=project.columns + fields))
+    return lookup, steps
+
+
+def scalar_summary(call: ScalarSubplan, source, keys, fresh):
+    fields = tuple(copy_column(k, k) for k in keys)
+    value = copy_column(call.binding, call.output.column)
+    return Project(fresh("summary"), source, (*fields, value), False)

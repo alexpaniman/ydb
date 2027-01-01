@@ -7,13 +7,14 @@ from itertools import chain, count
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .grouped_lookup import (
     bind_inner, carry_arguments, direct_group_result, filtered_parameter_rows, inner_group_key,
-    lookup_bindings, lookup_body, parameter_rows,
+    lookup_bindings, lookup_body, parameter_rows, restored_group_result, scalar_summary,
 )
 from .ir import (
     Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, MarkJoin, OuterBind, Project, Projection,
     ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts,
     _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs, query_parameters, snapshot_expressions,
 )
+from .nested_lookup import nested_lookups
 from .scalar_inputs import closed_lookup, counted_scalar, has_only_blocking_limits
 from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, STRING_TYPES, is_decimal_type, key_matches_itself
 from .logical_congruence import input_cardinality_bound, proven_observation, required_filter_columns
@@ -24,7 +25,7 @@ from .lateral_expansion import (
     repeatable_ordered_slice, restore_lateral_groups,
 )
 from .subquery_rules import (
-    bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names,
+    bag_consumer, bag_observed_nodes, copy_column, copy_origins, fresh_names,
     grouped_aggregate, is_key_only_group, is_scalar_group, projection_chain,
     subquery_form,
 )
@@ -35,7 +36,8 @@ _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 def subquery_observation(before, after, after_schemas, row_bound):
     """Compare an equivalent relational form under the total bag algebra."""
-    for form in chain(domain_mark_probes(before), grouped_scalar_lookups(before, row_bound), restricted_membership(before),
+    for form in chain(domain_mark_probes(before), grouped_scalar_lookups(before, row_bound), nested_lookups(before),
+                      restricted_membership(before),
                       domain_exists_probes(before, inner_keys=True), domain_exists_probes(before),
                       membership_values(before, row_bound, inner_keys=True),
                       membership_values(before, row_bound)):
@@ -1877,8 +1879,7 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
                                and (isinstance(consumer, Project) or _closed_probe_input(outer.id, nodes, {}))):
         return
     rows = parameter_rows(body, outer.id, schemas[inner.id], inner_columns, fresh, _and(outer_terms))
-    domain, domain_keys, inner_keys = rows.domain, rows.domain.keys, rows.keys
-    domain_fields = tuple(copy_column(k, k) for k in domain_keys)
+    domain_keys, inner_keys = rows.domain.keys, rows.keys
     common = [*rows.steps, *carry_arguments(rows.source, body.arguments, inner_keys)]
     grouped = grouped_aggregate(group, common[-1].id, inner_keys, schemas[group.input])
     direct = None
@@ -1889,8 +1890,7 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
         # Otherwise the exact outer tuple was carried through the full
         # predicate. In both cases each nonempty invocation yields one
         # group. The projection returns NULL on every empty invocation.
-        fields = tuple(copy_column(k, k) for k in inner_keys)
-        summary = Project(fresh("summary"), direct[-1].id, fields + (copy_column(sub.binding, sub.output.column),), False)
+        summary = scalar_summary(sub, direct[-1].id, inner_keys, fresh)
         match = tuple(JoinKey(d, k, schemas[outer.id][d].nullable) for d, k in zip(sub.dependencies, inner_keys))
         attach = Join(fresh("attach"), outer.id, summary.id, "left", match, _TRUE)
         selected = replace(consumer, input=attach.id)
@@ -1904,19 +1904,9 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
             candidate[attach.id] = replace(attach, kind="inner")
             yield subquery_form(snapshot, candidate, keep, other_subplans)
 
-    # Missing groups supply NULL for SUM, MIN, MAX and AVG, and zero for
-    # COUNT. Restore these values before evaluating the scalar expression.
-    lookup = Join(fresh("lookup"), domain.id, grouped.id, "left", tuple(JoinKey(d, k, True) for d, k in zip(domain_keys, inner_keys)), _TRUE)
-    common.extend((grouped, lookup))
-    source = lookup.id
-    if any(t.function == "count" for t in group.aggregates):
-        defaults = Project(fresh("defaults"), source, empty_group_columns(group.aggregates, domain_fields), False)
-        common.append(defaults)
-        source = defaults.id
-    for project in output_projects:
-        common.append(replace(project, input=source, columns=project.columns + domain_fields))
-        source = project.id
-    result = Project(fresh("summary"), source, domain_fields + (copy_column(sub.binding, sub.output.column),), False)
+    lookup, restored = restored_group_result(body, rows, grouped, fresh)
+    common.extend(restored)
+    result = scalar_summary(sub, restored[-1].id, domain_keys, fresh)
     common.append(result)
 
     # One row per eligible key can attach at any inner-join input retaining
@@ -1959,7 +1949,7 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
                 matched = candidate | {lookup.id: replace(lookup, kind="inner")}
                 yield subquery_form(snapshot, matched, keep, other_subplans)
             if outer_terms and not use_parameters:
-                candidate[eligible.id] = replace(eligible, predicate=_TRUE)
+                candidate[rows.eligible.id] = replace(rows.eligible, predicate=_TRUE)
                 yield subquery_form(snapshot, candidate, keep, other_subplans)
                 # Extra keys may be summarized even if no surviving outer row
                 # requests them. Their aggregate must be total and repeatable.

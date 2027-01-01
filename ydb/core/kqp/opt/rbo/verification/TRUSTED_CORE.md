@@ -5138,6 +5138,24 @@ work budget and gates the leaf's cardinality error on the presence of
 both caller rows. [Tests](ut/test_subplans.py) vary each capture, reverse
 the binding declarations and suppress a duplicate lookup at either level.
 
+For nested scalar aggregates the [structural proof](rbo_verifier/nested_lookup.py)
+follows one chain of total calls. The child receives the same integer
+parameter tuple from the caller's filtered rows. Each call computes a
+repeatable global reduction. The proof enumerates eligible rows from
+the outside in, then attaches one result per tuple from the inside out.
+It preserves duplicate callers and checks every use of the result.
+
+The [grouping rule](rbo_verifier/grouped_lookup.py) can use the inner
+keys directly if every passing branch requires ordinary equality and
+the arguments are used only for matching. All levels then agree on
+the same mathematical integers, including across widths. Every empty
+lookup must yield NULL. The domain form instead retains the actual
+typed tuple at each call and restores empty groups before computing
+the returned expression, including zero for COUNT. Both forms require
+a complete match to the other plan. The [tests](ut/test_nested_lookup.py)
+substitute another capture, admit missing keys, count the wrong field
+and introduce a nondeterministic choice.
+
 For a scalar
 inside a positive IN filter, replacing its result with MIN requires an
 independent proof of at most one row per parameter tuple. For an empty

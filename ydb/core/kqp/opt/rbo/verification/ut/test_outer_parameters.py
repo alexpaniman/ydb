@@ -144,6 +144,25 @@ class OuterParameterTest(unittest.TestCase):
         self.assertIsNone(prove(before, wrong))
         self.assertEqual(self.explicit(before, wrong), "COUNTEREXAMPLE")
 
+    def test_domain_can_include_unrequested_keys_but_the_consumer_must_still_filter(self):
+        source = lookup(safe=False)
+        one = replace(ONE, result_type="Int32")
+        wanted = Expr("eq", (field("x"), one))
+        value = Expr("eq", (field("s"), one))
+        selected = Filter("use", "padded", Expr("and", (wanted, value)))
+        nodes = tuple(selected if n.id == "use" else n for n in source.plan.nodes)
+        before = replace(source, plan=replace(source.plan, nodes=nodes, output=("x",)))
+        expanded = [f for f in forms(before) if any(isinstance(n, Filter) and n.predicate == TRUE for n in f.plan.nodes)]
+        self.assertTrue(expanded)
+        for after in expanded:
+            self.assertIsNotNone(prove(before, after))
+            self.assertEqual(self.explicit(before, after), "VERIFIED_BOUNDED")
+            scope, = (n for n in after.plan.nodes if isinstance(n, Filter) and n.predicate == wanted)
+            wrong = edit(after, scope.id, predicate=TRUE)
+            self.assertIsNone(prove(before, wrong))
+            rows = {"A": [{"k": 3}], "B": [{"k": 3}], "C": [{"k": 3, "v": 1}]}
+            self.assertEqual(self.explicit(before, wrong, rows), "COUNTEREXAMPLE")
+
     def test_missing_group_uses_the_scalar_default(self):
         for before in (lookup(default=True), lookup(count=True)):
             after, = forms(before)
