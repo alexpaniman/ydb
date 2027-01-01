@@ -437,6 +437,52 @@ class TextFunctionTest(unittest.TestCase):
             count = _text_call("Unicode.GetLength", part(one, length), kind="Uint64")
             self.assertEqual(self.compare(count, _literal(expected, "Uint64"), gate=gate).status, "VERIFIED_BOUNDED")
 
+    def test_unicode_literal_mappings_and_replay(self):
+        x = Expr("column", column="x")
+        for op, value, expected in (
+            ("ToUpper", "a b\0C", "A B\0C"),
+            ("ToLower", "ABC", "abc"),
+            ("ToTitle", "aB CD", "Ab cd"),
+            ("ToTitle", " aB", " ab"),
+            ("Strip", " \f\v\t\n\0aB\r\n", "\0aB"),
+        ):
+            with self.subTest(op=op, value=value):
+                expr = _text_call("Unicode." + op, x)
+                gate = Expr("eq", (x, _literal(value)))
+                self.assertEqual(self.compare(expr, _literal(expected), gate=gate).status, "VERIFIED_BOUNDED")
+                result = self.compare(expr, x, gate=gate)
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                self.assertEqual(result.witness["T"][0]["x"], value)
+
+    def test_unicode_mapping_outside_ascii_stays_open(self):
+        x = Expr("column", column="x")
+        gate = Expr("eq", (x, _literal("ß")))
+        upper = _text_call("Unicode.ToUpper", x)
+        # Python expands this character. YDB uses its own one-code-point table.
+        self.assertEqual(self.compare(upper, _literal("SS"), gate=gate).status, "UNKNOWN")
+
+    def test_unicode_case_suggests_an_input_with_a_known_output(self):
+        x = Expr("column", column="x")
+        upper = _text_call("Unicode.ToUpper", x)
+        result = self.compare(upper, x)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        value = result.witness["T"][0]["x"]
+        self.assertTrue(value.isascii())
+        self.assertNotEqual(value.upper(), value)
+        # ASCII byte mappings also apply after a non-ASCII first byte.
+        title = _text_call("String.AsciiToTitle", x, kind="String")
+        gate = Expr("eq", (x, _literal("ÉAbC", "String")))
+        result = self.compare(title, _literal("Éabc", "String"), gate=gate, x_type="String")
+        self.assertEqual(result.status, "VERIFIED_BOUNDED")
+
+    def test_unicode_replace_uses_non_overlapping_matches(self):
+        x = Expr("column", column="x")
+        for value, pattern, expected in (("aaa", "aa", "xa"), ("éé", "é", "xx"), ("ab", "", "ab")):
+            expr = _text_call("Unicode.ReplaceAll", x, _literal(pattern), _literal("x"))
+            gate = Expr("eq", (x, _literal(value)))
+            self.assertEqual(self.compare(expr, _literal(expected), gate=gate).status, "VERIFIED_BOUNDED")
+            self.assertEqual(self.compare(expr, _literal(""), gate=gate).status, "COUNTEREXAMPLE")
+
     def test_unicode_replace_checks_bytes_and_empty_pattern(self):
         x = Expr("column", column="x")
         same = _text_call("Unicode.ReplaceAll", x, _literal(""), _literal("added"))

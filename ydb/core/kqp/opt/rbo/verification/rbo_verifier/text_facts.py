@@ -10,7 +10,7 @@ from itertools import islice
 from typing import Mapping
 
 from . import floating, smt, text_predicates
-from .types import ASCII_CASE, MAX_DATE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT
+from .types import ASCII_CASE, MAX_DATE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT, UNICODE_CASE
 
 
 # The Concat table costs at most 256 applications. Leaving out a
@@ -32,14 +32,25 @@ def integer_literal(data: bytes) -> int | None:
     return value if -(2**63) <= value < 2**64 else None
 
 
-def ascii_case(name: str, data: bytes) -> bytes:
-    if name == "String.AsciiToLower":
+def transform(name: str, data: bytes) -> bytes | None:
+    """Exact byte operations. Unicode tables are needed outside ASCII."""
+    if name not in ASCII_CASE and not data.isascii():
+        return None
+    if name in {"String.AsciiToLower", "Unicode.ToLower"}:
         return data.lower()
-    if name == "String.AsciiToUpper":
+    if name in {"String.AsciiToUpper", "Unicode.ToUpper"}:
         return data.upper()
-    assert name == "String.AsciiToTitle"
-    # TString::to_title uppercases only the first byte, then lowercases the rest.
-    return data[:1].upper() + data[1:].lower()
+    if name == "Unicode.Strip":
+        return data.strip(b"\t\n\v\f\r ")
+    if name in {"String.AsciiToTitle", "Unicode.ToTitle"}:
+        # Only the first character is capitalized, even after a space.
+        return data[:1].upper() + data[1:].lower()
+    raise ValueError(f"unrecognized text transform {name!r}")
+
+
+def replace_all(text: str, pattern: str, replacement: str) -> str:
+    """UTF-8 matches align on code point boundaries. SubstGlobal skips an empty pattern."""
+    return text.replace(pattern, replacement) if pattern else text
 
 
 def integer_parts(script: smt.Script, functions: dict[str, smt.Function],
@@ -183,12 +194,52 @@ class Literals:
         self._slices: dict[tuple[str, int, int], dict[smt.Term, None]] = {}
         self.samples: dict[smt.Term, tuple[smt.Term, ...]] = {}
         self._stored_widths: dict[smt.Term, int] = {}
+        self._transforms: dict[str, dict[smt.Term, None]] = {}
+        self._replacements: dict[tuple[str, str], None] = {}
 
     def record_storage(self, cell):
         """Keep the original payload. A later projection may be conditional."""
         width = cell.max_text_bytes
         if width is not None:
             self._stored_widths[cell.value] = min(width, self._stored_widths.get(cell.value, width))
+
+    def record_transform(self, name: str, source: smt.Term, pattern=None, replacement=None) -> None:
+        self._transforms.setdefault(name, {})[source] = None
+        if (len(self._replacements) < 4 and isinstance(pattern, str) and isinstance(replacement, str)
+                and len(pattern) <= _MAX_CHARS and len(replacement) <= _MAX_CHARS
+                and (not pattern or len(replacement.encode()) <= len(pattern.encode()))):
+            self._replacements[pattern, replacement] = None
+
+    def _transform_facts(self, script, functions):
+        names = [name for name in (*ASCII_CASE, *UNICODE_CASE, "Unicode.Strip") if name in self._transforms]
+        if not names and not self._replacements:
+            return
+        if names:
+            for example in ("aB", "ab", "AB", "Ab", " aB "):
+                script.string_atom(example)
+        for pattern, _ in self._replacements:
+            script.string_atom(pattern + pattern)
+        samples = []
+        for text, source in text_predicates.sample_atoms(script):
+            if len(text) > _MAX_CHARS:
+                continue
+            data = text.encode("utf-8")
+            samples.append((data, source))
+            for name in names:
+                if (result := transform(name, data)) is not None:
+                    # ASCII mappings cannot introduce malformed UTF-8.
+                    target = script.string_atom(result.decode("utf-8"))
+                    script.assert_global(smt.eq(functions[name](source), target))
+            for pattern, replacement in self._replacements:
+                result = replace_all(text, pattern, replacement)
+                call = functions["Unicode.ReplaceAll"](source, script.string_atom(pattern),
+                                                       script.string_atom(replacement))
+                script.assert_global(smt.eq(call, script.string_atom(result)))
+        # A newly registered result need not have an equation as an input.
+        # Suggest only arguments whose images are known for this function.
+        for name, sources in self._transforms.items():
+            ascii_only = name in UNICODE_CASE or name == "Unicode.Strip"
+            self._suggest(sources, (term for data, term in samples if not ascii_only or data.isascii()))
 
     def record_slice(self, name, source, offset, count):
         if offset.operation == count.operation == "int":
@@ -259,6 +310,7 @@ class Literals:
         if "ParseDate" in functions:
             self._suggest(self.parsed_dates, _date_facts(script, functions, self.days))
         self._slice_facts(script, functions)
+        self._transform_facts(script, functions)
         self.predicates.constrain(script, functions)
         constrain_literals(script, functions)
 
@@ -343,15 +395,11 @@ def _constrain_inputs(script, functions, tables, parameters, stored_widths):
 
 def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]) -> None:
     """Constrain deterministic functions on a small set of exact byte arguments."""
-    cases = [name for name in ASCII_CASE if name in functions]
     # Provide concrete witness candidates even for plans without literals.
     # Other byte values remain in the model as order representatives.
     if "Integer:value" in functions:
         # Distinguish signedness and every pair of integer widths.
         for example in ("-1", "0", "1", "+001", "128", "256", "32768", "65536", "2147483648", "4294967296"):
-            script.string_atom(example)
-    if cases:
-        for example in ("aB", "ab", "AB", "Ab"):
             script.string_atom(example)
     atoms = {}
     for text, term in script.literal_atoms():
@@ -364,9 +412,6 @@ def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]
     for data, left in atoms.items():
         if "Integer:value" in functions:
             _integer_facts(script, functions, data, left)
-        for name in cases:
-            if (result := atoms.get(ascii_case(name, data))) is not None:
-                script.assert_global(smt.eq(functions[name](left), result))
         if "byte_length" in functions:
             script.assert_global(smt.eq(functions["byte_length"](left), smt.int_value(len(data))))
         if "Unicode.GetLength" in functions:

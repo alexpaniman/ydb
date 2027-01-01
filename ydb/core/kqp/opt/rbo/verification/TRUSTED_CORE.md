@@ -402,6 +402,18 @@ pattern, its byte length bounds the replacement length. A variable
 pattern permits a replacement of at most one byte. Either the pattern
 is empty or each occurrence consumes at least that many bytes.
 
+For up to 32 short inputs the checker evaluates the three
+[case mappings](../../../../../../util/charset/wide.cpp) and stripping on
+ASCII only. `ToTitle` uppercases the first character and lowercases the
+rest, even after spaces. For other Unicode inputs these functions stay
+abstract. The byte-oriented `String::AsciiTo*` functions transform ASCII
+bytes anywhere and leave all other bytes intact.
+Up to four constant replacement pairs use exact UTF-8 matches. No
+nonempty pattern can begin at a continuation byte. These equations
+constrain only the concrete calls. Input suggestions based on them
+are omitted from proof and replay queries. The [runtime check](runtime_ut/replay_text.py)
+compares the equations with both optimizer modes.
+
 The [string predicates](../../../../../../yql/essentials/udfs/common/string/string_udf.cpp)
 wrap the corresponding byte tests with a false result on missing
 input. Character classes use separate deterministic functions for

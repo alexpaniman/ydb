@@ -16,6 +16,22 @@ new RBO results.
 * [NaN in IN and NOT IN](nan-membership.md)
 * [Decimal NaN in scalar subqueries](nan-scalar.md)
 
+## Text functions
+
+Run this optional check from the verifier directory with existing binaries.
+Each optimizer gets a fresh database. Use an empty working directory.
+
+```sh
+PYTHONPATH=. python3 runtime_ut/replay_text.py --work "$work" \
+  --kqprun "$kqprun" --unicode-udf "$unicode_udf"
+```
+
+The [script](replay_text.py) checks 1,455 returned fields per mode.
+The inputs cover every ASCII code, UTF-8 strings and NULL. The comparisons
+include case, stripping, replacements, code point slices and byte slices
+that split a character. Non-ASCII case and stripping rules remain outside
+the finite table in the verifier. No database is needed for offline proofs.
+
 ## Historical optimizer queries
 
 Use an existing `kqprun` and start in the verifier directory. Omit the

@@ -891,6 +891,8 @@ class Encoder:
             return Value(BOOL, smt.FALSE, smt.and_(smt.not_(missing), result))
         if expression.result_type in {"String", "Utf8"}:
             self.script.register_string_term(result)
+            if name in (*ASCII_CASE, *UNICODE_CASE, "Unicode.Strip", "Unicode.ReplaceAll"):
+                self.text_literals.record_transform(name, terms[0], *(a.value for a in expression.args[1:]))
             if name in ASCII_CASE:
                 length = text_facts.length_function(self.script, self.text_functions)
                 self.script.assert_choice_invariant(smt.or_(missing, smt.eq(length(result), length(terms[0]))))

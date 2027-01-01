@@ -54,7 +54,7 @@ def prepare(work):
     return rows
 
 
-def run_kqprun(work, *, udfs=(), binary=None, parameters=()):
+def run_kqprun_to_file(work, *, udfs=(), binary=None, parameters=()):
     with (work / "run.log").open("w") as log:
         subprocess.run([
             binary or KQPRUN / "kqprun", "--app-config", "config.conf", "--scheme-query", "schema.yql",
@@ -66,7 +66,11 @@ def run_kqprun(work, *, udfs=(), binary=None, parameters=()):
             "--script-ast-file", "/dev/null", "--script-ast-file", "program.yql",
             "--result-file", "rows.json", "--result-format", "full-json",
         ], cwd=work, stdout=log, stderr=subprocess.STDOUT, timeout=180, check=True)
-    return (work / "rows.json").read_text()
+    return work / "rows.json"
+
+
+def run_kqprun(work, *, udfs=(), binary=None, parameters=()):
+    return run_kqprun_to_file(work, udfs=udfs, binary=binary, parameters=parameters).read_text()
 
 
 def execute(work):
