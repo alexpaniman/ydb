@@ -134,7 +134,7 @@ def confirm_scalar_separation(
     if claim is None or claim == smt.FALSE or not requested or callable(requested):
         return None
     observations = tuple(dict.fromkeys((*problem.witness_values(), *requested)))
-    sample = witness_search.short_text_join(problem, parsed_lookup=True)
+    sample = witness_search.short_text_join(problem)
     if sample is None:
         sample = next((hint for _, hint in witness_search.literal_text(problem, require_present=False)), None)
     for hint in (sample, smt.TRUE):
