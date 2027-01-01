@@ -21,7 +21,8 @@ from .lateral_expansion import (
 )
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names,
-    grouped_aggregate, is_key_only_group, is_scalar_group, null_on_empty_group, projection_chain, subquery_form,
+    grouped_aggregate, is_key_only_group, is_scalar_group, null_on_empty_group, projection_chain, repeatable_lookup_group,
+    subquery_form,
 )
 
 
@@ -171,7 +172,7 @@ def _bind_inner(expr, keys):
     return replace(expr, args=tuple(_bind_inner(a, keys) for a in expr.args)) if expr.args else expr
 
 
-def _inner_group_key(predicate, local, inner_schema, outer_type, *, allow_null_safe=False):
+def _inner_group_key(predicate, local, inner_schema, outer_type, *, allow_null_safe=False, integer_test_only=False):
     """Every disjunct must match this parameter to the same inner key."""
     common = None
     for branch in _disjuncts(predicate):
@@ -183,7 +184,11 @@ def _inner_group_key(predicate, local, inner_schema, outer_type, *, allow_null_s
                 any(a.kind != "column" for a in term.args)):
             return None
         key = next((a.column for a in term.args if a.column != local), None)
-        if key not in inner_schema or inner_schema[key].type != outer_type or common not in (None, key):
+        if key not in inner_schema or common not in (None, key):
+            return None
+        if inner_schema[key].type != outer_type and not (
+                integer_test_only and not term.null_safe
+                and outer_type in INTEGER_TYPES and inner_schema[key].type in INTEGER_TYPES):
             return None
         common = key
     return common
@@ -1930,7 +1935,21 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
         if (isinstance(source, (Limit, Sort)) or isinstance(source, Scan) and source.pushed_limit is not None
                 or isinstance(source, UnionAll) and source.ordered):
             return
-    inner_columns = tuple(_inner_group_key(where.predicate, local, schemas[inner.id], schemas[consumer.input][d].type)
+    # Exact integer equality can identify a group across widths and signs.
+    # Only the filter may substitute the inner key for a differently typed
+    # argument. Follow aggregate inputs through aliases and treat every
+    # computation as a possible read, even when its output is unused.
+    # Extra groups outside the probe's range must also be total.
+    input_projects = tuple(input_projects)
+    test_only = set()
+    if isinstance(consumer, Project) and repeatable_lookup_group(group):
+        used = {t.input for t in group.aggregates}
+        for project in reversed(input_projects):
+            used = {k for c in project.columns if c.output in used or c.expression.kind != "column"
+                    for k in expression_columns(c.expression)}
+        test_only = set(local_columns) - used
+    inner_columns = tuple(_inner_group_key(where.predicate, local, schemas[inner.id],
+                                           schemas[consumer.input][d].type, integer_test_only=local in test_only)
                           for d, local in zip(sub.dependencies, local_columns))
 
     fresh = fresh_names(validated)

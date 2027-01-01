@@ -5251,6 +5251,17 @@ invocation. The join supplies that NULL directly. COUNT and a non-NULL
 default still require the empty-case calculation. Every original probe
 keeps its own occurrence, even if several probes share the same summary.
 
+An ordinary integer equality can also supply the inner grouping key
+when the widths or signs differ. Logical equality compares mathematical
+integer values. A fixed parameter can therefore equal at most one
+distinct non-NULL inner key, including at the signed and unsigned limits.
+The [lookup proof](rbo_verifier/subquery_congruence.py) requires this
+equality in every disjunct and retains the NULL rejection. It follows
+aliases back from every aggregate argument and every computed field.
+If the differently typed parameter is still read outside the equality,
+the original parameter domain is required. No narrowing cast or equality
+of shuffle hashes follows from this argument.
+
 A projection that returns a correlated aggregate can attach that summary
 once per distinct lookup key. The outer input must yield the same bag on
 each use, the aggregate must be total and independent of visitation order

@@ -133,3 +133,37 @@ class OuterParameterTest(unittest.TestCase):
         fallible = edit(before, "use", input=checked.id)
         fallible = replace(fallible, plan=replace(fallible.plan, nodes=(*fallible.plan.nodes, checked)))
         self.assertEqual(forms(fallible), [])
+
+    def test_exact_integer_correlation_is_grouped_before_reattachment(self):
+        for key_type in ("Int64", "Uint32", "Uint64"):
+            before = lookup(safe=False, key_type=key_type)
+            direct, _ = forms(before)
+            self.assertEqual(sum(isinstance(n, Aggregate) for n in direct.plan.nodes), 1)
+            self.assertIsNotNone(prove(before, direct))
+            self.assertEqual(self.explicit(before, direct), "VERIFIED_BOUNDED")
+            # A NULL C.k cannot pass ordinary equality. Without this test,
+            # the NULL-safe reattachment invents a match for the padded row.
+            wrong = edit(direct, "where", predicate=TRUE)
+            self.assertIsNone(prove(before, wrong))
+            rows = {"A": [{"k": 3}], "B": [], "C": [{"k": None, "v": 9}]}
+            self.assertEqual(self.explicit(before, wrong, rows), "COUNTEREXAMPLE")
+
+    def test_mixed_width_parameter_cannot_change_type_as_a_value(self):
+        before = lookup(safe=False, key_type="Uint64", copy_argument=True)
+        candidates = forms(before)
+        self.assertTrue(candidates)
+        for after in candidates:
+            # The input domain still supplies the original Int32 argument.
+            self.assertGreater(sum(isinstance(n, Aggregate) for n in after.plan.nodes), 1)
+            self.assertEqual(self.explicit(before, after), "VERIFIED_BOUNDED")
+
+    def test_dead_copy_is_harmless_but_computation_still_counts_as_a_use(self):
+        before = lookup(safe=False, key_type="Uint64")
+        for kind in ("forward", "compare"):
+            expr = field("arg")
+            if kind == "compare":
+                expr = Expr("eq", (field("arg"), field("arg")))
+            copied = edit(before, "value", columns=(Projection("alias", expr), Projection("v", field("v"))))
+            direct, _ = forms(copied)
+            self.assertEqual(sum(isinstance(n, Aggregate) for n in direct.plan.nodes), 1 if kind == "forward" else 2)
+            self.assertEqual(self.explicit(copied, direct), "VERIFIED_BOUNDED")
