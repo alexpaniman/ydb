@@ -1349,6 +1349,34 @@ class ScalarDemandTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "streaming"):
             search(before, replace(after, plan=plan))
 
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_integer_operand_materialized_at_the_comparison(self):
+        before, after = pair()
+        add = Expr("add", (col("s"), col("p")), result_type="Int64", nullable=True)
+        *prefix, test = before.plan.nodes
+        before = replace(before, plan=replace(before.plan, nodes=(
+            *prefix, replace(test, predicate=Expr("eq", (col("p"), add))))))
+        *prefix, test = after.plan.nodes
+        project = Project("operand", test.input, (Projection("p", col("p")), Projection("t", add)), False)
+        test = replace(test, input=project.id, predicate=Expr("eq", (col("p"), col("t"))))
+        after = replace(after, plan=replace(after.plan, nodes=(*prefix, project, test)))
+        result = search(before, after)
+        self.assertEqual(result["status"], "CANDIDATE")
+        self.assertEqual(result["guards"][0]["consumers"], ["test"])
+        self.assertEqual(result["outcomes"]["consumer"], {"before": "success", "after": "success"})
+        self.assertEqual(result["outcomes"]["producer"], {"before": "success", "after": "error"})
+        proof = verify_timing(before, after, before, 2, SOLVER, 5000, 5000, "consumer")
+        self.assertEqual(proof["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+
+        # A dead computation or one made before another filter has
+        # different demand. Do not silently use the later test for it.
+        skipped = replace(test, id="early", predicate=TRUE)
+        for nodes in ((*prefix, project, replace(test, predicate=TRUE)),
+                      (*prefix, project, skipped, replace(test, input=skipped.id))):
+            rejected = search(before, replace(after, plan=replace(after.plan, nodes=nodes)))
+            self.assertEqual(rejected["status"], "UNKNOWN")
+            self.assertIn("computed use", rejected["reason"])
+
     def test_computed_use_is_inconclusive(self):
         before, after = pair()
         nodes = after.plan.node_map()

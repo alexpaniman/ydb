@@ -16,15 +16,16 @@ from rbo_verifier.ir import (
 from rbo_verifier.keyed_scalar import filter_after_attachment, keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound, proven_observation
 from rbo_verifier.scalar_inputs import (
-    closed_lookup, counted_scalar, input_subtree,
+    closed_lookup, counted_scalar, guarded_columns, input_subtree,
 )
 from rbo_verifier.relation import Database, MismatchBranch, bag_equal
+from rbo_verifier.returned_scalars import compare_returned
 from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import TASKS
 
 from .scalar_demand import (
     RESULT_DEMAND, _bounded, _consumer_inputs, _evaluate, _example, _lookup_tables, _sites,
-    confirm_timing_flags, guarded_columns, timing_inputs,
+    confirm_timing_flags, timing_inputs,
 )
 
 
@@ -140,7 +141,30 @@ def _demands(plan, sites, timing, bound):
     return closed, probe
 
 
+def _returned_consumers(left, right, bound):
+    """A returned scalar checks only the groups reached by its probe.
+
+    Compare each complete lookup, including successful values. Once a
+    probe determines every value, a failed component fails the result
+    and successful components can be combined on those same probe fields.
+    """
+    def compare(sub, a, b):
+        if sub.dependencies:
+            return keyed_scalar_equivalent(a, b, bound, (a.snapshot, b.snapshot), timing="consumer")
+        plans = {"before": a, "after": b}
+        return _global_demands(plans, {k: _sites(v) for k, v in plans.items()}, "consumer", bound)
+
+    return compare_returned(left, right, (left.snapshot, right.snapshot), compare)
+
+
 def _structural(plans, sites, timing, bound):
+    if timing == "consumer" and any(len(g) > 1 for g in sites.values()):
+        if _returned_consumers(*plans.values(), bound):
+            return True
+    return _global_demands(plans, sites, timing, bound)
+
+
+def _global_demands(plans, sites, timing, bound):
     left, right = plans.values()
     demand = "consumer" if timing == "independent" else timing
     a, b = (_demands(plan, sites[side], demand, bound) for side, plan in plans.items())

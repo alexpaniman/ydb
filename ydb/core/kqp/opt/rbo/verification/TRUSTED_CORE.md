@@ -1980,6 +1980,20 @@ hypotheses. The diagnostic requires deterministic outcomes and isolated
 scalar exclusions. Its results cannot discharge an exclusion or establish
 which checks the engine evaluates.
 
+For a filter that uses a computed integer operand, the diagnostic may
+follow one total projection into its only consumer. The filter must read
+every such operand. The evaluated plan still includes the computation.
+For several returned scalars, trace each checked count to its own join.
+Only a joined row carrying a count above one can witness a consumed
+failure. A group on a different key or NULL padding cannot. Later scalar
+attachments must preserve every probe exactly once. The conditional
+[comparison](native_adapter/scalar_timing.py) uses the same
+[decomposition](rbo_verifier/returned_scalars.py) as the ordinary proof.
+It checks each lookup under the stated demand assumption and requires
+the other returned fields to determine all scalar invocations. Swapping
+two returned values or attaching a count on the wrong key invalidates the
+proof even when the number of returned rows is unchanged.
+
 Both hypotheses evaluate the result expressions on the complete input
 to a blocking terminal sort, including rows later skipped by the page.
 This extra premise matters for a returned scalar. The ordinary proof

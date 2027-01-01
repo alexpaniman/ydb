@@ -3,6 +3,7 @@
 from dataclasses import replace
 import unittest
 
+from native_adapter.scalar_timing import verify_timing
 from rbo_verifier import guard_probe, verify
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.bundle import build_bundle_problem
@@ -95,6 +96,47 @@ def explicit(a, b, rows=None):
 
 
 class ReturnedScalarTests(unittest.TestCase):
+    def test_returned_checks_have_distinct_consumers_and_counts(self):
+        a, b = mixed(domain=False)
+        for left, right, side in ((a, b, "after"), (b, a, "before")):
+            with self.subTest(side=side):
+                result = verify_timing(left, right, a, 10**18, SOLVER, 5000, 5000, "consumer", structural_only=True)
+                self.assertEqual(result["proof_method"], "scalar_demand_congruence")
+                self.assertEqual(result["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+                for mode in ("producer", "independent"):
+                    result = verify_timing(left, right, a, 2, SOLVER, 5000, 5000, mode)
+                    self.assertEqual(result["status"], "COUNTEREXAMPLE_CONDITIONAL")
+                    self.assertEqual(result["witness_error_side"], side)
+                    checks = {g["node"]: g for g in result["guards"]}
+                    # The global count can fail only when P has at least
+                    # two rows, in which case both plans must fail.
+                    self.assertFalse(checks["guard"]["count_exceeded"])
+                    self.assertTrue(checks["checked"]["count_exceeded"])
+                    self.assertFalse(checks["checked"]["failing_group_consumed"])
+                    if mode == "independent":
+                        self.assertEqual(checks["checked"]["timing"], "producer")
+
+    def test_consumer_proof_checks_each_failure_and_joint_result(self):
+        a, b = mixed(domain=False)
+        k, x, y = b.plan.node_map()["use"].columns
+        swapped = change(b, "use", columns=(k, replace(x, expression=y.expression), replace(y, expression=x.expression)))
+        for changed in (swapped, change(b, "selected", predicate=replace(TRUE, value=False)),
+                        change(b, "attach", keys=(JoinKey("z", "k"),))):
+            proof = verify_timing(a, changed, a, 10**18, SOLVER, 5000, 5000, "consumer", structural_only=True)
+            self.assertIsNone(proof)
+            result = verify_timing(a, changed, a, 2, SOLVER, 5000, 5000, "consumer")
+            self.assertEqual(result["status"], "COUNTEREXAMPLE_CONDITIONAL")
+            if changed is swapped:
+                self.assertIsNone(result["witness_error_side"])
+            else:
+                self.assertIn(result["witness_error_side"], {"before", "after"})
+
+        # Matching the marginal results on a field which does not
+        # determine the scalar does not justify pairing those results.
+        original, candidate = mixed(domain=False, key="z")
+        proof = verify_timing(original, candidate, original, 10**18, SOLVER, 5000, 5000, "consumer", structural_only=True)
+        self.assertIsNone(proof)
+
     def test_returned_scalars_on_both_sides_of_block_joins(self):
         for shuffle in (False, True):
             a, b = routed(shuffle=shuffle)

@@ -18,9 +18,10 @@ from rbo_verifier.ir import (
 )
 from rbo_verifier.keyed_scalar import GroupedProbe, filter_after_attachment, grouped_probe, keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound
-from rbo_verifier.logical_scalar import matched_failure, unordered_inputs
-from rbo_verifier.scalar_inputs import counted_scalar, has_only_blocking_limits
+from rbo_verifier.logical_scalar import comparison_input, matched_failure, unordered_inputs
+from rbo_verifier.scalar_inputs import counted_scalar, guarded_columns, has_only_blocking_limits
 from rbo_verifier.relation import Database, MismatchBranch
+from rbo_verifier.returned_scalars import returned_guards
 from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import TASKS
 from rbo_verifier.subquery_rules import fresh_names
@@ -80,11 +81,6 @@ def timing_inputs(left, right, bound):
     return TimingInputs(checked, (a.bag, b.bag), True, private or a.limit is not None)
 
 
-def guarded_columns(plan):
-    return [(n, c) for n in plan.nodes if isinstance(n, Project)
-            for c in n.columns if c.require_at_most_one is not None]
-
-
 def _bounded(validated, guards, bound):
     """If every lookup returns at most one row, its check timing cannot matter."""
     snapshot = validated.snapshot
@@ -98,6 +94,20 @@ def _bounded(validated, guards, bound):
         if maximum is None or maximum > 1:
             return False
     return True
+
+
+def _tested_projection(plan, node, outputs):
+    """A private integer operand has exactly the input rows of its filter."""
+    parents = plan.parents[node.id]
+    if len(parents) != 1:
+        return False
+    test = plan.nodes[next(iter(parents))]
+    if not isinstance(test, Filter) or not outputs <= expression_columns(test.predicate):
+        return False
+    # Use the same one-layer, total expression check as the ordinary
+    # scalar proof. Keep the actual projection in the evaluated plan.
+    source, _ = comparison_input(plan.nodes, test)
+    return source.id != node.id
 
 
 def _uses(plan, guard, field):
@@ -123,12 +133,17 @@ def _uses(plan, guard, field):
         if fields.intersection(captures.get(key, ())):
             raise ValueError(f"scalar {field} feeds another subplan at {key}")
         if isinstance(n, Project) and not n.logical_window:
+            copied, computed = set(), set()
             for c in n.columns:
                 direct = (c.expression.kind == "column" and c.require_at_most_one is None
                           and not c.error_on_null and not c.require_total)
-                if c.require_at_most_one in fields or (not direct and fields.intersection(expression_columns(c.expression))):
+                if c.require_at_most_one in fields:
                     raise ValueError(f"computed use of scalar {field} at {key}")
-            aliases[key] = {c.output for c in n.columns if c.expression.column in fields}
+                if fields.intersection(expression_columns(c.expression)):
+                    (copied if direct else computed).add(c.output)
+            if computed and not _tested_projection(plan, n, computed):
+                raise ValueError(f"computed use of scalar {field} at {key}")
+            aliases[key] = copied | computed
         elif isinstance(n, Filter):
             if fields.intersection(expression_columns(n.predicate)):
                 sites[key] = (n.input,)
@@ -172,12 +187,21 @@ class _Site:
 def _sites(validated):
     context = analyze_validated(validated)
     sites = {}
-    use = global_use(validated.snapshot, validated.schemas)
-    for node, c in guarded_columns(validated.snapshot.plan):
+    plan = validated.snapshot.plan
+    columns = guarded_columns(plan)
+    returned = returned_guards(validated) if len(columns) > 1 else {}
+    use = global_use(validated.snapshot, validated.schemas) if len(columns) == 1 else None
+    for node, c in columns:
         counted = counted_scalar(context.nodes, node, c, context.schemas, allow_group_keys=True)
         if counted is None or node.id in sites:
             raise ValueError(f"expected a single COUNT/MIN lookup at {node.id}")
-        if counted[0].keys:
+        if node.id in returned:
+            # A global COUNT/MIN contributes one row even on empty input.
+            # A grouped one contributes its count only on a real match.
+            site = returned[node.id]
+            probe = GroupedProbe(context.nodes[site.join], plan.root, site.count)
+            sites[node.id] = _Site(c.output, {plan.root: (site.join,)}, probe)
+        elif counted[0].keys:
             probe = grouped_probe(validated, node, c)
             if probe is None:
                 raise ValueError(f"cannot trace the checked group to a single left join at {node.id}")

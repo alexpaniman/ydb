@@ -16,6 +16,12 @@ from .logical_congruence import proven_observation
 from .types import INTEGER_TYPES, is_exact_group_type
 
 
+def guarded_columns(plan):
+    """Keep every checked column, even several on the same projection."""
+    return [(n, c) for n in plan.nodes if isinstance(n, Project)
+            for c in n.columns if c.require_at_most_one is not None]
+
+
 def input_subtree(snapshot, nodes, root, output):
     """Keep the original catalog and occurrences. The caller must validate the new root and outputs."""
     keep = _plan_descendants(nodes, root)

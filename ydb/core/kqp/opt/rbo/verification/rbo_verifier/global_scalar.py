@@ -21,7 +21,7 @@ from .logical_scalar import GuardReduction, _plain_projection, comparison_input,
 from .outcomes import GuardKind, ScalarGuard
 from .scalar_decision import ReadConditions
 from .scalar_inputs import (
-    bounded_page, closed_lookup, counted_scalar, has_only_blocking_limits, lookup_survives_probe,
+    bounded_page, closed_lookup, counted_scalar, guarded_columns, has_only_blocking_limits, lookup_survives_probe,
 )
 from .subquery_rules import copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type
@@ -156,8 +156,7 @@ def global_use(snapshot: Snapshot, schemas) -> GlobalUse | None:
         elif not isinstance(site, (Sort, Limit)):
             break
         site = nodes[site.input]
-    guards = [(n, c) for n in plan.nodes if isinstance(n, Project)
-              for c in n.columns if c.require_at_most_one is not None]
+    guards = guarded_columns(plan)
     if len(guards) == 1 and not plan.subplans:
         checked, column = guards[0]
         if checked.logical_window or any(c.expression.kind != "column" or c.error_on_null or c.require_total
@@ -307,8 +306,7 @@ def matching_scalar_visits(before: ValidatedPlan, after: ValidatedPlan, bound) -
 
 def _proved_guards(left, right, bound, originals, *, require_probe) -> dict[tuple[str, str], GlobalUse]:
     """Prove equality at the requested bound, subject to the returned guard sites."""
-    if not any(isinstance(n, Project) and any(c.require_at_most_one is not None for c in n.columns)
-               for s in originals for n in s.plan.nodes):
+    if not any(guarded_columns(s.plan) for s in originals):
         return {}
 
     def use(plan, original):

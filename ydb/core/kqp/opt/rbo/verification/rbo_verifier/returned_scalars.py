@@ -15,12 +15,12 @@ from .ir import (
     Expr, Filter, Join, Limit, Project, ScalarSubplan, Scan, SnapshotError, Sort, _closed_probe_input, _plan_descendants,
     plan_node_inputs,
 )
-from .keyed_scalar import _guards, guard_reduction as keyed_guard_reduction, keyed_scalar_equivalent
+from .keyed_scalar import guard_reduction as keyed_guard_reduction, keyed_scalar_equivalent
 from .keys import scan_unique_key
 from .logical_scalar import GuardReduction, _plain_projection, matched_failure
 from .outcomes import GuardKind, ScalarGuard
 from .family_comparison import successful_family_reachable
-from .scalar_inputs import counted_scalar
+from .scalar_inputs import counted_scalar, guarded_columns
 from .subquery_rules import copy_column, copy_origins, is_key_only_group
 from .types import REFLEXIVE_TYPES
 
@@ -34,7 +34,7 @@ def _calls(side):
     plan = snapshot.plan
     nodes = plan.node_map()
     subs = {s.binding: s for s in plan.subplans if isinstance(s, ScalarSubplan)}
-    if len(subs) < 2 or len(subs) != len(plan.subplans) or _guards(plan):
+    if len(subs) < 2 or len(subs) != len(plan.subplans) or guarded_columns(plan):
         return None
     origins = {k: k for k in plan.output}
     node = nodes[plan.root]
@@ -135,9 +135,32 @@ def _joins(side):
             attachments[k] = site
             del names[k]
         current = nodes[current.left]
-    if not _closed_probe_input(root, nodes, {}) or len(checked) != len(_guards(plan)):
+    if not _closed_probe_input(root, nodes, {}) or len(checked) != len(guarded_columns(plan)):
         return None
     return attachments
+
+
+def returned_guards(side):
+    """Map each check to the join where its count meets the probe.
+
+    All later attachments preserve this row. Do not assign demand from
+    the visible output if another lookup also reads the checked producer.
+    """
+    joins = _joins(side)
+    if not joins:
+        return {}
+    sites = {site.guard: site for site in joins.values()}
+    nodes = side.snapshot.plan.node_map()
+    pending = [nodes[key].input for key in sites]
+    seen = set()
+    while pending:
+        key = pending.pop()
+        if key in sites:
+            return {}
+        if key not in seen:
+            seen.add(key)
+            pending.extend(plan_node_inputs(nodes[key]))
+    return sites
 
 
 def _isolate(side, output, subplans=(), bypass=()):
@@ -219,16 +242,19 @@ def _components(left, right, originals):
         return None
 
 
+def compare_returned(left, right, originals, compare):
+    """Require the same contract for every scalar and its ordinary probe fields."""
+    components = _components(left, right, originals)
+    return bool(components) and all(compare(sub, a, b) for sub, _, a, b in components)
+
+
 def returned_scalars(left, right, bound, originals):
     """Each error is observable. On success the probe tuple ties all values together."""
-    components = _components(left, right, originals)
-    if not components:
-        return False
-    for sub, _, a, b in components:
-        compare = keyed_scalar_equivalent if sub.dependencies else global_scalar_equivalent
-        if not compare(a, b, bound, (a.snapshot, b.snapshot)):
-            return False
-    return True
+    def compare(sub, a, b):
+        prove = keyed_scalar_equivalent if sub.dependencies else global_scalar_equivalent
+        return prove(a, b, bound, (a.snapshot, b.snapshot))
+
+    return compare_returned(left, right, originals, compare)
 
 
 def returned_endpoint(before, after, folded, bound):
@@ -238,7 +264,7 @@ def returned_endpoint(before, after, folded, bound):
     if not before.snapshot.unordered_result or len(before.snapshot.plan.subplans) < 2:
         return False
     demanded = returned_join_guards(after.snapshot, after.snapshot.plan.node_map())
-    if not demanded or any(n.id not in demanded for n, _ in _guards(folded.plan)):
+    if not demanded or any(n.id not in demanded for n, _ in guarded_columns(folded.plan)):
         return False
     # Routing and demand were checked on the actual joins. In the folded
     # bag only, orient a Cartesian product with the scalar on the right.
@@ -280,11 +306,8 @@ def required_failures(evaluator, side, guards):
     Every match feeds a visible result and later attachments cannot
     discard it. An unprobed group is still a possible producer error.
     """
-    joins = _joins(evaluator)
-    if not joins:
-        return None
-    sites = {site.guard: site for site in joins.values()}
-    if sites.keys() != guards.keys():
+    sites = returned_guards(evaluator)
+    if not sites or sites.keys() != guards.keys():
         return None
     failures = []
     for key, site in sites.items():

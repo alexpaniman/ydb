@@ -17,11 +17,12 @@ from rbo_verifier.deadline import ConstructionTimeout, DeadlineUnavailable, cons
 from rbo_verifier.input_options import add_input_restrictions, resolve_input_bounds
 from rbo_verifier.ir import Expr, Filter, NativeContextBoundary, ScalarSubplan, Snapshot, _conjuncts, expression_columns
 from rbo_verifier.physical_congruence import bounded_scalar_guards, scalar_guards_match_demanded_errors
+from rbo_verifier.scalar_inputs import guarded_columns
 from rbo_verifier.stages import TASKS
 from rbo_verifier.verify import SolverError, VerificationError, decode_model_inputs, query_diagnostic_obligations
 
 from .endpoints import load_capture
-from .scalar_demand import find_demand_input, guarded_columns
+from .scalar_demand import find_demand_input
 
 
 def _prefilter_scalar_comparisons(snapshot):

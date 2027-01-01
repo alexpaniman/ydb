@@ -25,7 +25,7 @@ from .logical_scalar import (
 )
 from .outcomes import GuardKind, ScalarGuard, Side
 from .scalar_decision import ReadConditions, ScalarDecision
-from .scalar_inputs import counted_scalar, has_only_blocking_limits, input_subtree
+from .scalar_inputs import counted_scalar, guarded_columns, has_only_blocking_limits, input_subtree
 from .subquery_rules import bag_consumer, copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type
 
@@ -315,15 +315,10 @@ def _lookup(validated, checked, column, bound, timing, raw_guard):
     return _obligations(form, join, counted[0], column.require_at_most_one, bound, producer=timing == "producer")
 
 
-def _guards(plan):
-    return [(n, c) for n in plan.nodes if isinstance(n, Project)
-            for c in n.columns if c.require_at_most_one is not None]
-
-
 def _split(validated, other, bound, timing, *, raw_guard=None):
     validated = unordered_inputs(validated)
     plan = validated.snapshot.plan
-    guards = _guards(plan)
+    guards = guarded_columns(plan)
     if len(plan.subplans) == 1 and not guards:
         return _correlated(validated, plan.subplans[0], bound, other)
     if len(guards) == 1 and not plan.subplans:
@@ -341,7 +336,7 @@ def _same_bag(left, right, bound):
 
 def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None, prefix=None):
     """A timing hypothesis belongs exclusively to the conditional diagnostic."""
-    if not any(_guards(s.plan) for s in originals):
+    if not any(guarded_columns(s.plan) for s in originals):
         return False
     if timing not in (None, "producer", "consumer") or any(s.semantic_mode or s.stage_graph for s in originals):
         return False
@@ -401,7 +396,7 @@ def filter_after_attachment(validated: ValidatedPlan) -> ValidatedPlan:
     the original plan, including groups rejected by this filter.
     """
     snapshot = validated.snapshot
-    guards = _guards(snapshot.plan)
+    guards = guarded_columns(snapshot.plan)
     if len(guards) != 1:
         return validated
     (checked, column), = guards
@@ -443,7 +438,7 @@ def _guarded_bags(left, right, bound, originals, sites: dict[Side, ScalarGuard])
         left, right = map(filter_after_attachment, (left, right))
         for side, validated, other in (("before", left, right), ("after", right, left)):
             plan = validated.snapshot.plan
-            guards = [n.id for n, _ in _guards(plan)]
+            guards = [n.id for n, _ in guarded_columns(plan)]
             site = sites.get(side)
             if guards != ([site.node] if site else []):
                 return False
@@ -516,7 +511,7 @@ def unprobed_key_bound(validated: ValidatedPlan) -> tuple[str, int] | None:
     from .global_scalar import unprobed_bound
     validated = filter_after_attachment(validated)
     snapshot = validated.snapshot
-    guards = _guards(snapshot.plan)
+    guards = guarded_columns(snapshot.plan)
     if len(guards) != 1:
         return None
     (checked, column), = guards
@@ -553,7 +548,7 @@ def page_support(validated: ValidatedPlan, page: ReturnedPage, width: int) -> in
     from .global_scalar import row_support
 
     snapshot = validated.snapshot
-    (checked, column), = _guards(snapshot.plan)
+    (checked, column), = guarded_columns(snapshot.plan)
     nodes = snapshot.plan.node_map()
     join = nodes.get(page.join)
     if (not isinstance(join, Join) or join.right != checked.id or column.output not in page.visible
