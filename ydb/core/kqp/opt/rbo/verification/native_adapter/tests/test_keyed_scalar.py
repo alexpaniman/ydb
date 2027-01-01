@@ -1285,6 +1285,28 @@ class KeyedScalarTests(unittest.TestCase):
         self.assertEqual(example["sample_bounds"]["row_bound"], 4)
         self.assertEqual(len(example["witness"]["P"]), 4)
 
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_timing_search_rechecks_the_four_row_self_join(self):
+        from native_adapter.cli import check_pair
+
+        a, b = self_lookup(joined=True)
+        def load(path, **kwargs):
+            return (a, "a") if str(path) == "left" else (b, "b")
+
+        code, report = check_pair(["left", "right", "--observation", "left", "--solver", SOLVER,
+                                   "--row-bounds", "2", "3", str(10**18), "--search-scalar-witness"], load)
+        self.assertEqual(code, 2)
+        two, three, large = report["results"]
+        for r in (two, three):
+            self.assertEqual(r["status"], "VERIFIED_BOUNDED")
+            self.assertNotIn("scalar_timing_example", r)
+        self.assertEqual(large["status"], "UNKNOWN")
+        example = large["scalar_timing_example"]
+        self.assertEqual((example["conflict"], example["row_bound"]), ("producer", 4))
+        self.assertEqual(len(example["candidate"]["witness"]["P"]), 4)
+        proof = large["scalar_timing_proof"]
+        self.assertEqual((proof["timing"], proof["row_bound"]), ("consumer", 10**18))
+
     def test_reduction_requires_stable_group_keys_and_full_count_headroom(self):
         a, b = self_lookup(unique=False)
         checked = b.plan.node_map()["checked"]

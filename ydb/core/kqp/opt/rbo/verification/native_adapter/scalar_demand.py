@@ -7,7 +7,7 @@ from rbo_verifier.methods import Method, ReportMethod
 from rbo_verifier import smt, verify
 from rbo_verifier.analysis import ValidatedPlan, analyze_validated
 from rbo_verifier.admission import validate_transformation
-from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table_rows
+from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, default_rows, table_rows
 from rbo_verifier.evaluation import Evaluation
 from rbo_verifier.problem import diagnostic_problem
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
@@ -461,7 +461,8 @@ def _search(left, right, bound, timeout_ms, *, paired=False, prefer_pair=False):
                          for row in slots[1:])
         branches = [MismatchBranch("paired", smt.and_(compact(changed, 8), *sparse_probes))]
         single = _single_condition(symbols)
-        branches.extend(MismatchBranch(f"single_{n}", compact(single, n)) for n in (2, 4) if n < len(rows))
+        sizes = (2, 3, 4) if len(problem.witness) == 1 else (2, 4)
+        branches.extend(MismatchBranch(f"single_{n}", compact(single, n)) for n in sizes if n < len(rows))
         branches.append(MismatchBranch("single", single))
     else:
         sizes = (2, 4, 6, 8) if paired else (2, 4)
@@ -567,6 +568,11 @@ def timing_example(before, after, observation, bound, solver, timeout_ms, constr
     try:
         result = search(bound)
     except _StreamingLimit:
+        # A wider hint may exceed a streaming page even though the usual
+        # two-row domain still drains it.
+        if default_rows(bound) > 2:
+            return timing_example(before, after, observation, at_most_rows(bound, 2),
+                                  solver, timeout_ms, construction_ms)
         # A streaming page can hide a failure, even with one successful
         # row. Try only the checked lookup tables. Revalidate that every
         # cap drains on this smaller domain, including on self-reads.
@@ -584,7 +590,9 @@ def timing_example(before, after, observation, bound, solver, timeout_ms, constr
             return None
     if result["status"] != "CANDIDATE":
         return None
-    result.pop("attempts")
+    # The successful attempt can be smaller than the requested cap.
+    # Preserve its table overrides, parameters and other restrictions.
+    result["row_bound"] = result.pop("attempts")[-1]["row_bound"]
     result["timing_assumption"] = (
         "Each checked projection consistently checks either at its producer or at its modeled consumer. "
         + RESULT_DEMAND)

@@ -370,12 +370,17 @@ def _explain_scalar_timing(options, results, load, explain):
             if not eligible or not isinstance(anchor, Snapshot):
                 return
             domain = resolve_input_bounds(options, before.tables, rows=max(eligible))
+        # A guard input can need two distinct derivations of a self-join.
+        # Use only its width as a search hint. A timing witness must pass
+        # the separate comparison of both plans under both hypotheses.
+        width = max((len(rows) for result in eligible.values()
+                     for rows in result.get("guard_example", {}).get("witness", {}).values()), default=2)
         example, proof = explain(before, after, anchor, domain, tuple(eligible), options.solver,
-                                 options.timeout_ms, options.construction_timeout_ms)
+                                 options.timeout_ms, options.construction_timeout_ms, candidate_rows=width)
     except (ValueError, SolverError, ConstructionTimeout, DeadlineUnavailable):
         return  # An optional diagnostic cannot erase the original reason.
     for size, verdict in eligible.items():
-        if example is not None:
+        if example is not None and size >= example["row_bound"]:
             verdict["scalar_timing_example"] = example
         if proof is not None and size <= proof["row_bound"]:
             # Only a larger proof implies another result in this sweep.

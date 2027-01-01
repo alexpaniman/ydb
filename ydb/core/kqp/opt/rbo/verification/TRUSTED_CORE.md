@@ -2052,9 +2052,13 @@ nor a proof about this restricted search establishes a full-domain result.
 After ordinary witness propagation, `--search-scalar-witness` can
 attach the same diagnostic to unresolved native comparisons. The
 [CLI](rbo_verifier/cli.py) checks all three archive digests, including
-the full observation. It uses the supplied domain clipped to two
-rows per table and reuses a candidate only at bounds of at least two
-in that invocation. The paired and single-input branches replace just
+the full observation. The search starts with two rows per table. A
+previous guard witness can increase the search cap to three or four,
+enough to keep two derivations from a binary self-join. Only the width
+is used as a hint. The timing check constructs and solves a new problem.
+An example is reusable only at bounds at least as large as its successful
+search and within the same invocation and restrictions.
+The paired and single-input branches replace just
 the search predicate in the same model. Only the paired branch can
 claim a conflict for every fixed choice. An exhausted budget, missing
 example or inability to model the check implies no conclusion.

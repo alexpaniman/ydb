@@ -1374,6 +1374,24 @@ class ScalarDemandTests(unittest.TestCase):
         search.assert_not_called()
         self.assertNotIn("scalar_timing_example", verdict)
 
+    def test_wide_example_never_flows_to_a_smaller_inconclusive_bound(self):
+        from types import SimpleNamespace
+        from rbo_verifier.cli import _explain_scalar_timing
+
+        before, after = pair()
+        options = SimpleNamespace(before="a", after="b", diagnostic_observation_snapshot="a",
+                                  solver="unused", timeout_ms=1000, construction_timeout_ms=None)
+        verdict = {"status": "UNKNOWN", "native_structure_sha256": {"before": "a", "after": "b", "observation": "a"}}
+        plans = {"a": (before, "a"), "b": (after, "b")}
+        example = {"row_bound": 4}
+        search = mock.Mock(return_value=(example, None))
+        results = {n: dict(verdict) for n in (2, 3, 4, 100)}
+        results[100]["guard_example"] = {"witness": {"T": [{"v": n} for n in range(4)]}}
+        with mock.patch("rbo_verifier.cli.resolve_input_bounds", return_value=100):
+            _explain_scalar_timing(options, results, plans.__getitem__, search)
+        self.assertEqual(search.call_args.kwargs["candidate_rows"], 4)
+        self.assertEqual([n for n, result in results.items() if "scalar_timing_example" in result], [4, 100])
+
     def test_validate_anchor_even_without_guards(self):
         before, _ = pair()
         self.assertEqual(search(before, before)["status"], "NO_GUARD")

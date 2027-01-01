@@ -230,11 +230,13 @@ def _problem(plans, sites, bound, timing, timeout_ms, *, errors_only):
     return problem, branches, flags
 
 
-def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms, construction_ms):
+def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms, construction_ms, *, candidate_rows=2):
     """Keep the small counterexample search separate from the full-domain proof."""
     from .scalar_demand import timing_example
 
-    sample = at_most_rows(domain, 2)
+    # Keep automatic diagnostics small. A prior guard witness can justify
+    # trying three or four rows after the usual two-row search.
+    sample = at_most_rows(domain, min(4, max(2, candidate_rows)))
     example = timing_example(before, after, observation, sample, solver, timeout_ms, construction_ms)
     if example is not None and example["conflict"] == "every_fixed_placement":
         return example, None
@@ -247,8 +249,7 @@ def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms
     for size in sorted(sizes, reverse=True):
         bound = at_most_rows(domain, size)
         try:
-            # Keep automatic diagnostics small. Only at a requested
-            # two-row bound may the full proof use row-level SMT.
+            # Use row-level SMT for a proof only at a requested two-row bound.
             proof = verify_timing(before, after, observation, bound, solver, min(timeout_ms, 2000),
                                   construction_ms, alternative, structural_only=size != 2)
         except ValueError:

@@ -243,6 +243,8 @@ Look in `guard_example.witness` for a small input and
 Those counts can exceed one even when the query never reads the value.
 The `scalar_lookups` entry can give a sufficient restriction on the lookup table.
 With `--search-scalar-witness`, also look for `scalar_timing_example`.
+It usually tries two rows per table. When a failing check needs more,
+the search can use up to four rows to explain a self-join.
 Its `outcomes` show success or error under two assumptions about when
 to check the count. If `conflict` is `every_fixed_placement`, compare
 the results for `candidate` and `lookup_only`. Each fixed choice of
