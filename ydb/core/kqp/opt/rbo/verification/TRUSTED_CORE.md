@@ -4180,6 +4180,17 @@ must agree in position and columns. For example, in TPC-DS Q17 a store
 sale can join several catalog purchases of the same item. Each pair of
 occurrences is a separate visit. The remaining scans are lookups.
 
+**Pruned columns.** A scan can omit fields on either side. First
+establish which scans drive the visits on the original trees. Only
+then restore the union of both field lists at each matching scan on
+private copies for bag comparison. Revalidate each copy. A changed
+binding or collision with a different port invalidates the proof.
+The [enclosure](rbo_verifier/projection_congruence.py) checks that
+the wider result contains every original column with the same type,
+and matches consumers by position in that wider result. A restored
+key cannot justify a lookup or change the traversal being proved.
+This handles a pruned primary key on the fact table in SSB Q1–Q6.
+
 **Multiplicity.** Fix a tuple of driving values. If a sale occurs `d`
 times and a matching purchase occurs `r` times, there are `d × r`
 visits with those values. Each sees the same predicates and lookup
@@ -4247,12 +4258,8 @@ sample deviations in both join ports. When the enclosing operators
 change, require exactly one aggregate in each plan. Follow direct
 column aliases back to the product. Require identical grouping keys
 and traits, including the resolved argument of every trait. Every scan
-must belong to the product. Each driving scan must match in full.
-Lookup scans may prune fields while retaining their complete unique key.
-The bag proof compares all driving columns, grouping keys and arguments
-together with their types, and checks all joins and filters. A lookup
-payload omitted from this tuple cannot reach another consumer.
-This establishes matching visits,
+must belong to the product. The full bag comparison includes the
+restored fields described above. This establishes matching visits,
 partitions and merges at the only reduction site. The
 [joint reduction check](#matching-logical-reduction-schedules) must
 then match every use of its result, including the predicates on both

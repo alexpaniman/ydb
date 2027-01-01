@@ -368,12 +368,15 @@ class _Signature:
         index, names = self.inputs_by_site[key]
         site = len(self.records)
         schema = self.context.schemas[key]
-        if (len(names) != len(schema) or set(names) != schema.keys()
-                or tuple(schema[k] for k in names) != self.abstract_inputs[index].output_schema):
+        # The compared input can expose additional proof columns. Its
+        # projection must supply the entire original row, with the exact
+        # names and types. Keep positions in the wider tuple at every use.
+        proved = self.abstract_inputs[index].output_schema
+        if len(set(names)) != len(names) or not schema.items() <= dict(zip(names, proved)).items():
             raise _OutsideProjectionProof
-        types = tuple(replace(schema[k], name="") for k in names)
+        types = tuple(replace(column, name="") for column in proved)
         self.records.append(("equivalent input", index, types))
-        return site, {k: self.terms.field(("input field", index, i)) for i, k in enumerate(names)}
+        return site, {k: self.terms.field(("input field", index, i)) for i, k in enumerate(names) if k in schema}
 
     def _canonical_node(self, key):
         node = self.context.nodes[key]
@@ -682,7 +685,8 @@ def same_enclosure(left, right, *, bodies=(None, None), inputs=((), ())):
     """Compare the streams assuming equivalent bodies or paired, validated input plans.
 
     The caller must prove equality in each pair's output order and justify
-    any change of visitation. Each input must expose its entire typed row.
+    any change of visitation. Each proved input must project to its entire
+    original typed row by name. Its extra columns have no consumer.
     """
     if (left.snapshot.tables != right.snapshot.tables or left.snapshot.semantic_mode != right.snapshot.semantic_mode
             or left.snapshot.unordered_result != right.snapshot.unordered_result

@@ -29,6 +29,42 @@ class _Product:
     reads: tuple[Scan, ...]
     drivers: tuple[int, ...]
 
+    @property
+    def layout(self):
+        return tuple(replace(read, id="") for read in self.reads)
+
+    def exposing(self, columns):
+        """Restore pruned fields on a private copy for the bag proof only."""
+        snapshot = self.bag.snapshot
+        replacements = {r.id: replace(r, columns=fields) for r, fields in zip(self.reads, columns, strict=True)}
+        nodes = tuple(replacements.get(n.id, n) for n in snapshot.plan.nodes)
+        output = tuple(sorted(c.output for fields in columns for c in fields))
+        plan = replace(snapshot.plan, nodes=nodes, output=output)
+        return ValidatedPlan(replace(snapshot, plan=plan))
+
+
+def _aligned_inputs(a, b):
+    """Compare every field of each occurrence, even if only one side still reads it.
+
+    Check traversal on the original trees. Restoring a pruned key can
+    change which side the evaluator looks up. The wider copies below
+    establish only bag equality, never uniqueness or visit order.
+    """
+    if a.drivers != b.drivers or len(a.reads) != len(b.reads):
+        return None
+    if a.layout == b.layout:
+        return a.bag, b.bag
+    if a.bag.snapshot.plan.subplans or b.bag.snapshot.plan.subplans:
+        return None
+    columns = []
+    for x, y in zip(a.layout, b.layout):
+        if replace(x, columns=y.columns) != y:
+            return None
+        # Revalidation rejects either a reused name bound to different
+        # sources or a new column colliding with another input port.
+        columns.append(tuple(dict.fromkeys((*x.columns, *y.columns))))
+    return a.exposing(columns), b.exposing(columns)
+
 
 def _reduction_sources(validated):
     """Propose inputs in consumer port order, keeping a shared input just once."""
@@ -215,10 +251,10 @@ def _product(context, root):
     if any(e.kind != "cast_decimal" and not _total_probe_expression(replace(e, args=()), decimal_arithmetic=True)
            for e in snapshot_expressions(bag)):
         return None
-    return _Product(ValidatedPlan(bag), tuple(replace(r, id="") for r in reads), drivers)
+    return _Product(ValidatedPlan(bag), reads, drivers)
 
 
-def _single_reduction(context, product):
+def _single_reduction(context, bag):
     """Identify the exact accumulator site whose result can be read multiple times."""
     groups = [n for n in context.nodes.values() if isinstance(n, Aggregate)]
     if len(groups) != 1:
@@ -226,8 +262,7 @@ def _single_reduction(context, product):
     group, = groups
     # Keep every scan inside the proved input. In particular a use of
     # the group cannot be replaced with a fresh read of a base table.
-    inputs = product.bag.schemas
-    if any(isinstance(n, Scan) and n.id not in inputs for n in context.nodes.values()):
+    if any(isinstance(n, Scan) and n.id not in bag.schemas for n in context.nodes.values()):
         return None
     # Resolve aliases down to the actual product columns. These maps
     # forward values and cannot drop, duplicate or test a row.
@@ -238,30 +273,14 @@ def _single_reduction(context, product):
         keys = tuple(aliases[k] for k in keys)
         traits = tuple(replace(t, input=aliases[t.input]) for t in traits)
         node = context.nodes[node.input]
-    if node.id == product.bag.snapshot.plan.root:
+    if node.id == bag.snapshot.plan.root:
         return replace(group, id="", input="", keys=keys, aggregates=traits)
     return None
 
 
-def _same_visits(a, b, bound, site=None):
-    left, right = a.bag.snapshot, b.bag.snapshot
-    if site is not None:
-        # A pruned dimension can omit unused payloads. Its key and
-        # all predicates still participate in the ordinary bag proof.
-        # Never project away a driver column, even an unused one.
-        if (len(a.reads) != len(b.reads) or any(a.reads[i] != b.reads[i] for i in a.drivers)
-                or any(replace(x, columns=y.columns) != y for x, y in zip(a.reads, b.reads))):
-            return False
-        fields = {c.output for i in a.drivers for c in a.reads[i].columns}
-        fields.update(site.keys)
-        fields.update(t.input for t in site.aggregates)
-        output = tuple(sorted(fields))
-        if any(a.bag.schemas[left.plan.root][k] != b.bag.schemas[right.plan.root][k] for k in output):
-            return False
-        left = replace(left, plan=replace(left.plan, output=output))
-        right = replace(right, plan=replace(right.plan, output=output))
-    return proven_observation(left, right, before_evaluation=True, row_bound=bound,
-                              schemas=(a.bag.schemas, b.bag.schemas)) == "bag"
+def _same_visits(left, right, bound):
+    return proven_observation(left.snapshot, right.snapshot, before_evaluation=True, row_bound=bound,
+                              schemas=(left.schemas, right.schemas)) == "bag"
 
 
 def _checked_projection(context):
@@ -307,8 +326,8 @@ def checked_product_observation(before, after, row_bound):
                 or tuple(left.schemas[x.id].items()) != tuple(right.schemas[y.id].items())):
             return None
         a, b = _product(left, x.id), _product(right, y.id)
-        if (a is None or b is None or a.reads != b.reads or a.drivers != b.drivers
-                or not _same_visits(a, b, row_bound)):
+        if (a is None or b is None or a.layout != b.layout or a.drivers != b.drivers
+                or not _same_visits(a.bag, b.bag, row_bound)):
             return None
         # Unlike a bag-only proof, the identical suffix receives each row
         # at the same visit. Every peer order and demand on a discarded
@@ -336,17 +355,17 @@ def product_reduction_observation(before, after, row_bound):
             if not _feeds_groups(left, x, row_bound) or not _feeds_groups(right, y, row_bound):
                 return None
             a, b = _product(left, x), _product(right, y)
-            if a is None or b is None or a.drivers != b.drivers:
+            if a is None or b is None or (aligned := _aligned_inputs(a, b)) is None:
                 return None
-            pairs.append((a, b))
+            pairs.append(aligned)
 
         # Each private product has its own typed input port. Compare
         # the entire enclosing DAG once, including how subtotals are
         # shared by later groups. Then discharge every input premise.
-        inputs = tuple(a.bag for a, _ in pairs), tuple(b.bag for _, b in pairs)
-        if all(a.reads == b.reads for a, b in pairs) and same_enclosure(left, right, inputs=inputs):
-            if not all(_same_visits(a, b, row_bound) for a, b in pairs):
-                return None
+        inputs = tuple(zip(*pairs))
+        if not all(_same_visits(x, y, row_bound) for x, y in pairs):
+            return None
+        if same_enclosure(left, right, inputs=inputs):
             return "sequence" if left.logical_result_ordered() else "bag"
 
         # A rewrite can also change the consumers, e.g. push predicates
@@ -357,7 +376,7 @@ def product_reduction_observation(before, after, row_bound):
             return None
         (a, b), = pairs
         site = _single_reduction(left, a)
-        if site is None or site != _single_reduction(right, b) or not _same_visits(a, b, row_bound, site):
+        if site is None or site != _single_reduction(right, b):
             return None
         match = joint_reduction_observation(before, after, row_bound)
         if match is not None and len(match[1]) == 1:

@@ -38,6 +38,19 @@ def products(*, key=("k",), nullable=False, unique_driver=False):
                           semantic_mode=BINARY64_SEMANTIC_MODE) for body in ((cross, condition), (lookup,)))
 
 
+def pruned_products():
+    """The inner join has lost the driving key and unused payloads on both ports."""
+    left, right = products()
+    t, s = left.tables
+    tables = (replace(t, columns=(Column("pk", "Int64", False), *t.columns),
+                      unique_keys=(UniqueKey(("pk",), False),)),
+              replace(s, columns=(*s.columns, Column("extra", "Int64", True))))
+    left = change(left, "t", columns=(ScanColumn("pk", "pk"), *left.plan.node_map()["t"].columns))
+    left = change(left, "s", columns=(*left.plan.node_map()["s"].columns, ScanColumn("extra", "extra")))
+    right = change(right, "t", columns=(ScanColumn("i", "i"),))
+    return replace(left, tables=tables), replace(right, tables=tables)
+
+
 def subtotal_products():
     """Two private joins feed different means. One mean has two consumers."""
     def combine(snapshot):
@@ -157,6 +170,31 @@ class ProductReductionTest(unittest.TestCase):
     def test_missing_or_incomplete_key(self):
         for key in ((), ("k", "w"), ("w",)):
             self.assertRejected(*products(key=key))
+
+    def test_restore_fields_for_bag_equality_only(self):
+        left, right = pruned_products()
+        for a, b in ((left, right), (right, left)):
+            proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+            self.assertEqual(proof.proof_method, "logical_product_reduction")
+        # Both bindings still have the same type and NULL policy.
+        self.assertRejected(left, change(right, "t", columns=(ScanColumn("v", "i"),)))
+        self.assertRejected(left, change(right, "s", columns=(ScanColumn("k", "k"), ScanColumn("extra", "w"))))
+        self.assertRejected(left, change(right, "rows", predicate=boolean(False)))
+        # A complete key on the *original* right port is still required.
+        # Adding a missing field to the proof copy must never supply it.
+        t, s = left.tables
+        tables = (t, replace(s, unique_keys=(UniqueKey(("k", "extra"), False),)))
+        self.assertRejected(replace(left, tables=tables), replace(right, tables=tables))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_projected_visits_on_original_products(self):
+        left, right = pruned_products()
+        wrong = change(right, "t", columns=(ScanColumn("v", "i"),))
+        for compact in (False, True):
+            for mode in ("baseline", "factored"):
+                with self.subTest(compact=compact, mode=mode):
+                    for other, expected in ((right, "unsat"), (wrong, "sat")):
+                        self.assertEqual(self.stream_mismatch((left, other), compact, mode, project=True), expected)
 
     def test_membership_filters_keep_their_complete_inputs(self):
         for kind in ("exists", "in"):
@@ -295,7 +333,9 @@ class ProductReductionTest(unittest.TestCase):
         changed = (*aliases.columns[:2], Projection("measure", col("spare")))
         self.assertRejected(change(left, "aliases", columns=changed), right)
         driver = left.plan.node_map()["t"]
-        self.assertRejected(change(left, "t", columns=(*driver.columns, ScanColumn("extra", "extra"))), right)
+        wider = change(left, "t", columns=(*driver.columns, ScanColumn("extra", "extra")))
+        for a, b in ((wider, right), (right, wider)):
+            self.assertEqual(product_reduction_observation(ValidatedPlan(a), ValidatedPlan(b), 10**18), "bag")
 
     def test_all_subtotal_inputs_and_shared_consumers_must_match(self):
         left, right = subtotal_products()
@@ -384,7 +424,7 @@ class ProductReductionTest(unittest.TestCase):
         self.assertRejected(*pair)
         self.assertEqual(self.stream_mismatch(pair, True, "factored"), "sat")
 
-    def stream_mismatch(self, pair, compact, mode):
+    def stream_mismatch(self, pair, compact, mode, *, project=False):
         left, right = pair
         script = smt.Script()
         db = relation.Database(left, 2, script, logical_key_compaction=compact)
@@ -392,6 +432,9 @@ class ProductReductionTest(unittest.TestCase):
         source = relation.Evaluator(left, db, scalar)
         a = source._filter(left.plan.node_map()["rows"], encoding=mode).certain()
         b = relation.Evaluator(right, db, scalar).node("rows").certain()
+        if project:
+            self.assertLess({c.name for c in b.columns}, {c.name for c in a.columns})
+            a = replace(a, columns=b.columns, null_safe_unique_key=None, task_partition_key=None)
         equal = relation.sequence_equal(replace(a, sequence=True), replace(b, sequence=True), scalar)
         script.assert_term(smt.not_(equal))
         result = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
