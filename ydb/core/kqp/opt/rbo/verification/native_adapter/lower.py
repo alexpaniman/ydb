@@ -10,7 +10,7 @@ from rbo_verifier.ir import (
     BINARY64_SEMANTIC_MODE, Column, NativeContextBoundary, ResultObservation, ValueType, parse_catalog, parse_snapshot_with_schemas,
 )
 from rbo_verifier.types import (
-    ASCII_PREDICATES, DATE_TIME_BOUNDS, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TZ_TIMESTAMP, UTC_TYPES,
+    ASCII_PREDICATES, DATE_TIME_BOUNDS, FLOAT_TYPES, INTEGER_TYPES, OPAQUE_INPUT_TYPES, STRING_TYPES, TZ_TIMESTAMP, UTC_TYPES,
     integer_bounds, is_decimal_type, is_ordered_type, temporal_peers,
 )
 
@@ -19,8 +19,8 @@ from . import cbo, decimal_states, lookup, reads, relational, table_parameters
 from .annotations import SCALARS, column_type, row_type, scalar_type, struct_type
 from .contracts import abstract_cast, dynumber_equal, json_member, total_call
 from .scalars import (
-    COMPARISON_CALLS, DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, decimal_literal, double_literal,
-    float_literal, numeric_cast, tuple_comparison,
+    COMPARISON_CALLS, DEFAULT_SCALAR_HANDLERS, EQUALITY_CALLS, Scalar, decimal_literal, floating_literal,
+    numeric_cast, tuple_comparison,
 )
 from .storage import check_ordered_reads
 from .subplans import Subplans
@@ -471,9 +471,6 @@ class Lowerer:
             else:
                 result = Scalar({"kind": "if_present", "optional": optional.expression, "present": present.expression,
                                  "missing": missing.expression, "type": annotated[0], "nullable": annotated[1]}, *annotated)
-        elif name == "Float":
-            require(len(children) == 1 and annotated == ("Float", False), "invalid Float literal")
-            result = float_literal(self.atom(children[0]))
         elif name == "Decimal":
             require(len(children) == 3 and not annotated[1], "invalid Decimal literal")
             text, precision, scale = (self.atom(child) for child in children)
@@ -488,8 +485,8 @@ class Lowerer:
                 value = text == "true"
             elif name in STRING_TYPES:
                 value = text
-            elif name == "Double":
-                value = double_literal(text)
+            elif name in FLOAT_TYPES:
+                value = floating_literal(text, name)
             else:
                 try:
                     value = int(text)

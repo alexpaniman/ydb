@@ -6,6 +6,7 @@ from rbo_verifier import smt
 from rbo_verifier.expression_types import infer_expression
 from rbo_verifier.snapshot_reader import parse_expression
 from rbo_verifier.scalar import Encoder
+from rbo_verifier.types import FLOAT_TYPES
 
 from .archive import MemberChecks, load_archive, unhex
 from .lower import Lowerer
@@ -22,7 +23,8 @@ _VALUE_CALLS = {
 }
 _CONSTANT_CALLS = _VALUE_CALLS | {
     "Bool", "Int8", "Int16", "Int32", "Int64", "Uint8", "Uint16", "Uint32", "Uint64",
-    "Date", "Datetime", "Timestamp", "Interval", "Decimal", "Double", "String", "Utf8", "SafeCast", "Nothing", "OptionalType", "DataType",
+    "Date", "Datetime", "Timestamp", "Interval", "Decimal", *FLOAT_TYPES, "String", "Utf8",
+    "SafeCast", "Nothing", "OptionalType", "DataType",
 }
 _LINKS = {"id", "children", "dependency_scope", "result"}
 
@@ -57,16 +59,18 @@ def _closed_value(lowerer, root, encoder):
     lowerer.scalar_budget = 0
     scalar = lowerer.scalar(root, None, {})
     expr = parse_expression(scalar.expression, "closed native constant")
-    double_literal = expr.kind == "literal" and scalar.signature == ("Double", False)
-    inferred = infer_expression(expr, {}, "closed native constant", binary64_mode=double_literal)
+    floating_literal = expr.kind == "literal" and scalar.type in FLOAT_TYPES and not scalar.nullable
+    inferred = infer_expression(expr, {}, "closed native constant", binary64_mode=floating_literal)
     if (inferred.name, inferred.nullable) != scalar.signature:
         return None
-    # Literal lowering includes the correctly rounded quotient of two normal
-    # binary64 constants. Keep all 64 bits, including the sign of zero.
-    if double_literal:
+    # Compare every result bit. The only arithmetic fold admitted here
+    # is the correctly rounded quotient of two normal Double constants.
+    if floating_literal:
         node = nodes[root]
         name = unhex(node["content_hex"])
-        if name != "Double" and not (name == "/" and all(unhex(nodes[k]["content_hex"]) == "Double" for k in node["children"])):
+        quotient = (scalar.type == "Double" and name == "/"
+                    and all(unhex(nodes[k]["content_hex"]) == "Double" for k in node["children"]))
+        if name != scalar.type and not quotient:
             return None
         return scalar.signature, smt.FALSE, scalar.expression["value"]["bits"]
     # Admit only exact scalar kernels, with neither error nor abstract values.
@@ -74,7 +78,7 @@ def _closed_value(lowerer, root, encoder):
     while pending:
         item = pending.pop()
         if item.kind not in {"literal", "null", "if", "cast_decimal", "add", "sub", "mul", "div", "rem", "eq", "lt",
-                             "lte", "gt", "gte", "and", "or", "not", "exists", "coalesce"} or item.result_type == "Double":
+                             "lte", "gt", "gte", "and", "or", "not", "exists", "coalesce"} or item.result_type in FLOAT_TYPES:
             return None
         pending.extend(item.args)
     value = encoder.evaluate(expr, {})
@@ -197,7 +201,13 @@ def proves_constant_context(left, right):
                 and reannotation.can_retype_expression(x, y, x.keys() - _LINKS, _VALUE_CALLS)):
             retyped.add((a, b))
             same = True
-        if not same or not shared:
+        # Compare different spellings as typed values. The untyped atom
+        # itself is never an independent constant-fold site.
+        spelling_changed = (
+            same and value_site and x["kind"] == "Callable" and unhex(x["content_hex"]) in FLOAT_TYPES
+            and len(x["children"]) == 1
+            and left.expressions[x["children"][0]]["content_hex"] != right.expressions[y["children"][0]]["content_hex"])
+        if not same or not shared or spelling_changed:
             if not value_site:
                 return False
             try:

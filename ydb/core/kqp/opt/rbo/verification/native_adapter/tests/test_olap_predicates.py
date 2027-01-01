@@ -251,8 +251,9 @@ class PredicateTest(unittest.TestCase):
         for expr in abstract:
             self.assertEqual(reader.scalar(expr, row, f.scope).expression["left"]["then"]["kind"], "opaque")
         self.assertEqual(reader.scalar(wide, row, f.scope).expression["left"]["kind"], "sub")
-        with self.assertRaisesRegex(AdapterError, "exactly representable"):
-            reader.scalar(inexact, row, f.scope)
+        rounded = reader.scalar(inexact, row, f.scope).expression["left"]["then"]
+        self.assertEqual(rounded["then"]["value"], {"bits": "bdcccccd"})
+        self.assertEqual(rounded["else"]["args"][1]["value"], {"bits": "3dcccccd"})
         with self.assertRaisesRegex(AdapterError, "nonzero"):
             reader.scalar(zero, row, f.scope)
 

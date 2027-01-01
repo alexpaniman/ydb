@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal, InvalidOperation
 import math
 import re
 import struct
@@ -304,20 +303,29 @@ def _integer_operand(arg, target):
                   target, arg.nullable)
 
 
-def float_literal(text):
-    """Keep the original binary32 payload, including negative zero."""
-    require(len(text) <= 128, "Float literal exceeds the length limit")
-    double_literal(text)
+_FLOAT_SPELLING = re.compile(
+    r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[+-]?[0-9]+)?|inf|nan)", re.ASCII | re.IGNORECASE)
+
+
+def floating_literal(text, name):
+    """TryFromStringImpl<float> reads a double first, even at a rounding tie."""
+    require(name in FLOAT_TYPES and len(text) <= 2048 and _FLOAT_SPELLING.fullmatch(text),
+            f"unsupported {name} literal spelling")
+    if text.lower().endswith("nan"):
+        # GenericTryFloatFromString uses signed quiet_NaN(), without a payload.
+        negative = text.startswith("-")
+        if name == "Float":
+            return {"bits": "ffc00000" if negative else "7fc00000"}
+        return {"bits": "fff8000000000000" if negative else "7ff8000000000000"}
     number = float(text)
+    if name == "Double":
+        return {"bits": struct.pack(">d", number).hex()}
     try:
-        exact = Decimal(text) == Decimal.from_float(number)
-    except InvalidOperation as error:
-        raise AdapterError("invalid Float literal") from error
-    require(exact and abs(number) <= float.fromhex("0x1.fffffep127")
-            and struct.unpack(">f", struct.pack(">f", number))[0] == number,
-            "expected an exactly representable Float literal")
-    bits = {"bits": struct.pack(">f", number).hex()}
-    return Scalar({"kind": "literal", "type": "Float", "value": bits}, "Float", False)
+        bits = struct.pack(">f", number)
+    except OverflowError:
+        # The native static_cast<float> rounds past the last finite bin to infinity.
+        bits = struct.pack(">f", math.copysign(math.inf, number))
+    return {"bits": bits.hex()}
 
 
 def _at_integer_zero(operation, args, otherwise):
@@ -488,8 +496,8 @@ def _from_bool(source, target):
     def literal(bit):
         if name in STRING_TYPES:
             value = "true" if bit else "false"
-        elif name == "Double":
-            value = double_literal(str(bit))
+        elif name in FLOAT_TYPES:
+            value = floating_literal(str(bit), name)
         else:
             value = bit
         return {"kind": "literal", "type": name, "value": value}
@@ -726,15 +734,6 @@ def decimal_literal(text, scalar_type):
     if value == 10**spec.precision:
         return infinity
     return {"kind": "finite", "scaled": str(-value if text.startswith("-") else value)}
-
-
-def double_literal(text):
-    # Preserve the sign of zero. NaN payload spellings require a native parser.
-    require(re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", text),
-            "unsupported binary64 literal spelling")
-    number = float(text)
-    require(math.isfinite(number), "out-of-range binary64 literal")
-    return {"bits": struct.pack(">d", number).hex()}
 
 
 def bool_xor(name, args):

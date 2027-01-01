@@ -475,9 +475,17 @@ reduction and its choices. Independent schedules can still disagree on
 the exact bits. This does not certify storage pushdown, staged `Float`
 aggregates or a particular tie choice in a database execution.
 
-The [scalar adapter](native_adapter/scalars.py) admits a Float literal
-only when its decimal spelling is exactly representable in binary32.
-Its native slot and its IR payload both have 32 bits. A materialized
+The [scalar adapter](native_adapter/scalars.py) reads ASCII decimal
+literals, signed `inf` and signed `nan` up to 2,048 characters. It
+matches `GenericTryFloatFromString` in `yql/essentials/utils/parse_double.cpp`
+and `TryFromStringImpl<float>` in `util/string/cast.cpp`. Decimal text
+rounds to binary64 first, even for Float. Narrowing that value rounds
+again to binary32. The [literal tests](native_adapter/tests/test_floating_literals.py)
+include a decimal just above a halfway point that rounds to the tie
+in binary64. Both widths retain signed zeros, infinities and the
+sign of the quiet NaN. A local constant fold compares all result bits.
+
+A Float slot and its IR payload both have 32 bits. A materialized
 conversion to Double widens finite values exactly. Conversion to Float
 has separate normal and subnormal rounding paths, preserves the sign
 of zero and overflows to signed infinity. Both conversions preserve
