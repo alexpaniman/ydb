@@ -460,6 +460,11 @@ class LogicalTerms:
             return self.call(Expr("eq"), (field, field))
         return self.call(Expr("exists"), (field,))
 
+    def _disjunction(self, terms):
+        union = self.intern(("any condition", terms))
+        self.conditions.disjunctions[union] = terms
+        return union
+
     def conjuncts(self, expr, columns, positive=True):
         # A filter observes SQL TRUE. In negative positions it needs SQL FALSE,
         # which still excludes UNKNOWN. A Boolean default can be elided only
@@ -507,8 +512,7 @@ class LogicalTerms:
             terms = frozenset(nested for part in terms for nested in (
                 self.conditions.disjunctions.get(next(iter(part)), (part,)) if len(part) == 1 else (part,)
             ))
-            union = self.intern(("any condition", terms))
-            self.conditions.disjunctions[union] = terms
+            union = self._disjunction(terms)
             if self.before_evaluation and all(len(part) == 1 for part in terms):
                 choices = [self.counts.finite_key_domains[p] for part in terms for p in part if p in self.counts.finite_key_domains]
                 if len(choices) == len(terms) and len({field for field, _ in choices}) == 1:
@@ -559,7 +563,13 @@ class LogicalTerms:
         return replace(rows, predicates=normalized)
 
     def projected_predicates(self, predicates, aliases):
-        return frozenset(test.project(aliases, self.conditions.literals, self.call) for test in predicates)
+        def clause(tests):
+            choices = frozenset(test.project(aliases, self.conditions.literals, self.call) for test in tests)
+            if len(choices) == 1:
+                return next(iter(choices))
+            return self._disjunction(frozenset(frozenset((key,)) for key in choices))
+
+        return frozenset(map(clause, predicates))
 
     def membership(self, inner, matches, pairs, nullable):
         """Mark of a correlated input. Zero comparison columns means EXISTS.

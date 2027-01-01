@@ -2106,6 +2106,23 @@ Comparisons on available fields can follow the preserved side through a left or
 right outer join. A comparison on integer or string grouping keys can follow
 the entire group. Keyless aggregates keep their empty-input result.
 
+A total, row-local filter above an unordered UNION ALL can be evaluated
+on each input occurrence. The [signature builder](rbo_verifier/logical_algebra.py)
+binds its columns through that arm's validated port, retaining every
+occurrence and every original predicate. For a grouping with keys, a
+clause on just the key values and literals either retains the whole group
+or rejects it. A disjunction can move only if each alternative is a single
+movable test. UNKNOWN still fails the filter. Aggregate safety is checked
+on the original input before moving any clause.
+
+For example, the filter `year = 2001` on the union of yearly totals
+implies `year IN (2001, 2002)` on every contributing group. This holds
+when `year` is a group key. A comparison involving an ungrouped amount
+can change the total. The [tests](ut/test_logical_selection.py) exercise
+both cases, including NULL, a switched port and an unfiltered use of
+the same union. The proof compares complete signatures after moving
+the filters. It needs no assumption about the observed data.
+
 If ordinary comparison fails, the bag proof can check an outer join's
 matched rows alone for a specific consumer. A top-level strict comparison
 in a filter or inner join condition needs its direct column operands to

@@ -19,7 +19,7 @@ from .analysis import takes_one
 from .evidence import ObservationMatch, step
 from .ir import (
     Aggregate, Filter, Join, Limit, Project, ScalarSubplan, Scan, Sort, WINDOW_PARTITION_KINDS, _conjuncts, _total_probe_expression,
-    plan_node_inputs,
+    UnionAll, plan_node_inputs,
 )
 from .logical_algebra import RewriteRules, input_cardinality_bound, moment_summary, picked_scalar_signature, result_signature
 from .logical_empty import total_empty_results
@@ -80,6 +80,11 @@ def _agreement(signature: ResultSignature, strategy: str) -> ObservationMatch:
         output_terms=len(signature.output), scalar_errors=len(signature.scalar_errors),
         ordered=signature.order is not None, sliced=signature.limit is not None,
     ))
+
+
+def _filtered_union(plan):
+    unions = {n.id for n in plan.nodes if isinstance(n, UnionAll) and not n.ordered}
+    return any(isinstance(n, Filter) and n.input in unions for n in plan.nodes)
 
 
 def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors):
@@ -387,6 +392,16 @@ def signature_match(
     if before_evaluation and (match := partition_lookup_match(
             before, after, schemas, row_bound, match_scalar_errors=match_scalar_errors)):
         return match
+    if (before_evaluation and not conditional and before.semantic_mode is None
+            and all(s is not None for s in schemas) and not before.plan.subplans and not after.plan.subplans
+            and (_filtered_union(before.plan) or _filtered_union(after.plan))):
+        rules = RewriteRules(fold_distinct=True, distribute_selection=True, match_scalar_errors=match_scalar_errors)
+        try:
+            left, right = signatures(rules, (None, None), intern, intern)
+            if left == right:
+                return _agreement(left, "filter_union_inputs")
+        except OutsideAlgebra:
+            pass
     if before_evaluation and all(s is not None for s in schemas):
         return _match_filtered_joins((before, after), schemas, intern, row_bound, match_scalar_errors)
     return None

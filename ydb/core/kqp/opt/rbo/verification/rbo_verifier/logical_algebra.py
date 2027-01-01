@@ -56,6 +56,7 @@ class RewriteRules:
     fold_distinct: bool = False
     fold_deviation: bool = False
     fold_partition_joins: bool = False
+    distribute_selection: bool = False
     padding_consumers: Mapping[str, frozenset[str]] | None = None
     match_scalar_errors: bool = False
     pick_scalar: bool = False
@@ -726,6 +727,11 @@ class _Algebra:
         return self.normalized(rows)
 
     def filter_rows(self, node: Filter) -> LogicalRows:
+        if (self.rules.distribute_selection and node.id not in self.bindings
+                and isinstance(source_node := self.nodes[node.input], UnionAll) and not source_node.ordered
+                and _total_probe_expression(node.predicate)):
+            self._charge_visit()
+            return self.union_rows(source_node, node.predicate)
         source = self.visit(node.input, required=self.rules.required_columns(node.id))
         source.bag()
         source, columns = self.bind_subplans(node, source)
@@ -733,10 +739,17 @@ class _Algebra:
                        exactly_one=False)
         return self.normalized(rows)
 
-    def union_rows(self, node: UnionAll) -> LogicalRows:
+    def union_rows(self, node: UnionAll, selection: Expr | None = None) -> LogicalRows:
         sources = []
         for arm in node.inputs:
             source = self.visit(arm.node)
+            if selection is not None:
+                # Keep every validated input port. Only the names change
+                # between this occurrence and the union's result.
+                source.bag()
+                columns = {out: source.columns[name] for out, name in zip(node.output, arm.columns, strict=True)}
+                where = self.terms.conjuncts(selection, columns)
+                source = self.normalized(replace(source, predicates=source.predicates | where, exactly_one=False))
             sources.append(replace(source, max_rows=self.counts.product_bound(source)))
         union, columns = _union_columns(node, sources, self.intern, self.union_layouts)
         for i, name in enumerate(node.output):
@@ -1181,7 +1194,10 @@ class _Algebra:
             # A comparison on grouping keys accepts or discards the entire
             # group, including its NULL members. A keyless aggregate always
             # produces a row, so no input predicate moves across it.
-            domain, moved = self.conditions.separate(source.bag(), keys.intersection(self.conditions.equality_types))
+            domain, moved = self.conditions.separate(
+                source.bag(), keys.intersection(self.conditions.equality_types),
+                choices=self.rules.distribute_selection,
+            )
             # Only identify two uses of the relaxed aggregate when both
             # endpoint paths independently established that every group fails HAVING.
             group = self.intern((kind.value, domain, keys))

@@ -8,6 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan,
     ScanColumn, Snapshot, UnionAll, UnionInput, Table,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import signature_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_empty import total_empty_results
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, solve,
@@ -84,3 +85,53 @@ class EmptySelectionTest(unittest.TestCase):
     def test_excluded_tags_do_not_suppress_input_failures(self):
         roots = ValidatedPlan(_tagged("scs")), ValidatedPlan(_tagged("scs", fail=True))
         self.assertFalse(total_empty_results(roots, 10**18))
+
+
+def _grouped_union(*, restrict, key=1, mixed=False, swap=False, shared=False, allow_null=False):
+    table = Table("events", (Column("day", "Int32", True), Column("v", "Int32", True)), ())
+    scan = Scan("read", table.name, (ScanColumn("day", "day"), ScanColumn("v", "v")), None, None)
+    tests = tuple(Expr("eq", (_col(c), _literal(i))) for c, i in (("day", 1), ("v" if mixed else "day", 2)))
+    where = Filter("selected", scan.id, Expr("or", tests) if restrict else _TRUE)
+    maximum = AggregateTrait("v", "max", "m", "Int32", True, False, False)
+    group = Aggregate("grouped", where.id, ("day",), (maximum,), "undefined", False)
+    # The second port can use the same producer twice. Filtering one
+    # consumer must preserve its multiplicity and all other consumers.
+    ports = (UnionInput(group.id, ("day", "m")), UnionInput(group.id, ("m", "day") if swap else ("day", "m")))
+    union = UnionAll("both", ports, ("d", "amount"), False)
+    test = Expr("eq", (_col("d"), _literal(key)))
+    if allow_null:
+        missing = Expr("not", (Expr("exists", (_col("d"),)),))
+        test = Expr("or", (test, missing))
+    final = Filter("out", union.id, test)
+    nodes = [scan, where, group, union, final]
+    if shared:
+        arms = tuple(UnionInput(n.id, union.output) for n in (final, union))
+        nodes.append(UnionAll("also_unfiltered", arms, union.output, False))
+    return Snapshot((table,), Plan(tuple(nodes), nodes[-1].id, union.output, ()))
+
+
+class GroupSelectionTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_move_only_whole_clauses_defined_on_the_group_keys(self):
+        for equivalent, options in (
+            (True, {}),
+            (True, {"key": 2}),
+            (False, {"key": 3}),
+            (False, {"key": 2, "mixed": True}),
+            (False, {"allow_null": True}),
+            (False, {"swap": True}),
+            (False, {"shared": True}),
+        ):
+            with self.subTest(**options):
+                left, right = (_grouped_union(restrict=value, **options) for value in (True, False))
+                match = signature_match(left, right, before_evaluation=True, row_bound=10**18,
+                                        schemas=(ValidatedPlan(left).schemas, ValidatedPlan(right).schemas))
+                if equivalent:
+                    self.assertIsNotNone(match)
+                    self.assertEqual(dict(match.check.facts)["strategy"], "filter_union_inputs")
+                else:
+                    self.assertIsNone(match)
+                problem = build_logical_kernel_problem_for_tests(left, right, 2, 5000)
+                self.assertIsNone(problem.proof_method)
+                self.assertEqual(solve(problem, SOLVER, 2, 5000).status,
+                                 "VERIFIED_BOUNDED" if equivalent else "COUNTEREXAMPLE")

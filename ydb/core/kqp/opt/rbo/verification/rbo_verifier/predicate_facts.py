@@ -111,34 +111,46 @@ class PredicateFacts:
             child = self.null_tests[args[0]]
             self.null_tests[key] = replace(child, negated=not child.negated)
 
-    def separate(self, domain, fields):
+    def _field_test(self, predicate, fields):
+        if predicate in self.null_tests:
+            test = self.null_tests[predicate]
+            return test if test.args[0] in fields else None
+        if predicate not in self.comparisons:
+            return None
+        op, args = self.comparisons[predicate]
+        operands = []
+        for value in args:
+            if value in fields or value in self.literals:
+                operands.append(value)
+            elif value in self.coalesced and self.coalesced[value].source in fields:
+                operands.append(self.coalesced[value])
+            else:
+                return None
+        if any(isinstance(v, _Coalesce) or v in fields for v in operands):
+            return _FieldPredicate(op, tuple(operands))
+        return None
+
+    def separate(self, domain, fields, *, choices=False):
         """Move tests depending only on the designated fields and constants.
 
         On the preserved input of a LEFT or RIGHT JOIN the values, including
         NULLs, survive all matches and misses. A test on group keys keeps
         or rejects the whole group. Never move a constant across a global
-        aggregate.
+        aggregate. Each movable clause is a tuple of alternatives.
+        A disjunction can move only as a unit, with all tests available.
         """
         factors, predicates = domain
         movable = {}
         for p in predicates:
-            if p in self.comparisons:
-                op, args = self.comparisons[p]
-                operands = []
-                for value in args:
-                    if value in fields or value in self.literals:
-                        operands.append(value)
-                    elif value in self.coalesced and self.coalesced[value].source in fields:
-                        operands.append(self.coalesced[value])
-                    else:
-                        break
-                else:
-                    if any(isinstance(v, _Coalesce) or v in fields for v in operands):
-                        movable[p] = _FieldPredicate(op, tuple(operands))
-            elif p in self.null_tests:
-                test = self.null_tests[p]
-                if test.args[0] in fields:
-                    movable[p] = test
+            if choices and p in self.disjunctions:
+                arms = self.disjunctions[p]
+                if not arms or any(len(arm) != 1 for arm in arms):
+                    continue
+                tests = tuple(self._field_test(key, fields) for arm in arms for key in arm)
+                if None not in tests:
+                    movable[p] = tests
+            elif (test := self._field_test(p, fields)) is not None:
+                movable[p] = (test,)
         return (factors, predicates.difference(movable)), movable.values()
 
     def _typed_equalities(self, predicates):
