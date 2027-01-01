@@ -251,12 +251,24 @@ class _Inconclusive:
             raise VerificationError("a diagnostic cannot establish a comparison verdict")
 
 
-def _early_sample(request: _Comparison, solver_ms: int) -> RowBound | None:
+@dataclass(frozen=True, slots=True)
+class _EarlySearch:
+    """A concrete database and a smaller symbolic bound are independent probes."""
+
+    symbolic: RowBound | None
+    concrete: bool = False
+
+
+def _early_search(request: _Comparison, solver_ms: int) -> _EarlySearch | None:
     if solver_ms < 1000 or request.options.solver is None:
         return None
     if request.pair_diagnostics and not request.boundaries:
+        from .lookup_samples import has_distinct_mean
         from .row_samples import join_sample
-        return join_sample(request.pair, request.bound)
+        sample = join_sample(request.pair, request.bound)
+        if sample is not None or any(has_distinct_mean(s, request.bound) for s in request.pair):
+            return _EarlySearch(sample, concrete=True)
+        return None
     if not (request.native and request.physical):
         return None
     from .physical_scalar import lookup_source_bound
@@ -268,7 +280,7 @@ def _early_sample(request: _Comparison, solver_ms: int) -> RowBound | None:
         # before expanding large products. Only a decoded mismatch lifts.
         if any(isinstance(after, Snapshot) and after.has_decimal_peer_key for _, after in request.pairs):
             sample = at_most_rows(request.bound, 1)
-    return sample
+    return _EarlySearch(sample) if sample is not None else None
 
 
 def _sample_problem(request: _Comparison, sample: RowBound, solver_ms: int) -> Problem | None:
@@ -443,7 +455,7 @@ def _remaining(started: float, milliseconds: int | None) -> int | None:
     return max(1, milliseconds - int(1000 * (time.monotonic() - started)))
 
 
-def _early_difference(request: _Comparison, sample: RowBound, construction_ms: int | None, solver_ms: int):
+def _early_difference(request: _Comparison, search: _EarlySearch, construction_ms: int | None, solver_ms: int):
     """Offer concrete inputs first, then a smaller symbolic domain.
 
     Share the search budgets between probes. A failed search leaves the
@@ -451,7 +463,7 @@ def _early_difference(request: _Comparison, sample: RowBound, construction_ms: i
     """
     budget = max(1, construction_ms // 3) if construction_ms is not None else solver_ms // 3
     solver = request.options.solver
-    if request.pair_diagnostics and default_rows(request.bound) >= 2:
+    if search.concrete:
         from .lookup_samples import lookup_difference
 
         started = time.monotonic()
@@ -460,9 +472,11 @@ def _early_difference(request: _Comparison, sample: RowBound, construction_ms: i
             return report, solver_ms
         budget = _remaining(started, budget)
         solver_ms = _remaining(started, solver_ms)
+    if search.symbolic is None:
+        return None, solver_ms
     try:
         with construction_deadline(budget):
-            problem = _sample_problem(request, sample, solver_ms // 3)
+            problem = _sample_problem(request, search.symbolic, solver_ms // 3)
     except (ConstructionTimeout, DeadlineUnavailable):
         return None, solver_ms
     if problem is None:
@@ -673,11 +687,11 @@ def check(options, native_loader, native_capture_loader, comparison_scope, nativ
                 options, metadata, native_loader, native_capture_loader,
                 native_observation_loader, native_context_prover,
             )
-            sample = _early_sample(request, solver_ms)
+            search = _early_search(request, solver_ms)
             # A full structural proof is cheaper than constructing a
             # join even on the smaller input. It has no row assumptions
             # beyond those in the original comparison.
-            if sample is not None and request.pair_diagnostics:
+            if search is not None and request.pair_diagnostics:
                 certified = request.build(solver_ms, structural_only=True)
             else:
                 certified = None
@@ -685,8 +699,8 @@ def check(options, native_loader, native_capture_loader, comparison_scope, nativ
             code, verdict = _finish(request, certified, solver_ms, started, None, native_function_example)
             return code, scoped(verdict, comparison_scope, metadata)
         construction_ms = _remaining(started, options.construction_timeout_ms)
-        if sample is not None:
-            hit, solver_ms = _early_difference(request, sample, construction_ms, solver_ms)
+        if search is not None:
+            hit, solver_ms = _early_difference(request, search, construction_ms, solver_ms)
             if hit is not None:
                 return 1, scoped(hit, comparison_scope, metadata)
             construction_ms = _remaining(started, options.construction_timeout_ms)

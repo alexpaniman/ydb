@@ -2,11 +2,13 @@
 
 from dataclasses import replace
 import unittest
+from unittest import mock
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UniqueKey,
+    Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn,
+    Snapshot, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_difference, lookup_samples
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import replay_transformation_input
@@ -54,7 +56,66 @@ def _pair(*, partial=False):
     return tuple(Snapshot(tables, Plan(tuple(chain), "all", tuple(outputs), ())) for chain in (nodes, changed))
 
 
+def _means(metric):
+    key = Column("id", "Int32", False)
+    amount = Column("amount", "Decimal(7,2)", True)
+    unique = (UniqueKey(("id",), False),)
+    tables = (
+        Table("regions", (key, Column("zone", "Int32", True), amount), unique, primary_key=("id",)),
+        Table("quotes", (key, Column("region", "Int32", False), amount), unique, primary_key=("id",)),
+    )
+    regions = Scan("r", "regions", (ScanColumn("id", "id"), ScanColumn("zone", "zone"),
+                                     ScanColumn("amount", "price")), None, None)
+    quotes = Scan("q", "quotes", (ScanColumn("region", "region"), ScanColumn("amount", "bid")), None, None)
+    values = tuple(Expr("literal", result_type="Int32", value=v, nullable=False) for v in (8, 9))
+    allowed = Filter("allowed", regions.id, Expr("in", (Expr("column", column="zone"), *values)))
+    link = Join("link", quotes.id, allowed.id, "inner", (JoinKey("region", "id"),), _TRUE)
+
+    def snapshot(distinct):
+        state = AverageStateType("Decimal(35,2)", "Uint64", True)
+        mean = AggregateTrait(metric, "avg", "mean", amount.type, True, distinct, False, state)
+        group = Aggregate("g", link.id, (), (mean,), "undefined", False)
+        return Snapshot(tables, Plan((regions, quotes, allowed, link, group), group.id, ("mean",), ()))
+
+    return snapshot(False), snapshot(True)
+
+
 class LookupSamplesTest(unittest.TestCase):
+    def test_repeat_quotes_or_references_with_unequal_frequency(self):
+        for field in ("price", "bid"):
+            with self.subTest(field=field):
+                pair = _means(field)
+                self.assertFalse(list(lookup_samples(pair, 2)))
+                self.assertFalse(list(lookup_samples(pair, TableRowBounds(9, {"quotes": 2}))))
+                hit, = lookup_samples(pair, 3)
+                self.assertEqual(list(lookup_samples(pair[::-1], 10**18)), [hit])
+                self.assertEqual([r["id"] for r in hit.tables["quotes"]], [1, 2, 3])
+                prices = {r["id"]: r["amount"] for r in hit.tables["regions"]}
+                self.assertTrue(all(r["zone"] == 8 for r in hit.tables["regions"]))
+                self.assertEqual(len(prices), 2 if field == "price" else 1)
+                values = [prices[q["region"]] if field == "price" else q["amount"] for q in hit.tables["quotes"]]
+                self.assertEqual(values, [100, 100, 400])
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_distinct_mean_replays_when_there_is_no_smaller_join_sample(self):
+        for field in ("price", "bid"):
+            with self.subTest(field=field):
+                a, b = _means(field)
+                options = ["a", "b", "--observation", "o", "--diagnostic-transformation-pair",
+                           "--solver", str(SOLVER), "--rows", str(10**18)]
+                code, result = cli.run(options, native_loader=lambda path: (b if path.name == "b" else a, path.name))
+                self.assertEqual((code, result["status"]), (1, "COUNTEREXAMPLE"), result)
+                self.assertEqual(result["row_bound"], 10**18)
+                self.assertEqual(result["witness_row_bound"], 3)
+                sample, = lookup_samples((a, b), 3)
+                self.assertEqual(result["witness"], sample.tables)
+                with mock.patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as calls:
+                    check = replay_transformation_input(a, b, 3, SOLVER, result["witness"], observation_snapshot=a)
+                self.assertEqual(check.status, "COUNTEREXAMPLE")
+                names = [call.args[4].name for call in calls.call_args_list]
+                self.assertIn("restricted_input", names)
+                self.assertNotIn("joined_group", names)
+
     def test_partial_alternatives_visit_a_boundary(self):
         pair = _pair(partial=True)
         a, b, adjacent = lookup_samples(pair, 4)

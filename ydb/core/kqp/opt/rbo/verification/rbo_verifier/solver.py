@@ -220,6 +220,15 @@ class _ComparisonSolver:
         if not self.requested:
             return None
         problem = self.problem
+        if problem.script.restricted and problem.witness_check is WitnessCheck.DIRECT:
+            # Replaying a database already constrains the input. Request
+            # the full mismatch and its model together, without guessing
+            # other values or schedules. Leave equality to compare().
+            if budget := self.budget.share(2, 5000):
+                answer = self._probe_mismatch("restricted_input", smt.TRUE, budget)
+                if answer and answer.status == "sat" and answer.values:
+                    return self._classify(answer)
+            return None
         if (problem.script.restricted and problem.witness_check is WitnessCheck.FUNCTIONS
                 and (budget := self.budget.share(3, 3500)) is not None):
             # Replaying a concrete input already fixes the text columns.

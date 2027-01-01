@@ -984,12 +984,14 @@ a failing group unprobed, that candidate cannot establish a difference.
   the original solver deadline. Search constraints apply only to candidate
   queries. Failure to find a witness never proves equivalence.
 
-On an already restricted comparison such as a fixed input with text
-functions, first try the mismatch without adding literal suggestions.
-This keeps every supplied value and avoids asking for a second, often
-incompatible, set of strings. The ordinary function-independent replay
-still has to refute agreement. A feasible interpretation alone cannot
-confirm a difference.
+For a restricted comparison with a directly decodable witness, first
+ask for the full in-domain mismatch and its model without suggesting
+alternative column values. A miss returns to the ordinary comparison.
+For a fixed input with text functions, trying the same input without
+literal suggestions avoids asking for a second, often incompatible,
+set of strings. The ordinary function-independent replay still has
+to refute agreement. A feasible interpretation alone cannot confirm
+a difference.
 
 After the small binary64 probes, the verifier can sometimes rule out
 every disjoint witness with one SMT query. Replay requires that no
@@ -5641,8 +5643,13 @@ values under the partial key test predecessor and successor lookups
 even at a bound of two.
 The search fills a referencing table with one row per lookup, varying
 one aggregate input at a time. It tries up to four databases of at
-most six rows per table. Inferred source names, key relationships and
-payloads are search hints only.
+most six rows per table. A `DISTINCT` mean can also suggest a value
+that occurs twice and one that occurs once. If the measured column
+belongs to a lookup with a visible unique key, repeat the *reference*,
+keeping the two lookup rows distinct. The reference can come from
+a fact table with an unread column in its primary key. Equality and
+membership predicates suggest values for other columns. Inferred
+source names, key relationships and payloads are search hints only.
 
 Each proposed database goes through the [fixed input checker](rbo_verifier/input_binding.py)
 on both complete logical plans, retaining all caller restrictions and

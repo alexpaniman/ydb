@@ -1,4 +1,4 @@
-"""Suggest small databases for aggregates over repeated keyed lookups.
+"""Suggest small databases for aggregates with duplicate-sensitive inputs.
 
 These are untrusted examples. Literal collection need not establish
 lineage or satisfy the filters. Only a separate explicit replay can
@@ -14,7 +14,7 @@ from .bounds import RowBound, at_most_rows, cap_table_rows, default_rows, table_
 from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from .errors import VerificationError
 from .input_binding import TableData
-from .ir import Aggregate, Filter, Join, Scan, Snapshot, _conjuncts, _disjuncts
+from .ir import Aggregate, Expr, Filter, Join, Project, Scan, Snapshot, Table, _conjuncts, _disjuncts
 from .problem import Result
 from .types import BOOL, INTEGER_TYPES, STRING_TYPES, valid_numeric_payload
 
@@ -29,21 +29,28 @@ class Sample:
     tables: TableData
 
 
+def _literal(test: Expr, sources):
+    """Suggest one stored value satisfying an equality or membership test."""
+    if test.kind not in ("eq", "in") or len(test.args) < 2:
+        return None
+    key, value = test.args[:2]
+    if test.kind == "eq" and key.kind == "literal":
+        key, value = value, key
+    if (key.kind == "column" and value.kind == "literal" and type(value.value) in (str, int)
+            and key.column in sources):
+        return sources[key.column], value.value
+    return None
+
+
 def _assignments(expr, sources):
     """Treat each equality conjunction as a possible lookup row."""
     for term in _disjuncts(expr):
         by_table = defaultdict(dict)
         for test in _conjuncts(term):
-            if test.kind != "eq":
-                continue
-            key, value = test.args
-            if key.kind == "literal":
-                key, value = value, key
-            if key.kind != "column" or value.kind != "literal" or type(value.value) is not int:
-                continue
-            if ref := sources.get(key.column):
-                table, field = ref
-                by_table[table][field] = value.value
+            if test.kind == "eq" and (match := _literal(test, sources)):
+                (table, field), value = match
+                if type(value) is int:
+                    by_table[table][field] = value
         for table, assignment in by_table.items():
             yield table, tuple(sorted(assignment.items()))
 
@@ -99,18 +106,43 @@ def _unit(field):
     return None
 
 
-def _populate(tables, visible, lookup, refs, groups, metric):
+_Field = tuple[str, str]
+
+
+@dataclass
+class _Inputs:
+    """Storage fields and direct references that can guide a candidate."""
+
+    tables: dict[str, Table]
+    visible: dict[str, set[str]]
+    links: dict[_Field, set[_Field]]
+
+    def row(self, table: Table):
+        return {c.name: _unit(c) if not c.nullable or c.name in self.visible[table.name] else None
+                for c in table.columns}
+
+    def hidden_keys(self, table: Table) -> set[str]:
+        return set(table.primary_key or ()) - self.visible[table.name]
+
+    def sample(self, bound: RowBound, data: TableData) -> Sample | None:
+        sizes = {name: len(rows) for name, rows in data.items()}
+        if any(table_rows(bound, self.tables[name]) < size for name, size in sizes.items()):
+            return None
+        return Sample(cap_table_rows(at_most_rows(bound, max(sizes.values())), sizes), data)
+
+
+def _populate(inputs, lookup, refs, groups, metric):
     """One fact per lookup, all other dimensions shared. Vary one measure."""
     result = {}
-    for table in tables:
+    for table in inputs.tables.values():
         name = table.name
-        values = {c.name: _unit(c) if not c.nullable or c.name in visible[name] else None for c in table.columns}
+        values = inputs.row(table)
         varying = set(refs.get(name, ()))
         if name == lookup:
             varying.update(table.primary_key)
         elif varying:
             # Give each occurrence its own unread part of a compound key.
-            varying.update(k for k in table.primary_key or () if k not in visible[name])
+            varying.update(inputs.hidden_keys(table))
         if not varying:
             result[name] = [values]
             continue
@@ -128,54 +160,106 @@ def _populate(tables, visible, lookup, refs, groups, metric):
     return result
 
 
+def _mean_inputs(inputs: _Inputs, metric: _Field, literals):
+    """Give one value two occurrences and another value one.
+
+    A measure can belong to the referencing table or to the lookup.
+    In the latter case repeat the reference, keeping the lookup key
+    unique. A hidden storage key can distinguish equal fact rows.
+    """
+    name, column = metric
+    target = inputs.tables[name]
+    unit = _unit(target.column_map()[column])
+    if type(unit) is not int:
+        return
+    base = {name: inputs.row(table) for name, table in inputs.tables.items()}
+    for (table, field), value in literals.items():
+        base[table][field] = value
+    def repeat(table, field, first, last):
+        hidden = inputs.hidden_keys(inputs.tables[table])
+        return [{**base[table], **{k: i for k in hidden}, field: value}
+                for i, value in enumerate((first, first, last), start=1)]
+
+    data = {n: [row] for n, row in base.items()}
+    if not target.primary_key or inputs.hidden_keys(target):
+        yield {**data, name: repeat(name, column, unit, 4 * unit)}
+        return
+    if len(target.primary_key) != 1 or column in target.primary_key:
+        return
+    key, = target.primary_key
+    data[name] = [{**base[name], key: i, column: m * unit} for i, m in ((1, 1), (2, 4))]
+    for fact, reference in sorted(inputs.links.get((name, key), ())):
+        table = inputs.tables[fact]
+        if not table.primary_key or inputs.hidden_keys(table):
+            yield {**data, fact: repeat(fact, reference, 1, 2)}
+
+
+def has_distinct_mean(snapshot, bound: RowBound) -> bool:
+    """Different frequencies need at least three input rows in this search."""
+    return (default_rows(bound) >= 3 and isinstance(snapshot, Snapshot)
+            and any(t.function == "avg" and t.distinct
+                    for n in snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates))
+
+
 def _suggest(snapshot, bound):
     tables = snapshot.table_map()
     nodes = snapshot.plan.nodes
     scans = [s for s in nodes if isinstance(s, Scan)]
     reads = Counter(s.table for s in scans)
-    if len(reads) < 2 or not any(count >= 2 for count in reads.values()):
+    if not has_distinct_mean(snapshot, bound) and (len(reads) < 2 or max(reads.values()) < 2):
         return
     sources = {}
-    visible = defaultdict(set)
+    inputs = _Inputs(tables, defaultdict(set), defaultdict(set))
     for scan in scans:
         for c in scan.columns + scan.predicate_columns:
             sources[c.output] = (scan.table, c.source)
-            visible[scan.table].add(c.source)
-    tests, links, metrics = defaultdict(set), defaultdict(set), set()
+            inputs.visible[scan.table].add(c.source)
+    tests, metrics, means, literals = defaultdict(set), set(), set(), {}
     for node in nodes:
         if isinstance(node, (Filter, Scan)) and node.predicate is not None:
             for name, assignment in _assignments(node.predicate, sources):
                 tests[name].add(assignment)
+            for test in _conjuncts(node.predicate):
+                if match := _literal(test, sources):
+                    field, value = match
+                    literals[field] = value
+        elif isinstance(node, Project):
+            for item in node.columns:
+                value = item.expression
+                if value.kind == "cast_decimal":
+                    value = value.args[0]
+                if value.kind == "column" and value.column in sources:
+                    sources[item.output] = sources[value.column]
         elif isinstance(node, Join):
             for key in node.keys:
                 a, b = sources.get(key.left), sources.get(key.right)
                 if a and b and a[0] != b[0]:
-                    links[a].add(b)
-                    links[b].add(a)
+                    inputs.links[a].add(b)
+                    inputs.links[b].add(a)
         elif isinstance(node, Aggregate):
             for trait in node.aggregates:
                 if trait.function in ("sum", "avg") and trait.input in sources:
                     metrics.add(sources[trait.input])
+                    if trait.function == "avg" and trait.distinct:
+                        means.add(sources[trait.input])
+    if default_rows(bound) >= 3:
+        for metric in sorted(means):
+            for data in _mean_inputs(inputs, metric, literals):
+                if sample := inputs.sample(bound, data):
+                    yield sample
     for name in sorted(tests):
         table = tables[name]
         if reads[name] < 2 or not table.primary_key or len(table.primary_key) != 1:
             continue
         refs = defaultdict(set)
-        for target, key in links[name, table.primary_key[0]]:
+        for target, key in inputs.links[name, table.primary_key[0]]:
             refs[target].add(key)
         measures = sorted(m for m in metrics if m[0] in refs)
-        if not measures:
-            continue
         for groups in _groups(table, tests[name]):
-            count = len(groups)
-            sizes = {t: count if t == name or t in refs else 1 for t in tables}
-            if any(table_rows(bound, tables[t]) < size for t, size in sizes.items()):
-                continue
-            sample = cap_table_rows(at_most_rows(bound, count), sizes)
             for metric in measures:
-                data = _populate(snapshot.tables, visible, name, refs, groups, metric)
-                if data:
-                    yield Sample(sample, data)
+                data = _populate(inputs, name, refs, groups, metric)
+                if data and (sample := inputs.sample(bound, data)):
+                    yield sample
 
 
 def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
