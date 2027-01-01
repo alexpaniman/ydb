@@ -1143,20 +1143,19 @@ class Encoder:
         null_safe: bool,
     ) -> Value:
         if self.binary64 is not None and left.type in FLOAT_TYPES and right.type in FLOAT_TYPES:
-            lhs, rhs = floating.comparison_pair(self._floating_operand(left), self._floating_operand(right))
+            lhs, rhs = self._floating_operand(left), self._floating_operand(right)
             if null_safe:
                 same = smt.ite(left.is_null, right.is_null,
                                smt.and_(smt.not_(right.is_null), floating.aggregate_equal(lhs, rhs)))
                 return Value(BOOL, smt.FALSE, same)
-            equal = floating.equal(lhs, rhs)
             if kind == "eq":
-                compared = equal
+                compared = floating.equal(lhs, rhs)
             elif kind in {"lt", "lte"}:
                 compared = floating.less(lhs, rhs)
             else:
                 compared = floating.less(rhs, lhs)
             if kind in {"lte", "gte"}:
-                compared = smt.or_(equal, compared)
+                compared = smt.or_(floating.equal(lhs, rhs), compared)
             return Value(BOOL, smt.or_(left.is_null, right.is_null), compared)
         if not null_safe and (fields := products.parse_type(left.type)):
             assert left.type == right.type and kind == "eq"

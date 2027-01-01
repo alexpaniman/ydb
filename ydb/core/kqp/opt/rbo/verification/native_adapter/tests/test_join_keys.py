@@ -71,7 +71,60 @@ def captured_key_join(lhs, rhs, null_safe, *, materialized):
     return raw
 
 
+def correlated_join(lhs, rhs, *, anti=False, safe=False):
+    """Compare a correlated WHERE test to moving it into a semi/anti join key."""
+    after, join, left, right = join_plan(lhs, rhs)
+    join["fields"].update(join_kind="LeftOnly" if anti else "LeftSemi",
+                          keys=[dict(left="1", right="3", equal_nulls=safe)])
+    join["type"] = row_type(left)
+    after["operators"][0]["fields"]["columns"] = after["operators"][0]["fields"]["columns"][:1]
+
+    f = Fixture()
+    before = copy.deepcopy(after)
+    f.expressions = before["expressions"]
+    before["registry"].extend({"id": iu, "alias_hex": "", "column_hex": hx(column)}
+                              for iu, column in (("4", "outer"), ("5", "found")))
+    f.scope = right | {"4": left["1"]}
+    capture = f.op("capture", "AddDependencies", ["R"], row_type(f.scope),
+                   {"dependencies": [dict(local="4", outer="1", type=data_type(*left["1"]))]}, [])
+    result = data_type("Bool", not safe)
+    predicate = f.lambda_(lambda row: f.call("IsNotDistinctFrom" if safe else "==",
+                                              [f.member(row, "4"), f.member(row, "3")], result), result)
+    match = f.op("match", "Filter", ["capture"], row_type(f.scope),
+                 {"partially_pushed_down": False}, [{"role": "predicate", "root": predicate}])
+    f.scope = left | {"5": ("Bool", False)}
+
+    def test(row):
+        hit = f.member(row, "5")
+        return f.call("Not", [hit], data_type("Bool")) if anti else hit
+
+    before["operators"].extend((match, capture))
+    before["operators"][1] = f.op("o1", "Filter", ["L"], row_type(left),
+                                  {"partially_pushed_down": False},
+                                  [{"role": "predicate", "root": f.lambda_(test, data_type("Bool"))}])
+    before["subplans"] = [dict(binding="5", root="match", kind=2, dependencies=["1"], tuple=[], result=None)]
+    return before, after
+
+
 class JoinKeyTest(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "set RBO_Z3 to run the bounded check")
+    def test_where_equality_to_semi_or_anti_key(self):
+        # A floating key matches NaN peers. Ordinary equality in a
+        # correlated predicate rejects them. Same-type IS NOT DISTINCT
+        # FROM, exact promotions, and temporal keys serve as controls.
+        for lhs, rhs, safe, different in (
+            ("Float", "Float", False, True),
+            ("Float", "Float", True, False),
+            ("Double", "Float", False, True),
+            ("Date32", "Timestamp", False, False),
+            ("Int32", "Int64", False, False),
+        ):
+            for anti in (False, True):
+                with self.subTest(lhs=lhs, rhs=rhs, safe=safe, anti=anti):
+                    pair = correlated_join(lhs, rhs, anti=anti, safe=safe)
+                    result = solve_pair(*pair, rows=1, timeout_ms=10000)
+                    self.assertEqual(result.status, "COUNTEREXAMPLE" if different else "VERIFIED_BOUNDED")
+
     def test_exact_temporal_keys_compare_instants_or_durations(self):
         enc = Encoder(smt.Script())
         for lhs in TEMPORAL_LAYOUTS:

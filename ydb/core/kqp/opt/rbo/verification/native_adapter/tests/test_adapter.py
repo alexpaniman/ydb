@@ -2823,10 +2823,10 @@ class AdapterTest(unittest.TestCase):
             self.assertEqual(output.read_bytes(), previous)
 
 
-def solve_pair(before, after):
+def solve_pair(before, after, *, rows=2, timeout_ms=2000):
     initial, final = parse_snapshot(lower(before)), parse_snapshot(lower(after))
-    problem = build_transformation_pair_problem(initial, final, 2, 2000, observation_snapshot=initial)
-    return solve(problem, SOLVER, 2, 2000)
+    problem = build_transformation_pair_problem(initial, final, rows, timeout_ms, observation_snapshot=initial)
+    return solve(problem, SOLVER, rows, timeout_ms)
 
 
 @unittest.skipUnless(SOLVER, "set RBO_Z3 to an existing executable; no native build is needed")

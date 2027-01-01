@@ -270,26 +270,27 @@ def comparison_pair(left: Operand, right: Operand) -> tuple[Operand, Operand]:
     return left, _widen_for_comparison(right)
 
 
+def _order_keys(left: Operand, right: Operand) -> tuple[smt.Term, smt.Term]:
+    # Only the ordering needs aligned magnitudes. Classify NaNs directly
+    # on the source payloads so the solver need not invert the widening.
+    a, b = comparison_pair(left, right)
+    return _order_key(a), _order_key(b)
+
+
 def equal(left: Operand, right: Operand) -> smt.Term:
     """Ordinary SQL equality: NaNs differ, signed zeros compare equal."""
-    if type(left) is not type(right):
-        raise smt.SmtError("mixed IEEE comparison requires explicit alignment")
-    return smt.and_(smt.not_(is_nan(left)), smt.not_(is_nan(right)), smt.eq(_order_key(left), _order_key(right)))
+    return smt.and_(smt.not_(is_nan(left)), smt.not_(is_nan(right)), smt.eq(*_order_keys(left, right)))
 
 
 def aggregate_equal(left: Operand, right: Operand) -> smt.Term:
     """MiniKQL AggrEquals groups both signs of zero and all NaN payloads."""
-    if type(left) is not type(right):
-        raise smt.SmtError("mixed IEEE comparison requires explicit alignment")
-    if left.bits == right.bits:
+    if type(left) is type(right) and left.bits == right.bits:
         return smt.TRUE
-    return smt.or_(smt.eq(_order_key(left), _order_key(right)), smt.and_(is_nan(left), is_nan(right)))
+    return smt.or_(smt.eq(*_order_keys(left, right)), smt.and_(is_nan(left), is_nan(right)))
 
 
 def less(left: Operand, right: Operand) -> smt.Term:
-    if type(left) is not type(right):
-        raise smt.SmtError("mixed IEEE comparison requires explicit alignment")
-    return smt.and_(smt.not_(is_nan(left)), smt.not_(is_nan(right)), smt.lt(_order_key(left), _order_key(right)))
+    return smt.and_(smt.not_(is_nan(left)), smt.not_(is_nan(right)), smt.lt(*_order_keys(left, right)))
 
 
 def aggregate_less(left: Operand, right: Operand) -> smt.Term:
