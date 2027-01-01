@@ -18,6 +18,7 @@ BIT_OPERATIONS = integer.BIT_OPERATIONS
 BIT_SHIFTS = integer.BIT_SHIFTS
 bit_result = integer.bit_result
 integer_arithmetic_type = integer.integer_arithmetic_type
+integer_cast_is_complete = integer.integer_cast_is_complete
 integer_width = integer.integer_width
 
 BOOL = "Bool"

@@ -1122,9 +1122,7 @@ class Evaluator:
 
     def _key_matches(self, key: JoinKey, left: Row, right: Row) -> smt.Term:
         lhs, rhs = left.values[key.left], right.values[key.right]
-        if key.equal_nulls:
-            return self.scalar.not_distinct(lhs, rhs)
-        return self.scalar.is_true(self.scalar.equal(lhs, rhs, equal_nan=key.equal_nan))
+        return self.scalar.is_true(self.scalar.equal(lhs, rhs, equal_nan=key.equal_nan, null_safe=key.equal_nulls))
 
     def _mark_join(self, node: MarkJoin, left: Relation, right: Relation) -> Relation:
         """Evaluate IN within the matched group, without emitting right rows.

@@ -7,9 +7,10 @@ import unittest
 from native_adapter import AdapterError
 from native_adapter.lower import Lowerer
 from native_adapter.scalars import Scalar, numeric_cast
-from native_adapter.tests.test_adapter import Fixture, hx, row_type, solve_pair
+from native_adapter.tests.test_adapter import Fixture, data_type, hx, row_type, solve_pair
 from rbo_verifier import floating, smt
 from rbo_verifier.scalar import Encoder, Value
+from rbo_verifier.types import INTEGER_TYPES, integer_bounds
 
 
 def join_plan(left_type="Int64", right_type="Double", *, nullable=True):
@@ -45,7 +46,59 @@ def assign(raw, join, algorithm, **props):
     join.update(complete=False, physical_properties_present=True, unstaged_properties=dict(join_algo=algorithm, **props))
 
 
+def captured_key_join(lhs, rhs, null_safe, *, materialized):
+    """Keep the original right payload when remapping the join key."""
+    raw, join, left, right = join_plan(lhs, rhs)
+    join["fields"]["join_kind"] = "Left"
+    join["fields"]["keys"][1]["equal_nulls"] = null_safe
+    raw["operators"][0]["fields"]["columns"].append({"id": "3", "label_hex": hx("match")})
+    if materialized:
+        f = Fixture()
+        f.expressions, f.scope = raw["expressions"], right
+        dtype = data_type(lhs, True)
+        cast = f.lambda_(lambda row: f.call("StrictCast", [f.member(row, "3"), f.descriptor(lhs, True)], dtype), dtype)
+        raw["registry"].append(dict(id="4", alias_hex=hx("R"), column_hex=hx("key")))
+        right = {**right, "4": (lhs, True)}
+        raw["operators"].append(f.op("map", "Map", ["R"], row_type(right),
+                                     {"definitions": [{"output": "4", "expression": cast}], "need_to_push": False}, []))
+        join["children"][1] = "map"
+        join["fields"]["keys"][1]["right"] = "4"
+    join["type"] = row_type({**left, **{k: (t, True) for k, (t, _) in right.items()}})
+    return raw
+
+
 class JoinKeyTest(unittest.TestCase):
+    def test_strict_integer_cast_admission_uses_the_entire_domain(self):
+        for lhs in INTEGER_TYPES:
+            low, high = integer_bounds(lhs)
+            for rhs in INTEGER_TYPES:
+                minimum, maximum = integer_bounds(rhs)
+                for optional in (False, True):
+                    with self.subTest(source=lhs, target=rhs, optional=optional):
+                        value = Scalar({"kind": "column", "column": "k"}, lhs, optional)
+                        cast = numeric_cast("StrictCast", value, (rhs, True))
+                        self.assertEqual(cast, numeric_cast("SafeCast", value, (rhs, True)))
+                        partial = low < minimum or high > maximum
+                        self.assertEqual(cast.expression["kind"] == "cast_integral", partial)
+                        if optional or partial:
+                            with self.assertRaises(AdapterError):
+                                numeric_cast("StrictCast", value, (rhs, False))
+                        else:
+                            self.assertEqual(numeric_cast("StrictCast", value, (rhs, False)).signature, (rhs, False))
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "set RBO_Z3 to run the bounded check")
+    def test_narrowed_key_can_create_a_null_match(self):
+        # #65348. An ordinary join never matches an out-of-range value.
+        # A failed conversion makes it indistinguishable from a genuine
+        # NULL for an EqualNulls key. Total conversion is a control.
+        for lhs, rhs, lossy in (("Int32", "Int64", True), ("Uint32", "Int32", True),
+                                ("Int64", "Uint64", True), ("Int64", "Uint32", False)):
+            for null_safe in (False, True):
+                with self.subTest(lhs=lhs, rhs=rhs, null_safe=null_safe):
+                    before, after = (captured_key_join(lhs, rhs, null_safe, materialized=b) for b in (False, True))
+                    result = solve_pair(before, after)
+                    self.assertEqual(result.status, "COUNTEREXAMPLE" if lossy and null_safe else "VERIFIED_BOUNDED")
+
     def test_rounding_is_a_condition_not_an_integer_key(self):
         for integer in ("Int32", "Int64", "Uint64"):
             for lhs, rhs, side in ((integer, "Double", 0), ("Double", integer, 1)):

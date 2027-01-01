@@ -16,7 +16,8 @@ from .types import (
     ASCII_CASE, ASCII_PREDICATES, BOOL, DOUBLE, FROM_UNITS, INTEGER_TYPES, OPAQUE_INPUT_TYPES,
     STRING_TYPES, TEMPORAL_LAYOUTS, TZ_TIMESTAMP, UNICODE_CASE, UNICODE_TEXT,
     UTC_FORMAT_BYTES, UTC_START, UTC_TYPES, VOID, bit_result, equality_comparison_compatible,
-    integer_arithmetic_type, integer_bounds, integer_comparison_compatible, integer_fits_utc, is_ascii_needle,
+    integer_arithmetic_type, integer_bounds, integer_cast_is_complete, integer_comparison_compatible, integer_fits_utc,
+    is_ascii_needle,
     is_ordered_type, is_scalar_type, narrows_time, ordering_comparison_compatible, partition_reduction_type,
     static_in_comparison_compatible, supports_scalar_extrema, supports_stable_pickle, temporal_arithmetic,
     temporal_int_fits, temporal_result,
@@ -357,18 +358,14 @@ class _Scope(NamedTuple):
                 _fail(path, "integral SafeCast source must be an integer")
             if expr.result_type not in INTEGER_TYPES:
                 _fail(path, "integral SafeCast result must be an integer")
-            source_bounds = integer_bounds(argument.name)
-            result_bounds = integer_bounds(expr.result_type)
-            assert source_bounds is not None and result_bounds is not None
-            source_lower, source_upper = source_bounds
-            result_lower, result_upper = result_bounds
+            complete = integer_cast_is_complete(argument.name, expr.result_type)
             if expr.kind == "widen_integral":
-                if not (result_lower <= source_lower and source_upper <= result_upper and expr.nullable == argument.nullable):
+                if not complete or expr.nullable != argument.nullable:
                     _fail(path, "integer widening must preserve the complete input domain and nullability")
                 return ValueType(expr.result_type, argument.nullable)
             if not expr.nullable:
                 _fail(path, "integral SafeCast result must be nullable")
-            if result_lower <= source_lower and source_upper <= result_upper:
+            if complete:
                 _fail(path, "integral SafeCast must be a partial conversion")
             return ValueType(expr.result_type, True)
         _fail(path, f"unsupported expression kind {expr.kind!r}")

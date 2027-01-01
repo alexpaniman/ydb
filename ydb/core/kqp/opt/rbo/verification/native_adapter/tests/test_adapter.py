@@ -2320,7 +2320,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(snapshot["plan"]["output"], ["result[0]:key", "result[1]:value", "result[2]:value"])
         self.assertEqual([c.nullable for c in parse_snapshot(snapshot).output_schema()], [False, True, True])
 
-    def test_strict_integer_to_integer_cast_must_cover_all_join_keys(self):
+    def test_partial_strict_integer_cast_needs_nullable_result(self):
         for nullable in (False, True):
             f = Fixture(nullable)
             arg = f.expr("Argument", "row", annotation=struct_type(f.scope))
@@ -2330,9 +2330,12 @@ class AdapterTest(unittest.TestCase):
                               data_type(target, nullable))
                 return Lowerer(f.raw).scalar(cast, arg, f.scope)
             self.assertEqual(evaluate("Int64").signature, ("Int64", nullable))
-            for invalid in ("Uint64", "Int16"):
-                with self.assertRaisesRegex(AdapterError, "entire input range"):
-                    evaluate(invalid)
+            for narrow in ("Uint64", "Int16"):
+                if nullable:
+                    self.assertEqual(evaluate(narrow).expression["kind"], "cast_integral")
+                else:
+                    with self.assertRaisesRegex(AdapterError, "entire input range"):
+                        evaluate(narrow)
 
     def test_strict_integral_to_decimal_uses_yql_width(self):
         from native_adapter.scalars import Scalar, numeric_cast

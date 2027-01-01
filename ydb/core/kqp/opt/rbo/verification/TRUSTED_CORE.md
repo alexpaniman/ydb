@@ -2349,14 +2349,39 @@ The flag controls NULL matching. Decimal NaN needs a separate check.
 | Staged key with a lossy strict conversion | No match | No match |
 | Explicit `equal_nulls: true` | Match | Match |
 
-Null-equal keys require identical fixed-width integer, Bool, String, Utf8,
-Date, Datetime, Timestamp or Decimal types with at most one Optional
-layer. Identical Decimal types have the same precision and scale.
+Logical integer keys compare mathematical values across all eight
+fixed-width types. Two missing values match only with `equal_nulls`.
+Other null-equal keys require identical Bool, String, Utf8, Date,
+Datetime, Timestamp or Decimal types with at most one Optional layer.
+Identical Decimal types have the same precision and scale.
 The decorrelator can use native null matching or StablePickle.
 The compact join still requires a complete nonnullable catalog key on
 the right. The concrete oracle covers ten join kinds over 256 two-slot
 bag pairs each. A native mutation removes the flag and must lose NULL
 matches.
+
+#### Narrowing integer keys
+
+The [integer domain](rbo_verifier/integer.py) decides whether all present
+source values fit a destination. For integer `StrictCast` and `SafeCast`
+a missing input or a value outside the destination range gives NULL.
+Every in-range value is exact and passes the strict round-trip check.
+Only a complete conversion of a required input can have a required
+`StrictCast` result. `Convert` has separate wrapping rules.
+
+The verifier evaluates a materialized key at its projection. For instance,
+converting `-2147483649` to optional Int32 creates a NULL that matches a
+NULL probe under `EqualNulls`. For an ordinary integer equality, failed
+narrowing to the retained side cannot lose a true equality or gain a match.
+For a NULL-sensitive key or an IN mark it may change the result. If the
+staged join leaves such a conversion implicit, [admission](rbo_verifier/plan_schema.py)
+requires that it preserve every value. This avoids guessing which key
+type a particular version of the builder would select.
+
+[Regression tests](native_adapter/tests/test_join_keys.py) check all 64
+ordered integer type pairs and compare joins before and after a key map.
+The controls retain the original output columns and use ordinary equality
+or a complete conversion.
 
 #### Physical Decimal keys
 

@@ -12,7 +12,8 @@ from rbo_verifier.ir import NATIVE_UDF_FINGERPRINT_PREFIX
 from rbo_verifier.types import (
     ASCII_PREDICATES,
     DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, bit_result, equality_comparison_compatible, integer_bounds,
-    integer_arithmetic_type, integer_fits_utc, is_ascii_needle, is_decimal_type, ordering_comparison_compatible,
+    integer_arithmetic_type, integer_cast_is_complete, integer_fits_utc, is_ascii_needle, is_decimal_type,
+    ordering_comparison_compatible,
     supports_scalar_extrema,
     INTERVALS, TEMPORAL_LAYOUTS, UTC_TYPES, narrows_time, supports_stable_pickle, temporal_arithmetic, temporal_peers,
 )
@@ -274,9 +275,7 @@ def _normal_double_quotient(left, right):
 
 def _integer_operand(arg, target):
     """MiniKQL converts both arguments to the registered result slot."""
-    low, high = integer_bounds(arg.type)
-    dest_low, dest_high = integer_bounds(target)
-    if dest_low <= low and high <= dest_high:
+    if integer_cast_is_complete(arg.type, target):
         return numeric_cast("Convert", arg, (target, arg.nullable))
     # Equal-width unsigned to signed, or a narrower signed integer to
     # unsigned. Out-of-range values wrap instead of becoming NULL.
@@ -506,8 +505,39 @@ def _strict_decimal(source, name, nullable):
     return _conditional("If", [keep, value, missing])
 
 
+def _integer_cast(callable_name, source, target):
+    """StrictCast and SafeCast agree on integers. Convert may wrap."""
+    name, nullable = target
+    require(callable_name in {"Convert", "SafeCast", "StrictCast"}, "unsupported integer conversion")
+    require(nullable or not source.nullable, f"{callable_name} cannot remove NULL")
+    complete = integer_cast_is_complete(source.type, name)
+    if callable_name == "StrictCast":
+        # A present value survives exactly when it fits. The round-trip
+        # equality check cannot reject a successful integer SafeCast.
+        require(complete or nullable, "required StrictCast must cover the entire input range")
+    if name == source.type:
+        return source if source.nullable == nullable else _just("Just", [source])
+    if callable_name == "Convert" and source.type.startswith("Int") and name == "Uint" + source.type[3:]:
+        # ShiftWrapper converts a signed input to its unsigned bit pattern.
+        require(nullable == source.nullable, "unsigned Convert must preserve nullability")
+        return Scalar({"kind": "wrap_integral", "arg": source.expression,
+                       "type": name, "nullable": nullable}, *target)
+    low, high = integer_bounds(name)
+    if source.expression["kind"] == "literal" and low <= source.expression["value"] < high:
+        value = Scalar({"kind": "literal", "type": name, "value": source.expression["value"]}, name, False)
+    elif complete:
+        value = Scalar({"kind": "widen_integral", "arg": source.expression, "type": name,
+                        "nullable": source.nullable}, name, source.nullable)
+    else:
+        require(callable_name != "Convert" and nullable, "narrowing integers require nullable SafeCast or StrictCast")
+        return Scalar({"kind": "cast_integral", "arg": source.expression, "type": name, "nullable": True}, name, True)
+    return _just("Just", [value]) if nullable and not value.nullable else value
+
+
 def numeric_cast(callable_name, source, target):
     name, nullable = target
+    if source.type in INTEGER_TYPES and name in INTEGER_TYPES:
+        return _integer_cast(callable_name, source, target)
     if callable_name == "StrictCast":
         require(nullable or not source.nullable, "StrictCast cannot remove NULL")
         if name == "Double" and source.type in INTEGER_TYPES:
@@ -523,12 +553,7 @@ def numeric_cast(callable_name, source, target):
                     "Decimal StrictCast must cover the entire input range")
             value = numeric_cast("SafeCast", source, (name, source.nullable))
             return _just("Just", [value]) if nullable and not source.nullable else value
-        # For integers admit only total, exact widenings.
-        require(source.type in INTEGER_TYPES and name in INTEGER_TYPES,
-                "StrictCast requires integral or Decimal widening")
-        low, high = integer_bounds(source.type)
-        dest_low, dest_high = integer_bounds(name)
-        require(dest_low <= low and high <= dest_high, "StrictCast must cover the entire input range")
+        raise AdapterError("unsupported StrictCast type pair")
     if source.signature == target:
         return source
     if name == source.type and nullable:
@@ -622,24 +647,6 @@ def numeric_cast(callable_name, source, target):
         return Scalar({"kind": "decimal_to_int", "arg": source.expression, "type": name, "nullable": True}, *target)
     if callable_name == "SafeCast" and source.type == "Double" and name in INTEGER_TYPES and nullable:
         return Scalar({"kind": "double_to_int", "arg": source.expression, "type": name, "nullable": True}, *target)
-    if name in INTEGER_TYPES and source.type in INTEGER_TYPES:
-        # ShiftWrapper converts a signed input to its unsigned bit pattern.
-        # Convert is a native static_cast. SafeCast can instead return NULL.
-        if callable_name == "Convert" and source.type.startswith("Int") and name == "Uint" + source.type[3:]:
-            require(nullable == source.nullable, "unsigned Convert must preserve nullability")
-            return Scalar({"kind": "wrap_integral", "arg": source.expression,
-                           "type": name, "nullable": nullable}, *target)
-        low, high = integer_bounds(source.type)
-        dest_low, dest_high = integer_bounds(name)
-        if source.expression["kind"] == "literal" and dest_low <= source.expression["value"] < dest_high:
-            result = Scalar({"kind": "literal", "type": name, "value": source.expression["value"]}, name, False)
-            return _just("Just", [result]) if nullable else result
-        if dest_low <= low and high <= dest_high:
-            result = Scalar({"kind": "widen_integral", "arg": source.expression, "type": name,
-                             "nullable": source.nullable}, name, source.nullable)
-            return _just("Just", [result]) if nullable and not result.nullable else result
-        require(callable_name == "SafeCast" and nullable, "narrowing integers require nullable SafeCast")
-        return Scalar({"kind": "cast_integral", "arg": source.expression, "type": name, "nullable": True}, name, True)
     if is_decimal_type(name):
         require(callable_name == "SafeCast" and (source.type in INTEGER_TYPES or is_decimal_type(source.type))
                 and source.nullable == nullable, "unsupported conversion to Decimal")

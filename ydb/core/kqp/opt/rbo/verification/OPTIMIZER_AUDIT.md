@@ -1,16 +1,22 @@
 # Can the verifier catch the optimizer team's correctness bugs?
 
-**Only some of them.** A normal run asks whether an optimizer rewrite
+A normal run asks whether an optimizer rewrite
 preserves the result of the captured `Initial` plan. A bad translation
 can make both sides wrong in the same way. Execution can also violate a
 correct plan.
 
 In a selected set of **ten New RBO result or schema problems reproduced
-on saved engines**, the public verifier directly flagged two in unedited
+on saved engines**, the original audit directly flagged two in unedited
 captures. Five had a bad starting plan, one needed an unsupported type
 conversion, and two involved runtime behavior. The ten include a new
 reproduction of the previously reported NULL-safe join problem. This is
 a boundary study. The counts do not estimate recall over all team bugs.
+
+**Replay after adding integer key support.** The verifier now directly
+flags a third family, [#65348](https://github.com/ydb-platform/ydb/pull/65348),
+on the saved December 26 Final plan. The last logical plan still agrees
+with Initial at two rows. The added key map is visible only later.
+The historical table below describes the original run.
 
 Three of the five translation problems in this set became visible with
 an independent reference plan. For a fourth, a one-sided change detected
@@ -60,6 +66,27 @@ could compare them directly.
 | [Captured integer keys, #65348](https://github.com/ydb-platform/ydb/pull/65348) | With `x = NULL` and `y = -2147483649`, December 26 returned `(0,0)` instead of `(0,NULL)`. | Mixed-width NULL-safe keys and narrowing `StrictCast` were rejected. A separate SQL comparison exposed how failed narrowing turns into a false NULL match. The fix merged after this engine build. |
 | [Composite keys and optional payloads, #64742](https://github.com/ydb-platform/ydb/pull/64742) and [#64744](https://github.com/ydb-platform/ydb/pull/64744) | December 14 matched NULL tuple components and dropped valid payloads. December 26 passed three reductions. | The captures needed unsupported compound types. Hash packing and validity bits are also below the plan model. These two related repairs count as one family. |
 | [Pushed LIMIT, #63627](https://github.com/ydb-platform/ydb/pull/63627) | With two matching rows and `LIMIT 4294967297`, December 14 returned only the first. December 26 returned both. | Both exporters preserved the 64-bit limit on the reduced integer query. Both endpoint proofs passed. The column reader narrowed it to 1 after the captured boundary. Comparing against an explicit `LIMIT 1` produced a two-row witness. |
+
+## Replaying the captured integer key bug
+
+```sql
+CREATE TABLE `/Root/Dom` (id Int32 NOT NULL, x Int32, y Int64, PRIMARY KEY (id));
+UPSERT INTO `/Root/Dom` (id, x, y) VALUES (0, NULL, -2147483649l);
+
+PRAGMA YqlSelect = 'force';
+SELECT o.id, (SELECT MAX(i.id) FROM `/Root/Dom` AS i WHERE i.y = o.x) AS v
+FROM `/Root/Dom` AS o ORDER BY o.id;
+```
+
+| Initial to | One-row verdict | Reason |
+|---|---|---|
+| Last logical plan | `VERIFIED_BOUNDED` | `y` is present and cannot match the NULL key. |
+| Final | `COUNTEREXAMPLE` | `StrictCast(y, Optional<Int32>)` gives NULL. The NULL-safe join attaches the group with maximum id 0. |
+
+The solver found the row above. December 26 returned `(0,0)` with New RBO
+and `(0,NULL)` with the legacy optimizer. See the [key comparison contract](TRUSTED_CORE.md#narrowing-integer-keys).
+The upstream fix merged December 29. This replay makes no claim about a
+later engine.
 
 ## What a second reference buys
 

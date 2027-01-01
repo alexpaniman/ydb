@@ -26,6 +26,13 @@ def integer_bounds(scalar_type: str) -> tuple[int, int] | None:
     return _BOUNDS.get(scalar_type)
 
 
+def integer_cast_is_complete(source: str, target: str) -> bool:
+    """Every present source value fits the target, independent of NULLs."""
+    low, high = _BOUNDS[source]
+    target_low, target_high = _BOUNDS[target]
+    return target_low <= low and high <= target_high
+
+
 BIT_SHIFTS = frozenset({"shift_left", "shift_right", "rotate_left", "rotate_right"})
 BIT_BINARY = BIT_SHIFTS | {"bit_and", "bit_or", "bit_xor"}
 BIT_OPERATIONS = BIT_BINARY | {"bit_not"}

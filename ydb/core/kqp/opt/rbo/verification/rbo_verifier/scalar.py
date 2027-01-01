@@ -981,14 +981,14 @@ class Encoder:
         assert value.type == BOOL
         return smt.and_(smt.not_(value.is_null), value.value)
 
-    def equal(self, left: Value, right: Value, *, equal_nan: bool = False) -> Value:
-        """SQL equality, or the packed Decimal comparison used by a join."""
+    def equal(self, left: Value, right: Value, *, equal_nan: bool = False, null_safe: bool = False) -> Value:
+        """SQL equality, NULL-safe equality or packed Decimal key equality."""
 
         if equal_nan:
-            assert decimal.is_type(left.type) and decimal.is_type(right.type)
+            assert not null_safe and decimal.is_type(left.type) and decimal.is_type(right.type)
             a, b = decimal.align(left.value, left.type, right.value, right.type)
             return Value(BOOL, smt.or_(left.is_null, right.is_null), smt.eq(a, b))
-        return self._comparison("eq", left, right, null_safe=False)
+        return self._comparison("eq", left, right, null_safe=null_safe)
 
     @staticmethod
     def aggregate_equal(left: Value, right: Value) -> smt.Term:

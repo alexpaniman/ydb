@@ -11,7 +11,10 @@ from typing import TYPE_CHECKING, Mapping, Sequence
 
 from .effects import total_probe_expression
 from . import decimal
-from .types import BOOL, DOUBLE, INTEGER_TYPES, VOID, equality_comparison_compatible, supports_null_equal_join
+from .types import (
+    BOOL, DOUBLE, INTEGER_TYPES, VOID, equality_comparison_compatible, integer_cast_is_complete,
+    integer_comparison_compatible, ordinary_integer_comparison_compatible, supports_null_equal_join,
+)
 from .expression_types import infer_expression, validate_order_column
 from .operations import check_shape
 from .join import Payload, shape
@@ -440,11 +443,11 @@ def _validate_join_keys(
         if key.equal_nan and (key.equal_nulls or not decimal.is_type(left_column.type)
                               or not decimal.is_type(right_column.type)):
             _fail(key_path, "stored Decimal equality requires two Decimal keys and rejects NULLs")
-        if key.equal_nulls and (
-            left_column.type != right_column.type
-            or not supports_null_equal_join(left_column.type)
+        if key.equal_nulls and not (
+            left_column.type == right_column.type and supports_null_equal_join(left_column.type)
+            or ordinary_integer_comparison_compatible(left_column.type, right_column.type)
         ):
-            _fail(key_path, "null-equal join keys require identical reviewed scalar types")
+            _fail(key_path, "null-equal join keys require identical reviewed scalar types or two integers")
         if left_column.type == DOUBLE or right_column.type == DOUBLE:
             _fail(key_path, "join keys may not consume Double")
         if not equality_comparison_compatible(
@@ -458,6 +461,15 @@ def _validate_join_keys(
             )
 
 
+def _integer_join_cast_is_complete(lhs, rhs, kind):
+    """GetJoinKeyTypes may coerce to the retained side before matching."""
+    if kind.startswith("left"):
+        return integer_cast_is_complete(rhs, lhs)
+    if kind.startswith("right"):
+        return integer_cast_is_complete(lhs, rhs)
+    return integer_comparison_compatible(lhs, rhs)
+
+
 def _packed_key(key, left, right, kind, *, mark=False):
     """Model GetJoinKeyTypes and StrictCast before physical hash comparison.
 
@@ -466,8 +478,17 @@ def _packed_key(key, left, right, kind, *, mark=False):
     cast to the retained side's type. A lossy StrictCast checks ordinary
     equality, so it drops NaNs and all inexact candidates before matching.
     """
-    a = decimal.parse_type(left[key.left].type)
-    b = decimal.parse_type(right[key.right].type)
+    lhs, rhs = left[key.left].type, right[key.right].type
+    if ordinary_integer_comparison_compatible(lhs, rhs):
+        # A failed StrictCast cannot create an ordinary match. It CAN
+        # match a NULL group key or change a FALSE mark to UNKNOWN.
+        # Across optimizer versions the implicit target differs. Require
+        # the materialized key expression when that distinction matters.
+        if (key.equal_nulls or mark) and not _integer_join_cast_is_complete(lhs, rhs, kind):
+            _fail("join key", "lossy NULL-sensitive integer join needs an explicit conversion")
+        return key
+    a = decimal.parse_type(lhs)
+    b = decimal.parse_type(rhs)
     if key.equal_nulls or a is None or b is None:
         return key
     if max(a.integral_digits, b.integral_digits) + max(a.scale, b.scale) > decimal.MAX_PRECISION:

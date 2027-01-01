@@ -2197,7 +2197,7 @@ class SnapshotTest(unittest.TestCase):
                 table["columns"][0]["type"] = scalar_type
             value["plan"]["nodes"][-1]["keys"][0]["equal_nulls"] = True
             parse_snapshot(value)
-        for left_type, right_type in (("Int64", "Int32"), ("String", "Utf8"),
+        for left_type, right_type in (("String", "Utf8"),
                                       ("Decimal(15,2)", "Decimal(15,3)"),
                                       ("Decimal(15,2)", "Decimal(16,2)"),
                                       ("Timestamp64", "Timestamp64")):
@@ -2208,7 +2208,8 @@ class SnapshotTest(unittest.TestCase):
             with self.assertRaisesRegex(SnapshotError, "identical reviewed scalar types"):
                 parse_snapshot(value)
 
-    def test_shared_join_inputs_remain_distinct_stage_occurrences(self):
+    @staticmethod
+    def _staged_shared_join():
         value = shared_join_snapshot()
         value["stage_graph"] = {
             "root_stage": "join_stage",
@@ -2258,12 +2259,28 @@ class SnapshotTest(unittest.TestCase):
             "assumptions": [],
         }
 
-        snapshot = parse_snapshot(value)
+        return value
 
+    def test_shared_join_inputs_remain_distinct_stage_occurrences(self):
+        snapshot = parse_snapshot(self._staged_shared_join())
         self.assertEqual(
             [(edge.consumer_input, edge.kind) for edge in snapshot.stage_graph.edges],
             [(0, "map"), (1, "broadcast")],
         )
+
+    def test_implicit_null_equal_join_cast_must_be_complete(self):
+        value = self._staged_shared_join()
+        # Logical equality is exact. A broadcast with an implicit cast
+        # to the retained side may turn an overflowing key into a NULL.
+        value["plan"]["nodes"][-1]["keys"][0]["equal_nulls"] = True
+        left, right = value["schema"]["tables"]
+        left["columns"][0]["type"], right["columns"][0]["type"] = "Int64", "Int32"
+        parse_snapshot(value)
+        left["columns"][0]["type"], right["columns"][0]["type"] = "Int32", "Int64"
+        with self.assertRaisesRegex(SnapshotError, "explicit conversion"):
+            parse_snapshot(value)
+        value["stage_graph"] = None
+        parse_snapshot(value)
 
     def test_shared_join_inputs_fail_closed_outside_the_exact_shape(self):
         for kind in ("cross", "inner", "left", "right", "full", "exclusion"):
