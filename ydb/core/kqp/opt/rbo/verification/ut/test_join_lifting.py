@@ -128,7 +128,11 @@ class JoinSupportTest(unittest.TestCase):
             _, r = self.compare(source, guarded, bound, explicit=bound == 3)
             self.assertEqual(r.status, "VERIFIED_BOUNDED")
         membership = replace(mark, keys=(), mark_keys=node.keys)
-        self.assertIsNone(certify(source, changed(guarded, a, b, membership, guarded.plan.nodes[-1])))
+        using_in = changed(guarded, a, b, membership, guarded.plan.nodes[-1])
+        self.assertEqual(certify(source, using_in).after.form, "in_mark")
+        for bound in (3, LARGE):
+            _, r = self.compare(source, using_in, bound, explicit=bound == 3)
+            self.assertEqual(r.status, "VERIFIED_BOUNDED")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_reattachment_requires_a_unique_key_even_when_the_payload_is_hidden(self):
@@ -283,8 +287,16 @@ class JoinSupportTest(unittest.TestCase):
         subsets = sorted(range(16), key=int.bit_count)
         short = sum(s.bit_count() <= 2 for s in subsets)
         fingerprints = {}
-        for neighbors, pairs, empty, hit in product(range(16), range(16), range(2), range(2)):
-            counts = tuple((pairs & s).bit_count() + (hit if neighbors & s else empty) for s in subsets)
+        # An arbitrary consumer can observe TRUE, UNKNOWN and FALSE in
+        # any way. TRUE also wins when the subset includes UNKNOWN.
+        for yes, unknown, pairs, weights in product(range(16), range(16), range(16), range(8)):
+            if yes & unknown:
+                continue
+            def contribution(s):
+                result = 2 if yes & s else 1 if unknown & s else 0
+                return (pairs & s).bit_count() + ((weights >> result) & 1)
+
+            counts = tuple(map(contribution, subsets))
             self.assertEqual(fingerprints.setdefault(counts[:short], counts), counts)
         # If three independent membership bits were admitted, their AND
         # would agree with false on all two-row inputs and differ on three.

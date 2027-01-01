@@ -173,7 +173,7 @@ class Method(_Entry):
     )
     JOIN_SUPPORT = (
         "logical_join_support_smt", "join_lifting",
-        "Check up to two rows per table by SMT. Pair contributions and unmatched rows determine every multiplicity.",
+        "Check up to two rows per table by SMT. Pair contributions and per-probe answers fix every multiplicity.",
     )
 
     @property

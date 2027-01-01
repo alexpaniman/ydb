@@ -6152,34 +6152,61 @@ Write the output multiplicity as a multilinear polynomial in these variables.
 
 * Each matched pair contributes zero or `x y` for its two occurrences.
 * Each left occurrence `x` can also contribute
-  `x (a + b ∏(1 − y))`, with the product taken over the right occurrences
-  that match `x`. Here `a` is its contribution on a hit, and `a + b` on a
-  miss. This covers padding, semi and anti joins, or one Boolean existence
-  result used by a total filter or projection. The same holds on the right.
+  `x (a + Σ b_i ∏_{y in S_i}(1 − y))` for nested sets `S_i`. One set of
+  matching neighbors suffices for padding, semi and anti joins or EXISTS.
+  IN and a three-valued mark need two sets, the TRUE matches and the
+  TRUE-or-UNKNOWN matches. The absence of each set fixes the highest
+  rank present. The weights encode any total use of that answer in
+  filters or projections. The same holds on the right.
 
 Equality on all restrictions to two rows per table fixes all coefficients
 involving at most two rows per table by inclusion-exclusion. Every other
 possible monomial has one center `x` and at least three distinct neighbors
-on the opposite side. Its coefficient is `(−1)^k b` for `k` neighbors if
-they all match, and zero otherwise. To recover it, inspect every coefficient
-of `x y_i y_j` over pairs of those neighbors. They must all equal the same
-nonzero `b` for the higher coefficient to be nonzero. No other center can
-contribute to these three-variable coefficients. This proves equality of
-every multiplicity, even when join directions and predicates differ.
+on the opposite side. For a set `S` of `k` such neighbors divide the
+coefficient by `(−1)^k`. The result is the sum of `b_i` for all `S_i`
+containing `S`. Deleting any one neighbor leaves this sum unchanged
+unless it was uniquely last to enter the nested sets. The normalized
+coefficient therefore equals the majority of the normalized coefficients
+obtained by deleting one neighbor. Each still has a unique center. Induction
+fixes every multiplicity, even when join directions and predicates differ.
 
-The recognizer admits one binary join or one Boolean existence decision
-per probe. Two special expansions also fit. A FULL JOIN may reattach
+The recognizer admits one binary join or one ranked answer per probe.
+A FULL JOIN may reattach
 matching pairs through [complete unique identities](rbo_verifier/full_join.py).
 A semi or anti join may first compute matches for distinct probe keys.
 Every probe must supply its own key to the unfiltered domain and reattach
 on every key field by NULL-safe equality. A floating group representative
 may only be used for equality or presence, both invariant under zero sign
-and NaN payload choices. These arguments justify the support bound alone.
+and NaN payload choices. Repeated LEFT joins through the same required,
+unique integer key read at most one supplier for each probe. Local
+filters and grouping that retains that key still give a contribution
+affine in the supplier indicators.
+
+[Global membership statistics](rbo_verifier/membership_support.py)
+use a separate argument. The builder checks one distinct-domain hit
+and counts over the same unfiltered right table, below the Uint64
+overflow threshold. Raw counts and representatives cannot reach an
+observable use. On a nonempty right table the contribution of a single
+probe depends only on two existential bits, a hit and the presence of
+a NULL. The other plan must compute one ranked answer for the same
+orientation. Both plans sum over probes.
+
+Retain a highest-ranked neighbor `r` and one witness per true bit.
+If three rows are necessary, `r` sets neither bit, and distinct rows
+`s` and `t` witness the bits. Adding `r` to either singleton preserves
+its bits. Agreement on singletons and pairs thus forces both singletons
+to have the observable answer of `r`. The highest-ranked member of
+`{s,t}` has that same answer, and this pair preserves both bits. Empty
+right tables are checked directly. This reasoning does not cover two
+independently computed sets of flags.
 
 Self-joins, arbitrary correlated bodies, extra membership tests, limits,
 ordered results, domain exclusions and observable choices fall outside
 the proof. The [tests](ut/test_join_lifting.py) include a LEFT JOIN whose
-lost duplicates are invisible on every one-row input.
+lost duplicates are invisible on every one-row input. The
+[membership tests](ut/test_membership_support.py) exhaust all four-row
+rank/flag assignments and require two rows to expose a misplaced NULL
+check that masks a TRUE match.
 
 ### Private scan predicate inputs and logical pushdown
 

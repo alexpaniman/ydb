@@ -74,6 +74,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/logical_terms.py
     rbo_verifier/lookup_reduction.py
     rbo_verifier/method_examples.py
+    rbo_verifier/membership_support.py
     rbo_verifier/methods.py
     rbo_verifier/model.py
     rbo_verifier/moment_examples.py

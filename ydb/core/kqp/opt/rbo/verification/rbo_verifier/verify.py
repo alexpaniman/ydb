@@ -372,7 +372,7 @@ def _row_reduction(request: _Request, inputs: _Inputs) -> _Reduction | None:
         if inputs.logical is not None and (unwrap := unwrap_guard.guard_reduction(inputs.logical)):
             return unwrap
         if maximum > 2 and inputs.logical is not None:
-            if allow_bag and (support := join_lifting.certify(request.roots)) is not None:
+            if allow_bag and (support := join_lifting.certify(request.roots, request.bound)) is not None:
                 return support
             guard = inputs.logical.guard_reduction()
             if guard is not None and guard.rows < maximum:

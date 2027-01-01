@@ -26,7 +26,7 @@ from .types import FLOAT_TYPES, is_exact_group_type
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 
-def _peer_invariant(term, keys):
+def peer_invariant(term, keys):
     """A floating group may pick either zero sign or any NaN payload.
 
     Only a direct equality or presence test is insensitive to these
@@ -57,6 +57,23 @@ def domain_lookup(probe, nodes, schemas) -> DomainLookup | None:
     if not isinstance(probe, Join) or probe.kind not in {"left_semi", "left_anti"}:
         return None
     scan, pairs = nodes[probe.left], nodes[probe.right]
+    if probe.keys and probe.predicate == _TRUE and all(k.equal_nulls for k in probe.keys):
+        links = [(k.left, k.right) for k in probe.keys]
+    elif (not probe.keys and probe.predicate.kind == "eq" and probe.predicate.null_safe
+          and all(a.kind == "column" for a in probe.predicate.args)):
+        a, b = probe.predicate.args
+        links = [(a.column, b.column)]
+    else:
+        return None
+    return copied_domain(scan, pairs, links, nodes, schemas)
+
+
+def copied_domain(scan, pairs, links, nodes, schemas) -> DomainLookup | None:
+    """Check that the candidate links identify one exact class of the probe.
+
+    Callers check the actual attachment predicates and whether they
+    guarantee a hit or can reject the probe's own class.
+    """
     if (not total_scan(scan) or not isinstance(pairs, Join) or pairs.kind not in {"inner", "cross"}
             or not _total_probe_expression(pairs.predicate)):
         return None
@@ -67,15 +84,6 @@ def domain_lookup(probe, nodes, schemas) -> DomainLookup | None:
     copy = nodes[domain.input]
     if (not total_scan(copy) or copy.predicate is not None or copy.table != scan.table
             or copy.storage != scan.storage):
-        return None
-
-    if probe.keys and probe.predicate == _TRUE and all(k.equal_nulls for k in probe.keys):
-        links = [(k.left, k.right) for k in probe.keys]
-    elif (not probe.keys and probe.predicate.kind == "eq" and probe.predicate.null_safe
-          and all(a.kind == "column" for a in probe.predicate.args)):
-        a, b = probe.predicate.args
-        links = [(a.column, b.column)]
-    else:
         return None
     sources = {c.output: c.source for c in scan.columns}
     copies = {c.output: c.source for c in copy.columns}
@@ -89,7 +97,7 @@ def domain_lookup(probe, nodes, schemas) -> DomainLookup | None:
             floating.add(key)
         elif not is_exact_group_type(dtype):
             return None
-    if floating and (pairs.keys or not _peer_invariant(pairs.predicate, floating)):
+    if floating and (pairs.keys or not peer_invariant(pairs.predicate, floating)):
         return None
     # Each domain field is a copy of the corresponding probe field.
     # A repeated link must denote the very same stored column.
