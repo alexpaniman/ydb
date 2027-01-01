@@ -100,19 +100,28 @@ def _disjoint_replay_impossible(problem: Problem, solver: str | Path, budget: So
     return query.status == "unsat"
 
 
-def _language_agreement(script: smt.Script, mismatch: smt.Term) -> smt.Term:
+def _language_agreement(
+    script: smt.Script, mismatch: smt.Term, *, guess: Mapping[str, bool | int | str] | None = None,
+) -> smt.Term:
     """Negate the existence of an unmatched execution, not one assignment.
 
     The ordinary mismatch leaves the source choices free for SAT and
     binds the responding choices locally. On replay a function can make
     the languages equal only if no source choices witness a mismatch.
     Keep the response quantifiers and all enabledness conditions intact.
+
+    An optional guess narrows the existential *inside* the negation.
+    This strengthens the refutation required for a witness. Even a bad
+    or out-of-range guess cannot make agreement harder to satisfy.
     """
     choices = script.quantified_choice_dependencies((mismatch,))
     if not choices:
         return smt.not_(mismatch)
     ranges = (test for c in choices for test in BoundedChoice(c, script.quantified_choice_bound(c)).range_constraints())
-    return smt.not_(smt.exists(choices, smt.and_(mismatch, *ranges)))
+    picks = () if guess is None else tuple(
+        smt.eq(c, smt.int_value(value)) for c in choices if type(value := guess.get(c.atom)) is int
+    )
+    return smt.not_(smt.exists(choices, smt.and_(*picks, mismatch, *ranges)))
 
 
 def forced_on_input(
@@ -280,17 +289,31 @@ class _Search:
             raise VerificationError("ground facts require binary64 replay")
         return floating_replay.replay_facts(self.problem.model.binary64_primitives)
 
+    @cached_property
+    def extra_choices(self) -> tuple[smt.Term, ...]:
+        """Ask the discovery solver for one source schedule on larger sorts."""
+        if self.problem.witness_check is not WitnessCheck.FUNCTIONS:
+            return ()
+        choices = self.problem.script.quantified_choice_dependencies((self.problem.semantic_mismatch.predicate,))
+        if not 4 <= len(choices) <= 128:
+            return ()
+        observed = set(self.observations)
+        return tuple(c for c in choices if c not in observed)
+
     def _trial(self, name: str, *hints: smt.Term, ground: bool = False) -> _Trial:
         facts = self.primitive_facts if ground else smt.TRUE
         branch = MismatchBranch(name, smt.and_(self.predicate, facts, self.hash_facts, *hints))
         answer = smt_process.query_obligation(
-            self.problem.probe(branch), self.solver, self.observations, self.budget, branch,
+            self.problem.probe(branch), self.solver, self.observations + self.extra_choices, self.budget, branch,
             search_model=not ground,
         )
         return _Trial(answer, ground)
 
     @cached_property
     def refutation(self) -> smt.Term:
+        return self._refutation()
+
+    def _refutation(self, guess: Mapping[str, bool | int | str] | None = None) -> smt.Term:
         problem = self.problem
         # A binary64 replay must exclude *any* shared outcome. Ordinary
         # replay refutes equality of the complete outcome languages.
@@ -299,17 +322,21 @@ class _Search:
             if blocker is None:
                 raise VerificationError("disjointness replay needs an outcome overlap test")
         else:
-            blocker = _language_agreement(problem.script, problem.semantic_mismatch.predicate)
+            blocker = _language_agreement(problem.script, problem.semantic_mismatch.predicate, guess=guess)
         guard = problem.soundness_exclusion
         return smt.or_(guard.predicate, blocker) if guard is not None else blocker
 
-    def confirm(self, trial: _Trial) -> SolverQuery | None:
-        """Only input pins and independently computed equations survive discovery."""
-        problem, candidate = self.problem, trial.answer
-        if candidate.status != "sat" or text_witness_error(problem, candidate.values):
-            return None
-        facts = self.primitive_facts if trial.use_primitive_facts else smt.TRUE
-        fixed = smt.and_(facts, self.hash_facts, input_constraints(problem, candidate.values))
+    def _refuted(self, trial: _Trial, fixed: smt.Term) -> bool:
+        problem = self.problem
+        if self.extra_choices and (part := self.budget.share(3, 3000)) is not None:
+            # Try to exhibit one unmatched source execution for every
+            # interpretation. The responding plan keeps all its choices.
+            test = self._refutation(trial.answer.values)
+            probe = MismatchBranch("agreement_on_schedule", smt.and_(fixed, test))
+            check = smt_process.query_obligation(problem.probe(probe), self.solver, (), part, probe)
+            if check.status == "unsat":
+                return True
+
         agreement = MismatchBranch("agreement_on_candidate", smt.and_(fixed, self.refutation))
         # The default portfolio spends most of this check preprocessing
         # the Welford recurrence under symbolic permutations. A direct
@@ -317,8 +344,20 @@ class _Search:
         deviation = trial.use_primitive_facts and "sqrt" in dict(problem.model.binary64_primitives)
         check = smt_process.query_obligation(
             problem.probe(agreement), self.solver, (), self.budget, agreement, direct_smt=deviation)
-        if check.status != "unsat":
+        return check.status == "unsat"
+
+    def confirm(self, trial: _Trial) -> SolverQuery | None:
+        """Only input pins and independently computed equations constrain replay."""
+        problem, candidate = self.problem, trial.answer
+        if candidate.status != "sat" or text_witness_error(problem, candidate.values):
             return None
+        facts = self.primitive_facts if trial.use_primitive_facts else smt.TRUE
+        fixed = smt.and_(facts, self.hash_facts, input_constraints(problem, candidate.values))
+        if not self._refuted(trial, fixed):
+            return None
+        if self.extra_choices:
+            private = {c.atom for c in self.extra_choices}
+            candidate = replace(candidate, values={k: v for k, v in candidate.values.items() if k not in private})
         evidence = QueryPhase.CHECK
         if problem.witness_check is WitnessCheck.DISJOINT:
             evidence = WitnessMethod.DISJOINT_OUTCOMES if facts == smt.TRUE else WitnessMethod.BINARY64_GROUND
@@ -466,8 +505,8 @@ def confirm_witness(
 ) -> SolverQuery | None:
     """Prove that a concrete input distinguishes the plans for every interpretation.
 
-    A sample only suggests the input. Leave every admissible function graph
-    possible on the second check. Preserve comparisons without pinning
+    The sample suggests an input and optionally a source visit. Leave every
+    admissible function graph possible. Preserve comparisons without pinning
     nonliteral input ranks relative to function results.
     """
     if problem.witness_check not in (WitnessCheck.FUNCTIONS, WitnessCheck.DISJOINT):

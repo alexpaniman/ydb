@@ -57,6 +57,65 @@ def _problem(script, left, right, *, mode=None, excluded=False):
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class ScheduleProofTest(unittest.TestCase):
+    @staticmethod
+    def _opaque_choices(mode):
+        script = smt.Script()
+        flag = script.fresh_function("opaque", (smt.INT,), smt.BOOL)(smt.ZERO)
+
+        def side(name):
+            choices = tuple(relation.BoundedChoice(script.fresh_constant(name, smt.INT), 3) for _ in range(3))
+
+            def at(value):
+                return smt.and_(*(smt.eq(c.term, value) for c in choices))
+
+            # Zero is always possible on either side. An additional one
+            # may occur at different positions for different functions.
+            if name == "right":
+                extra = smt.and_(smt.not_(flag), at(smt.ONE)) if mode == "respond" else smt.FALSE
+            elif mode == "change":
+                extra = smt.ite(flag, at(smt.ZERO), at(smt.ONE))
+            else:
+                extra = at(smt.ZERO)
+            return _family(smt.ite(extra, smt.ONE, smt.ZERO), choices=choices)
+
+        left, right = side("left"), side("right")
+        mismatch = relation.family_mismatch(left, right, Encoder(script))
+        exclusions = [relation.MismatchBranch("excluded", smt.not_(flag))] if mode == "guard" else []
+        problem = assemble_problem(script, {}, mismatch, exclusions, row_bound=2,
+                                   model=ModelSemantics(abstract_udf=True))
+        return problem, left.outcomes[0].choices[0].term
+
+    def test_schedule_guess_never_pins_the_response_or_a_function(self):
+        # A fixed source visit always works in the first case. In the
+        # second only the unrestricted proof can choose a visit per graph.
+        # In the third a different visit on the right can match. The
+        # last case admits an interpretation outside the model domain.
+        for mode, expected in (("fixed", True), ("change", True), ("respond", False), ("guard", False)):
+            problem, observed = self._opaque_choices(mode)
+            with self.subTest(mode=mode), patch.object(
+                    smt_process, "query_obligation", wraps=smt_process.query_obligation) as calls:
+                answer = replay_checks.confirm_witness(
+                    problem, SOLVER, (observed,), smt_process.SolverBudget.start(5000))
+                branches = [c.args[4].name for c in calls.call_args_list]
+                self.assertIn("agreement_on_schedule", branches)
+                self.assertEqual("agreement_on_candidate" in branches, mode != "fixed")
+                self.assertEqual(answer is not None, expected)
+                if expected:
+                    self.assertEqual(set(answer.values), {observed.atom})
+                    self.assertEqual(answer.evidence.code, "function_independent")
+
+    def test_bad_schedule_guess_cannot_create_a_difference(self):
+        problem, _ = self._opaque_choices("fixed")
+        mismatch = problem.semantic_mismatch.predicate
+        symbols = problem.script.quantified_choice_dependencies((mismatch,))
+        self.assertGreaterEqual(len(symbols), 4)
+        for value in (1, -1, 3):
+            guess = {c.atom: value for c in symbols}
+            test = replay_checks._language_agreement(problem.script, mismatch, guess=guess)
+            branch = relation.MismatchBranch("bad_schedule", test)
+            query, = verify.query_diagnostic_obligations(problem, (branch,), SOLVER, 5000)
+            self.assertEqual(query.status, "sat")
+
     def test_optional_count_failure_requires_unique_total_results_and_only_producer_checks(self):
         left, right = _family(smt.ZERO), _family(smt.ONE)
         pair = left, right

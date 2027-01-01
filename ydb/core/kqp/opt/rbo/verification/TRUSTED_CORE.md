@@ -892,7 +892,21 @@ a failing group unprobed, that candidate cannot establish a difference.
   existentially inside the negation of the mismatch, retaining their
   ranges, enabledness conditions and the response quantifiers. One
   matching execution or a disabled choice cannot establish equality
-  of the outcome sets. Binary64 disjointness uses its own stronger
+  of the outcome sets.
+
+  On larger choice vectors, replay can first try the source visit
+  suggested by the discovery model. If `M(x)` is the original mismatch
+  with all responding choices still bound, the sufficient test refutes
+  `NOT EXISTS x. range(x) AND x = guess AND M(x)`. Restricting this
+  existential makes its negation easier to satisfy. Refuting that
+  negation therefore suffices even for an untrusted guess. The domain
+  exclusion remains outside this expression, and every admissible
+  function interpretation remains possible. A failed trial falls back
+  to the original quantifiers so the source visit may depend on the
+  interpretation. [Tests](ut/test_schedule_proofs.py) cover differing
+  responses, changing visits, unreachable guesses and domain holes.
+
+  Binary64 disjointness uses its own stronger
   check for any shared outcome. Keep all interpretations consistent with the contracts
   and [byte facts](rbo_verifier/text_facts.py) below. Every actual execution on the decoded input
   admits such a ranking by the [string order argument](rbo_verifier/string_order.py).
