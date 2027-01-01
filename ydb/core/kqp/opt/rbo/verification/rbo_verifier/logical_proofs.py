@@ -196,9 +196,10 @@ class LogicalComparison:
         if matching_decimal_scan_reductions(left, right, bound):
             return self._input_proof(Method.SCAN_REDUCTION, "bag")
 
-        from .existence_join import matching_existence_bags
-        if not self.input_order and (check := matching_existence_bags(left, right)) is not None:
-            return self._input_proof(Method.BAG, "bag", children=(check,))
+        from .existence_join import existence_match
+        if (match := existence_match(left, right)) is not None:
+            if proof := self._input_proof(Method.BAG, match.observation, children=(match.check,)):
+                return proof
 
         from .reduction_projection import independent_projection
         order = self.terminals[0].order if self.terminals else ()

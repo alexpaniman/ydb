@@ -147,6 +147,25 @@ def private_union_prefixes(plan, nodes, *, terminal=None):
     return redundant
 
 
+def _page_within_prefix(context, top):
+    """A sole Skip/Take consumer cannot see past its requested prefix."""
+    plan = context.snapshot.plan
+    uses = context.parents[top.id]
+    if (len(uses) != 1 or plan.subplans or context.lateral_closed_inputs
+            or any(isinstance(n, LateralApply) for n in plan.nodes)):
+        return False
+    page = context.nodes[next(iter(uses))]
+    if not isinstance(page, Limit) or page.phase != "undefined" or page.ensure_at_most_one:
+        return False
+    for expr in (top.limit, page.count, page.offset):
+        if expr is not None and (expr.kind != "literal" or expr.result_type != "Uint64" or type(expr.value) is not int):
+            return False
+    skip = page.offset.value if page.offset else 0
+    # Use mathematical addition even at the Uint64 boundary. Every
+    # permitted full tie order extends its prefix and vice versa.
+    return page.count.value > 0 and top.limit.value >= skip + page.count.value
+
+
 def _selector_payloads_total(validated):
     """Discharge conservative partial markers before changing a selector."""
     snapshot = validated.snapshot
@@ -569,8 +588,10 @@ class _Signature:
                 and (self.terms.partial.isdisjoint(inputs.values()) or self.selector_payloads_total)):
             if node.id in self.private_prefixes:
                 return ports[0], inputs
-            # Only the complete prefix can be shared.
             self.records.append((Sort, ports, (node.phase, None, keys)))
+            if _page_within_prefix(self.context, node):
+                return site, inputs
+            # Only the complete prefix can be shared.
             self.records.append((Limit, (site,), (node.phase, node.limit, None, False)))
             return site + 1, inputs
         return self._record(node, consumer, (node.phase, node.limit, keys), inputs)

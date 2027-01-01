@@ -12,9 +12,9 @@ to prove every predicate, binding, projected field and polarity.
 from dataclasses import dataclass, replace
 
 from .analysis import ValidatedPlan
-from .evidence import Step, step
+from .evidence import ObservationMatch, step
 from .ir import (
-    Aggregate, ExistsSubplan, Expr, Filter, Join, Project, Scan, SnapshotError, _total_probe_expression,
+    Aggregate, ExistsSubplan, Expr, Filter, Join, Limit, Project, Scan, SnapshotError, Sort, _total_probe_expression,
 )
 from .projection_congruence import projection_match
 from .scan_matching import rename_predicate
@@ -110,6 +110,25 @@ def domain_lookup(probe, nodes, schemas) -> DomainLookup | None:
     return DomainLookup(pairs, domain, {key: field for field, key in links})
 
 
+def _consumer(nodes, root, *, stop=None):
+    """Find the test beneath a unary suffix that preserves bag equivalence.
+
+    The scan chains entering the test are unordered. A sort can introduce
+    a sequence only above the test. The complete suffix must still match.
+    """
+    node = nodes[root]
+    while node.id != stop:
+        if isinstance(node, (Project, Filter, Aggregate)) and bag_consumer(node):
+            node = nodes[node.input]
+        elif isinstance(node, (Limit, Sort)) and node.phase == "undefined":
+            if isinstance(node, Limit) and node.ensure_at_most_one:
+                return None
+            node = nodes[node.input]
+        else:
+            break
+    return node if stop is None or node.id == stop else None
+
+
 def _filter_join(validated):
     """Only EXISTS itself and NOT EXISTS as a complete filter are two-valued here."""
     plan = validated.snapshot.plan
@@ -120,9 +139,9 @@ def _filter_join(validated):
     if (not isinstance(call, ExistsSubplan) or call.bound_body or len(call.consumers) != 1
             or call.predicate is None or not _total_probe_expression(call.predicate)):
         return None
-    site = nodes[call.consumers[0]]
+    site = _consumer(nodes, plan.root, stop=call.consumers[0])
     if (not isinstance(site, Filter)
-            or not total_scan(row_source(nodes, plan.root, consumer=site.id))
+            or not total_scan(row_source(nodes, site.input))
             or not total_scan(row_source(nodes, call.root))):
         return None
     binding = Expr("column", column=call.binding)
@@ -138,7 +157,7 @@ def _direct_join(validated):
     if plan.subplans:
         match = _filter_join(validated)
         return (match, set(), "filter") if match is not None else None
-    probe = row_source(nodes, plan.root)
+    probe = _consumer(nodes, plan.root)
     if (not isinstance(probe, Join) or probe.kind not in {"left_semi", "left_anti"}
             or not _total_probe_expression(probe.predicate)
             or not total_scan(row_source(nodes, probe.left))):
@@ -176,6 +195,10 @@ def _normalized(validated):
         tests = tuple(Expr("eq", (Expr("column", column=k.left), Expr("column", column=k.right)),
                            null_safe=k.equal_nulls) for k in join.keys)
         join = replace(join, keys=(), predicate=tests[0] if len(tests) == 1 else Expr("and", tests))
+    if join.predicate.kind == "eq" and all(a.kind == "column" for a in join.predicate.args):
+        a, b = join.predicate.args
+        if a.column in right and b.column in left:
+            join = replace(join, predicate=replace(join.predicate, args=(b, a)))
     nodes = tuple(join if n.id == join.id else n for n in snapshot.plan.nodes if n.id not in removed)
     plan = replace(snapshot.plan, nodes=nodes, subplans=())
     try:
@@ -185,7 +208,7 @@ def _normalized(validated):
         return None
 
 
-def matching_existence_bags(before, after) -> Step | None:
+def existence_match(before, after) -> ObservationMatch | None:
     left = _normalized(before)
     if left is None:
         return None
@@ -193,6 +216,9 @@ def matching_existence_bags(before, after) -> Step | None:
     if right is None or left[1] == right[1] == "direct":
         return None
     comparison = projection_match(left[0], right[0], require_layout_change=False)
-    if comparison is None or comparison.observation != "bag":
+    if comparison is None:
+        comparison = projection_match(left[0], right[0], require_layout_change=False, expand_top_sort=True)
+    if comparison is None:
         return None
-    return step("existence_join", (comparison.check,), before=left[1], after=right[1])
+    check = step("existence_join", (comparison.check,), before=left[1], after=right[1])
+    return ObservationMatch(comparison.observation, check)

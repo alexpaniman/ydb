@@ -7,10 +7,10 @@ from itertools import product
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, join, join_lifting
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.existence_join import matching_existence_bags
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.existence_join import existence_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, Column, ExistsSubplan, Expr, Filter, Join, JoinKey, Limit, MarkJoin, Plan, Project, Projection,
-    Scan, ScanColumn, Snapshot, Table,
+    Scan, ScanColumn, Snapshot, Sort, SortOrder, Table,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, solve
@@ -175,8 +175,8 @@ class JoinSupportTest(unittest.TestCase):
         for dtype, anti in product(("Int64", "Float", "Double"), (False, True)):
             before, after = exists_pair(dtype, anti=anti)
             with self.subTest(dtype=dtype, anti=anti):
-                match = matching_existence_bags(ValidatedPlan(before), ValidatedPlan(after))
-                self.assertEqual(match.rule, "existence_join")
+                match = existence_match(ValidatedPlan(before), ValidatedPlan(after))
+                self.assertEqual(match.check.rule, "existence_join")
                 proof, result = self.compare(before, after, LARGE)
                 self.assertIs(proof.method, Method.BAG)
                 self.assertEqual(result.status, "VERIFIED_BOUNDED")
@@ -197,7 +197,7 @@ class JoinSupportTest(unittest.TestCase):
         for name, mutant in mutations:
             with self.subTest(name=name):
                 other = changed(after, *(mutant if n.id == mutant.id else n for n in after.plan.nodes))
-                self.assertIsNone(matching_existence_bags(ValidatedPlan(before), ValidatedPlan(other)))
+                self.assertIsNone(existence_match(ValidatedPlan(before), ValidatedPlan(other)))
                 _, result = self.compare(before, other, 1, explicit=True)
                 self.assertEqual(result.status, "COUNTEREXAMPLE")
 
@@ -209,12 +209,40 @@ class JoinSupportTest(unittest.TestCase):
         *inputs, pairs, node = after.plan.nodes
         after = changed(replace(after, tables=tables), *inputs,
                         replace(pairs, predicate=replace(pairs.predicate, null_safe=True)), node)
-        self.assertIsNone(matching_existence_bags(ValidatedPlan(before), ValidatedPlan(after)))
+        self.assertIsNone(existence_match(ValidatedPlan(before), ValidatedPlan(after)))
         for bound, explicit in ((1, True), (LARGE, False)):
             _, result = self.compare(before, after, bound, explicit=explicit)
             self.assertEqual(result.status, "COUNTEREXAMPLE")
             for table in ("L", "R"):
                 self.assertTrue(any((int(r["x"]["bits"], 16) & 0x7fffffff) > 0x7f800000 for r in result.witness[table]))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_grouped_exists_under_an_ordered_offset_keeps_the_whole_page(self):
+        source, _ = exists_pair("Int64")
+        a, b, where = source.plan.nodes
+        call, = source.plan.subplans
+        call = replace(call, predicate=replace(call.predicate, args=call.predicate.args[::-1]))
+        source = replace(source, plan=replace(source.plan, subplans=(call,)), unordered_result=False)
+        direct = replace(basic("left_semi"), unordered_result=False)
+        one = replace(LIMIT, value=1)
+
+        def page(s, cap):
+            unique = Aggregate("groups", s.plan.root, ("a",), (), "undefined", False)
+            top = Sort("sorted", unique.id, (SortOrder("a", False, False),), cap, "undefined")
+            take = Limit("page", top.id, one, one, "undefined")
+            outer = Sort("output", take.id, (SortOrder("a", True, True),), None, "undefined")
+            return changed(s, *s.plan.nodes, unique, top, take, outer)
+
+        original = page(source, None)
+        for cap in (LIMIT, one):
+            candidate = page(direct, cap)
+            match = existence_match(ValidatedPlan(original), ValidatedPlan(candidate))
+            self.assertEqual(match is not None, cap == LIMIT)
+            _, reference = self.compare(original, candidate, 2, explicit=True)
+            self.assertEqual(reference.status, "VERIFIED_BOUNDED" if cap == LIMIT else "COUNTEREXAMPLE")
+        proof, result = self.compare(original, page(direct, LIMIT), LARGE)
+        self.assertEqual(result.status, "VERIFIED_BOUNDED")
+        self.assertEqual(proof.observation_kind, "sequence")
 
     def test_all_four_neighbor_patterns_are_fixed_by_subsets_of_size_two(self):
         # Independent finite oracle for one fixed probe occurrence and one

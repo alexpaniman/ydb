@@ -1073,10 +1073,10 @@ def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_
 
     try:
         if before.snapshot.plan.subplans:
-            from .existence_join import matching_existence_bags
+            from .existence_join import existence_match
             validated = ValidatedPlan(candidate)
-            if check := matching_existence_bags(before, validated):
-                return matched("existence_join", "bag", (check,))
+            if (proof := existence_match(before, validated)) and proof.observation == "bag":
+                return matched("existence_join", "bag", (proof.check,))
             schemas = validated.schemas
         else:
             schemas = after.schemas if candidate.plan == after.snapshot.plan else ValidatedPlan(candidate).schemas

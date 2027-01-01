@@ -638,6 +638,24 @@ class ProjectionCongruenceTest(unittest.TestCase):
             p = build_transformation_pair_problem(before, after, 2, 3000, observation_snapshot=before)
             self.assertEqual(solve(p, SOLVER, 2, 3000).status, "COUNTEREXAMPLE")
 
+    def test_top_range_before_a_private_page_must_cover_offset_plus_count(self):
+        scan = self.scan
+        full = Sort("full", scan.id, (SortOrder("n", False, False),), None, "undefined")
+        one, two, three, huge = (literal("Uint64", i) for i in (1, 2, 3, 2**64 - 1))
+        take = Limit("take", full.id, two, one, "undefined")
+
+        def match(page, cap):
+            top = replace(full, limit=cap)
+            a, b = (self.plan((scan, s, page), ("v",)) for s in (full, top))
+            return projected_observation(ValidatedPlan(a), ValidatedPlan(b), require_layout_change=False,
+                                         expand_top_sort=True)
+
+        self.assertEqual(match(take, three), "sequence")
+        self.assertEqual(match(take, huge), "sequence")
+        self.assertIsNone(match(take, two))
+        self.assertIsNone(match(replace(take, offset=huge), huge))
+        self.assertIsNone(match(replace(take, count=replace(one, value=0)), huge))
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_composed_offsets_and_visible_ties_match_explicit_sort(self):
         s = self.scan

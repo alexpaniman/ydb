@@ -5933,9 +5933,16 @@ on the key bits, even in a predicate, blocks this step.
 
 The proof substitutes the probe fields into the complete match and
 validates the resulting plan. [Projection congruence](rbo_verifier/projection_congruence.py)
-must still match both bags, including every scan, predicate and output.
+must still match both inputs, including every scan, predicate and output.
+Total grouping, ordering and slicing may follow the test. The complete
+suffix must match, including its sequence observation. For a TopSort
+with a single, immediate Skip/Take consumer, the sort cap is redundant
+when it covers the skipped rows plus every requested row. Each permitted
+prefix extends to a full tie order. This step keeps the complete sort,
+requires a positive count and checks the sum without integer wraparound.
 The [negative cases](ut/test_join_lifting.py) lose a domain key, reverse
-polarity, change NULL or NaN matching and bind the wrong column.
+polarity, change NULL or NaN matching, truncate a page and bind the
+wrong column.
 
 ### Two rows per table for logical joins
 

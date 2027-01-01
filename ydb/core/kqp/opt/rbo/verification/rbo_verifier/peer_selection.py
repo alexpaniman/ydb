@@ -16,7 +16,7 @@ from dataclasses import replace
 from .aggregate_inputs import fold_argument_deduplication
 from .analysis import ValidatedPlan
 from .evidence import Step, step
-from .existence_join import matching_existence_bags, row_source, total_scan
+from .existence_join import existence_match, row_source, total_scan
 from .ir import Aggregate, Filter, Join, Project, Scan, SnapshotError
 from .physical_folding import fold_endpoint
 from .projection_congruence import projection_match
@@ -66,8 +66,8 @@ def selection_proof(before: ValidatedPlan, after: ValidatedPlan, row_bound) -> S
         return None
     try:
         collapsed = ValidatedPlan(fold.candidate)
-        if check := matching_existence_bags(before, collapsed):
-            return step("physical_endpoint", (fold.check, check))
+        if (match := existence_match(before, collapsed)) and match.observation == "bag":
+            return step("physical_endpoint", (fold.check, match.check))
         left, right = _selection(before), _selection(collapsed)
     except SnapshotError:
         return None
