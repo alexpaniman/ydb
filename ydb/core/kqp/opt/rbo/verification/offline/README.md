@@ -562,6 +562,44 @@ by explicit SMT, a missed or unconfirmed witness, or a failed control makes
 the command fail. Inconclusive samples are counted separately. Findings here
 refer to deliberately changed plans and cannot establish a bug in YDB.
 
+### Audit a corpus of logical results
+
+The two wider modes keep every selected result slot, including identical
+captures from different queries. Supply `--case ID` one or more times to
+repeat individual checks. Both commands compare a captured optimized
+plan with one edit of that plan under the original result observation.
+An existing difference from the initial plan cannot count as a detection.
+
+```bash
+python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
+  --per-case --rows 2 --workers 2 --output edits.json
+python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
+  --audit-proofs-at 1000000000000000000 --rows 2 --workers 2 --output proofs.json
+```
+
+* `--per-case` chooses one type-preserving edit before seeing a verdict.
+  It prefers filter removal, a dropped join key, removing DISTINCT,
+  reversing a sort key, switching an extremum and then rejecting a scan.
+  Other applicable edits follow in plan order. After checking for a
+  structural proof at the requested bound, it may try one row per table
+  and a smaller bound on tables read once. Only a difference ends the
+  search early. Each verdict records the actual bound, including any
+  table caps. `EQUIVALENT` requires agreement at the requested bound.
+* `--audit-proofs-at N` tries every supported single edit, including
+  individual join keys and NULL policies. It rechecks each successful
+  structural proof at `N` with explicit rows at `--rows`. A smaller
+  counterexample contradicts the proof. `AGREES_AT_BOUND` means both
+  checks succeeded. The explicit test alone establishes nothing at a
+  larger bound. See `captured.skipped` for invalid edits, changes to
+  output types and cases without a structural proof.
+
+The audit fails on an uncovered result, an inconclusive cross-check or
+an empty set of checks, as well as on the failures listed above. Check
+`captured.results` for the edited node, operation, input digests and
+verdict pair. The two paths share scalar semantics. The audit can expose
+regressions in proof shortcuts. A passing run cannot certify every
+expression against the database.
+
 ### Replay typed join mutations
 
 The [join matrix](../tools/join_matrix.py) uses 35 ordered type pairs,

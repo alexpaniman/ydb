@@ -8,6 +8,8 @@ import unittest
 from unittest import mock
 
 from offline.corpus import OfflineError, import_case, atomic_json, read_json
+from offline.mutation_checks import Trial
+from offline.mutation_inputs import schema
 from offline.mutations import check, control_difference, controls, mutations, run_mutations, _outcome
 from offline.witness import bind_witness
 from native_adapter.lower import lower
@@ -32,6 +34,81 @@ def double_filter(predicate):
 
 
 class MutationTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_one_row_agreement_cannot_settle_a_duplicate_change(self):
+        _, seed, edit = next(c for c in controls() if c[2].kind == "distinct")
+        record = Trial(seed, edit, seed, Path(SOLVER), 5000).sample(2)
+        first, = record["probes"]
+        self.assertEqual((first["row_bound"], first["status"]), (1, "VERIFIED_BOUNDED"))
+        self.assertEqual(record["verdict"]["row_bound"], 2)
+        self.assertEqual(_outcome(record), "DETECTED")
+        self.assertEqual(record["replay"], "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_per_case_sample_retains_duplicate_archives_as_separate_results(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            source, root, report = path / "plan.json", path / "corpus", path / "result.json"
+            atomic_json(source, Fixture().raw)
+            for name in ("left", "right"):
+                import_case(root, name, {"export_kind": "synthetic", "description": "same result bytes"},
+                            scope="native-pair", before=source, after=source, observation=source)
+            with mock.patch("offline.mutations.controls", return_value=()):
+                summary = run_mutations(report, Path(SOLVER), root=root, workers=2, per_case=True)
+            self.assertTrue(summary["passed"])
+            results = read_json(report)["captured"]
+            self.assertEqual(results["cases"], 2)
+            self.assertEqual(results["counts"], {"DETECTED": 2})
+            self.assertEqual(results["without_candidate"], [])
+            self.assertCountEqual([r["case"] for r in results["results"]], ["left", "right"])
+            for record in results["results"]:
+                self.assertEqual(record["kind"], "remove_filter")
+                self.assertEqual(record["replay"], "COUNTEREXAMPLE")
+                self.assertEqual(record["verdict"]["row_bound"], 1)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_cross_check_a_proof_and_reject_a_forged_one(self):
+        # A required key has no NULLs to match. A real semi-to-anti
+        # mutation, on the other hand, must contradict a forged proof.
+        _, seed, _ = next(c for c in controls() if c[0] == "Int32" and c[2].kind == "join_kind")
+        original = Trial.evaluate
+
+        def faulty(trial, rows, **options):
+            if options.get("structural") and trial.mutant.kind == "join_kind":
+                return {"status": "VERIFIED_BOUNDED", "row_bound": rows, "proof_method": "forged"}
+            return original(trial, rows, **options)
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            source, root = path / "plan.json", path / "corpus"
+            atomic_json(source, Fixture().raw)
+            import_case(root, "semi", {"export_kind": "synthetic", "description": "test input"},
+                        scope="native-pair", before=source, after=source, observation=source)
+            with (mock.patch("offline.mutations.controls", return_value=()),
+                  mock.patch("offline.mutations.load_seed", return_value=(seed, seed, schema(seed)))):
+                for checker in (original, faulty):
+                    target = path / (checker.__name__ + ".json")
+                    with mock.patch.object(Trial, "evaluate", checker):
+                        summary = run_mutations(target, Path(SOLVER), root=root, rows=2,
+                                                selected=["semi"], proof_bound=10**18)
+                    self.assertEqual(summary["passed"], checker is original)
+                    results = read_json(target)["captured"]["results"]
+                    agreed, = [r for r in results if r["kind"] == "allow_null"]
+                    self.assertEqual(agreed["outcome"], "AGREES_AT_BOUND")
+                    self.assertEqual(agreed["verdict"]["row_bound"], 10**18)
+                    self.assertEqual(agreed["explicit"]["row_bound"], 2)
+                    if checker is faulty:
+                        conflict, = [r for r in results if r["outcome"] == "CONFLICT"]
+                        self.assertEqual(conflict["kind"], "join_kind")
+                        self.assertEqual(conflict["replay"], "COUNTEREXAMPLE")
+
+    def test_incompatible_audit_options_are_rejected(self):
+        for options in ({"per_case": True}, {"workers": 2}, {"root": Path("."), "workers": 0},
+                        {"root": Path("."), "proof_bound": 1},
+                        {"root": Path("."), "per_case": True, "proof_bound": 10}):
+            with self.subTest(options=options), self.assertRaises(OfflineError):
+                run_mutations(Path("unused.json"), Path(__file__), **options)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_double_filter_change_requires_zero_in_the_sample(self):
         def plan(operator):
@@ -159,8 +236,8 @@ class MutationTest(unittest.TestCase):
             with self.subTest(source=source, passed=passed), tempfile.TemporaryDirectory() as temp:
                 report = Path(temp) / "report.json"
                 with mock.patch("offline.mutations.controls", return_value=[control]), \
-                        mock.patch("offline.mutations.verify.solve", side_effect=answers[:2]), \
-                        mock.patch("offline.mutations.verify.replay_input", side_effect=answers[2:]):
+                        mock.patch("offline.mutation_checks.verify.solve", side_effect=answers[:2]), \
+                        mock.patch("offline.mutation_checks.verify.replay_input", side_effect=answers[2:]):
                     summary = run_mutations(report, Path(__file__))
                 self.assertEqual(summary["passed"], passed)
                 row, = read_json(report)["controls"]["results"]

@@ -62,10 +62,16 @@ def parser():
     mutate = commands.add_parser("mutate", help="test the verifier on intentionally altered logical plans")
     mutate.add_argument("--corpus", type=Path, help="also sample mutations of captured after plans")
     mutate.add_argument("--rule", help="limit captured samples to an exact rule name")
+    mutate.add_argument("--case", dest="selected", action="append", help="select a captured case ID, repeatable")
     mutate.add_argument("--output", type=Path, required=True, help="new JSON report file")
     mutate.add_argument("--solver", type=Path, required=True)
     mutate.add_argument("--rows", type=int, default=2)
-    mutate.add_argument("--per-kind", type=int, default=4, help="maximum captured mutations per category")
+    sampling = mutate.add_mutually_exclusive_group()
+    sampling.add_argument("--per-kind", type=int, default=4, help="maximum captured mutations per category")
+    sampling.add_argument("--per-case", action="store_true", help="try one predetermined edit per captured result")
+    sampling.add_argument("--audit-proofs-at", dest="proof_bound", type=int, metavar="N",
+                          help="check structural proofs at N against explicit rows at --rows")
+    mutate.add_argument("--workers", type=int, default=1, help="parallel cases for --per-case or --audit-proofs-at")
     mutate.add_argument("--timeout-ms", type=int, default=10000)
     history = commands.add_parser("history", help="inject historical optimizer faults into typed or captured plans")
     history.add_argument("--native-captures", type=Path, help="directory of optimizer-history SQL and native captures")
@@ -122,7 +128,9 @@ def main(arguments=None):
         elif options.command == "mutate":
             from .mutations import run_mutations
             result = run_mutations(options.output, options.solver, root=options.corpus, rule=options.rule,
-                                   rows=options.rows, per_kind=options.per_kind, timeout_ms=options.timeout_ms)
+                                   rows=options.rows, per_kind=options.per_kind, timeout_ms=options.timeout_ms,
+                                   per_case=options.per_case, proof_bound=options.proof_bound, workers=options.workers,
+                                   selected=options.selected)
         elif options.command == "check":
             corpus = load_corpus(options.corpus)
             result = {"status": "INTEGRITY_OK", "cases": len(corpus["cases"]),
