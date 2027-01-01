@@ -15,7 +15,7 @@ from rbo_verifier.types import (
 )
 
 from .archive import MAX_NODES, AdapterError, NativeArchive, array, boolean, keys, require, string, uint, unhex
-from . import cbo, decimal_states, lookup, reads, relational, table_parameters
+from . import cbo, decimal_states, lookup, reads, relational, routes, table_parameters
 from .annotations import SCALARS, column_type, row_type, scalar_type, struct_type
 from .contracts import abstract_cast, dynumber_equal, json_member, total_call
 from .scalars import (
@@ -1268,54 +1268,6 @@ class Lowerer:
         self.pending_map_outputs[node_id] = pending
         return schema
 
-    def routed_graph(self, graph):
-        routed = self.execution["graph"]
-        ids = graph["stage_ids"]
-        require(len(ids) == len(set(ids)) == len(routed["stages"]), "inconsistent native stage membership")
-        stage_ids = {f"s{i}": value for i, value in enumerate(ids)}
-        kinds = {"map": "Map", "broadcast": "Broadcast", "merge": "Merge",
-                 "union_all": "UnionAll", "hash_shuffle": "HashShuffle", "stream_lookup": "StreamLookup"}
-        hashes = {"HashV1": 0, "HashV2": 2, "ColumnShardHashV1": 1}
-
-        def captured(edge):
-            return (edge["from"], edge["to"], edge["output_index"], edge["kind"],
-                    tuple(edge.get("keys", ())), edge.get("hash_function"), edge.get("use_spilling"))
-
-        def routed_edge(edge):
-            return (stage_ids[edge["producer"]], stage_ids[edge["consumer"]], edge["producer_output"],
-                    kinds[edge["kind"]], tuple(edge.get("keys", ())), hashes.get(edge.get("hash_function")),
-                    edge.get("use_spilling"))
-
-        require(Counter(map(captured, graph["connections"])) == Counter(map(routed_edge, routed["edges"])),
-                "native stage connections disagree with execution routes")
-        stages = []
-        members = []
-        for index, stage in enumerate(routed["stages"]):
-            require(stage["id"] == f"s{index}", "unexpected routed stage ID")
-            expanded = []
-            for name in stage["nodes"]:
-                op = self.archive.operators[name]
-                owner = self.archive.operators[op["children"][0]] if op["kind"] == "Root" else op
-                require(owner["stage_id"] == ids[index], "native stage differs from routed membership")
-                members.append(name)
-                expanded.extend(self.stage_expansions.get(name, ()))
-                expanded.append(name)
-            ports = {name for name in stage["nodes"] if self.archive.operators[name]["kind"] == "Replicate"}
-            if ports:
-                for output in stage["outputs"]:
-                    sink = self.archive.operators[output["node"]]
-                    if (sink["kind"] == "Filter" or
-                            sink["kind"] == "Aggregate" and sink["fields"]["phase"] == "Intermediate"):
-                        sink = self.archive.operators[sink["children"][0]]
-                    require(sink["id"] in ports and sink["fields"]["index"] == uint(output["index"]),
-                            "stage output differs from native Replicate port")
-                    ports.remove(sink["id"])
-                require(not ports, "missing native Replicate port")
-            stages.append({**stage, "nodes": expanded})
-        require(len(members) == len(set(members)) and set(members) == self.reachable,
-                "incomplete routed stage membership")
-        return lookup.expand_routes({**routed, "stages": stages}, self.nodes, self.archive.operators)
-
     def prepare(self):
         if "execution_error" in self.raw:
             raise AdapterError(f"native stage capture failed: {self.raw['execution_error']}")
@@ -1451,7 +1403,7 @@ class Lowerer:
         if mode is not None:
             snapshot["semantic_mode"] = mode
         if self.execution is not None:
-            snapshot["stage_graph"] = self.routed_graph(self.raw["stage_graph"])
+            snapshot["stage_graph"] = routes.bind(self)
         # The existing strict IR validator is a second check on every resulting
         # type, symbol, catalog fact, and operator combination.
         validated, inferred = parse_snapshot_with_schemas(snapshot)

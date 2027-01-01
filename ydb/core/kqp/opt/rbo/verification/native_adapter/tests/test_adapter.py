@@ -988,7 +988,7 @@ class AdapterTest(unittest.TestCase):
                    "outputs": [{"index": 0, "node": "o2"}]},
                   {"id": "s1", "inputs": ["o2"], "nodes": ["o1", "o0"], "source_storage": None,
                    "outputs": [{"index": 0, "node": "o0"}]}]
-        key = {"column": "0", "ascending": True, "nulls_first": False}
+        key = {"column": "0", "ascending": True, "nulls_first": True}
         edge = {"id": "e0", "producer": "s0", "producer_output": 0, "consumer": "s1", "consumer_input": 0,
                 "occurrence": 0, "kind": "merge", "order": [key]}
         f.raw["execution"] = {"reads": {"o2": scan}, "graph": {

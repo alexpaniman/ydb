@@ -32,6 +32,7 @@ PY_SRCS(
     native_adapter/reads.py
     native_adapter/reannotation.py
     native_adapter/relational.py
+    native_adapter/routes.py
     native_adapter/scalar_csv.py
     native_adapter/scalar_demand.py
     native_adapter/scalar_diagnostic.py

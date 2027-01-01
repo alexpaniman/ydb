@@ -1424,6 +1424,22 @@ emits IS_NULL for `empty` and inverts the result for `exists`.
 
 #### Comparing shuffle keys
 
+The [route reader](native_adapter/routes.py) matches each execution
+edge to its native connection. The match includes both stages, the
+producer port, edge kind and the set of column dependencies. For a
+shuffle it also checks the ordered key vector, hash function and
+spilling flag. Dependencies alone cannot distinguish `(x, y)` from
+`(y, x)`. Every occurrence must match before the reader expands any
+lookup or storage operators.
+
+On a Merge the native exporter records the order and effective NULL
+placement. The [adapter](native_adapter/relational.py) selects the
+comparator from the checked schema of the exact producer port.
+An older capture may already name a comparator. Its name must agree.
+The [stage interpreter](rbo_verifier/stages.py) separately checks that
+the stream actually arrives in the required order, including direction,
+NULL placement and comparison at the right width.
+
 The [symbolic router](rbo_verifier/stages.py) shares a function of the
 stored codes. The [join proof](rbo_verifier/physical_folding.py) needs
 a stronger fact. Every matching pair must have equal codes in every

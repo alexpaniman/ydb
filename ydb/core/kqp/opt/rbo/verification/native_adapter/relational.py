@@ -164,18 +164,25 @@ def _has_relational_expression(value):
     return isinstance(value, list) and any(_has_relational_expression(child) for child in value)
 
 
-def sort_order(native, source):
+def sort_order(native, source, *, merge=False):
     result = []
     for key in array(native):
-        keys(key, {"column", "ascending", "nulls_first"})
-        boolean(key["nulls_first"])
+        keys(key, {"column", "ascending", "nulls_first"}, {"comparison"} if merge else ())
+        nulls_first = boolean(key["nulls_first"])
         ascending = boolean(key["ascending"])
-        # Native Sort, WideSort and the rank comparator pass only the direction.
+        # Native Sort, WideSort, DQ Merge and the rank comparator all pass
+        # only the direction. Execution routes already record the effect.
+        if merge:
+            require(nulls_first == ascending, "native Merge NULL placement disagrees with direction")
         name = string(key["column"])
         require(name in source, "sort column is absent from input")
         order = {"column": name, "ascending": ascending, "nulls_first": ascending}
         if comparison := FLOAT_ORDER_COMPARISON.get(source[name][0]):
             order["comparison"] = comparison
+        # Older native captures tagged Double keys in the exporter.
+        if "comparison" in key:
+            require(string(key["comparison"]) == order.get("comparison"),
+                    "native Merge comparison disagrees with producer column type")
         result.append(order)
     return result
 
