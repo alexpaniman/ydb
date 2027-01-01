@@ -3023,6 +3023,8 @@ sign restriction also suffices. The comparison excludes NaNs and both
 zeros, so every copy of the extreme has identical bits. The rule only
 follows direct column aliases and mandatory filter conjuncts.
 
+#### Operation traces for a private DISTINCT
+
 There is a separate [operation trace check](rbo_verifier/double_reductions.py)
 for one complete logical reduction over a total scan. It accepts a direct
 DISTINCT and its expansion into a private key-only group followed by that
@@ -6309,6 +6311,8 @@ For ordinary SUM or AVG it permits at most two input rows, since the only
 possible addition then combines two identical values. Larger sums could
 round differently. The [tests](ut/test_double_split.py) cover changed
 filters, extra deduplication keys, incorrect state sources and empty groups.
+
+#### Independent reduction trees across a logical split
 
 For a complete logical split there is also a
 [visit correspondence](rbo_verifier/split_aggregate.py). It requires a

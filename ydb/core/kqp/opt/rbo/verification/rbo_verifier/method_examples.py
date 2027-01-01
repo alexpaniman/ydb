@@ -100,9 +100,17 @@ EXAMPLES = MappingProxyType({
         "Filtered products feeding logical aggregates", "ut.test_product_reduction",
         "test_both_directions_including_two_unique_sides",
     ),
+    Method.DISTINCT_REDUCTION.code: Example(
+        "Operation traces for a private DISTINCT", "ut.test_double_distinct",
+        "test_expanded_visit_preserves_joint_operation_trees",
+    ),
     Method.SPLIT_AGGREGATE.code: Example(
         "Logical aggregates split across UNION ALL", "ut.test_logical_congruence",
         "test_split_aggregate_matches_explicit_empty_nullable_and_duplicate_rows",
+    ),
+    Method.SPLIT_VISITS.code: Example(
+        "Independent reduction trees across a logical split", "ut.test_double_split",
+        "test_ordinary_trees_cannot_be_split_into_independent_visits",
     ),
     Method.CHECKED_CONCAT.code: Example(
         "Concatenation in a logical result", "ut.test_checked_concat",
