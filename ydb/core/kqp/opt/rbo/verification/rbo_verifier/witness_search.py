@@ -185,18 +185,18 @@ def alternate(problem: Problem, values: Mapping[str, bool | int | str]) -> smt.T
     return problem.script.alternate_literal_comparison(problem.semantic_mismatch.predicate, values, visible=visible)
 
 
-def single_double(problem: Problem) -> smt.Term | None:
-    """Try one contribution before a change of addition order can mask a changed argument."""
+def single_floating(problem: Problem) -> smt.Term | None:
+    """Try one contribution before visits or tied extrema can mask a changed argument."""
     constraints = []
     for rows in problem.witness.values():
         if not rows:
             continue
-        columns = [cell for cell in rows[0].cells.values() if cell.type == "Double"]
+        columns = [cell for cell in rows[0].cells.values() if cell.type in FLOAT_TYPES]
         if not columns:
             continue
         constraints.extend(smt.not_(row.present) for row in rows[1:])
         for cell in columns:
-            constraints.append(smt.or_(smt.eq(cell.value, floating.ZERO.bits), smt.eq(cell.value, floating.ONE.bits)))
+            constraints.append(smt.or_(smt.eq(cell.value, smt.ZERO), smt.eq(cell.value, floating.exact_bits(1, cell.type))))
     return smt.and_(*constraints) if constraints else None
 
 

@@ -155,7 +155,7 @@ class _ComparisonSolver:
             hints = list(witness_search.precision_collisions(problem))
             if {"div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys():
                 # One contributing row can expose a changed AVG argument.
-                hints.append(witness_search.single_double(problem))
+                hints.append(witness_search.single_floating(problem))
             for hint in hints:
                 if hint is None or not (budget := self.budget.share(3, 2000)):
                     continue

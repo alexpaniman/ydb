@@ -363,6 +363,27 @@ class DoubleSplitTest(unittest.TestCase):
             self.assertIsNone(split_aggregate_observation(left, ValidatedPlan(wrong), 2))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_one_input_exposes_an_incorrect_extremum_before_two_row_search(self):
+        for op in ("min", "max"):
+            direct, split = split_distinct_pair(True, source_type="Double", argument_type="Double")
+            for name in ("group", "right", "merged"):
+                where = direct if name == "group" else split
+                *prefix, last = where.plan.node_map()[name].aggregates
+                changed = _change(where, name, aggregates=(*prefix, replace(last, function=op)))
+                if name == "group":
+                    direct = changed
+                else:
+                    split = changed
+            key, payload = split.plan.node_map()["b"].columns
+            zero = Expr("literal", result_type="Double", nullable=False, value=0)
+            wrong = _change(split, "b", columns=(key, replace(payload, expression=zero)))
+            problem = build_transformation_pair_problem(direct, wrong, 2, 5000, observation_snapshot=direct)
+            result = solve(problem, SOLVER, 2, 5000)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+            row, = result.witness["t"]
+            self.assertEqual(row["v"]["bits"], "3ff0000000000000")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_two_distinct_sums_can_choose_opposite_zero_payloads(self):
         plan = _direct("sum")
         scan, group = plan.plan.nodes

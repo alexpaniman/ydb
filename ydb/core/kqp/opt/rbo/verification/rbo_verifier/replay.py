@@ -290,6 +290,12 @@ class _Search:
             # the unswapped visit, a single flush epoch and left folds.
             choices = problem.script.quantified_choice_dependencies((self.predicate,))
             initial = tuple(smt.eq(c, smt.ZERO) for c in choices)
+            # AVG already got a separate one-row search budget. For
+            # selectors, replaying an entire two-row family can be much
+            # harder than replaying the same wrong binding on one row.
+            if not {"div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys():
+                if (single := witness_search.single_floating(problem)) is not None:
+                    yield self._trial("single_floating_input", single, *initial, ground=True)
             yield self._trial("double_pair_input", pair, *initial, ground=True)
             if (triple := witness_search.double_mean_triple(problem)) is not None:
                 yield self._trial("double_mean_input", triple, *initial, ground=True)

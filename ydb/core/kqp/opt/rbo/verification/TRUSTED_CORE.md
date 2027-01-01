@@ -882,7 +882,11 @@ distinguish two filters that compare these results with zero.
   This is the finish step for a single non-NULL sample.
   The [runtime assumptions](contracts/EXTERNAL_ASSUMPTIONS.md) apply.
 * With a Uint64 conversion and division, a short search first tries at most
-  one row per table containing a Double, with each Double set to +0 or 1.
+  one row per table containing a Float or Double, with those fields set
+  to +0 or 1 in their own width. On other single-table comparisons a
+  confirmed abstract mismatch can also trigger a one-row search before
+  trying pairs. A changed input to MIN or MAX can already be visible
+  without any ties.
   This can expose a changed AVG argument before exploring addition orders.
   Only disjointness on the full problem can certify a witness.
 * For one table with a Double field, the [search](rbo_verifier/witness_search.py)
