@@ -314,12 +314,10 @@ def partition_reduction_type(function: str, dtype: str, nullable: bool, *, expli
     # The current row ensures a nonempty group, including on a NULL key.
     if function in {"min", "max"} and (is_decimal_type(dtype) or dtype in INTEGER_TYPES):
         return dtype, nullable
-    if explicit_frame and dtype in INTEGER_TYPES:
-        if function == "avg":
-            return DOUBLE, nullable
-        if function == "sum":
-            return sum_result_type(dtype), nullable
-        return None
+    if function == "sum" and dtype in INTEGER_TYPES:
+        return sum_result_type(dtype), nullable
+    if explicit_frame and function == "avg" and dtype in INTEGER_TYPES:
+        return DOUBLE, nullable
     result = decimal.window_type(function, dtype)
     return (result, nullable) if result is not None else None
 

@@ -170,7 +170,7 @@ def _union_columns(node, sources, intern, layouts):
 
 
 def _passive_floating_storage(nodes, schemas):
-    """This fragment can copy stored IEEE payloads but never interprets them."""
+    """Keep exact IEEE payloads, with peer semantics only for partition and order."""
     if schemas is None:
         return False
     for node in nodes.values():
@@ -178,9 +178,15 @@ def _passive_floating_storage(nodes, schemas):
             if node.predicate is not None:
                 return False
         elif isinstance(node, Project):
-            if any(c.expression.kind != "column" and not (
-                    c.expression.kind in {"void", "literal"} and c.expression.result_type not in FLOAT_TYPES)
-                   for c in node.columns):
+            for c in node.columns:
+                expr = c.expression
+                if expr.kind == "column":
+                    continue
+                if expr.kind in {"void", "literal"} and expr.result_type not in FLOAT_TYPES:
+                    continue
+                if (expr.kind in WINDOW_PARTITION_KINDS and expr.result_type not in FLOAT_TYPES
+                        and (expr.kind == "window_count" or schemas[node.input][expr.window_input].type not in FLOAT_TYPES)):
+                    continue
                 return False
         elif isinstance(node, Aggregate):
             operands = (*node.keys, *(t.input for t in node.aggregates))
@@ -188,7 +194,7 @@ def _passive_floating_storage(nodes, schemas):
             # stored Double. It still needs the ordinary stability proof.
             if any(schemas[node.input][k].type in FLOAT_TYPES for k in operands):
                 return False
-        elif not isinstance(node, (EmptySource, Limit)):
+        elif not isinstance(node, (EmptySource, Limit, Sort)):
             return False
     return True
 
@@ -288,7 +294,6 @@ class _Algebra:
         self.scalar_bodies = {}
         self.formal_values = set()
         self._prepare_subplans()
-        self._check_scalar_mode()
         self.terms = LogicalTerms(intern, before_evaluation, schemas)
         self.conditions = self.terms.conditions
         self.counts = self.terms.counts
@@ -296,8 +301,11 @@ class _Algebra:
         self.union_layouts = {}
         self.deduplications = {}
         self.alias_chains = self._column_copies()
+        self.folded_windows = {}
         if rules.fold_partition_joins:
-            self.window_inputs = window_lookup.repeatable_inputs(self.nodes, self.schemas, self.alias_chains)
+            lookups = window_lookup.PartitionLookups(snapshot.plan, self.nodes, self.schemas, self.alias_chains)
+            self.folded_windows = lookups.projections()
+        self._check_scalar_mode()
 
         # Keep visits linear in the stored graph, even if a chain of
         # shared producers would expand into an exponential tree. This
@@ -370,9 +378,15 @@ class _Algebra:
 
     def _check_scalar_mode(self):
         if self.snapshot.semantic_mode is not None:
+            nodes = self.nodes
+            if self.folded_windows and not self.snapshot.plan.subplans:
+                # Check the effective graph. A grouped input is exempt
+                # only if the checked partition lookup was its last use.
+                active = nodes | self.folded_windows
+                nodes = {k: active[k] for k in _plan_descendants(active, self.snapshot.plan.root)}
             if not self.before_evaluation or (
                     any(c.type in FLOAT_TYPES for t in self.snapshot.tables for c in t.columns)
-                    and not _passive_floating_storage(self.nodes, self.schemas)):
+                    and not _passive_floating_storage(nodes, self.schemas)):
                 raise OutsideAlgebra
             # A computed Double can occur even with an all-integer catalog.
             # Grouping may choose different payloads for the same key. The
@@ -381,7 +395,7 @@ class _Algebra:
                     isinstance(n, Aggregate) and any(
                         self.schemas[n.input][k].type in FLOAT_TYPES
                         for k in (*n.keys, *(t.input for t in n.aggregates if t.distinct)))
-                    for n in self.nodes.values()):
+                    for n in nodes.values()):
                 raise OutsideAlgebra
 
     def _column_copies(self):
@@ -428,15 +442,8 @@ class _Algebra:
                 return replace(rows, columns={name: rows.columns[k] if k is not None else self.terms.scalar(VOID_LITERAL, {})
                                               for name, k in names.items()})
         self._charge_visit()
-        node = self.nodes[node_id]
-        partition_join = False
-        if self.rules.fold_partition_joins and isinstance(node, Join):
-            window = window_lookup.fold_lookup(node, self.nodes, self.alias_chains, self.schemas, self.window_inputs)
-            if window is not None:
-                # The ordinary window proof below checks finite sums, count
-                # capacity and the complete input bag at the current bound.
-                node = window
-                partition_join = True
+        # Folded lookups still incur every ordinary window obligation.
+        node = self.folded_windows.get(node_id, self.nodes[node_id])
         if isinstance(node, Scan):
             return self.scan_rows(node)
         if isinstance(node, OuterBind) and self.formal_bindings is not None:
@@ -444,7 +451,7 @@ class _Algebra:
         if isinstance(node, EmptySource):
             return LogicalRows(frozenset(), frozenset(), {}, 1, exactly_one=True)
         if isinstance(node, Project):
-            return self.project_rows(node, partition_join)
+            return self.project_rows(node, node_id in self.folded_windows)
         if isinstance(node, Filter):
             return self.filter_rows(node)
         if isinstance(node, UnionAll) and not node.ordered:
@@ -661,7 +668,9 @@ class _Algebra:
                     and source.max_rows >= 1 << 64
                     and self.counts.joined_row_bound(source, partition) >= 1 << 64):
                 raise OutsideAlgebra
-            if self.before_evaluation and expr.kind in {"window_sum", "window_avg", "window_rows_sum"}:
+            # Integer SUM is modular, so all visit orders give the same total.
+            if (self.before_evaluation and expr.kind in {"window_sum", "window_avg", "window_rows_sum"}
+                    and expr.result_type not in INTEGER_TYPES):
                 # A partition consumes a subset of the input bag. Group
                 # totals can share one absolute-sum bound over all groups.
                 bound = self.terms.finite_sum_bound(source, node.input, expr.window_input)

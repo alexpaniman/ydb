@@ -17,7 +17,7 @@ from native_adapter.lower import Lowerer, lower
 from native_adapter.window_context import read_program
 from rbo_verifier.ir import Snapshot, SnapshotError, parse_snapshot
 from rbo_verifier.verify import (
-    VerificationError, build_transformation_pair_problem, native_context_requirement, solve,
+    VerificationError, build_transformation_pair_problem, native_context_requirement, replay_input, solve,
 )
 
 from .test_adapter import Fixture, SOLVER, data_type, hx, row_type
@@ -122,6 +122,20 @@ def partition_pair(grouped=True, function="sum"):
     return raw, after
 
 
+def floating_partition_pair(dtype, function):
+    pair = partition_pair(function=function)
+    for raw in pair:
+        raw["catalog"]["tables"][0]["columns"][2]["type"] = dtype
+        for node in raw["operators"]:
+            if node["kind"] == "Window":
+                node["fields"]["order"] = []
+            if node["type"]:
+                for field in node["type"]["item"]["items"]:
+                    if field["name_hex"] in (hx("3"), hx("8")):
+                        field["type"] = data_type(dtype, True)
+    return pair
+
+
 def decimal_pair(dtype="Decimal(9,3)"):
     before, after = partition_pair()
     for raw in (before, after):
@@ -188,6 +202,48 @@ def private_scans(raw):
     raw["operators"] = [root, scan, other, group, join, sort]
     raw["catalog"]["tables"][0]["unique_keys"] = [{"columns": ["k"], "nulls_distinct": False}]
     return raw
+
+
+class FloatingPartitionTest(unittest.TestCase):
+    @staticmethod
+    def check(left, right, bound=10**18, **options):
+        before, after = (Lowerer(raw).run(parsed=True) for raw in (left, right))
+        return build_transformation_pair_problem(before, after, bound, observation_snapshot=before, **options)
+
+    def test_partition_expansion_checks_the_complete_peer_relation(self):
+        for dtype in ("Float", "Double"):
+            for fn in ("sum", "min", "max"):
+                with self.subTest(dtype=dtype, fn=fn):
+                    before, after = floating_partition_pair(dtype, fn)
+                    checked = self.check(before, after, structural_only=True)
+                    self.assertEqual(checked.proof_method, "logical_bag_congruence")
+                    after["operators"][-2]["fields"]["keys"][0]["equal_nulls"] = False
+                    self.assertIsNone(self.check(before, after, structural_only=True))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_a_group_representative_cannot_replace_the_original_key(self):
+        for dtype, first, second in (
+            ("Float", "80000000", "00000000"),
+            ("Double", "7ff8000000000001", "fff8000000000002"),
+        ):
+            before, after = floating_partition_pair(dtype, "sum")
+            for raw in (before, after):
+                raw["operators"][0]["fields"]["columns"][1]["id"] = "3"
+            self.assertIsNotNone(self.check(before, after, structural_only=True))
+            after["operators"][0]["fields"]["columns"][1]["id"] = "8"
+            self.assertIsNone(self.check(before, after, structural_only=True))
+            problem = self.check(before, after, 2, explicit_rows=True)
+            rows = [{"k": i, "x": 1, "y": {"bits": value}} for i, value in enumerate((first, second))]
+            result = replay_input(problem, SOLVER, {"T": rows}, timeout_ms=10000)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+
+    def test_hidden_sort_key_also_observes_the_partition_representative(self):
+        before, after = floating_partition_pair("Double", "min")
+        for raw in (before, after):
+            raw["operators"][-1]["fields"]["order"][0]["column"] = "3"
+        self.assertIsNotNone(self.check(before, after, structural_only=True))
+        after["operators"][-1]["fields"]["order"][0]["column"] = "8"
+        self.assertIsNone(self.check(before, after, structural_only=True))
 
 
 class GroupedJoinReplayTest(unittest.TestCase):

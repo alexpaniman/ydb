@@ -8,9 +8,10 @@ from collections import defaultdict
 from dataclasses import replace
 
 from . import decimal
-from .ir import Aggregate, AverageStateType, Expr, Join, Project, Projection, Scan, ScanColumn
+from .dataflow import demanded_columns
+from .ir import Aggregate, AverageStateType, Expr, Join, Project, Projection, Scan, ScanColumn, _conjuncts
 from .logical_terms import TRUE, VOID_LITERAL
-from .types import is_exact_group_type, partition_reduction_type
+from .types import FLOAT_TYPES, is_exact_group_type, partition_reduction_type
 
 
 def share_full_scans(snapshot, schemas):
@@ -84,19 +85,71 @@ def repeatable_inputs(nodes, schemas, aliases):
     return layouts
 
 
-def fold_lookup(join, nodes, aliases, schemas, layouts):
-    """Check the complete partition lookup, including NULL reattachment."""
-    if join.predicate != TRUE or not (join.kind == "inner" or join.kind == "cross" and not join.keys):
+class PartitionLookups:
+    """Facts shared by all candidate window expansions in one input graph."""
+
+    def __init__(self, plan, nodes, schemas, aliases):
+        self.nodes = nodes
+        self.schemas = schemas
+        self.aliases = aliases
+        self.layouts = repeatable_inputs(nodes, schemas, aliases)
+        self.demand = demanded_columns(plan, nodes, schemas)
+
+    def projections(self):
+        return {node.id: window for node in self.nodes.values()
+                if isinstance(node, Join) and (window := self._fold_join(node)) is not None}
+
+    def _fold_join(self, join):
+        if join.kind not in {"inner", "cross"} or join.kind == "cross" and (join.keys or join.predicate != TRUE):
+            return None
+        return (_fold(self, join, self.nodes[join.right], join.left)
+                or _fold(self, join, self.nodes[join.left], join.right))
+
+
+def _partition_links(context, join, group, row_input):
+    """Every link must be equality of the exact classes used by the group."""
+    links = []
+    for link in join.keys:
+        field, key = (link.left, link.right) if row_input == join.left else (link.right, link.left)
+        if key not in group.keys:
+            return None
+        column = context.schemas[group.input][key]
+        if not is_exact_group_type(column.type) or not link.matches_copy(column):
+            return None
+        links.append((field, key))
+    if join.predicate != TRUE:
+        # A floating logical key lowers to peer equality over the two
+        # original columns. Even one cast or extra filter needs a new proof.
+        rows = context.schemas[row_input]
+        for term in _conjuncts(join.predicate):
+            if term.kind != "eq" or not term.null_safe or any(a.kind != "column" for a in term.args):
+                return None
+            field, key = (a.column for a in term.args)
+            if field not in rows:
+                field, key = key, field
+            if field not in rows or key not in group.keys or key in rows:
+                return None
+            dtype = rows[field].type
+            if dtype not in FLOAT_TYPES or context.schemas[group.input][key].type != dtype:
+                return None
+            # A grouping may retain another occurrence's zero sign or NaN
+            # payload. The surviving row must supply every observed bit.
+            if key in context.demand[join.id]:
+                return None
+            links.append((field, key))
+    if len(links) != len(group.keys) or {k for _, k in links} != set(group.keys):
         return None
-    return (_fold(join, nodes[join.right], join.left, aliases, schemas, layouts)
-            or _fold(join, nodes[join.left], join.right, aliases, schemas, layouts))
+    return links
 
 
-def _fold(join, group, row_input, aliases, schemas, layouts):
+def _fold(context, join, group, row_input):
     """A complete lookup of the row's own partition supplies one aggregate value per row."""
-    if (not isinstance(group, Aggregate) or group.phase != "undefined" or group.distinct_all
-            or not group.aggregates or len(join.keys) != len(group.keys)):
+    if not isinstance(group, Aggregate) or group.phase != "undefined" or group.distinct_all or not group.aggregates:
         return None
+    links = _partition_links(context, join, group, row_input)
+    if links is None:
+        return None
+    schemas, aliases, layouts = context.schemas, context.aliases, context.layouts
 
     def origin(node_id):
         if node_id in aliases:
@@ -123,14 +176,8 @@ def _fold(join, group, row_input, aliases, schemas, layouts):
                 return None
             copied[name] = names[token]
         grouped = copied
-    links = [(k.left, k.right) if row_input == join.left else (k.right, k.left) for k in join.keys]
-    if {key for _, key in links} != set(group.keys):
+    if any(rows[field] != grouped[key] for field, key in links):
         return None
-    for (field, key), link in zip(links, join.keys):
-        column = schemas[group.input][key]
-        if (rows[field] != grouped[key] or not is_exact_group_type(column.type)
-                or not link.matches_copy(column)):
-            return None
     partition = tuple(grouped[key] for key in group.keys)
     columns = {name: VOID_LITERAL if value is None else Expr("column", column=value) for name, value in rows.items()}
     columns.update((key, Expr("column", column=grouped[key])) for key in group.keys)
