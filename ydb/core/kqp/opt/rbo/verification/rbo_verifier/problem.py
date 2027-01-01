@@ -423,6 +423,7 @@ class Result:
     input_semantic_mode: str | None = None
     witness_method: str | None = None
     witness_routing: str | None = None
+    observation_kind: str | None = None
 
     def __post_init__(self):
         default_rows(self.row_bound)
@@ -430,6 +431,8 @@ class Result:
             raise VerificationError("a verdict must use the modeled task bound")
         if self.status not in get_args(ResultStatus):
             raise VerificationError("unknown comparison verdict")
+        if self.observation_kind not in (None, "bag", "sequence"):
+            raise VerificationError("unknown replay observation")
         if any(m not in (None, BINARY64_SEMANTIC_MODE) for m in (self.semantic_mode, self.input_semantic_mode)):
             raise VerificationError("unknown comparison semantics")
         if self.semantic_mode is not None and self.input_semantic_mode is not None:
@@ -478,6 +481,8 @@ class Result:
             **bound_json(self.row_bound),
             "task_bound": self.task_bound,
         }
+        if self.observation_kind is not None:
+            result["observation_kind"] = self.observation_kind
         if self.witness is not None:
             result["witness"] = self.witness
             if self.witness_method is not None:

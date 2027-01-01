@@ -5490,6 +5490,22 @@ ordinary equality from NULL-safe equality when reattaching a mean.
 The sample retains all predicates, hidden keys and input constraints.
 Its suggested NULLs and amounts occur only in a search for a mismatch.
 
+[Repeated lookups](rbo_verifier/lookup_samples.py) can require different
+groups on several branches of the same comparison. Equalities with
+integer literals suggest lookup rows. A partial key and two complete
+keys can also suggest adjacent rows on opposite sides of a cutoff.
+The search fills a referencing table with one row per lookup, varying
+one aggregate input at a time. It tries up to four databases of at
+most six rows per table. Inferred source names, key relationships and
+payloads are search hints only.
+
+Each proposed database goes through the [fixed input checker](rbo_verifier/input_binding.py)
+on both complete logical plans, retaining all caller restrictions and
+the original observation. A candidate outside the requested bounds,
+an agreement or a timeout yields no evidence. The [lookup tests](ut/test_lookup_samples.py)
+restrict individual tables and value ranges and compare the reported
+inputs with a fresh replay.
+
 A direct comparison with a grouped `COUNT` can instead suggest a
 specific minimum group size from 3 to 16. The [row sampler](rbo_verifier/row_samples.py)
 prefers a scan that omits part of a key. Other tables get one slot,

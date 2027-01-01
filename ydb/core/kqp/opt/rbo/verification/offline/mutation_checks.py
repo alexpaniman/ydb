@@ -7,6 +7,7 @@ from rbo_verifier import verify
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
 from rbo_verifier.errors import SchemaMismatch
 from rbo_verifier.ir import ResultObservation, Snapshot
+from rbo_verifier.lookup_samples import lookup_difference
 from rbo_verifier.row_samples import join_sample
 
 from .corpus import OfflineError
@@ -89,6 +90,11 @@ class Trial:
         proof = self.evaluate(rows, structural=True)
         if proof is not None and proof["status"] == "VERIFIED_BOUNDED":
             return self.compare(rows, primary=proof)
+        if not self.endpoint:
+            hit = lookup_difference((self.before, self.mutant.after), rows, self.solver,
+                                    self.observation, self.timeout_ms // 3)
+            if hit is not None:
+                return self.compare(hit.row_bound, primary=hit.to_json())
         attempts = []
         subset = join_sample((self.before, self.mutant.after), rows)
         for size in (1, subset):

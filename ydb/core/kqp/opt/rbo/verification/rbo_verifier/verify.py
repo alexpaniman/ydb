@@ -246,7 +246,7 @@ def replay_transformation_input(
     if problem is None or problem.proof_method or not problem.script.restricted:
         raise VerificationError("fixed input requires a restricted explicit comparison")
     result, _ = solve_observed(problem, solver, (), timeout_ms, fixed_input=True)
-    return result
+    return replace(result, observation_kind=problem.observation_kind)
 
 
 @dataclass(frozen=True, slots=True)

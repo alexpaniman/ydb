@@ -1,0 +1,221 @@
+"""Suggest small databases for aggregates over repeated keyed lookups.
+
+These are untrusted examples. Literal collection need not establish
+lineage or satisfy the filters. Only a separate explicit replay can
+establish a difference on the original comparison.
+"""
+
+import time
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+
+from . import decimal
+from .bounds import RowBound, at_most_rows, cap_table_rows, default_rows, table_rows
+from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
+from .errors import VerificationError
+from .input_binding import TableData
+from .ir import Aggregate, Filter, Join, Scan, Snapshot, _conjuncts, _disjuncts
+from .problem import Result
+from .types import BOOL, INTEGER_TYPES, STRING_TYPES, valid_numeric_payload
+
+
+_MAX_ROWS = 6
+_MAX_SAMPLES = 4
+
+
+@dataclass(frozen=True)
+class Sample:
+    bound: RowBound
+    tables: TableData
+
+
+def _assignments(expr, sources):
+    """Treat each equality conjunction as a possible lookup row."""
+    for term in _disjuncts(expr):
+        by_table = defaultdict(dict)
+        for test in _conjuncts(term):
+            if test.kind != "eq":
+                continue
+            key, value = test.args
+            if key.kind == "literal":
+                key, value = value, key
+            if key.kind != "column" or value.kind != "literal" or type(value.value) is not int:
+                continue
+            if ref := sources.get(key.column):
+                table, field = ref
+                by_table[table][field] = value.value
+        for table, assignment in by_table.items():
+            yield table, tuple(sorted(assignment.items()))
+
+
+def _groups(table, tests):
+    """Visit different keys and both sides of a partial restriction.
+
+    If one branch admits every value of a field and another branch
+    admits only its low endpoint, try two rows in the broad branch
+    and a pair straddling the cutoff in the narrow branch.
+    """
+    if not 3 <= len(tests) <= _MAX_ROWS:
+        return
+    fields = table.column_map()
+    names = {name for test in tests for name, _ in test}
+    if not names or any(fields[k].type not in INTEGER_TYPES or k in table.primary_key for k in names):
+        return
+    rows = [dict(test) for test in sorted(tests)]
+    complete = [r for r in rows if r.keys() == names]
+    if len(complete) >= 3:
+        yield complete
+    for partial in rows:
+        remaining = names - partial.keys()
+        if len(remaining) != 1 or len(complete) < 2:
+            continue
+        key, = remaining
+        lo, hi = min(r[key] for r in complete), max(r[key] for r in complete)
+        if lo == hi:
+            continue
+        pair = [{**partial, key: x} for x in (lo, hi)]
+        for row in complete:
+            if row[key] == lo:
+                other = None if fields[key].nullable else lo - 1
+            elif row[key] == hi:
+                other = hi + 1
+            else:
+                continue
+            yield [*pair, row, {**row, key: other}]
+
+
+def _unit(field):
+    if field.type in STRING_TYPES:
+        return "a"
+    if field.type == BOOL:
+        return True
+    if number := decimal.parse_type(field.type):
+        return 10**number.scale if number.integral_digits else 1
+    if valid_numeric_payload(field.type, 1):
+        return 1
+    return None
+
+
+def _populate(tables, visible, lookup, refs, groups, metric):
+    """One fact per lookup, all other dimensions shared. Vary one measure."""
+    result = {}
+    for table in tables:
+        name = table.name
+        values = {c.name: _unit(c) if not c.nullable or c.name in visible[name] else None for c in table.columns}
+        varying = set(refs.get(name, ()))
+        if name == lookup:
+            varying.update(table.primary_key)
+        elif varying:
+            # Give each occurrence its own unread part of a compound key.
+            varying.update(k for k in table.primary_key or () if k not in visible[name])
+        if not varying:
+            result[name] = [values]
+            continue
+        result[name] = []
+        for i, group in enumerate(groups):
+            row = {**values, **{k: i + 1 for k in varying}}
+            if name == lookup:
+                row.update(group)
+            if metric[0] == name:
+                key = metric[1]
+                if type(row[key]) is not int:
+                    return None
+                row[key] *= 2 * i + 1
+            result[name].append(row)
+    return result
+
+
+def _suggest(snapshot, bound):
+    tables = snapshot.table_map()
+    nodes = snapshot.plan.nodes
+    scans = [s for s in nodes if isinstance(s, Scan)]
+    reads = Counter(s.table for s in scans)
+    if len(reads) < 2 or not any(count >= 2 for count in reads.values()):
+        return
+    sources = {}
+    visible = defaultdict(set)
+    for scan in scans:
+        for c in scan.columns + scan.predicate_columns:
+            sources[c.output] = (scan.table, c.source)
+            visible[scan.table].add(c.source)
+    tests, links, metrics = defaultdict(set), defaultdict(set), set()
+    for node in nodes:
+        if isinstance(node, (Filter, Scan)) and node.predicate is not None:
+            for name, assignment in _assignments(node.predicate, sources):
+                tests[name].add(assignment)
+        elif isinstance(node, Join):
+            for key in node.keys:
+                a, b = sources.get(key.left), sources.get(key.right)
+                if a and b and a[0] != b[0]:
+                    links[a].add(b)
+                    links[b].add(a)
+        elif isinstance(node, Aggregate):
+            for trait in node.aggregates:
+                if trait.function in ("sum", "avg") and trait.input in sources:
+                    metrics.add(sources[trait.input])
+    for name in sorted(tests):
+        table = tables[name]
+        if reads[name] < 2 or not table.primary_key or len(table.primary_key) != 1:
+            continue
+        refs = defaultdict(set)
+        for target, key in links[name, table.primary_key[0]]:
+            refs[target].add(key)
+        measures = sorted(m for m in metrics if m[0] in refs)
+        if not measures:
+            continue
+        for groups in _groups(table, tests[name]):
+            count = len(groups)
+            sizes = {t: count if t == name or t in refs else 1 for t in tables}
+            if any(table_rows(bound, tables[t]) < size for t, size in sizes.items()):
+                continue
+            sample = cap_table_rows(at_most_rows(bound, count), sizes)
+            for metric in measures:
+                data = _populate(snapshot.tables, visible, name, refs, groups, metric)
+                if data:
+                    yield Sample(sample, data)
+
+
+def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
+    """Offer a few complete inputs under the caller's original restrictions."""
+    if default_rows(bound) < 3 or any(
+        not isinstance(s, Snapshot) or s.stage_graph is not None or s.plan.subplans
+        or any(t.derived_from is not None for t in s.tables) for s in pair
+    ):
+        return
+    seen = []
+    for side in pair:
+        for candidate in _suggest(side, bound):
+            if candidate not in seen:
+                yield candidate
+                seen.append(candidate)
+                if len(seen) == _MAX_SAMPLES:
+                    return
+
+
+def lookup_difference(pair, bound, solver, observation, budget_ms: int) -> Result | None:
+    """Spend a bounded fraction of the comparison budget on concrete probes."""
+    from .verify import replay_transformation_input
+
+    if budget_ms < 100 or default_rows(bound) < 3:
+        return None
+    deadline = time.monotonic() + budget_ms / 1000
+    try:
+        with construction_deadline(budget_ms // 4):
+            samples = tuple(lookup_samples(pair, bound))
+        for sample in samples:
+            # Reserve time for both construction and solver replay.
+            share = int(500 * (deadline - time.monotonic()))
+            if share <= 0:
+                break
+            try:
+                checked = replay_transformation_input(
+                    *pair, sample.bound, solver, sample.tables, observation_snapshot=observation,
+                    timeout_ms=share, construction_timeout_ms=share)
+            except VerificationError:
+                # The generated data can violate input types or restrictions.
+                continue
+            if checked.status == "COUNTEREXAMPLE" and checked.witness is not None:
+                return checked
+    except (ConstructionTimeout, DeadlineUnavailable):
+        pass
+    return None

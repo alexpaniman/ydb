@@ -443,6 +443,35 @@ def _remaining(started: float, milliseconds: int | None) -> int | None:
     return max(1, milliseconds - int(1000 * (time.monotonic() - started)))
 
 
+def _early_difference(request: _Comparison, sample: RowBound, construction_ms: int | None, solver_ms: int):
+    """Offer concrete inputs first, then a smaller symbolic domain.
+
+    Share the search budgets between probes. A failed search leaves the
+    caller responsible for the complete problem on the original domain.
+    """
+    budget = max(1, construction_ms // 3) if construction_ms is not None else solver_ms // 3
+    solver = request.options.solver
+    if request.pair_diagnostics and default_rows(request.bound) >= 3:
+        from .lookup_samples import lookup_difference
+
+        started = time.monotonic()
+        hit = lookup_difference(request.pair, request.bound, solver, request.observation, min(budget, solver_ms // 3))
+        if hit is not None and (report := sampled_witness(hit, request.bound, sparse=True)) is not None:
+            return report, solver_ms
+        budget = _remaining(started, budget)
+        solver_ms = _remaining(started, solver_ms)
+    try:
+        with construction_deadline(budget):
+            problem = _sample_problem(request, sample, solver_ms // 3)
+    except (ConstructionTimeout, DeadlineUnavailable):
+        return None, solver_ms
+    if problem is None:
+        return None, solver_ms
+    started = time.monotonic()
+    report = _lookup_witness(problem, solver, request.bound, solver_ms // 3)
+    return report, _remaining(started, solver_ms)
+
+
 def _probe_report(request: _Comparison, probe: _Probe, solver_ms: int, remaining: int | None) -> _Inconclusive | None:
     from . import average_probe, guard_probe
 
@@ -656,23 +685,11 @@ def check(options, native_loader, native_capture_loader, comparison_scope, nativ
             code, verdict = _finish(request, certified, solver_ms, started, None, native_function_example)
             return code, scoped(verdict, comparison_scope, metadata)
         construction_ms = _remaining(started, options.construction_timeout_ms)
-        lookup = None
         if sample is not None:
-            # Never spend the full construction budget on a heuristic.
-            sample_ms = max(1, construction_ms // 3) if construction_ms is not None else solver_ms // 3
-            try:
-                with construction_deadline(sample_ms):
-                    lookup = _sample_problem(request, sample, solver_ms // 3)
-            except (ConstructionTimeout, DeadlineUnavailable):
-                pass  # An optional probe must not require a separate timer.
-            construction_ms = _remaining(started, options.construction_timeout_ms)
-        if lookup is not None:
-            probe_start = time.monotonic()
-            hit = _lookup_witness(lookup, options.solver, request.bound, solver_ms // 3)
+            hit, solver_ms = _early_difference(request, sample, construction_ms, solver_ms)
             if hit is not None:
                 return 1, scoped(hit, comparison_scope, metadata)
-            solver_ms = _remaining(probe_start, solver_ms)
-            del lookup
+            construction_ms = _remaining(started, options.construction_timeout_ms)
         code, verdict = _run(
             request, metadata, comparison_scope, started, construction_ms, solver_ms,
             try_chain, native_function_example,
@@ -683,7 +700,7 @@ def check(options, native_loader, native_capture_loader, comparison_scope, nativ
             # Release the failed renderer's frames and accumulated DAG
             # before allocating the verdict under the same process limit.
             error.__traceback__ = None
-            request = lookup = None
+            request = None
             failure = {"phase": "memory", "reason": "verifier ran out of memory"}
         else:
             failure = {"phase": "construction", "reason": str(error),
