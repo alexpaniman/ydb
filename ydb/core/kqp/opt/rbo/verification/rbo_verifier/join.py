@@ -114,6 +114,70 @@ class Emission:
     right: int | None
 
 
+def match_presence(left: smt.Term, right: smt.Term, condition: smt.Term) -> smt.Term:
+    """Conjoin a pair's guards, giving equalities of SMT symbols a common form.
+
+    A connected set of equalities is equivalent to equating each member
+    to its least symbol. This lets two long reductions share identical row
+    tests even if they used different spanning trees. Only descend through
+    AND. A null-safe disjunction, a conversion and a negated test are opaque.
+    """
+    guard = smt.and_(left, right, condition)
+    if guard.operation != "and" or condition == smt.TRUE:
+        return guard
+
+    parent = {}
+    rest = []
+    seen = set()
+
+    def root(symbol):
+        while symbol in parent:
+            symbol = parent[symbol]
+        return symbol
+
+    pending = [guard]
+    while pending:
+        term = pending.pop()
+        if id(term) in seen:
+            continue
+        seen.add(id(term))
+        if len(seen) + len(pending) > 96:
+            return guard
+        if term.operation == "and":
+            pending.extend(reversed(term.arguments))
+        elif term.operation == "=" and all(arg.operation == "symbol" for arg in term.arguments):
+            a, b = map(root, term.arguments)
+            if a != b:
+                if a.atom > b.atom:
+                    a, b = b, a
+                parent[b] = a
+        else:
+            rest.append(term)
+
+    if len(parent) < 2:
+        return guard
+    members = sorted(parent, key=lambda x: x.atom)
+    return smt.and_(*rest, *(smt.eq(root(x), x) for x in members))
+
+
+def any_match(selectors: tuple[smt.Term, ...]) -> smt.Term:
+    """Keep conjuncts common to every possible match visible to the next join.
+
+    Factor only identical terms. If a disjunct lacks a conjunct, it
+    cannot leave the disjunction. Fall back to OR on wide guards.
+    """
+    if (len(selectors) < 2 or any(t.operation != "and" for t in selectors)
+            or sum(len(t.arguments) for t in selectors) > 256):
+        return smt.or_(*selectors)
+    first, *others = selectors
+    common = set(first.arguments).intersection(*(t.arguments for t in others))
+    if not common:
+        return smt.or_(*selectors)
+    shared = (c for c in first.arguments if c in common)
+    alternatives = (smt.and_(*(c for c in t.arguments if c not in common)) for t in selectors)
+    return smt.and_(*shared, smt.or_(*alternatives))
+
+
 def reference_rows(
     layout: Shape,
     left: tuple[smt.Term, ...],
@@ -130,7 +194,7 @@ def reference_rows(
     if len(conditions) != len(left) or any(len(row) != len(right) for row in conditions):
         raise ValueError("join conditions do not align with input rows")
     matches = tuple(
-        tuple(smt.and_(lp, rp, conditions[i][j]) for j, rp in enumerate(right))
+        tuple(match_presence(lp, rp, conditions[i][j]) for j, rp in enumerate(right))
         for i, lp in enumerate(left)
     )
     rows = (

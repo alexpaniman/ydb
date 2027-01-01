@@ -1245,23 +1245,24 @@ class Evaluator:
     ) -> Relation:
         """One slot per LHS, valid only after uniqueness/provenance admission.
 
-        RHS selectors intentionally omit LHS presence. An absent output's
-        payload is unobservable; stable selectors let routed copies coalesce.
+        For routed copies selectors omit LHS presence so they can coalesce.
+        For small logical inner lookups include it to normalize chains of
+        equality. On an absent left row the output and payload are unobservable.
         """
 
         node, right = admission.node, admission.right
-        rhs_selectors = tuple(
-            tuple(smt.and_(row.present, condition) for row, condition in zip(right.rows, pair_conditions))
-            for pair_conditions in conditions
-        )
+        combine_keys = (self.snapshot.stage_graph is None and node.kind == "inner"
+                        and bool(node.keys) and len(right.rows) <= 8)
         rows: list[Row] = []
         for left_index, left_row in enumerate(left.rows):
-            matched = smt.and_(
-                left_row.present,
-                smt.or_(*rhs_selectors[left_index]),
+            selectors = tuple(
+                join_kernel.match_presence(left_row.present, row.present, test)
+                if combine_keys else smt.and_(row.present, test)
+                for row, test in zip(right.rows, conditions[left_index], strict=True)
             )
+            matched = (join_kernel.any_match(selectors) if combine_keys
+                       else smt.and_(left_row.present, smt.or_(*selectors)))
             # The checked RHS key gives at most one matching row.
-            selectors = rhs_selectors[left_index]
             candidates = tuple(
                 (guard, row) for guard, row in zip(reversed(selectors), reversed(right.rows))
                 if guard != smt.FALSE

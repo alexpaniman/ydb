@@ -5,7 +5,8 @@ import subprocess
 import unittest
 from collections import Counter
 from dataclasses import replace
-from itertools import product
+from itertools import combinations, product
+from unittest.mock import patch
 
 try:
     import yatest.common as yatest_common
@@ -145,6 +146,77 @@ class JoinKernelTest(unittest.TestCase):
             join.reference_rows(join.shape("full"), (smt.TRUE,), (), ())
         with self.assertRaises(ValueError):
             join.shape("unknown")
+
+
+class MatchPresenceTest(unittest.TestCase):
+    def test_equal_spanning_trees_and_a_missing_link(self):
+        a, b, c, d = (smt.symbol(name, smt.INT) for name in "abcd")
+        status = smt.symbol("status", smt.BOOL)
+        pair = smt.and_(smt.eq(a, b), smt.eq(c, d))
+        full = join.match_presence(pair, status, smt.and_(smt.eq(a, c), smt.eq(b, d)))
+        self.assertEqual(full, join.match_presence(pair, status, smt.eq(d, a)))
+        self.assertNotEqual(full, join.match_presence(pair, status, smt.eq(b, a)))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_all_four_symbol_graphs_match_unsimplified_smt(self):
+        script = smt.Script()
+        symbols = [script.fresh_constant(k, smt.INT) for k in "abcd"]
+        missing, visible = (script.fresh_constant(k, smt.BOOL) for k in ("missing", "visible"))
+        a, b, c, d = symbols
+        # None of the following tests supplies a positive symbol equality.
+        guarded = smt.or_(missing, smt.eq(a, b))
+        converted = smt.eq(smt.add(c, smt.ONE), d)
+        pairs = tuple(combinations(symbols, 2))
+        bad = []
+        for selected in product((False, True), repeat=len(pairs)):
+            edges = [smt.eq(x, y) for use, (x, y) in zip(selected, pairs) if use]
+            left = smt.and_(visible, *edges[::2])
+            right = smt.and_(guarded, *edges[1::2])
+            for predicate in (converted, smt.not_(smt.eq(a, d)), smt.eq(b, a), smt.eq(missing, visible)):
+                optimized = join.match_presence(left, right, predicate)
+                original = smt.and_(left, right, predicate)
+                bad.append(smt.not_(smt.eq(optimized, original)))
+        script.assert_term(smt.or_(*bad))
+        answer = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
+                                timeout=10, check=True)
+        self.assertEqual(answer.stdout.strip(), "unsat")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_only_shared_conjuncts_can_leave_the_disjunction(self):
+        script = smt.Script()
+        flags = tuple(script.fresh_constant(k, smt.BOOL) for k in "abcd")
+        # All 16 subsets, including the empty conjunction and terms
+        # that occur only in the first or the last alternative.
+        arms = tuple(smt.and_(*(f for f, used in zip(flags, mask) if used))
+                     for mask in product((False, True), repeat=len(flags)))
+        bad = []
+        for first, last in product(arms, repeat=2):
+            choices = (first, smt.and_(flags[0], flags[2]), last)
+            bad.append(smt.not_(smt.eq(join.any_match(choices), smt.or_(*choices))))
+        script.assert_term(smt.or_(*bad))
+        answer = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
+                                timeout=10, check=True)
+        self.assertEqual(answer.stdout.strip(), "unsat")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_compact_inner_compares_both_keys_on_every_present_row(self):
+        base = _snapshot()
+        table, right_table = base.tables
+        left, right, node = base.plan.nodes
+        table = replace(table, columns=(*table.columns, Column("other", "Int64", True)))
+        left = replace(left, columns=(*left.columns, ScanColumn("other", "other")))
+        both = replace(node, keys=(*node.keys, JoinKey("other", "R.k")))
+        snapshot = replace(base, tables=(table, right_table), plan=replace(base.plan, nodes=(left, right, both)))
+        for condition, expected in ((both, "unsat"), (node, "sat")):
+            script, scalar, evaluator, _ = _evaluator(snapshot)
+            inputs = tuple(evaluator.node(name).certain() for name in ("L", "R"))
+            with patch.object(join, "match_presence", smt.and_):
+                reference = evaluator._join(both, *inputs, encoding="baseline")
+            compact = evaluator._join(condition, *inputs, encoding="compact")
+            script.assert_term(smt.not_(bag_equal(reference, compact, scalar)))
+            answer = subprocess.run([SOLVER, "-in"], input=script.render(), text=True,
+                                    capture_output=True, timeout=10, check=True)
+            self.assertEqual(answer.stdout.strip(), expected)
 
 
 class JoinEncodingTest(unittest.TestCase):

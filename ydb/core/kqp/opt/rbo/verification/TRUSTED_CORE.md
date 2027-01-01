@@ -2847,6 +2847,26 @@ the right. The concrete oracle covers ten join kinds over 256 two-slot
 bag pairs each. A native mutation removes the flag and must lose NULL
 matches.
 
+#### Equality in an explicit pair of rows
+
+The [join evaluator](rbo_verifier/join.py) combines both row presences
+and the SQL-true condition. Inside this conjunction only, it can replace
+equalities between SMT symbols by an equality from each symbol to the
+least symbol in its connected component. Paths of original equalities
+imply each new equality. Every new component equates the two
+ends of every original edge. The transformation keeps all other
+conjuncts. It never follows an edge inside OR, NOT or a conversion.
+
+In a compact logical inner join, the right selectors can include the
+left presence. This leaves every present row unchanged. An absent left
+row emits no result. A match exists if any selector holds. Only identical
+conjuncts present in every alternative can be factored out of this OR.
+Routed copies retain their original selectors. The [tests](ut/test_join.py)
+check all 64 graphs on four
+symbols against the unsimplified formula, compare the compact output to
+the pairwise product and require a counterexample after dropping a
+necessary key.
+
 #### Narrowing integer keys
 
 The [integer domain](rbo_verifier/integer.py) decides whether all present
