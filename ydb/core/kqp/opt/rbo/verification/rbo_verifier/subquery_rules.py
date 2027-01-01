@@ -11,11 +11,17 @@ from itertools import count
 from .analysis import project_effects
 from .effects import row_local
 from .ir import (
-    Aggregate, AggregateTrait, Expr, Filter, Join, LateralApply, Limit, MarkJoin, Project, Projection, Sort, UnionAll,
-    _total_probe_expression, plan_node_inputs,
+    Aggregate, AggregateTrait, Expr, Filter, Join, LateralApply, Limit, MarkJoin, Project, Projection, Scan, Sort, UnionAll,
+    _closed_probe_input, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .join import Payload, shape
 from .types import BOOL, INTEGER_TYPES, STRING_TYPES
+
+
+def conjunction(terms):
+    if not terms:
+        return Expr("literal", result_type=BOOL, nullable=False, value=True)
+    return terms[0] if len(terms) == 1 else Expr("and", tuple(terms))
 
 
 def copy_column(name, source):
@@ -178,6 +184,24 @@ def subquery_form(snapshot, nodes, keep, subplans):
     return replace(snapshot, plan=plan)
 
 
+def inline_binding(validated, sub, nodes, fresh, *, drop_binding=False):
+    """Remove a virtual binding after replacing it at its only consumer."""
+    snapshot = validated.snapshot
+    remaining = tuple(s for s in snapshot.plan.subplans if s != sub)
+    if drop_binding:
+        # A virtual value expires at its Filter. A physical column carrying
+        # the same name must not shadow a field on a later join's other port.
+        site, = sub.consumers
+        filtered = replace(nodes[site], id=fresh("filter"))
+        nodes[filtered.id] = filtered
+        nodes[site] = Project(site, filtered.id, tuple(copy_column(k, k) for k in validated.schemas[site]), False)
+        remaining = tuple(replace(s, consumers=(filtered.id,)) if s.consumers == (site,) else s for s in remaining)
+    keep = _plan_descendants(nodes, snapshot.plan.root)
+    for sibling in remaining:
+        keep |= _plan_descendants(nodes, sibling.root)
+    return subquery_form(snapshot, nodes, keep, remaining)
+
+
 def fresh_names(validated):
     plan = validated.snapshot.plan
     used = {n.id for n in plan.nodes} | {s.binding for s in plan.subplans} | {
@@ -209,6 +233,45 @@ def bag_consumer(node, *, checked_counts=False, total=_total_probe_expression):
         return node.phase == "undefined" and all(t.function in {"count", "min", "max", "distinct"} and not t.unwrap
                                                  and t.state is None and not t.floating_reduction for t in node.aggregates)
     return isinstance(node, UnionAll)
+
+
+def terminal_lookup_slice(snapshot, nodes, consumer):
+    """A total, single-valued lookup can be attached before a result slice.
+
+    Start from an unordered scan. The lookup preserves one occurrence per
+    probe, including a NULL for a missing key. The same filter or projection
+    therefore gives the same bag before the optional Sort. The final proof
+    still compares the sort keys, ties, count, offset and returned columns.
+    """
+    if len(snapshot.plan.subplans) != 1 or not isinstance(consumer, (Filter, Project)):
+        return False
+
+    def copies(node):
+        while (node.id != consumer.id and isinstance(node, Project) and bag_consumer(node)
+               and all(c.expression.kind == "column" for c in node.columns)):
+            node = nodes[node.input]
+        return node
+
+    source = copies(nodes[snapshot.plan.root])
+    # Even a zero prefix preserves equivalence here. The caller must
+    # independently rule out a second lookup row for every parameter.
+    # Leave every Take intact for the final result signature, including
+    # client caps outside an SQL limit and offset.
+    if not isinstance(source, Limit):
+        return False
+    while isinstance(source, Limit):
+        if (source.phase != "undefined" or source.ensure_at_most_one
+                or source.count.kind != "literal" or source.count.value < 0):
+            return False
+        source = copies(nodes[source.input])
+    if isinstance(source, Sort) and bag_consumer(source):
+        source = copies(nodes[source.input])
+    if source.id != consumer.id:
+        return False
+    probe = nodes[consumer.input]
+    while isinstance(probe, (Project, Filter)) and bag_consumer(probe):
+        probe = nodes[probe.input]
+    return isinstance(probe, Scan) and _closed_probe_input(probe.id, nodes, {})
 
 
 def positive_prefix(limit):

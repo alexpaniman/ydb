@@ -7,6 +7,9 @@ from dataclasses import replace
 from itertools import product
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.boolean_lookup import (
+    bound_boolean_filters, domain_exists_probes, membership_values, restricted_membership, sibling_probes,
+)
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import (
     logical_reduction_projection, verify_logical_inputs,
@@ -15,9 +18,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import companion_group_rows
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lateral_expansion import expand_lateral_joins
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import (
-    _distinct_lateral_probes, _grouped_lateral_lookups, _inline_sibling_probes, membership_values,
-    bound_boolean_filters, correlated_bag_observation, subquery_observation,
-    domain_exists_probes, grouped_boolean_observation, grouped_scalar_lookups, restricted_membership,
+    _distinct_lateral_probes, _grouped_lateral_lookups, correlated_bag_observation, subquery_observation,
+    grouped_boolean_observation, grouped_scalar_lookups,
     scalar_domain_lookups, singleton_scalar_lookups,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -3396,7 +3398,7 @@ class LogicalCongruenceTest(unittest.TestCase):
 
         def inline(left, survivors):
             target = replace(left.snapshot, plan=replace(left.snapshot.plan, subplans=survivors))
-            return (form.snapshot for form in _inline_sibling_probes(left, target, 10**18))
+            return (form.snapshot for form in sibling_probes(left, target, 10**18))
 
         def verdict(candidate):
             problem = build_logical_kernel_problem_for_tests(before, candidate, 1, 5000)

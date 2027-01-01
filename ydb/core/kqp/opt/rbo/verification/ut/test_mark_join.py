@@ -12,7 +12,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Relation, Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import domain_mark_probes, subquery_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.boolean_lookup import domain_mark_probes
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import subquery_observation
 
 from .test_join import SOLVER, _evaluator
 

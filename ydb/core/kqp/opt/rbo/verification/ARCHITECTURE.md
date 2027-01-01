@@ -245,7 +245,7 @@ for cycles, including imports inside functions. It also checks that the
 The adapter interprets native archives and supplies the typed plans. The
 core has no dependency on the adapter or on the offline experiment runner.
 
-Three examples illustrate how to keep a proof separate from its premises.
+The following examples show how the verifier separates a proof from its premises.
 
 * [Scalar inputs](rbo_verifier/scalar_inputs.py) recognize a closed lookup,
   the MIN and COUNT guard and blocking limits. [Logical scalar rules](rbo_verifier/logical_scalar.py)
@@ -254,6 +254,12 @@ Three examples illustrate how to keep a proof separate from its premises.
   rewrites. Only [the demand check on evaluated rows](rbo_verifier/scalar_failures.py)
   turns a possible producer failure into a mandatory error on a particular
   input. If a probe can skip that lookup, the unresolved exclusion stays.
+* [Boolean lookups](rbo_verifier/boolean_lookup.py) construct candidate
+  plans for `EXISTS` and `IN`. They distinguish parameter identity, a
+  matching element and evidence for a NULL result. [Shared rules](rbo_verifier/subquery_rules.py)
+  check whether the surrounding operators can observe order, multiplicity
+  or a missing key. [Subquery congruence](rbo_verifier/subquery_congruence.py)
+  requires a validated match of the entire result before issuing a proof.
 * [Aggregate reconstruction](rbo_verifier/split_aggregate_inputs.py) can
   recover an input or show that an UNWRAP receives a value. The
   [split proof](rbo_verifier/split_aggregate.py) still has to check the

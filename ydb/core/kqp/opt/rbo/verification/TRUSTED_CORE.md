@@ -5164,7 +5164,7 @@ matches itself. A proof that substitutes grouping identity for equality
 therefore excludes Decimal on either side of the comparison. The
 [membership tests](ut/test_subplans.py) vary precision, scale and NaN.
 
-A [mark join](rbo_verifier/subquery_congruence.py) can express a correlated
+A [mark join](rbo_verifier/boolean_lookup.py) can express a correlated
 predicate over a repeatable, total inner bag. The proof enumerates the
 distinct outer parameters used by the predicate and computes eligible
 inner rows for each tuple. It then attaches one Boolean to each original
@@ -5188,7 +5188,7 @@ when LIMIT can choose independently for duplicate outer rows. The
 verifier reconstructs the filter, validates it and compares the entire
 plan including its body and consumers under the required bag observation.
 
-For a positive filter, [Boolean lookup expansion](rbo_verifier/subquery_congruence.py)
+For a positive filter, [Boolean lookup expansion](rbo_verifier/boolean_lookup.py)
 can also build this parameter domain directly from the original invocation.
 It carries the tuple through each UNION ALL arm and through grouped counts
 and HAVING. A complete sort leaves membership unchanged. For an ordered
@@ -5199,7 +5199,7 @@ NULL comparison to check that the verifier rejects the changed semantics.
 
 A grouped Boolean lookup can carry the parameters as inner columns if
 every disjunct that passes the filter fixes the same complete tuple by
-equality. The [expansion](rbo_verifier/subquery_congruence.py) retains
+equality. The [expansion](rbo_verifier/boolean_lookup.py) retains
 the substituted equality, including `k = k` to reject NULL. Grouping and
 HAVING must keep different parameter tuples separate. Independent sibling
 lookups can be compared after each expansion. Each candidate still needs
@@ -5346,7 +5346,7 @@ in any slot prevents reporting the restricted proof.
 
 A terminal LIMIT on the outer query can follow a repeatable scalar
 lookup, including a keyless aggregate or the ordered selection below.
-The [slice check](rbo_verifier/subquery_congruence.py) starts at one
+The [slice check](rbo_verifier/subquery_rules.py) starts at one
 unordered scan and follows total row-wise operations to the scalar use.
 A single result per invocation preserves that bag. The proof still has
 to match all projected values, an optional sort and the outer slice.

@@ -11,6 +11,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/arithmetic_proof.py
     rbo_verifier/average_limits.py
     rbo_verifier/average_probe.py
+    rbo_verifier/boolean_lookup.py
     rbo_verifier/bound_reports.py
     rbo_verifier/bounds.py
     rbo_verifier/bundle.py
