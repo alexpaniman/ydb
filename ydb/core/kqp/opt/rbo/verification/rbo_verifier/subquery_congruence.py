@@ -7,7 +7,7 @@ from itertools import chain, count
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .boolean_lookup import (
     bound_boolean_filters, closed_boolean_input, domain_exists_probes, domain_mark_probes,
-    membership_values, restricted_membership, sibling_probes,
+    membership_forms, restricted_membership, sibling_probes,
 )
 from .evidence import ObservationMatch, step
 from .grouped_lookup import (
@@ -64,8 +64,7 @@ def subquery_observation(before, after, after_schemas, row_bound):
     for form in chain(domain_mark_probes(before), grouped_scalar_lookups(before, row_bound), nested_lookups(before),
                       restricted_membership(before),
                       domain_exists_probes(before, inner_keys=True), domain_exists_probes(before),
-                      membership_values(before, row_bound, inner_keys=True),
-                      membership_values(before, row_bound)):
+                      membership_forms(before, row_bound)):
         try:
             schemas = ValidatedPlan(form).schemas
         except SnapshotError:
@@ -75,7 +74,7 @@ def subquery_observation(before, after, after_schemas, row_bound):
         if result is not None:
             return result
     for form in chain(sibling_probes(before, after, row_bound), singleton_scalar_lookups(before, row_bound),
-                      bound_boolean_filters(before)):
+                      bound_boolean_filters(before, row_bound=row_bound)):
         result = proven_observation(form.snapshot, after, before_evaluation=True, row_bound=row_bound,
                                     schemas=(form.schemas, after_schemas), preserve_scan_order=False)
         if result is not None:

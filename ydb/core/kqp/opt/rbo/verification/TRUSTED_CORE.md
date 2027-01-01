@@ -5199,6 +5199,17 @@ The [tests](ut/test_logical_congruence.py) compare the expanded result
 against the row evaluator and change one arm, the HAVING threshold or the
 NULL comparison to check that the verifier rejects the changed semantics.
 
+For `x IN (SELECT value FROM items WHERE items.k = outer.k)`, the
+eligible values depend on `outer.k` alone. The optimizer may transport
+`x` into the body anyway. A [smaller domain](rbo_verifier/boolean_lookup.py)
+can omit `x` if neither the predicate nor the element expression reads it.
+For a bound body the proof deletes only its binding and unchecked identity
+copies, then revalidates the whole plan. Any remaining read, even in a
+single [union arm](ut/test_boolean_lookup.py), blocks this candidate.
+The reduced body must still be repeatable for the smaller parameter tuple.
+The final membership test compares each occurrence's own `x` to the
+selected values using ordinary equality.
+
 A grouped Boolean lookup can carry the parameters as inner columns if
 every disjunct that passes the filter fixes the same complete tuple by
 equality. The [expansion](rbo_verifier/boolean_lookup.py) retains

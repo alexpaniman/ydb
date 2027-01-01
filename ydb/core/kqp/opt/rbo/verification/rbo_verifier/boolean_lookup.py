@@ -14,8 +14,8 @@ from .analysis import ValidatedPlan
 from .grouped_lookup import bind_inner, filtered_parameter_rows, inner_group_key
 from .ir import (
     Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey,
-    Limit, MarkJoin, Project, Projection, Scan, SnapshotError, UnionAll, _conjuncts, _plan_descendants,
-    _total_probe_expression, expression_columns,
+    Limit, MarkJoin, OuterBind, Project, Projection, Scan, SnapshotError, Sort, UnionAll, _conjuncts,
+    _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs,
 )
 from .lateral_expansion import (
     carry_lateral_fields, expand_parameter_lookup, lateral_body, parameter_invocations, repeatable_ordered_slice,
@@ -221,7 +221,17 @@ def domain_mark_probes(validated):
     yield inline_binding(validated, sub, candidate, fresh, drop_binding=isinstance(consumer, Filter))
 
 
-def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domain_input=None):
+def membership_forms(validated, row_bound):
+    """Try both the captured tuple and the parameters used by the member relation."""
+    plan = validated.snapshot.plan
+    if len(plan.subplans) != 1 or not isinstance(plan.subplans[0], InSubplan):
+        return
+    for compact in (False, True):
+        for inner_keys in (True, False):
+            yield from membership_values(validated, row_bound, inner_keys=inner_keys, compact=compact)
+
+
+def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domain_input=None, compact=False):
     """Compute SQL membership as a marker per match and NULL evidence per parameter tuple."""
     snapshot = validated.snapshot
     plan = snapshot.plan
@@ -244,6 +254,14 @@ def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domai
     outer = validated.schemas[consumer.input]
     needle = sub.lookup.column
     parameters = tuple(dict.fromkeys((*sub.dependencies, needle)))
+    if compact:
+        # A needle can participate in the final IN test without selecting
+        # any rows or computing any values in its right-hand relation.
+        used = set().union(*(expression_columns(e) for e in (sub.predicate, sub.element) if e is not None))
+        active = tuple(k for k in sub.dependencies if k in used)
+        if not active or active == parameters:
+            return
+        parameters = active
     if (not set(sub.dependencies).isdisjoint(validated.schemas[sub.root])
             or any(outer[k].type not in INTEGER_TYPES | STRING_TYPES for k in parameters)):
         return
@@ -435,6 +453,55 @@ def _inner_key_filter(validated, nodes, apply, attach, selected, fresh):
     return expand_parameter_lookup(validated.snapshot, nodes, (*steps, result, replace(attach, keys=match), selected))
 
 
+def _without_unused_needle(validated, sub):
+    """Omit a captured IN needle only if its local copies have no reader.
+
+    An OuterBind adds a field and preserves every row. Bypass that node
+    and delete only unchecked identity projections of its field. Revalidate
+    the complete plan, including every UNION port, sort, key, expression
+    and the returned member. A surviving reference blocks the reduction.
+    """
+    needle = sub.lookup.column
+    if len(sub.dependencies) < 2 or needle not in sub.dependencies:
+        return None
+    snapshot = validated.snapshot
+    plan = snapshot.plan
+    nodes = plan.node_map()
+    body = _plan_descendants(nodes, sub.root)
+    removed = {k: nodes[k] for k in body if isinstance(nodes[k], OuterBind) and nodes[k].dependency == needle}
+    if not removed or sub.root in removed:
+        return None
+
+    def source(name):
+        while name in removed:
+            name = removed[name].input
+        return name
+
+    copies = {n.local_column: copy_column(n.local_column, n.local_column) for n in removed.values()}
+    updated = []
+    for node in plan.nodes:
+        if node.id in removed:
+            continue
+        if any(k in removed for k in plan_node_inputs(node)):
+            if node.id not in body:
+                return None
+            if isinstance(node, (OuterBind, Project, Filter, Sort, Limit, Aggregate)):
+                node = replace(node, input=source(node.input))
+            elif isinstance(node, Join) and node.right not in removed:
+                # The left input can feed a lookup inside this invocation.
+                node = replace(node, left=source(node.left))
+            else:
+                return None
+        if node.id in body and isinstance(node, Project):
+            node = replace(node, columns=tuple(c for c in node.columns if c != copies.get(c.output)))
+        updated.append(node)
+    call = replace(sub, dependencies=tuple(k for k in sub.dependencies if k != needle))
+    try:
+        return ValidatedPlan(replace(snapshot, plan=replace(plan, nodes=tuple(updated), subplans=(call,))))
+    except SnapshotError:
+        return None
+
+
 def bound_boolean_filters(validated, *, row_bound=None):
     """Share a repeatable IN or EXISTS body used as a positive filter conjunct."""
     snapshot = validated.snapshot
@@ -445,12 +512,21 @@ def bound_boolean_filters(validated, *, row_bound=None):
     if (not isinstance(sub, (InSubplan, ExistsSubplan)) or not sub.bound_body or not sub.dependencies
             or len(sub.consumers) != 1 or sub.predicate is not None):
         return
+    yield from _bound_filters(validated, sub, row_bound)
+    if isinstance(sub, InSubplan) and (smaller := _without_unused_needle(validated, sub)):
+        # Recheck repeatability for this domain. Different needles may
+        # now share one invocation, including any ordered slice it takes.
+        yield from _bound_filters(smaller, smaller.snapshot.plan.subplans[0], row_bound)
+
+
+def _bound_filters(validated, sub, row_bound):
+    snapshot = validated.snapshot
     member = ()
     if isinstance(sub, InSubplan):
         if sub.lookup.type != sub.output.type or sub.lookup.type not in INTEGER_TYPES | STRING_TYPES or sub.element is not None:
             return
         member = (JoinKey(sub.lookup.column, sub.output.column),)
-    nodes = plan.node_map()
+    nodes = snapshot.plan.node_map()
     consumer = nodes[sub.consumers[0]]
     if (not isinstance(consumer, Filter) or not bag_consumer(consumer)
             or not bag_observed_nodes(validated, nodes).get(consumer.id)

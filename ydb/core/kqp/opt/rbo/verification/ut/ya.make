@@ -8,6 +8,7 @@ SPLIT_FACTOR(4)
 
 TEST_SRCS(
     test_average_limits.py
+    test_boolean_lookup.py
     test_cardinality_projection.py
     test_checked_concat.py
     test_cli_budget.py
