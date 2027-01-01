@@ -19,12 +19,12 @@ from .ir import (
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .logical_scalar import GuardReduction, _plain_projection, comparison_input, read_conditions
 from .outcomes import GuardKind, ScalarGuard
+from .scalar_coverage import lookup_forces_probe
 from .scalar_decision import ReadConditions
 from .scalar_inputs import (
     bounded_page, closed_lookup, counted_scalar, deduplicates, guarded_columns, has_only_blocking_limits,
-    lookup_survives_probe,
 )
-from .subquery_rules import copy_column, copy_origins, counted_minimum, fresh_names, is_scalar_group, subquery_form
+from .subquery_rules import copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type
 
 
@@ -190,17 +190,6 @@ def offset_use(original: Snapshot) -> GlobalUse | None:
     if _sorted_offset(original) is None:
         return None
     return global_use(original, ValidatedPlan(original).schemas)
-
-
-def lookup_forces_probe(lookup: Snapshot, probe_input: Snapshot, schemas, bound) -> bool:
-    """Does a multirow lookup imply a probe even without an exclusion?"""
-    nodes = probe_input.plan.node_map()
-    probe = nodes[probe_input.plan.root]
-    while isinstance(probe, Project):
-        probe = nodes[probe.input]
-    # EmptySource denotes the single empty tuple, e.g. SELECT 1.
-    return isinstance(probe, EmptySource) or (is_scalar_group(probe) and bool(probe.aggregates)) or (
-        isinstance(probe, Scan) and lookup_survives_probe(lookup, probe, (), schemas, bound))
 
 
 def _covers_checked_probes(a, b, bound, schemas):

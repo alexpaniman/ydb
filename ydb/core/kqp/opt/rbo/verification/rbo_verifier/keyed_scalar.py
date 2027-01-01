@@ -11,10 +11,10 @@ domain inclusion proof on each checked side.
 from dataclasses import dataclass, replace
 
 from .analysis import ValidatedPlan
-from .dependent_domain import _domain_keys, proves_domain_elimination
+from .dependent_domain import proves_domain_elimination
 from .ir import (
     Aggregate, AggregateTrait, Expr, Filter, Join, JoinKey, Limit, OuterBind, Project, ScalarSubplan, Scan, Sort,
-    SnapshotError, _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
+    SnapshotError, _conjuncts, _plan_descendants, _total_probe_expression, plan_node_inputs,
 )
 from .lateral_expansion import expand_lateral_joins, parameter_invocations
 from .logical_congruence import input_cardinality_bound, proven_observation
@@ -24,9 +24,10 @@ from .logical_scalar import (
     unordered_inputs,
 )
 from .outcomes import GuardKind, ScalarGuard, Side
-from .scalar_decision import ReadConditions, ScalarDecision
+from .scalar_coverage import all_groups_probed
+from .scalar_decision import ReadConditions
 from .scalar_inputs import counted_scalar, guarded_columns, has_only_blocking_limits, input_subtree
-from .subquery_rules import bag_consumer, copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
+from .subquery_rules import bag_consumer, copy_column, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type
 
 
@@ -79,82 +80,6 @@ def grouped_probe(validated, checked, column):
     return GroupedProbe(join, test.id, count, conditions)
 
 
-def _present_columns(predicate: Expr):
-    """Direct operands that must be present for a filter to accept a row."""
-    for term in _conjuncts(predicate):
-        if term.kind == "not" and term.args[0].kind == "not":
-            term = term.args[0].args[0]
-        if term.kind in {"exists", "eq", "lt", "lte", "gt", "gte"} and not term.null_safe:
-            yield from (arg.column for arg in term.args if arg.kind == "column")
-
-
-def _scan_keys(join, lookup, nodes, schemas):
-    """Every contributor is itself a probe when the probe scans the full table."""
-    root, aliases = copy_origins(nodes[join.left], nodes, schemas)
-    probe = nodes[root]
-    if (not isinstance(probe, Scan) or probe.table != lookup.table
-            or probe.predicate is not None or probe.pushed_limit is not None):
-        return None
-    fields = {c.output: c.source for c in probe.columns}
-    return ({c.output: c.source for c in lookup.columns},
-            {name: fields[source] for name, source in aliases.items()})
-
-
-def _all_groups_probed(validated, site: GroupedProbe):
-    """Trace each produced key to a probe that must consume its count.
-
-    A nonempty group has a contributing row. Its parameter tuple comes
-    from one probe occurrence, so all matched keys and presence facts
-    must refer to that same occurrence.
-    """
-    join = site.join
-    nodes, schemas = validated.snapshot.plan.node_map(), validated.schemas
-    if not _closed_probe_input(join.left, nodes, {}):
-        return False
-    path = []
-    node = nodes[join.right]
-    while isinstance(node, (Project, Filter, Aggregate)):
-        path.append(node)
-        node = nodes[node.input]
-    if isinstance(node, Scan):
-        matched = _scan_keys(join, node, nodes, schemas)
-    elif isinstance(node, Join) and node.kind == "cross":
-        matched = _domain_keys(join, node, nodes, schemas)
-    else:
-        return False
-    if matched is None:
-        return False
-    origins, probe = matched
-    present = set()
-    for step in reversed(path):
-        if isinstance(step, Project):
-            origins = {c.output: origins[c.expression.column] for c in step.columns
-                       if c.expression.kind == "column" and c.expression.column in origins}
-        elif isinstance(step, Aggregate):
-            origins = {k: origins[k] for k in step.keys if k in origins}
-        else:
-            present.update(origins[k] for k in _present_columns(step.predicate) if k in origins)
-    for key in join.keys:
-        field = schemas[join.left][key.left]
-        origin = probe[key.left]
-        if origins.get(key.right) != origin:
-            return False
-        if not key.matches_copy(field, present=origin in present):
-            return False
-    # Domain membership can establish presence on this very probe.
-    # Other conjuncts require the guarded row proof.
-    conditions = site.conditions.gates if isinstance(site.conditions, ScalarDecision) else site.conditions
-    if conditions is None:
-        return False
-    for term in conditions:
-        if term.kind != "exists" or term.args[0].kind != "column":
-            return False
-        name = term.args[0].column
-        if schemas[join.left][name].nullable and probe[name] not in present:
-            return False
-    return True
-
-
 @dataclass(frozen=True)
 class _Obligations:
     values: ValidatedPlan
@@ -179,7 +104,7 @@ class _Obligations:
             if view is not None:
                 root = view.snapshot.plan.root
                 join = view.snapshot.plan.node_map()[root]
-                if _all_groups_probed(view, GroupedProbe(join, root, count)):
+                if all_groups_probed(view, join, ()):
                     yield view
 
 
@@ -325,10 +250,10 @@ def _lookup(validated, checked, column, bound, timing, raw_guard):
     if timing == "independent":
         # The consumer hypothesis reads every match before any test
         # of the scalar. Only here can we drop the read conditions.
-        if not _all_groups_probed(form, replace(site, conditions=())):
+        if not all_groups_probed(form, join, ()):
             return None
     if timing is None:
-        if not _all_groups_probed(form, site):
+        if not all_groups_probed(form, join, site.conditions):
             return None
         # A nullable probe may use ordinary equality only when every
         # produced key matches itself. Use the invocation's NULL-safe key

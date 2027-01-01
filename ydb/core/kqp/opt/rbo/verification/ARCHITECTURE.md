@@ -249,7 +249,9 @@ The following examples show how the verifier separates a proof from its premises
 
 * [Scalar inputs](rbo_verifier/scalar_inputs.py) recognize a closed lookup,
   the MIN and COUNT guard and blocking limits. [Logical scalar rules](rbo_verifier/logical_scalar.py)
-  trace which consumers use the value. The [global](rbo_verifier/global_scalar.py)
+  trace which consumers use the value. [Coverage](rbo_verifier/scalar_coverage.py)
+  checks whether a failing group has a probe on the same input and key.
+  The [global](rbo_verifier/global_scalar.py)
   and [keyed](rbo_verifier/keyed_scalar.py) rules check their respective
   rewrites. Only [the demand check on evaluated rows](rbo_verifier/scalar_failures.py)
   turns a possible producer failure into a mandatory error on a particular

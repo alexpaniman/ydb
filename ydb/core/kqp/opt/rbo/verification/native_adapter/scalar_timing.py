@@ -9,12 +9,13 @@ from rbo_verifier.bounds import as_table_bounds, at_most_rows, bound_json, table
 from rbo_verifier.methods import Method, ReportMethod
 from rbo_verifier.problem import diagnostic_problem
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
-from rbo_verifier.global_scalar import global_use, guarded_logical_bags, lookup_forces_probe
+from rbo_verifier.global_scalar import global_use, guarded_logical_bags
 from rbo_verifier.ir import (
     Expr, Filter, Join, LateralApply, Project, ScalarSubplan, Snapshot, _plan_descendants, query_parameters,
 )
 from rbo_verifier.keyed_scalar import filter_after_attachment, keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound, proven_observation
+from rbo_verifier.scalar_coverage import lookup_forces_probe
 from rbo_verifier.scalar_inputs import (
     closed_lookup, counted_scalar, guarded_columns, input_subtree,
 )

@@ -31,7 +31,7 @@ from .types import is_exact_group_type
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
 
-def _domain_keys(probe, cross, nodes, schemas):
+def domain_keys(probe, cross, nodes, schemas):
     """Match each cross-product field to its origin on the probe side."""
     domain_id, keys = copy_origins(nodes[cross.left], nodes, schemas)
     domain = nodes[domain_id]
@@ -90,7 +90,7 @@ class _BindingTrace:
 
 def _trace(path, cross, probe, nodes, schemas):
     """Follow direct aliases from the product up to each probe equality."""
-    matched = _domain_keys(probe, cross, nodes, schemas)
+    matched = domain_keys(probe, cross, nodes, schemas)
     if matched is None:
         return None
     origins, left = matched

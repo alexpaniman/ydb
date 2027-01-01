@@ -112,6 +112,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/row_samples.py
     rbo_verifier/rows.py
     rbo_verifier/scalar.py
+    rbo_verifier/scalar_coverage.py
     rbo_verifier/scalar_decision.py
     rbo_verifier/scalar_failures.py
     rbo_verifier/scalar_inputs.py
