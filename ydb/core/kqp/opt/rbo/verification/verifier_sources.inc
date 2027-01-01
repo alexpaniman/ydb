@@ -79,6 +79,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/logical_scalar.py
     rbo_verifier/logical_terms.py
     rbo_verifier/lookup_reduction.py
+    rbo_verifier/lookup_inputs.py
     rbo_verifier/lookup_samples.py
     rbo_verifier/method_examples.py
     rbo_verifier/membership_support.py

@@ -6,53 +6,19 @@ establish a difference on the original comparison.
 """
 
 import time
-from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections import defaultdict
 
-from . import decimal
-from .bounds import RowBound, at_most_rows, cap_table_rows, default_rows, table_rows
+from .bounds import RowBound, default_rows
 from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from .errors import VerificationError
-from .input_binding import TableData
-from .ir import Aggregate, Expr, Filter, Join, Project, Scan, Snapshot, Table, _conjuncts, _disjuncts
+from .ir import Aggregate, Join, Scan, Snapshot
+from .lookup_inputs import Field, Inputs, collect, unit as field_unit
 from .problem import Result
-from .types import BOOL, INTEGER_TYPES, STRING_TYPES, valid_numeric_payload
+from .types import INTEGER_TYPES, STRING_TYPES
 
 
 _MAX_ROWS = 6
 _MAX_SAMPLES = 4
-
-
-@dataclass(frozen=True)
-class Sample:
-    bound: RowBound
-    tables: TableData
-
-
-def _literal(test: Expr, sources):
-    """Suggest one stored value satisfying an equality or membership test."""
-    if test.kind not in ("eq", "in") or len(test.args) < 2:
-        return None
-    key, value = test.args[:2]
-    if test.kind == "eq" and key.kind == "literal":
-        key, value = value, key
-    if (key.kind == "column" and value.kind == "literal" and type(value.value) in (str, int)
-            and key.column in sources):
-        return sources[key.column], value.value
-    return None
-
-
-def _assignments(expr, sources):
-    """Treat each equality conjunction as a possible lookup row."""
-    for term in _disjuncts(expr):
-        by_table = defaultdict(dict)
-        for test in _conjuncts(term):
-            if test.kind == "eq" and (match := _literal(test, sources)):
-                (table, field), value = match
-                if type(value) is int:
-                    by_table[table][field] = value
-        for table, assignment in by_table.items():
-            yield table, tuple(sorted(assignment.items()))
 
 
 def _groups(table, tests):
@@ -97,43 +63,6 @@ def _groups(table, tests):
         yield [*pair, complete[-1]]
 
 
-def _unit(field):
-    if field.type in STRING_TYPES:
-        return "a"
-    if field.type == BOOL:
-        return True
-    if number := decimal.parse_type(field.type):
-        return 10**number.scale if number.integral_digits else 1
-    if valid_numeric_payload(field.type, 1):
-        return 1
-    return None
-
-
-_Field = tuple[str, str]
-
-
-@dataclass
-class _Inputs:
-    """Storage fields and direct references that can guide a candidate."""
-
-    tables: dict[str, Table]
-    visible: dict[str, set[str]]
-    links: dict[_Field, set[_Field]]
-
-    def row(self, table: Table):
-        return {c.name: _unit(c) if not c.nullable or c.name in self.visible[table.name] else None
-                for c in table.columns}
-
-    def hidden_keys(self, table: Table) -> set[str]:
-        return set(table.primary_key or ()) - self.visible[table.name]
-
-    def sample(self, bound: RowBound, data: TableData) -> Sample | None:
-        sizes = {name: len(rows) for name, rows in data.items()}
-        if any(table_rows(bound, self.tables[name]) < size for name, size in sizes.items()):
-            return None
-        return Sample(cap_table_rows(at_most_rows(bound, max(sizes.values())), sizes), data)
-
-
 def _populate(inputs, lookup, refs, groups, metric):
     """One fact per lookup, all other dimensions shared. Vary one measure."""
     result = {}
@@ -163,7 +92,7 @@ def _populate(inputs, lookup, refs, groups, metric):
     return result
 
 
-def _extra_lookup(inputs: _Inputs, data, facts, changed):
+def _extra_lookup(inputs: Inputs, data, facts, changed):
     """Distinguish a missing lookup key from a missing grouping key.
 
     An unreferenced second lookup row tests multiplicity. For a changed
@@ -205,7 +134,7 @@ def _extra_lookup(inputs: _Inputs, data, facts, changed):
             yield {**extra, fact: [*rows, row]}
 
 
-def _mean_inputs(inputs: _Inputs, metric: _Field, literals):
+def _mean_inputs(inputs: Inputs, metric: Field):
     """Give one value two occurrences and another value one.
 
     A measure can belong to the referencing table or to the lookup.
@@ -214,12 +143,11 @@ def _mean_inputs(inputs: _Inputs, metric: _Field, literals):
     """
     name, column = metric
     target = inputs.tables[name]
-    unit = _unit(target.column_map()[column])
+    unit = field_unit(target.column_map()[column])
     if type(unit) is not int:
         return
-    base = {name: inputs.row(table) for name, table in inputs.tables.items()}
-    for (table, field), value in literals.items():
-        base[table][field] = value
+    base = inputs.defaults()
+
     def repeat(table, field, first, last):
         hidden = inputs.hidden_keys(inputs.tables[table])
         return [{**base[table], **{k: i for k in hidden}, field: value}
@@ -247,61 +175,25 @@ def has_distinct_mean(snapshot, bound: RowBound) -> bool:
 
 
 def _suggest(snapshot, bound, changed_keys):
-    tables = snapshot.table_map()
-    nodes = snapshot.plan.nodes
-    scans = [s for s in nodes if isinstance(s, Scan)]
-    reads = Counter(s.table for s in scans)
-    if not has_distinct_mean(snapshot, bound) and (len(reads) < 2 or max(reads.values()) < 2):
+    reads = [s.table for s in snapshot.plan.nodes if isinstance(s, Scan)]
+    if not has_distinct_mean(snapshot, bound) and not 2 <= len(set(reads)) < len(reads):
         return
-    sources = {}
-    inputs = _Inputs(tables, defaultdict(set), defaultdict(set))
-    for scan in scans:
-        for c in scan.columns + scan.predicate_columns:
-            sources[c.output] = (scan.table, c.source)
-            inputs.visible[scan.table].add(c.source)
-    tests, metrics, means, literals = defaultdict(set), set(), set(), {}
-    for node in nodes:
-        if isinstance(node, (Filter, Scan)) and node.predicate is not None:
-            for name, assignment in _assignments(node.predicate, sources):
-                tests[name].add(assignment)
-            for test in _conjuncts(node.predicate):
-                if match := _literal(test, sources):
-                    field, value = match
-                    literals[field] = value
-        elif isinstance(node, Project):
-            for item in node.columns:
-                value = item.expression
-                if value.kind == "cast_decimal":
-                    value = value.args[0]
-                if value.kind == "column" and value.column in sources:
-                    sources[item.output] = sources[value.column]
-        elif isinstance(node, Join):
-            for key in node.keys:
-                a, b = sources.get(key.left), sources.get(key.right)
-                if a and b and a[0] != b[0]:
-                    inputs.links[a].add(b)
-                    inputs.links[b].add(a)
-        elif isinstance(node, Aggregate):
-            for trait in node.aggregates:
-                if trait.function in ("sum", "avg") and trait.input in sources:
-                    metrics.add(sources[trait.input])
-                    if trait.function == "avg" and trait.distinct:
-                        means.add(sources[trait.input])
-    changed = {sources[c] for c in changed_keys if c in sources}
+    inputs = collect(snapshot)
+    changed = {inputs.sources[c] for c in changed_keys if c in inputs.sources}
     if default_rows(bound) >= 3:
-        for metric in sorted(means):
-            for data in _mean_inputs(inputs, metric, literals):
+        for _, metric in sorted(inputs.distinct):
+            for data in _mean_inputs(inputs, metric):
                 if sample := inputs.sample(bound, data):
                     yield sample
-    for name in sorted(tests):
-        table = tables[name]
-        if reads[name] < 2 or not table.primary_key or len(table.primary_key) != 1:
+    for name in sorted(inputs.tests):
+        table = inputs.tables[name]
+        if inputs.reads[name] < 2 or not table.primary_key or len(table.primary_key) != 1:
             continue
         refs = defaultdict(set)
         for target, key in inputs.links[name, table.primary_key[0]]:
             refs[target].add(key)
-        measures = sorted(m for m in metrics if m[0] in refs)
-        for groups in _groups(table, tests[name]):
+        measures = sorted(m for m in inputs.metrics if m[0] in refs)
+        for groups in _groups(table, inputs.tests[name]):
             if len(groups) > default_rows(bound):
                 continue
             for metric in measures:

@@ -1,0 +1,139 @@
+"""Untrusted hints shared by small-database searches.
+
+Column names suggest values to try. They need not be unique across
+branches. These hints never justify a proof or remove a row from the
+requested comparison. Every database needs a fresh explicit replay.
+"""
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+
+from . import decimal
+from .bounds import RowBound, at_most_rows, cap_table_rows, table_rows
+from .input_binding import TableData
+from .ir import Aggregate, Expr, Filter, Join, Project, Scan, Snapshot, Table, _conjuncts, _disjuncts
+from .types import BOOL, STRING_TYPES, valid_numeric_payload
+
+
+@dataclass(frozen=True)
+class Sample:
+    bound: RowBound
+    tables: TableData
+
+
+def _literal(test: Expr, sources):
+    """Suggest one stored value satisfying an equality or membership test."""
+    if test.kind not in ("eq", "in") or len(test.args) < 2:
+        return None
+    key, value = test.args[:2]
+    if test.kind == "eq" and key.kind == "literal":
+        key, value = value, key
+    if (key.kind == "column" and value.kind == "literal" and type(value.value) in (str, int)
+            and key.column in sources):
+        return sources[key.column], value.value
+    return None
+
+
+def _assignments(expr, sources):
+    """Treat each equality conjunction as a possible lookup row."""
+    for term in _disjuncts(expr):
+        by_table = defaultdict(dict)
+        for test in _conjuncts(term):
+            if test.kind == "eq" and (match := _literal(test, sources)):
+                (table, field), value = match
+                if type(value) is int:
+                    by_table[table][field] = value
+        for table, assignment in by_table.items():
+            yield table, tuple(sorted(assignment.items()))
+
+
+def unit(field):
+    if field.type in STRING_TYPES:
+        return "a"
+    if field.type == BOOL:
+        return True
+    if number := decimal.parse_type(field.type):
+        return 10**number.scale if number.integral_digits else 1
+    if valid_numeric_payload(field.type, 1):
+        return 1
+    return None
+
+
+Field = tuple[str, str]
+
+
+@dataclass
+class Inputs:
+    """Storage fields and direct references that can guide a candidate."""
+
+    tables: dict[str, Table]
+    visible: dict[str, set[str]]
+    links: dict[Field, set[Field]]
+    reads: Counter[str]
+    sources: dict[str, Field]
+    tests: dict[str, set[tuple[tuple[str, int], ...]]]
+    literals: dict[Field, str | int]
+    metrics: set[Field]
+    distinct: set[tuple[str, Field]]
+
+    def row(self, table: Table):
+        return {c.name: unit(c) if not c.nullable or c.name in self.visible[table.name] else None
+                for c in table.columns}
+
+    def hidden_keys(self, table: Table) -> set[str]:
+        return set(table.primary_key or ()) - self.visible[table.name]
+
+    def sample(self, bound: RowBound, data: TableData) -> Sample | None:
+        sizes = {name: len(rows) for name, rows in data.items()}
+        if any(table_rows(bound, self.tables[name]) < size for name, size in sizes.items()):
+            return None
+        return Sample(cap_table_rows(at_most_rows(bound, max(sizes.values())), sizes), data)
+
+    def defaults(self):
+        rows = {name: self.row(table) for name, table in self.tables.items()}
+        for (table, field), value in self.literals.items():
+            rows[table][field] = value
+        return rows
+
+
+def collect(snapshot: Snapshot) -> Inputs:
+    """Gather candidate join links, constraints and aggregate arguments."""
+    tables = snapshot.table_map()
+    nodes = snapshot.plan.nodes
+    scans = [s for s in nodes if isinstance(s, Scan)]
+    reads = Counter(s.table for s in scans)
+    sources, literals = {}, {}
+    visible, links, tests = defaultdict(set), defaultdict(set), defaultdict(set)
+    metrics, distinct = set(), set()
+    for scan in scans:
+        for c in scan.columns + scan.predicate_columns:
+            sources[c.output] = (scan.table, c.source)
+            visible[scan.table].add(c.source)
+    for node in nodes:
+        if isinstance(node, (Filter, Scan)) and node.predicate is not None:
+            for name, assignment in _assignments(node.predicate, sources):
+                tests[name].add(assignment)
+            for test in _conjuncts(node.predicate):
+                if match := _literal(test, sources):
+                    field, value = match
+                    literals[field] = value
+        elif isinstance(node, Project):
+            for item in node.columns:
+                value = item.expression
+                if value.kind == "cast_decimal":
+                    value = value.args[0]
+                if value.kind == "column" and value.column in sources:
+                    sources[item.output] = sources[value.column]
+        elif isinstance(node, Join):
+            for key in node.keys:
+                a, b = sources.get(key.left), sources.get(key.right)
+                if a and b and a[0] != b[0]:
+                    links[a].add(b)
+                    links[b].add(a)
+        elif isinstance(node, Aggregate):
+            for trait in node.aggregates:
+                if trait.function in ("sum", "avg") and trait.input in sources:
+                    metrics.add(sources[trait.input])
+                    if trait.distinct and trait.function == "avg":
+                        distinct.add((trait.function, sources[trait.input]))
+    return Inputs(tables, visible, links, reads, sources, tests, literals, metrics, distinct)
