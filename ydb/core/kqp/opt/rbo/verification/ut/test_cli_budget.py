@@ -142,6 +142,75 @@ class LogicalJoinSearchTest(unittest.TestCase):
         self.assertIsNone(join_sample((huge, huge), 10**18))
 
     @staticmethod
+    def _group_comparison(null_safe):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+            Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey,
+            Plan, Scan, ScanColumn, Snapshot, Table, UniqueKey,
+        )
+
+        key = Column("id", "Int32", False)
+        unique = (UniqueKey(("id",), False),)
+        amount = "Decimal(35,2)"
+        tables = (
+            Table("teams", (key, Column("team", "Int32", True)), unique),
+            Table("days", (key,), unique),
+            Table("sales", (key, Column("buyer", "Int32", False), Column("day", "Int32", False),
+                            Column("amount", "Decimal(7,2)", True)), unique),
+        )
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        nodes = []
+        for side in ("x", "y"):
+            buyers = (ScanColumn("id", side + "id"), ScanColumn("team", side + "team"))
+            fields = tuple(ScanColumn(c, side + c) for c in ("buyer", "day", "amount"))
+            teams = Scan(side + "buyers", "teams", buyers, None, None)
+            days = Scan(side + "days", "days", (ScanColumn("id", side + "date"),), None, None)
+            sales = Scan(side + "sales", "sales", fields, None, None)
+            link = Join(side + "link", sales.id, teams.id, "inner", (JoinKey(side + "buyer", side + "id"),), truth)
+            rows = Join(side + "rows", link.id, days.id, "inner", (JoinKey(side + "day", side + "date"),), truth)
+            total = AggregateTrait(side + "amount", "sum", side + "total", amount, True, False, False)
+            by_day = Aggregate(side + "daily", rows.id, (side + "team", side + "date"), (total,), "undefined", False)
+            nodes.extend((teams, days, sales, link, rows, by_day))
+        mean = AggregateTrait("ytotal", "avg", "mean", amount, True, False, False,
+                              AverageStateType(amount, "Uint64", True))
+        nodes.append(Aggregate("means", "ydaily", ("yteam",), (mean,), "undefined", False))
+        nodes.append(Join("attach", "xdaily", "means", "inner", (JoinKey("xteam", "yteam", null_safe),), truth))
+        greater = Expr("gt", (Expr("column", column="xtotal"), Expr("column", column="mean")))
+        nodes.append(Filter("above", "attach", greater))
+        return Snapshot(tables, Plan(tuple(nodes), "above", ("xteam", "xtotal"), ()))
+
+    def test_repeated_group_lookup_exposes_lost_null_team_above_the_mean(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
+
+        pair = self._group_comparison(True), self._group_comparison(False)
+        with mock.patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as calls:
+            result = self.check(bound=10**18, pair=pair)
+        self.assertIn("joined_group", [call.args[4].name for call in calls.call_args_list])
+        self.assertEqual(result["status"], "COUNTEREXAMPLE")
+        self.assertEqual(result["witness_table_row_bounds"], {"teams": 1, "days": 2, "sales": 2})
+        self.assertEqual(result["witness_row_bound"], 2)
+        self.assertIsNone(result["witness"]["teams"][0]["team"])
+        self.assertEqual({row["amount"] for row in result["witness"]["sales"]}, {100, 300})
+        self.assertEqual(len(result["witness"]["days"]), 2)
+
+    def test_incompatible_filters_on_lookup_aliases_keep_room_for_both_rows(self):
+        from dataclasses import replace
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_samples import join_sample
+
+        base = self._group_comparison(True)
+
+        def restrict(node):
+            if node.id not in {"xbuyers", "ybuyers"}:
+                return node
+            column = Expr("column", column=node.id[0] + "id")
+            value = Expr("literal", result_type="Int32", nullable=False, value=1 if node.id == "xbuyers" else 2)
+            return replace(node, predicate=Expr("eq", (column, value)))
+
+        filtered = replace(base, plan=replace(base.plan, nodes=tuple(map(restrict, base.plan.nodes))))
+        self.assertIsNotNone(join_sample((base, base), 2))
+        self.assertIsNone(join_sample((base, filtered), 2))
+
+    @staticmethod
     def _union_plan(changed=False, arms="ABC"):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
             Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UnionAll, UnionInput,

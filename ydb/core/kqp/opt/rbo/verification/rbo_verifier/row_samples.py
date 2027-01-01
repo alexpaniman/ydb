@@ -9,7 +9,11 @@ from __future__ import annotations
 from collections import Counter
 
 from .bounds import RowBound, at_most_rows, cap_table_rows, default_rows, table_rows
-from .ir import Aggregate, Filter, Join, Limit, Project, Scan, Snapshot, Sort, UnionAll, _conjuncts, plan_node_inputs
+from .ir import (
+    Aggregate, Filter, Join, Limit, Project, Scan, Snapshot, Sort, UnionAll, _conjuncts, expression_columns,
+    plan_node_inputs,
+)
+from .scan_matching import rename_predicate
 from .terminal_order import through_slice
 
 
@@ -120,6 +124,60 @@ def _count_sample(snapshot: Snapshot, bound: RowBound) -> RowBound | None:
     return None
 
 
+def _shared_lookups(snapshot: Snapshot) -> set[str]:
+    """Try reusing a single lookup row across aliases of a keyed table.
+
+    Two different facts can share the same dimension value. Keep two
+    slots for a scan with a hidden key, and for a dimension that can
+    distinguish the groups averaged together. Prefer varying a dimension
+    whose grouping columns all disappear in the second reduction.
+    """
+    nodes = snapshot.plan.node_map()
+    if snapshot.plan.subplans or any(isinstance(n, UnionAll) for n in nodes.values()):
+        return set()
+    varying, fixed = set(), set()
+    extrema = False
+    for node in nodes.values():
+        if not isinstance(node, Aggregate) or not node.aggregates:
+            continue
+        if not node.keys and all(a.function in ("min", "max") for a in node.aggregates):
+            extrema = True
+        source = nodes[node.input]
+        if isinstance(source, Aggregate) and any(a.function == "avg" for a in node.aggregates):
+            fixed.update(node.keys)
+            varying.update(set(source.keys) - set(node.keys))
+    if not varying and not extrema:
+        return set()
+
+    tables = snapshot.table_map()
+    lookups, multiple, conditions = set(), set(), {}
+    for node in nodes.values():
+        scan = nodes[node.input] if isinstance(node, Filter) else node
+        if not isinstance(scan, Scan):
+            continue
+        table = tables[tables[scan.table].derived_from or scan.table]
+        # A pair of lookups with different restrictions can need two
+        # rows even when both scans project the entire primary key.
+        if node.predicate is not None:
+            aliases = {c.output: c.source for c in scan.columns + scan.predicate_columns}
+            if not expression_columns(node.predicate) <= aliases.keys():
+                multiple.add(table.name)
+            else:
+                test = rename_predicate(node.predicate, aliases)
+                if conditions.setdefault(table.name, test) != test:
+                    multiple.add(table.name)
+        if node is not scan:
+            continue
+        fields = {c.source for c in scan.columns}
+        output = {c.output for c in scan.columns}
+        if (not any(set(k.columns) <= fields for k in table.unique_keys)
+                or not varying.isdisjoint(output) and fixed.isdisjoint(output)):
+            multiple.add(table.name)
+        else:
+            lookups.add(table.name)
+    return lookups - multiple if multiple else set()
+
+
 def join_sample(snapshots: tuple[Snapshot, Snapshot], bound: RowBound) -> RowBound | None:
     """Try a group threshold, repeated reads or a joined UNION alternative.
 
@@ -150,6 +208,10 @@ def join_sample(snapshots: tuple[Snapshot, Snapshot], bound: RowBound) -> RowBou
         a, b = map(_union_reads, snapshots)
         if a and b:
             limits = {name: max(a[name], b[name]) for name in reads}
+    if len(reads.keys() - limits.keys()) >= 2:
+        # Try sharing lookups when several tables have repeated reads.
+        a, b = map(_shared_lookups, snapshots)
+        limits.update({name: 1 for name in a & b})
     sample = cap_table_rows(at_most_rows(bound, 2), limits)
     if any(table_rows(sample, t) < table_rows(bound, t) for s in snapshots for t in s.tables):
         return sample

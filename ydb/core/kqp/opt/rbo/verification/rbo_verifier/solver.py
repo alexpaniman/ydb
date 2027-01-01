@@ -220,7 +220,7 @@ class _ComparisonSolver:
             return None
         problem = self.problem
         if ((group := witness_search.joined_group(problem)) is not None
-                and (budget := self.budget.share(3, 3000)) is not None):
+                and (budget := self.budget.share(3, 4000)) is not None):
             answer = self._probe_mismatch("joined_group", group, budget)
             if answer and answer.status == "sat" and answer.values:
                 return self._classify(answer)

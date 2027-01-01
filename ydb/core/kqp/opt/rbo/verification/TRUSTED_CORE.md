@@ -5372,6 +5372,18 @@ an incomplete model or a failed search returns control to the full
 comparison. The [tests](ut/test_cli_budget.py) include a case that
 needs two rows even in a table read only once.
 
+For several repeated inputs, a global extremum or an average over
+subtotals suggests another small database. Try a single row for each
+lookup exposing a complete storage key in both plans. Keep room for
+two rows on the other inputs, including aliases with different filter
+conditions and a dimension whose grouping columns disappear in the
+second reduction. Try two distinct Decimal
+amounts and a NULL integer grouping column on a singleton table.
+The [group comparison test](ut/test_cli_budget.py) distinguishes
+ordinary equality from NULL-safe equality when reattaching a mean.
+The sample retains all predicates, hidden keys and input constraints.
+Its suggested NULLs and amounts occur only in a search for a mismatch.
+
 A direct comparison with a grouped `COUNT` can instead suggest a
 specific minimum group size from 3 to 16. The [row sampler](rbo_verifier/row_samples.py)
 prefers a scan that omits part of a key. Other tables get one slot,
