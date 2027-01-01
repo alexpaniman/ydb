@@ -154,6 +154,53 @@ class DoubleReductionTest(unittest.TestCase):
                         actual.add(f"{result.value.atom:016x}")
                 self.assertEqual(actual, expected, (op, numbers))
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_terminal_extrema_preserve_independent_payload_choices_without_visit_ranks(self):
+        nan2 = struct.unpack(">d", bytes.fromhex("fff800000000003a"))[0]
+        base = parse_snapshot(_raw("min"))
+        scan, group = base.plan.nodes
+        low, = group.aggregates
+        high = replace(low, output="other", function="max")
+        group = replace(group, aggregates=(low, high))
+        outputs = (low.output, high.output)
+        plan = replace(base, plan=replace(base.plan, nodes=(scan, group), output=outputs))
+        script = smt.Script()
+        db = relation.Database(plan, 4, script)
+        evaluator = relation.Evaluator(plan, db, Encoder(script, semantic_mode=base.semantic_mode))
+        rows = tuple(relation.Row(smt.TRUE, {"v": _payload(x)}) for x in (-0., 0., math.nan, nan2))
+        source = relation.Relation((plan.tables[0].column_map()["v"],), rows)
+        outcome, = evaluator.aggregates.floating_family(group, relation.single(source)).outcomes
+        self.assertEqual([c.bound for c in outcome.choices], [4, 4])
+        row, = outcome.relation.rows
+        # Select every combination of signed zeros and NaN payloads.
+        # Instantiate the two actual selector variables with the target
+        # positions. Verify all four free choices in one solver query.
+        matches = []
+        for pair in product((0, 1), (2, 3)):
+            pins = {c.term: smt.int_value(i) for c, i in zip(outcome.choices, pair, strict=True)}
+            selected = smt.and_(outcome.enabled, *(smt.eq(row.values[name].value, rows[i].values["v"].value)
+                                                   for name, i in zip(outputs, pair, strict=True)))
+            matches.append(smt.instantiate_choices(selected, pins))
+        script.assert_obligation(smt.not_(smt.and_(*matches)))
+        answer = smt_process.run_solver(SOLVER, script.render(timeout_ms=5000), 10)
+        self.assertEqual((answer.returncode, answer.stdout.strip(), answer.stderr), (0, "unsat", ""))
+
+    def test_visits_remain_for_distinct_flushes_sums_and_later_consumers(self):
+        plan = parse_snapshot(_raw("min"))
+        scan, group = plan.plan.nodes
+        minimum, = group.aggregates
+        distinct = replace(group, aggregates=(replace(minimum, distinct=True),))
+        first = Limit("first", group.id, Expr("literal", result_type="Uint64", nullable=False, value=1),
+                      None, "undefined")
+        cases = (_partial("min"), parse_snapshot(_raw("sum")),
+                 replace(plan, plan=replace(plan.plan, nodes=(scan, distinct))),
+                 replace(plan, plan=replace(plan.plan, nodes=(scan, group, first), root=first.id)))
+        for case in cases:
+            script = smt.Script()
+            evaluator = relation.Evaluator(case, relation.Database(case, 3, script),
+                                           Encoder(script, semantic_mode=case.semantic_mode))
+            self.assertFalse(evaluator.aggregates._only_extremum_choices(case.plan.nodes[1]))
+
     def test_sum_preserves_first_bits_and_admits_both_operand_orders(self):
         trait, = parse_snapshot(_raw("sum")).plan.nodes[-1].aggregates
         kernel = floating.Kernel(smt.Script())

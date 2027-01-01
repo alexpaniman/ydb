@@ -3119,12 +3119,23 @@ replace the current value. Thus only an extreme can survive, and choosing
 any extreme slot preserves its payload through the rest of the scan.
 This covers any reduction order without specifying a tie policy. Different
 extrema may choose independently, which can only make the universal check
-and disjointness replay harder. Proofs that erase input ordering or reuse
-an order-independent lookup exclude these reductions.
+and disjointness replay harder.
+
+The [explicit evaluator](rbo_verifier/aggregate_evaluation.py) can skip
+permuting a completed group when these independent winners are its only
+visit choices. For any visit, record each winning input slot. Conversely
+the original order and those preferred slots realize that exact tuple.
+Require exact keys, no DISTINCT, no flush and only total row-local
+consumers up to the bag result. Counts, integer sums, exact extrema
+and the compact integer AVG including its subtotal test depend only
+on the input multiset. The check excludes later windows, pages and
+other reductions that could observe the omitted visit.
 
 The [tests](ut/test_double_reduction.py) compare both extrema against
 an independent ordering on all triples drawn from NULL, both infinities,
 two finite nonzero numbers, both zeros and two distinct NaN payloads.
+They also check that the reduced encoding can jointly choose either
+zero as the minimum and either NaN as the maximum.
 
 ### Logical Double grouping and DISTINCT
 

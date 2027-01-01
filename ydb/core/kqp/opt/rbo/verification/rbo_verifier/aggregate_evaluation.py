@@ -11,8 +11,10 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Mapping
 
 from . import aggregate as aggregate_kernel, construction, decimal, floating, keys as key_facts, ordering, smt
+from .aggregate_types import stable_companion
 from .analysis import AnalyzedPlan
 from .database import Database
+from .effects import row_source
 from .errors import RelationError, RowConstructionLimit
 from .integral_average import integral_average_input
 from .ir import Aggregate, AggregateTrait, Column
@@ -22,7 +24,7 @@ from .rows import (
 )
 from .scalar import DecimalSumState, Encoder as ScalarEncoder, IntegralAverageState, Value
 from .sorting import visitation_family
-from .types import FLOAT_TYPES, INTEGER_TYPES
+from .types import FLOAT_TYPES, INTEGER_TYPES, is_exact_group_type
 from .value_transport import validated_decimal_sum_state as _validated_decimal_sum_state
 
 
@@ -163,6 +165,27 @@ class AggregateEvaluator:
             rows.append(replace(row, values=values))
         return replace(relation, rows=tuple(rows))
 
+    def _only_extremum_choices(self, node: Aggregate) -> bool:
+        """Tied winners are selectable directly in a terminal unordered group.
+
+        For any visit, each winning occurrence is a member of its extreme
+        class. Conversely, in the original order one independent preferred
+        slot per group and extremum realizes every such tuple of winners.
+        No DISTINCT mask, intermediate flush or later operator may see
+        the omitted visit. The compact integer AVG and its proper-subtotal
+        check depend only on the multiset, including for partial states.
+        """
+        ctx = self.context
+        snapshot = ctx.snapshot
+        if (snapshot.stage_graph is not None or snapshot.plan.subplans or node.may_flush
+                or row_source(ctx.nodes, snapshot.plan.root) is not node
+                or any(not is_exact_group_type(ctx.schemas[node.input][k].type) for k in node.keys)):
+            return False
+        return all(not t.distinct and not t.unwrap
+                   and (stable_companion(t) or t.integral_average
+                        or t.floating_reduction and t.function in {"min", "max"})
+                   for t in node.aggregates)
+
     def floating_family(self, node: Aggregate, source: RelationFamily) -> RelationFamily:
         """Share visitation and flush epochs within each aggregate arm.
 
@@ -184,7 +207,8 @@ class AggregateEvaluator:
         if source.sequence and all(t.distinct for t in node.aggregates if t.uses_floating_schedule):
             source = map_family(source, lambda r: Relation(r.columns, r.rows))
         original = source
-        source = visitation_family(source, self.scalar.script, f"{self.choice_scope}:visit:{node.id}")
+        if not self._only_extremum_choices(node):
+            source = visitation_family(source, self.scalar.script, f"{self.choice_scope}:visit:{node.id}")
         return RelationFamily(tuple(self._floating_outcome(node, visit, raw.relation)
                                     for visit, raw in zip(source.outcomes, original.outcomes, strict=True)))
 
