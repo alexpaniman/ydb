@@ -2008,6 +2008,16 @@ Either the probes have equal bags or each probe must reach every failure.
 Independent placement needs the latter implication on every checked side.
 The successful rows and Uint64 count headroom are separate obligations.
 
+For a grouped scalar, the [per-key argument](rbo_verifier/keyed_scalar.py)
+may compare producer counts after matching them to a covering input.
+Duplicating a count or adding NULL padding preserves the existence of
+a count above one if every group is represented at least once. For a
+producer check, the covering input can be the probes before a filter
+moved by the optimizer. The successful lookup values always use the real
+filter. For independent placement, first require coverage by the actual
+consumer. A contributing row proves coverage on a self-read only if its
+key fields match on every link, including the NULL policy.
+
 Both hypotheses evaluate the result expressions on the complete input
 to a blocking terminal sort, including rows later skipped by the page.
 This extra premise matters for a returned scalar. The ordinary proof

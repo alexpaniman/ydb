@@ -159,17 +159,40 @@ def _all_groups_probed(validated, site: GroupedProbe):
 class _Obligations:
     values: ValidatedPlan
     counts: ValidatedPlan
+    producer_join: Join | None = None
 
-    def counts_before_filter(self):
-        """Include discarded probes without changing the producing groups."""
-        snapshot = self.counts.snapshot
-        nodes = snapshot.plan.node_map()
-        join = nodes[snapshot.plan.root]
-        if not isinstance(join, Join) or not isinstance(source := nodes[join.left], Filter):
-            return None
-        nodes[join.id] = replace(join, left=source.input)
-        keep = _plan_descendants(nodes, join.id)
-        return ValidatedPlan(subquery_form(snapshot, nodes, keep, ()))
+    def failure_counts(self):
+        """Each view has a count above one exactly when this side fails."""
+        yield self.counts
+        if self.producer_join is None:
+            return
+        # Eager checks visit each produced group once. Matching a group
+        # repeatedly or adding NULL padding preserves the disjunction of
+        # failures if every group is represented at least once. An input
+        # before a pushed filter can supply this coverage even when the
+        # actual consumer skips some groups. Keep the values unchanged.
+        snapshot = self.values.snapshot
+        count, = self.counts.snapshot.plan.output
+        source = input_subtree(snapshot, snapshot.plan.node_map(), self.producer_join.id, (count,))
+        matched = ValidatedPlan(source)
+        for view in (matched, _counts_before_filter(matched)):
+            if view is not None:
+                root = view.snapshot.plan.root
+                join = view.snapshot.plan.node_map()[root]
+                if _all_groups_probed(view, GroupedProbe(join, root, count)):
+                    yield view
+
+
+def _counts_before_filter(counts):
+    """Include discarded probes without changing the producing groups."""
+    snapshot = counts.snapshot
+    nodes = snapshot.plan.node_map()
+    join = nodes[snapshot.plan.root]
+    if not isinstance(join, Join) or not isinstance(source := nodes[join.left], Filter):
+        return None
+    nodes[join.id] = replace(join, left=source.input)
+    keep = _plan_descendants(nodes, join.id)
+    return ValidatedPlan(subquery_form(snapshot, nodes, keep, ()))
 
 
 def _obligations(form, join, group, count, bound, *, producer=False):
@@ -190,7 +213,7 @@ def _obligations(form, join, group, count, bound, *, producer=False):
         return None
     root = group.id if producer else join.id
     counts = input_subtree(snapshot, snapshot.plan.node_map(), root, (count,))
-    return _Obligations(form, ValidatedPlan(counts))
+    return _Obligations(form, ValidatedPlan(counts), join if producer else None)
 
 
 def _implied_gate(validated, nodes, sub, consumer):
@@ -299,6 +322,11 @@ def _lookup(validated, checked, column, bound, timing, raw_guard):
     nodes[checked.id] = replace(checked, columns=columns)
     cleared = subquery_form(validated.snapshot, nodes, nodes.keys(), ())
     form = expand_lateral_joins(ValidatedPlan(cleared))
+    if timing == "independent":
+        # The consumer hypothesis reads every match before any test
+        # of the scalar. Only here can we drop the read conditions.
+        if not _all_groups_probed(form, replace(site, conditions=())):
+            return None
     if timing is None:
         if not _all_groups_probed(form, site):
             return None
@@ -338,7 +366,7 @@ def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None, prefi
     """A timing hypothesis belongs exclusively to the conditional diagnostic."""
     if not any(guarded_columns(s.plan) for s in originals):
         return False
-    if timing not in (None, "producer", "consumer") or any(s.semantic_mode or s.stage_graph for s in originals):
+    if timing not in (None, "producer", "consumer", "independent") or any(s.semantic_mode or s.stage_graph for s in originals):
         return False
     # The compared input bags may already have lost the terminal sort
     # and slice. Check demand at the original filter on each side.
@@ -368,7 +396,8 @@ def keyed_scalar_equivalent(left, right, bound, originals, *, timing=None, prefi
                 maximum = input_cardinality_bound(counts.snapshot, counts.snapshot.plan.root, bound, counts.schemas)
                 if maximum is None or maximum > prefix:
                     return False
-        return _same_bag(a.counts, b.counts, bound) and _same_bag(a.values, b.values, bound)
+        return (_same_bag(a.values, b.values, bound)
+                and any(_same_bag(x, y, bound) for x in a.failure_counts() for y in b.failure_counts()))
     except SnapshotError:
         return False
 
@@ -461,7 +490,7 @@ def _guarded_bags(left, right, bound, originals, sites: dict[Side, ScalarGuard])
         # the existence of a failure for both raw and matched guards.
         for side, checked, other in (("after", b, a), ("before", a, b)):
             if side in sites:
-                wider = checked.counts_before_filter()
+                wider = _counts_before_filter(checked.counts)
                 if wider is not None and _same_bag(wider, other.counts, bound):
                     return True
         return False

@@ -302,7 +302,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         normalize = filter_after_attachment if timing == "producer" else _consumer_inputs
         plans = {"before": normalize(left), "after": normalize(right)}
         sites = {k: _sites(v) for k, v in plans.items()}
-        if fixed_timing and keyed_scalar_equivalent(*plans.values(), bound, demand_roots, timing=timing):
+        if keyed_scalar_equivalent(*plans.values(), bound, demand_roots, timing=timing):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.KEYED_DEMAND.code}
         if _structural(plans, sites, timing, bound):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.SCALAR_DEMAND.code}

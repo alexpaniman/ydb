@@ -922,6 +922,45 @@ class AssignedScalarTests(unittest.TestCase):
 
 
 class KeyedScalarTests(unittest.TestCase):
+    @staticmethod
+    def self_read(snapshot, source="p"):
+        probe, lookup, *rest = snapshot.plan.nodes
+        outer, inner = snapshot.tables
+        table = replace(outer, columns=(*outer.columns, inner.columns[1]))
+        lookup = replace(lookup, table=table.name, columns=(ScanColumn(source, "k"), ScanColumn("v", "v")))
+        return replace(snapshot, plan=replace(snapshot.plan, nodes=(probe, lookup, *rest)), tables=(table,))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_eager_counts_can_use_a_covering_probe_before_the_gate(self):
+        from native_adapter.scalar_demand import _sites
+        from native_adapter.scalar_timing import _problem
+
+        gate = Expr("lt", (col("z"), Expr("literal", result_type="Int64", nullable=False, value=3)))
+        a, b = map(self.self_read, pair(domain=False, gate=gate))
+        for left, right, side in ((a, b, "before"), (b, a, "after")):
+            proof = verify_timing(left, right, a, 10**18, SOLVER, 5000, 5000, "producer", structural_only=True)
+            self.assertEqual(proof["proof_method"], "keyed_scalar_demand_congruence")
+            for mode in ("consumer", "independent"):
+                hit = verify_timing(left, right, a, 2, SOLVER, 5000, 5000, mode)
+                self.assertEqual(hit["witness_error_side"], side)
+            plans = {"before": ValidatedPlan(left), "after": ValidatedPlan(right)}
+            sites = {k: _sites(v) for k, v in plans.items()}
+            problem, branches, _ = _problem(plans, sites, 2, "producer", 5000, errors_only=False)
+            checks = verify.query_diagnostic_obligations(problem, branches, SOLVER, 5000)
+            self.assertEqual([q.status for q in checks], ["unsat", "unsat"])
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_a_second_column_on_the_same_scan_does_not_cover_the_keys(self):
+        for source in ("p", "z"):
+            a, b = (self.self_read(s, source) for s in pair(domain=False))
+            for mode in ("independent", "producer"):
+                result = verify_timing(a, b, a, 10**18, SOLVER, 5000, 5000, mode)
+                if source == "p":
+                    self.assertEqual(result["status"], "VERIFIED_BOUNDED_CONDITIONAL")
+                else:
+                    self.assertEqual(result["witness_error_side"], "after")
+                    self.assertEqual(len(result["witness"]["P"]), 2)
+
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_limit_zero_requires_total_inputs_even_with_an_empty_result(self):
         for unique, ordered in product((False, True), repeat=2):
