@@ -1,6 +1,8 @@
 """Compare bags after reconstructing the inputs of split aggregates."""
 
 from .aggregate_inputs import direct_scan_group
+from .effects import row_source, total_scan
+from .evidence import Step, step
 from .integral_average import integral_average_input
 from .ir import Aggregate
 from .logical_congruence import proven_observation
@@ -42,6 +44,48 @@ def _stable_split(original, collapsed, bound):
             if not inputs.stable(trait):
                 return False
     return True
+
+
+def _independent_visits(side) -> bool:
+    """At most one ordinary arithmetic tree. Each DISTINCT has its own visit."""
+    plan = side.direct.snapshot.plan
+    group = side.group
+    nodes = plan.node_map()
+    if (not group.uses_floating_schedule or row_source(nodes, plan.root) is not group
+            or not total_scan(row_source(nodes, group.input))):
+        return False
+    ordinary = 0
+    for trait in group.aggregates:
+        if trait.function == "stddev_samp" or trait.integral_average and trait.output in side.unstable:
+            return False
+        # Two ordinary sums can share a tree before the split but have
+        # independent trees afterwards. Preserve this joint restriction.
+        if trait.floating_reduction and trait.function in {"sum", "avg"} and not trait.distinct:
+            ordinary += 1
+    return ordinary <= 1
+
+
+def split_reduction_visits(before, after, row_bound) -> Step | None:
+    """Match the operation traces of complete, unstaged UNION ALL splits.
+
+    Graft each partial sum tree into the final tree in place of its state.
+    No real leaf is duplicated or lost. The direct group can visit those
+    leaves in tree order. Conversely the split can use a single flush,
+    retaining that tree and having only one non-padding final contribution.
+    Exact counts, independent representative choices and private input
+    visits are necessary for the construction to work for all lanes at once.
+    """
+    from .double_reductions import match_double_groups
+    if not any(isinstance(n, Aggregate) and n.phase == "final"
+               for s in (before, after) for n in s.snapshot.plan.nodes):
+        return None
+    groups = match_double_groups(before, after, row_bound)
+    if groups is None or not all(_independent_visits(s) for s in groups):
+        return None
+    a, b = groups
+    return step("split_reduction_visits", before=a.group.id, after=b.group.id,
+                functions=tuple(t.function for t in a.group.aggregates),
+                distinct=tuple(t.output for t in a.group.aggregates if t.distinct))
 
 
 def split_aggregate_observation(before, after, row_bound, *, exact_avg_inputs=False):

@@ -172,6 +172,31 @@ class LogicalAggregateInputsTest(unittest.TestCase):
 
         self.plans = {"before": plan(group), "after": plan(unique, outer), "anchor": plan(group)}
 
+    def _separate_sums(self):
+        """One shared visit becomes two independent visits, losing a correlation."""
+        self._double_sum_plans()
+        plan = self.plans["before"]
+        scan, group = plan.plan.nodes
+        first = replace(group.aggregates[0], distinct=False)
+        total, other = traits = (first, replace(first, output="other"))
+        output = ("k", total.output, other.output)
+        before = replace(plan, plan=Plan((scan, replace(group, aggregates=traits)), group.id, output, ()))
+        null = Expr("null", result_type="Double", nullable=True)
+        nodes = [scan]
+        arms = []
+        for trait in traits:
+            partial = replace(group, id=trait.output, aggregates=(trait,), phase="intermediate")
+            columns = (Projection("k", col("k")), *(Projection(t.output, col(t.output) if t == trait else null)
+                                                     for t in traits))
+            pad = Project("pad_" + trait.output, partial.id, columns, False)
+            nodes.extend((partial, pad))
+            arms.append(UnionInput(pad.id, output))
+        union = UnionAll("u", tuple(arms), output, False)
+        final = replace(group, input=union.id, phase="final", aggregates=tuple(replace(t, input=t.output) for t in traits))
+        project = Project("p", final.id, tuple(Projection(k, col(k)) for k in output), False)
+        after = replace(plan, plan=Plan((*nodes, union, final, project), project.id, output, ()))
+        self.plans = {"before": before, "after": after, "anchor": before}
+
     def _routed_moments(self):
         before = replace(self.before, unordered_result=True,
                          plan=replace(self.before.plan, nodes=self.before.plan.nodes[:-1], root=self.group.id))
@@ -239,9 +264,17 @@ class LogicalAggregateInputsTest(unittest.TestCase):
         failed = self.check("verify-reduction-schedules", *self.args, "--rows", "2", status="UNKNOWN")
         self.assertNotIn("schedule_independent_projection", failed)
 
+    def test_private_expansion_has_an_unconditional_visit_correspondence(self):
+        self._double_sum_plans()
+        report = self.check("verify", *self.args, "--rows", str(10**18), "--solver", "unused", status="VERIFIED_BOUNDED")
+        self.assertEqual(report["proof_method"], "logical_distinct_reduction")
+        self.assertEqual(report["proof_obligation"], "outcome_language_equality")
+        self.assertNotIn("restricted_proofs", report)
+        self.assertNotIn("conditional_proof", report)
+
     @unittest.skipUnless(os.environ.get("RBO_Z3"), "requires RBO_Z3")
     def test_unresolved_double_row_check_separates_key_and_conditional_proof(self):
-        self._double_sum_plans()
+        self._separate_sums()
         args = [*self.args, "--rows", "2", "--solver", os.environ["RBO_Z3"]]
         report = self.check("verify", *args, status="UNKNOWN")
         self.assertEqual(report["schedule_independent_projection"]["positions"], [0])
@@ -295,7 +328,7 @@ class LogicalAggregateInputsTest(unittest.TestCase):
                 self.assertNotIn("schedule_independent_projection", failed)
 
     def test_double_limit_recheck_preserves_existing_restrictions_and_original_verdict(self):
-        self._double_sum_plans()
+        self._separate_sums()
         args = [*self.args, "--rows", str(10**18), "--max-key-rows", "sales:k=5",
                 "--integer-range", "sales.k=-3..7", "--solver", "unused"]
         report = self.check("verify", *args, status="UNKNOWN")

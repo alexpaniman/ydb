@@ -1,7 +1,7 @@
 """Unstaged split Double reductions retain distinct sets and partial AVG counts."""
 
 from dataclasses import replace
-from itertools import product
+from itertools import permutations, product
 import subprocess
 import unittest
 
@@ -18,7 +18,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.reduction_projection import 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_evaluation import AggregateEvaluator
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Outcome, Relation, RelationFamily, Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation, split_reduction_visits
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
 )
@@ -170,7 +170,7 @@ class DoubleSplitTest(unittest.TestCase):
             for changed in (swapped, wider):
                 self.assertIsNone(logical_reductions(a, changed, a, 10**18).schedule_proof())
 
-    def test_partial_result_and_joint_schedules_are_separate_from_a_full_proof(self):
+    def test_independent_results_and_matched_visits_make_different_claims(self):
         pair = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double")
         for (a, b), expected in ((pair, ("group", "merged")), (pair[::-1], ("merged", "group"))):
             check = logical_reductions(a, b, pair[0], 2)
@@ -182,8 +182,10 @@ class DoubleSplitTest(unittest.TestCase):
             self.assertEqual((site["before"], site["after"]), expected)
             self.assertEqual([(t["function"], t["distinct"]) for t in site["double_group_traits"]],
                              [("count", True), ("avg", False)])
-            self.assertIsNone(build_transformation_pair_problem(
-                a, b, 2, observation_snapshot=pair[0], structural_only=True))
+            proof = build_transformation_pair_problem(
+                a, b, 2, observation_snapshot=pair[0], structural_only=True)
+            self.assertEqual(proof.proof_method, "logical_split_reduction_visits")
+            self.assertEqual(proof.formula_metadata()["input_semantic_mode"], a.semantic_mode)
             sides = tuple(map(ValidatedPlan, (a, b)))
             self.assertIsNone(independent_projection(sides, 2, ((2, True, False),), require_all=False))
             self.assertEqual(independent_projection(sides, 2, ((1, True, False),), require_all=False), [0, 1])
@@ -211,7 +213,7 @@ class DoubleSplitTest(unittest.TestCase):
             self.assertIsNone(double_group_proof(a, b, a, 1, 2000, "unused"))
             self.assertIsNone(double_group_proof(a, _restrict(pair[1], 4.), a, 10**18, 2000, "unused"))
 
-    def test_presence_through_aliases_but_no_filter_on_hidden_bits(self):
+    def test_filter_on_hidden_bits_needs_matched_visits(self):
         pair = split_distinct_pair(True, average=True, source_type="Double", argument_type="Double", distinct="sum")
         named = []
         for s in pair:
@@ -228,7 +230,8 @@ class DoubleSplitTest(unittest.TestCase):
             having = Filter("having", "alias", predicate)
             a, b = [_append(s, having, ("key",)) for s in named]
             proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
-            self.assertEqual(proof is not None, expected)
+            self.assertEqual(proof.proof_method, "logical_reduction_projection" if expected
+                             else "logical_split_reduction_visits")
             check = logical_reductions(a, b, a, 10**18)
             self.assertIsNotNone(check.schedule_proof())
             self.assertEqual(check.prove_projection() is not None, expected)
@@ -262,6 +265,42 @@ class DoubleSplitTest(unittest.TestCase):
             check = logical_reductions(left, right, left, 2)
             self.assertIsNone(check.schedule_proof())
             self.assertIsNone(check.prove_projection())
+            self.assertIsNone(split_reduction_visits(ValidatedPlan(left), ValidatedPlan(right), 2))
+
+    def test_ordinary_trees_cannot_be_split_into_independent_visits(self):
+        a, b = split_distinct_pair(False, source_type="Double", argument_type="Double", distinct="sum")
+        for bound in (2, 10**18):
+            self.assertIsNotNone(split_reduction_visits(ValidatedPlan(a), ValidatedPlan(b), bound))
+        # Delete the DISTINCT on both sides. A single input order and
+        # merge tree now serve both sums on the direct side only.
+        first, second = a.plan.node_map()["group"].aggregates
+        direct = _change(a, "group", aggregates=(replace(first, distinct=False), second))
+        b = _change(b, "left", input="a")
+        split = replace(b, plan=replace(b.plan, nodes=tuple(n for n in b.plan.nodes if n.id != "pairs")))
+        for x, y in ((direct, split), (split, direct)):
+            self.assertIsNone(split_reduction_visits(ValidatedPlan(x), ValidatedPlan(y), 3))
+            self.assertIsNone(build_transformation_pair_problem(x, y, 3, observation_snapshot=direct,
+                                                                structural_only=True))
+
+    def test_cover_every_tree_on_four_leaves_including_a_null(self):
+        def trees(items):
+            if len(items) == 1:
+                yield items[0]
+            for i in range(1, len(items)):
+                for x, y in product(trees(items[:i]), trees(items[i:])):
+                    yield x if y is None else y if x is None else (x, y)
+
+        for items in ((0, 1, 2, 3), (0, 1, None, 2), (None, None)):
+            direct, split = set(), set()
+            for order in permutations(items):
+                direct.update(trees(order))
+                for boundary in product((False, True), repeat=len(items) - 1):
+                    cuts = [0, *(i for i, cut in enumerate(boundary, 1) if cut), len(order)]
+                    partials = [trees(order[i:j]) for i, j in zip(cuts, cuts[1:])]
+                    for states in product(*partials):
+                        for visit in permutations(states):
+                            split.update(trees(visit))
+            self.assertEqual(direct, split)
 
     def test_partial_averages_add_sums_and_counts_before_division(self):
         mean, = parse_snapshot(double_average()).plan.nodes[-1].aggregates
@@ -308,6 +347,9 @@ class DoubleSplitTest(unittest.TestCase):
             a, b = map(ValidatedPlan, pair)
             self.assertEqual(split_aggregate_observation(a, b, 1), "bag")
             self.assertIsNone(split_aggregate_observation(a, b, 2))
+            for x, y in ((a, b), (b, a)):
+                self.assertIsNotNone(split_reduction_visits(x, y, 10**18))
+                self.assertIsNone(split_reduction_visits(x, y, 1 << 64))
             left, right = map(ValidatedPlan, map(_restrict, pair))
             for before, after in ((left, right), (right, left)):
                 self.assertEqual(split_aggregate_observation(before, after, 2), "bag")

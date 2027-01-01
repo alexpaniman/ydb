@@ -311,10 +311,12 @@ class LogicalComparison:
 
         if not self.can_lift_bag_proof:
             return None
-        from .split_aggregate import split_aggregate_observation
+        from .split_aggregate import split_aggregate_observation, split_reduction_visits
         result = split_aggregate_observation(*self.inputs, bound)
         if proof := self._input_proof(Method.SPLIT_AGGREGATE, result):
             return proof
+        if has_schedule and (check := split_reduction_visits(*self.inputs, bound)):
+            return self._input_proof(Method.SPLIT_VISITS, "bag", children=(check,))
         # Defer the second orientation until the usual fast paths miss.
         return self._prove_directed_bags(reverse=True)
 

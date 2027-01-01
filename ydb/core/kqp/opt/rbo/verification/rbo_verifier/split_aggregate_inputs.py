@@ -268,8 +268,9 @@ def _collapse(validated):
 def collapse_for_bag_proof(validated: ValidatedPlan) -> ValidatedPlan | None:
     """Expose the input bag of each aggregate, never its visitation order.
 
-    Every retained reduction still needs a stability proof. Discarding an
-    unobserved one also requires checking its errors and NULL behavior.
+    Every retained reduction still needs stability or a correspondence
+    of its visits. Discarding an unobserved one also requires checking
+    its errors and NULL behavior.
     """
     if validated.snapshot.stage_graph is not None:
         return None

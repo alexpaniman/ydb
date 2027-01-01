@@ -113,6 +113,10 @@ class Method(_Entry):
         "logical_split_aggregate_congruence", "split_aggregate",
         "Match direct and split reductions, checking the state, grouping and allowed schedules.",
     )
+    SPLIT_VISITS = (
+        "logical_split_reduction_visits", "split_aggregate",
+        "Match each independent arithmetic tree across private partial aggregates and their final merge.",
+    )
     CHECKED_CONCAT = (
         "logical_checked_concat_congruence", "logical_proofs",
         "Match checked concatenations and prove that the rewrite preserves observable failures.",

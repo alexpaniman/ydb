@@ -6285,6 +6285,32 @@ possible addition then combines two identical values. Larger sums could
 round differently. The [tests](ut/test_double_split.py) cover changed
 filters, extra deduplication keys, incorrect state sources and empty groups.
 
+For a complete logical split there is also a
+[visit correspondence](rbo_verifier/split_aggregate.py). It requires a
+total scan, exact grouping keys, row-local consumers and the same complete
+list of typed reductions after reconstruction. Each DISTINCT has its own
+private visit. At most one ordinary Double SUM or AVG may observe an
+arithmetic tree. Splitting two ordinary sums could lose a correlation
+between their input orders. Any accompanying integer AVG must still pass
+its own stability check. This rule excludes Welford states and staged plans.
+
+For each group, graft the partial addition trees into the final tree at
+the leaves carrying their states. Skip NULL padding. The reconstructed
+direct visit can use the leaves in that order, with exactly those additions
+and operand orders. Disjoint groups can be visited as consecutive blocks,
+with their trees joined above the roots. Each such joining step has an
+empty side for any given group. AVG transports sums and exact counts and
+performs just one division. A tied MIN or MAX keeps a member of its winning
+class. For DISTINCT the [representative construction](#logical-double-grouping-and-distinct)
+applies to the entire visit.
+
+Conversely choose one flush epoch in each private branch and use the direct
+tree inside it. Each final reduction sees at most one non-padding state
+per group. A winning payload can be selected in the partial and again at
+the final group. The private visits are independent, and the final padding
+cannot couple them. This proves equality of the modeled outcome languages.
+It gives no guarantee that two independent executions round alike.
+
 An integer AVG can occur with any of these reductions. Bound its count
 below 2⁶⁴ and check [both signs of each proper subtotal](rbo_verifier/aggregate_stability.py).
 An ordinary argument can repeat up to the group bound. A DISTINCT argument
