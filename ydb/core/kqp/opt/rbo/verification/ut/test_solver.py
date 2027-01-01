@@ -92,6 +92,42 @@ class ModelProtocolTest(unittest.TestCase):
         prefix = "(set-option :tactic.default_tactic smt)\n"
         self.assertEqual(commands(True), [prefix + formula for formula in commands(False)])
 
+    def test_diagnostic_model_search_can_only_supply_a_timely_complete_candidate(self):
+        script = smt.Script()
+        flag = script.fresh_constant("live", smt.BOOL)
+        problem = one_query(script, flag)
+        branch = problem.semantic_mismatch
+        probe = problem.probe(branch)
+
+        def find(response, exit_code=0, *, target=probe, late=False):
+            with mock.patch.object(smt_process.time, "monotonic", return_value=0) as clock:
+                def respond(*args):
+                    if late:
+                        clock.return_value = 10
+                    return subprocess.CompletedProcess([], exit_code, response, "")
+
+                with mock.patch.object(smt_process, "run_solver", side_effect=respond) as run:
+                    answer = smt_process.query_obligation(
+                        target, "unused", (flag,), smt_process.SolverBudget.start(1000), branch, search_model=True)
+                    run.assert_called_once()
+                    self.assertIn("(get-value", run.call_args.args[1])
+                    return answer
+
+        sat = f"sat\n(({flag.atom} true))"
+        self.assertEqual(find(sat).values, {flag.atom: True})
+        with self.assertRaisesRegex(SolverError, "diagnostic probe"):
+            find(sat, target=problem)
+        unavailable = '\n(error "line 13 column 2: model is not available")'
+        for answer in (find(sat, late=True), find("unsat"), find("unknown"),
+                       find("unsat" + unavailable, 1), find("unknown" + unavailable, 1)):
+            self.assertEqual(answer.status, "unknown")
+            self.assertEqual(answer.values, {})
+            self.assertIs(answer.evidence, smt_process.QueryPhase.CHECK)
+        for output in ('unsat\n(error "invalid expression")', 'sat', 'sat\n((unexpected true))',
+                       'unsat\n((x true))', 'unknown\nunsat'):
+            with self.subTest(output=output), self.assertRaises(SolverError):
+                find(output)
+
     def test_only_the_requested_symbols_at_their_declared_sorts_are_accepted(self):
         script = smt.Script()
         present = script.fresh_constant("present", smt.BOOL)

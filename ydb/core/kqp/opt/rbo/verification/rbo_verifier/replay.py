@@ -64,7 +64,8 @@ def sample_input(problem: Problem, solver: str | Path, budget: SolverBudget, hin
     guards, choices and function interpretations under the usual contract.
     """
     probe = MismatchBranch("sample_counts", hint)
-    answer = smt_process.query_obligation(problem.probe(probe), solver, problem.witness_values(), budget, probe)
+    answer = smt_process.query_obligation(problem.probe(probe), solver, problem.witness_values(),
+                                         budget, probe, search_model=True)
     if answer.status != "sat" or not answer.values:
         return None
     try:
@@ -144,7 +145,8 @@ def confirm_scalar_separation(
         if part is None or part.remaining_ms() == 0:
             continue
         branch = MismatchBranch("separate_scalar_results", smt.and_(claim, hint))
-        candidate = smt_process.query_obligation(problem.probe(branch), solver, observations, part, branch)
+        candidate = smt_process.query_obligation(problem.probe(branch), solver, observations, part, branch,
+                                                 search_model=True)
         if candidate.status != "sat" or text_witness_error(problem, candidate.values):
             continue
         pins = input_constraints(problem, candidate.values)
@@ -283,6 +285,7 @@ class _Search:
         branch = MismatchBranch(name, smt.and_(self.predicate, facts, self.hash_facts, *hints))
         answer = smt_process.query_obligation(
             self.problem.probe(branch), self.solver, self.observations, self.budget, branch,
+            search_model=not ground,
         )
         return _Trial(answer, ground)
 
@@ -380,6 +383,7 @@ class _Search:
             branch = MismatchBranch(hint.kind.value, smt.and_(hint.predicate, decodable))
             feasible = smt_process.query_obligation(
                 problem.probe(branch), self.solver, self.observations, self.budget, branch,
+                search_model=True,
             )
             return _Trial(feasible, False)
         moment = hint.kind in (SearchKind.INTEGER_MEAN, SearchKind.DEVIATION)

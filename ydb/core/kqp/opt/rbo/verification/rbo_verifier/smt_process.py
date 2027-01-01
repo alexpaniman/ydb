@@ -186,8 +186,19 @@ def query_obligation(
     *,
     witness_errors: tuple[smt.Term, smt.Term] | None = None,
     direct_smt: bool = False,
+    search_model: bool = False,
 ) -> SolverQuery:
-    """Run one check, deferring model creation until an on-time SAT answer."""
+    """Proof attempts require a clean check before any model request.
+
+    In diagnostic model search, request an available projection in the
+    same process. Keep lazy projections and separate check deadlines on
+    the regular path. Neither search path can return UNSAT.
+    """
+    if search_model and not problem.diagnostic_only:
+        raise SolverError("model search requires a diagnostic probe")
+    if search_model and requested and not callable(requested) and check_limit_ms is None:
+        return _read_model(problem, solver, requested, budget, branch, witness_errors,
+                           direct_smt=direct_smt, confirmed_sat=False)
     try:
         first = _execute(problem, solver, budget, branch, check_limit_ms=check_limit_ms, direct_smt=direct_smt)
     except ProcessDeadlineExceeded as error:
@@ -202,6 +213,8 @@ def query_obligation(
             {},
             f"solver returned {status.upper()} after the global solver deadline",
         )
+    if search_model and status == "unsat":
+        return SolverQuery("unknown", {}, "no model from candidate search")
     if status == "unsat" or not requested:
         return SolverQuery(status, {})
     if callable(requested):
@@ -212,6 +225,21 @@ def query_obligation(
         except ListWitnessError as error:
             return SolverQuery.missing_model(str(error))
 
+    return _read_model(problem, solver, requested, budget, branch, witness_errors,
+                       direct_smt=direct_smt, confirmed_sat=True)
+
+
+def _read_model(
+    problem: Problem,
+    solver: str | Path,
+    requested: tuple[smt.Term, ...],
+    budget: SolverBudget,
+    branch: MismatchBranch,
+    witness_errors: tuple[smt.Term, smt.Term] | None,
+    *,
+    direct_smt: bool,
+    confirmed_sat: bool,
+) -> SolverQuery:
     # Read the status of the same model as the witness rows. An exact
     # directional branch already supplies it without extra SMT terms.
     flags = ()
@@ -222,15 +250,23 @@ def query_obligation(
 
     projection = tuple(dict.fromkeys(requested)) + flags
     try:
-        second = _execute(problem, solver, budget, branch, projection=projection, direct_smt=direct_smt)
+        process = _execute(problem, solver, budget, branch, projection=projection, direct_smt=direct_smt)
     except ProcessDeadlineExceeded as error:
+        if not confirmed_sat:
+            return SolverQuery("unknown", {}, str(error))
         return SolverQuery.missing_model(f"counterexample found, but {error}")
-    responses = _responses(second.stdout)
+    responses = _responses(process.stdout)
+    if responses and not confirmed_sat and responses[0] in ("unknown", "unsat"):
+        _check_no_model(process, responses)
+        return SolverQuery("unknown", {}, "no model from candidate search")
     if responses and responses[0] == "unknown":
-        return SolverQuery.missing_model(_model_unknown_reason(second, responses))
-    _ensure_clean(second)
+        _check_no_model(process, responses)
+        return SolverQuery.missing_model("counterexample found, but solver returned unknown while extracting its model")
+    _ensure_clean(process)
     values = _model_values(responses, projection)
     if budget.remaining_ms() == 0:
+        if not confirmed_sat:
+            return SolverQuery("unknown", {}, "candidate model arrived after the global solver deadline")
         return SolverQuery.missing_model("counterexample found, but its model arrived after the global solver deadline")
     side = None
     if flags:
@@ -286,16 +322,16 @@ def _single_status(process: subprocess.CompletedProcess[str]) -> str:
     return responses[0]
 
 
-def _model_unknown_reason(
+def _check_no_model(
     process: subprocess.CompletedProcess[str],
     responses: list[smt.SExpr],
-) -> str:
-    """Accept only a clean UNKNOWN or the expected unavailable-model error."""
+) -> None:
+    """Accept only a bare status or the expected unavailable-model error."""
 
     if process.stderr.strip():
         raise SolverError(_diagnostic(process))
     trailing = responses[1:]
-    clean_unknown = process.returncode == 0 and not trailing
+    clean_status = process.returncode == 0 and not trailing
     unavailable_model = (
         process.returncode in {0, 1}
         and len(trailing) == 1
@@ -309,11 +345,10 @@ def _model_unknown_reason(
             or "unavailable" in trailing[0][1].lower()
         )
     )
-    if not clean_unknown and not unavailable_model:
+    if not clean_status and not unavailable_model:
         raise SolverError(
             "unexpected response while extracting a SAT model: " + _diagnostic(process)
         )
-    return "counterexample found, but solver returned unknown while extracting its model"
 
 
 def _diagnostic(process: subprocess.CompletedProcess[str]) -> str:

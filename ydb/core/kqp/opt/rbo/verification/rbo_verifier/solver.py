@@ -86,7 +86,8 @@ class _ComparisonSolver:
             witness_errors=self.problem.witness_errors,
         )
 
-    def _probe_mismatch(self, name: str, hint: smt.Term, budget: SolverBudget) -> SolverQuery | None:
+    def _probe_mismatch(self, name: str, hint: smt.Term, budget: SolverBudget, *,
+                        decide: bool = False) -> SolverQuery | None:
         """A probe must establish the same difference, including the model domain."""
         problem = self.problem
         predicate = problem.candidate_predicate(hint)
@@ -95,7 +96,7 @@ class _ComparisonSolver:
         branch = MismatchBranch(name, predicate)
         return smt_process.query_obligation(
             problem.probe(branch), self.solver, self._model_values(), budget, branch,
-            witness_errors=problem.witness_errors,
+            witness_errors=problem.witness_errors, search_model=not decide,
         )
 
     def _classify(self, answer: SolverQuery) -> SolverQuery:
@@ -170,7 +171,7 @@ class _ComparisonSolver:
             witness = replay.confirm_witness(problem, self.solver, self.requested, self.budget)
             if witness is not None:
                 return witness
-        elif (witness := self._probe_mismatch("in_domain_mismatch", smt.TRUE, self.budget)) is not None:
+        elif (witness := self._probe_mismatch("in_domain_mismatch", smt.TRUE, self.budget, decide=True)) is not None:
             if witness.status == "sat" or witness.evidence is QueryPhase.SAT_WITHOUT_MODEL:
                 return self._classify(witness)
             if witness.status == "unsat":

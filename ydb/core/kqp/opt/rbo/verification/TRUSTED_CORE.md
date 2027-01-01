@@ -186,6 +186,25 @@ Preferred branches together must find exactly the same differences.
 Sufficient checks may fail on equivalent plans, so a failed check
 cannot justify a counterexample.
 
+### Retrieving a candidate model
+
+The [solver interface](rbo_verifier/smt_process.py) checks ordinary proof
+queries for a clean, timely status before requesting any model. Some
+diagnostic probes are used exclusively to seek a witness. When their
+model projection is ready, a single solver process can issue both
+`check-sat` and `get-value`. A timely SAT with all requested values passes
+the same protocol checks as a separately requested model. This saves
+repeating the search. Model search requires a diagnostic probe and can
+never return UNSAT. An unavailable model after UNSAT or UNKNOWN conveys
+no conclusion. Unexpected errors still fail the protocol. Lazy List
+projections keep the separate status check.
+
+The caller still checks what the probe asserted. A hint on the exact
+in-domain mismatch may exhibit a difference. A count estimate or an
+abstract comparison can only propose an input for the ordinary replay
+checks. [Protocol tests](ut/test_solver.py) cover stale, incomplete and
+malformed responses and reject using this mode on a proof query.
+
 ### Which plan failed?
 
 `witness_error_side` describes a difference already established by
