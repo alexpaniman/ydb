@@ -651,6 +651,17 @@ python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
   larger bound. See `captured.skipped` for invalid edits, changes to
   output types and cases without a structural proof.
 
+For binary64, a structural proof may match executions while the
+explicit test requires agreement across every pair of independent
+schedules. On an inconclusive cross-check, `abstract_outcome_check`
+compares the sets of modeled results at `--rows`. It checks all domain
+exclusions and requires both plans to admit an execution. For instance,
+two sorts can allow the same ties but return different row orders in
+independent runs. `ABSTRACT_OUTCOMES_EQUAL` explains this kind of gap.
+The model may admit additional floating-point schedules, so equality
+of these sets alone cannot prove the two real programs equivalent.
+The diagnostic leaves the verdicts, counts and exit status unchanged.
+
 An inconclusive NULL policy edit can also get a `join_key_check`.
 An `arbitrary_key_pair` compares the two match conditions on one
 unconstrained row per input using the actual key types. If those can

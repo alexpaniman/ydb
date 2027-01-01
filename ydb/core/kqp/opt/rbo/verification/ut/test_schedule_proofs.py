@@ -779,13 +779,13 @@ class ScheduleProofTest(unittest.TestCase):
                                      ordinals=tuple(fresh(smt.INT) for _ in rows))
 
         left, right = sequence("a"), sequence("b")
-        aligned = ordinal_proof.aligned_sequences(left, right, scalar)
+        aligned = ordinal_proof.aligned_sequences(left, right)
         exact = relation.sequence_equal(left, right, scalar)
         # No input assumptions, including no ordinal range or uniqueness.
         query = one_query(script, smt.and_(aligned, smt.not_(exact)))
         result = verify.query_solver(query, SOLVER, timeout_ms=5000)
         self.assertEqual(result.status, "unsat")
-        self.assertIsNone(ordinal_proof.aligned_sequences(left, replace(right, ordinals=None), scalar))
+        self.assertIsNone(ordinal_proof.aligned_sequences(left, replace(right, ordinals=None)))
 
     def test_different_slot_layouts_can_still_prove_agreement_of_every_pair(self):
         script = smt.Script()

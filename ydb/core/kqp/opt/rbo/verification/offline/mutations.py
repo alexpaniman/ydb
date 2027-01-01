@@ -8,13 +8,15 @@ from pathlib import Path
 
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
 from rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Scan, ScanColumn, Snapshot, Table,
+    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Scan,
+    ScanColumn, Snapshot, Table,
 )
 
 from .corpus import OfflineError, atomic_json, digest, load_corpus
 from .join_checks import null_key_check
 from .mutation_checks import Trial, check, outcome as _outcome
 from .mutation_inputs import Mutation, load_seed, mutations, schema as _schema
+from .outcome_checks import abstract_outcome_check
 from .runner import source_identity
 
 
@@ -192,6 +194,11 @@ class _Audit:
                 return _record(case, {"kind": mutant.kind, "node": mutant.node, "change": mutant.detail,
                                       "verdict": proof, "explicit": {"status": "NOT_RUN"}}, proof=True)
             record = _record(case, trial.compare(rows, primary=proof), proof=True)
+        if (record["outcome"] == "INCONCLUSIVE"
+                and record["verdict"].get("proof_obligation") == "outcome_language_equality"
+                and record["explicit"]["status"] == "UNKNOWN"
+                and record["explicit"].get("semantic_mode") == BINARY64_SEMANTIC_MODE):
+            record["abstract_outcome_check"] = abstract_outcome_check(trial, rows)
         if record["outcome"] == "INCONCLUSIVE" and mutant.kind in ("allow_null", "null_equality"):
             # A local result can explain a key change. It cannot settle
             # surrounding guards, rounding, visits or output multiplicity.

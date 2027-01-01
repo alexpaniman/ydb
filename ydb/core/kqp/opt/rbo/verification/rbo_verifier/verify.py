@@ -263,6 +263,7 @@ def build_transformation_pair_problem(
     *,
     observation_snapshot: Snapshot | ResultObservation,
     boundary_observer: BoundaryObserver | None = None,
+    comparison_observer: ComparisonObserver | None = None,
     native_context_prover: NativeContextCheck | None = None,
     required_native_context: str | None = None,
     native_boundaries: tuple[NativeContextBoundary, ...] = (),
@@ -280,9 +281,12 @@ def build_transformation_pair_problem(
     if the caller needs to perform a separate check before row evaluation.
     With explicit_rows, keep the same observation and admission checks and
     evaluate both original plans without plan-level proof shortcuts.
+    A comparison observer sees only that explicit, normalized pair.
     A native_context_prover must be bound to the exact snapshots returned
     by the adapter. Only the adapter can check the original archive details.
     """
+    if comparison_observer is not None and not explicit_rows:
+        raise VerificationError("a transformation comparison observer requires explicit rows")
     if isinstance(before, NativeWindowProgram) or isinstance(after, NativeWindowProgram):
         validate_domain(row_bound, before.tables)
         if explicit_rows or boundary_observer is not None:
@@ -331,7 +335,8 @@ def build_transformation_pair_problem(
         ordered = _anchor_order(anchor)
     return _build_problem(_Request(
         (before, after), roots, row_bound, timeout_ms, _Scope.TRANSFORMATION, strategy,
-        _Observers(boundary=boundary_observer), ordered=ordered, native_prover=native_context_prover,
+        _Observers(boundary=boundary_observer, comparison=comparison_observer),
+        ordered=ordered, native_prover=native_context_prover,
         anchor=observation_snapshot,
     ))
 
@@ -521,9 +526,13 @@ def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder,
                  fixed: _FixedInput | None = None) -> Problem | None:
     reduction = _row_reduction(request, inputs)
     bound = request.bound if reduction is None else at_most_rows(request.bound, reduction.rows)
-    # Direct kernel checks and observer diagnostics retain the reference
-    # row layout. Endpoint and rewrite checks can use propagated keys.
-    compact = request.scope is not _Scope.DIRECT and not request.observers.active
+    # Keep the reference layout for kernel checks and node or boundary
+    # diagnostics. A rewrite comparison observes the final matrix alone,
+    # including the very same key compaction as the explicit check.
+    if request.transformation:
+        compact = request.observers.boundary is None
+    else:
+        compact = request.scope is _Scope.ENDPOINT and not request.observers.active
     database = Database(inputs.plans[0].snapshot, bound, scalar.script, logical_key_compaction=compact)
     if fixed is not None:
         if request.strategy is not _Strategy.EXPLICIT or reduction is not None or inputs.terminals is not None:

@@ -11,11 +11,10 @@ from itertools import combinations
 from typing import TYPE_CHECKING, Callable
 
 from . import smt
-from .scalar import memoized_comparison
+from .scalar import Encoder, memoized_comparison
 
 if TYPE_CHECKING:
     from .rows import BoundedChoice, Relation, Row
-    from .scalar import Encoder
 
 
 # Bound the extra quadratic work for both the rank guess and the slot check.
@@ -49,7 +48,7 @@ def sort_candidates(
     return tuple(replace(choice, candidate=rank(i)) for i, choice in zip(live, choices, strict=True))
 
 
-def aligned_sequences(left: Relation, right: Relation, scalar: Encoder) -> smt.Term | None:
+def aligned_sequences(left: Relation, right: Relation) -> smt.Term | None:
     """Return a sufficient condition for equality after compressing absent rows.
 
     Prove the same slots are present with equal payloads and ordinals.
@@ -67,7 +66,7 @@ def aligned_sequences(left: Relation, right: Relation, scalar: Encoder) -> smt.T
 
     constraints = []
     columns = tuple(zip(left.columns, right.columns, strict=True))
-    cell_equal = memoized_comparison(scalar.not_distinct)
+    cell_equal = memoized_comparison(Encoder.not_distinct)
     for a, b, i, j in zip(left.rows, right.rows, left.ordinals, right.ordinals, strict=True):
         constraints.append(smt.eq(a.present, b.present))
         same = smt.and_(

@@ -23,6 +23,9 @@ if TYPE_CHECKING:
 MAX_OUTCOME_COMPARISONS = 4096
 # Each candidate can create a bounded, substituted copy of its guard.
 _MAX_CANDIDATES_PER_SIDE = 16
+# A single renaming spans both complete schedules and the observation.
+# Allow twice the DAG budget of a single candidate substitution.
+_MAX_RENAMING_NODES = 131_072
 # Up to 64 response assignments. The separate DAG budget in binary_exists
 # applies at each step, including the results of earlier substitutions.
 MAX_BINARY_RESPONSE_CHOICES = 6
@@ -395,7 +398,7 @@ def _matched_schedules(
     differs = smt.instantiate_choices(smt.or_(
         smt.not_(smt.eq(left.enabled, right.enabled)),
         smt.and_(left.enabled, smt.not_(equal)),
-    ), rename)
+    ), rename, max_nodes=_MAX_RENAMING_NODES)
     if differs is None:
         return None
     return ScheduleProof((MismatchBranch("matched_schedules_differ", differs), failure))

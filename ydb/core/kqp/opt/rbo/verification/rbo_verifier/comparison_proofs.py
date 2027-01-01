@@ -69,6 +69,14 @@ def _count_hint(left: Outcome, right: Outcome, ordered: bool) -> smt.Term | None
     return None if hint == smt.FALSE else hint
 
 
+def aligned_observation(left: Outcome, right: Outcome) -> smt.Term | None:
+    """Optional strengthening for a bijection of two choice vectors."""
+    if not left.choices or not right.choices or any(c.candidate is None for c in left.choices):
+        return None
+    same = ordinal_proof.aligned_sequences(left.relation, right.relation)
+    return None if same is None else same_observation(left, right, same)
+
+
 def _family_mismatch(
     left: RelationFamily,
     right: RelationFamily,
@@ -82,10 +90,7 @@ def _family_mismatch(
     if ordered and not universal and len(left.outcomes) == len(right.outcomes) == 1:
         a, b = left.outcomes[0], right.outcomes[0]
         single = small_result.single_row_comparison(a, b, scalar)
-        if a.choices and b.choices and all(c.candidate is not None for c in a.choices):
-            same_rows = ordinal_proof.aligned_sequences(a.relation, b.relation, scalar)
-            if same_rows is not None:
-                aligned = same_observation(a, b, same_rows)
+        aligned = aligned_observation(a, b)
     mismatch = language_mismatch(
         left.outcomes, right.outcomes, left_to_right_equal, universal=universal, aligned_observation=aligned,
     )
