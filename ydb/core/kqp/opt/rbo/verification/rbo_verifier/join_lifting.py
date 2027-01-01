@@ -132,25 +132,23 @@ def _support(validated, bound):
 def _compatible(a: _Support, b: _Support) -> bool:
     """Check that the two support arguments compose.
 
-    The general polynomial proof allows swapped inputs. For global flags,
-    compare a single ranked answer against two independent bits for the
-    same probe x. It suffices to check a single x since both outputs sum
-    over x. The empty right table is tested separately.
+    The polynomial proof allows swapped inputs. Global flags instead
+    require one answer per probe x on both sides, in the same orientation.
+    On a nonempty right table each depends on at most two existential
+    bits. A ranked answer also fits, using its two nested thresholds.
 
-    On a nonempty right table retain a row r giving the highest rank on
-    the first side. Retain one witness for each true bit on the other.
-    If three rows seem necessary, r sets neither bit and two different
-    rows s,t set them. Adding r to either singleton leaves its bits
-    unchanged. Agreement on singletons and pairs thus forces both s and t
-    to have r's observable answer. The ranked answer on {s,t} must also be
-    that answer, and {s,t} preserves both bits. This covers any total
-    consumer, even one identifying UNKNOWN with FALSE or with TRUE.
+    Suppose a smallest disagreement for x requires at least three y.
+    Every y must be the sole witness to a bit on at least one side.
+    Thus some side A has two different sole witnesses r and s. The pair
+    covers all A bits, so it must miss a bit on B. It sets at most one
+    B bit. Choose r to cover that bit if present. Then {r,s} and {r}
+    agree on B, while {r} and the set without s agree on A. The latter
+    set covers all B bits. All three are nonempty proper subsets, hence
+    agreement there forces agreement on the full set, a contradiction.
     """
-    if a.dependence is _Dependence.GLOBAL_FLAGS:
-        a, b = b, a
-    if b.dependence is _Dependence.GLOBAL_FLAGS:
-        return (a.dependence is _Dependence.HIGHEST_RANK
-                and a.probe == b.probe and a.other == b.other)
+    modes = (a.dependence, b.dependence)
+    if _Dependence.GLOBAL_FLAGS in modes:
+        return (_Dependence.PAIRS_AND_PADDING not in modes and a.probe == b.probe and a.other == b.other)
     return {a.probe, a.other} == {b.probe, b.other}
 
 

@@ -99,34 +99,31 @@ def certificate(a, b, bound=LARGE):
 
 
 class MembershipSupportTest(unittest.TestCase):
-    def test_two_bits_against_one_rank_on_all_four_row_subsets(self):
-        # Each of four neighbors has a rank on one side and two arbitrary
-        # flags on the other. The consumer may collapse ranks in any way.
-        # If the two flags could implement that consumer on all pairs,
-        # their required answers on larger sets must already be determined.
+    def test_two_arbitrary_bits_on_each_side_on_all_four_row_subsets(self):
+        # A minimal disagreement has at most four rows, one per bit.
+        # A single ranked answer is included via nested threshold flags.
         masks = [subset for n in range(1, 5) for subset in combinations(range(4), n)]
         small = sum(len(subset) <= 2 for subset in masks)
         assignments = [[reduce(or_, (flags[i] for i in subset)) for subset in masks]
                        for flags in product(range(4), repeat=4)]
-        for ranks in product(range(3), repeat=4):
-            highest = [max(ranks[i] for i in subset) for subset in masks]
-            for keys in assignments:
-                # Agreement on small sets identifies the values of some
-                # ranks. Every larger restriction must respect this relation.
+        for lhs in assignments:
+            for rhs in assignments:
+                # Agreement on small sets identifies the answers at some
+                # flag combinations. Every larger set must respect this.
                 matches = {}
-                classes = [0, 1, 2]
-                for rank, bits in zip(highest[:small], keys[:small]):
-                    other = matches.setdefault(bits, rank)
-                    classes = [classes[other] if c == classes[rank] else c for c in classes]
-                for rank, bits in zip(highest[small:], keys[small:]):
-                    self.assertEqual(classes[rank], classes[matches[bits]])
+                classes = [0, 1, 2, 3]
+                for a, b in zip(lhs[:small], rhs[:small]):
+                    other = matches.setdefault(b, a)
+                    classes = [classes[other] if c == classes[a] else c for c in classes]
+                for a, b in zip(lhs[small:], rhs[small:]):
+                    self.assertEqual(classes[a], classes[matches[b]])
 
     def test_global_flags_require_hidden_counts_and_exact_domain(self):
         before = initial()
         after = global_flags(before)
         self.assertEqual(certificate(before, after).after.form, "global_flags")
         self.assertIsNotNone(certificate(after, before))
-        self.assertIsNone(certificate(after, after))
+        self.assertIsNotNone(certificate(after, after))
         self.assertIsNone(certificate(before, after, 1 << 64))
         nodes = after.plan.node_map()
         zero = Expr("literal", result_type="Uint64", nullable=False, value=0)
@@ -173,6 +170,14 @@ class MembershipSupportTest(unittest.TestCase):
                 self.assertIs(problem.method, Method.JOIN_SUPPORT)
                 self.assertEqual(replay_input(problem, SOLVER, verdict.witness, timeout_ms=10000).status,
                                  "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_two_independent_sets_of_flags_can_also_be_compared(self):
+        source = initial()
+        before, after = global_flags(source), global_flags(source, reverse_priority=True)
+        problem = build_transformation_pair_problem(before, after, LARGE, 10000, observation_snapshot=source)
+        self.assertIs(problem.method, Method.JOIN_SUPPORT)
+        self.assertEqual(solve(problem, SOLVER, LARGE, 10000).status, "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_the_original_pair_is_checked_in_both_directions(self):

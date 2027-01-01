@@ -6203,17 +6203,19 @@ and counts over the same unfiltered right table, below the Uint64
 overflow threshold. Raw counts and representatives cannot reach an
 observable use. On a nonempty right table the contribution of a single
 probe depends only on two existential bits, a hit and the presence of
-a NULL. The other plan must compute one ranked answer for the same
-orientation. Both plans sum over probes.
+a NULL. The other plan must use the same probe orientation with at most
+two existential bits. A ranked answer fits via its nested thresholds.
+Both plans sum over probes. Empty right tables are checked directly.
 
-Retain a highest-ranked neighbor `r` and one witness per true bit.
-If three rows are necessary, `r` sets neither bit, and distinct rows
-`s` and `t` witness the bits. Adding `r` to either singleton preserves
-its bits. Agreement on singletons and pairs thus forces both singletons
-to have the observable answer of `r`. The highest-ranked member of
-`{s,t}` has that same answer, and this pair preserves both bits. Empty
-right tables are checked directly. This reasoning does not cover two
-independently computed sets of flags.
+Suppose a smallest disagreement for a fixed probe requires at least
+three rows. Each must be the sole witness to a bit on some side.
+Thus two different rows `r,s` supply the two bits on one side A.
+The pair must miss a bit on B, so at most one B bit is set on the pair.
+Choose `r` to cover it if present. Then `{r,s}` and `{r}` agree on B.
+The singleton `{r}` and the full set minus `s` agree on A because only
+`s` supplies the other A bit. The latter set covers every B bit.
+Agreement on those three smaller sets therefore connects the full
+answer of A to the full answer of B. This contradicts minimality.
 
 Self-joins, arbitrary correlated bodies, extra membership tests, limits,
 ordered results, domain exclusions and observable choices fall outside

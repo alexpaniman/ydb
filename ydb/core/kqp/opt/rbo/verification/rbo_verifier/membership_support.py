@@ -3,7 +3,7 @@
 Keyed lookups read at most one right occurrence, so their weights
 are affine in the right row indicators. The global form depends only
 on two existential bits on a nonempty right table. That form needs
-a matching single ranked probe on the other side (see join_lifting).
+a matching two-bit or single ranked probe on the other side (see join_lifting).
 Both checks restrict support only. SMT still compares the original
 plans with every key, predicate, flag and consumer intact.
 """
