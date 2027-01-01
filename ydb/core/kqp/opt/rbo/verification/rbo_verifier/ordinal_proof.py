@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Callable
 
 from . import smt
 from .outcomes import MismatchBranch, ScheduleProof
+from .scalar import memoized_comparison
 from .value_transport import select_scalar
 
 if TYPE_CHECKING:
@@ -68,11 +69,12 @@ def aligned_sequences(left: Relation, right: Relation, scalar: Encoder) -> smt.T
 
     constraints = []
     columns = tuple(zip(left.columns, right.columns, strict=True))
+    cell_equal = memoized_comparison(scalar.not_distinct)
     for a, b, i, j in zip(left.rows, right.rows, left.ordinals, right.ordinals, strict=True):
         constraints.append(smt.eq(a.present, b.present))
         same = smt.and_(
             smt.eq(i, j),
-            *(scalar.not_distinct(a.values[x.name], b.values[y.name]) for x, y in columns),
+            *(cell_equal(a.values[x.name], b.values[y.name]) for x, y in columns),
         )
         constraints.append(smt.or_(smt.not_(a.present), same))
 

@@ -5,15 +5,17 @@ comparison. Turning a bag into a sequence preserves all legal visit orders."""
 
 from __future__ import annotations
 
+from functools import partial
 from itertools import permutations
 from math import factorial
+from typing import Callable, Iterable
 
 from . import construction, decimal, floating, ordinal_proof, smt
 from .errors import RelationError
 from .ir import Column, FLOAT_ORDER_TAGS, SortOrder
 from .observation import live_row_indices
 from .rows import BoundedChoice, Outcome, Relation, RelationFamily, Row, live_row_count, merge_choices
-from .scalar import Encoder as ScalarEncoder, Value
+from .scalar import Encoder as ScalarEncoder, Value, memoized_comparison
 from .types import is_decimal_type
 
 
@@ -196,20 +198,31 @@ def row_less(left: Row, right: Row, order: tuple[SortOrder, ...]) -> smt.Term:
 def key_less(
     left: tuple[Value, ...], right: tuple[Value, ...], order: tuple[SortOrder, ...]
 ) -> smt.Term:
+    return _lexicographic(_compare_cell(a, b, item) for a, b, item in zip(left, right, order))
+
+
+def row_comparator(order: tuple[SortOrder, ...]) -> Callable[[Row, Row], smt.Term]:
+    """Reuse comparisons within one sort, keeping each key's own comparator."""
+    capacity = 4096 // max(1, len(order))
+    keys = tuple((item.column, memoized_comparison(partial(_compare_cell, item=item), capacity=capacity))
+                 for item in order)
+
+    def less(left: Row, right: Row) -> smt.Term:
+        return _lexicographic(compare(left.values[key], right.values[key]) for key, compare in keys)
+
+    return less
+
+
+def _compare_cell(left: Value, right: Value, item: SortOrder) -> tuple[smt.Term, smt.Term]:
+    return _ordered_value_less(left, right, item), ordered_value_equal(left, right, item)
+
+
+def _lexicographic(comparisons: Iterable[tuple[smt.Term, smt.Term]]) -> smt.Term:
     prefix_equal = smt.TRUE
     less = smt.FALSE
-    for left_value, right_value, item in zip(left, right, order):
-        less = smt.or_(
-            less,
-            smt.and_(
-                prefix_equal,
-                _ordered_value_less(left_value, right_value, item),
-            ),
-        )
-        prefix_equal = smt.and_(
-            prefix_equal,
-            ordered_value_equal(left_value, right_value, item),
-        )
+    for before, tied in comparisons:
+        less = smt.or_(less, smt.and_(prefix_equal, before))
+        prefix_equal = smt.and_(prefix_equal, tied)
     return less
 
 

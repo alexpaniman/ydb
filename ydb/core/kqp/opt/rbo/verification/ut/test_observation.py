@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import replace
 from itertools import product
 import unittest
+from unittest.mock import Mock
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, observation, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column
@@ -95,6 +96,23 @@ class ExecutionContractTest(unittest.TestCase):
 
 
 class ObservationTest(unittest.TestCase):
+    def test_repeated_cells_keep_nulls_multiplicity_and_sequence_positions(self):
+        x = Value("Int64", smt.FALSE, smt.ONE)
+        missing = replace(x, is_null=smt.TRUE)
+
+        def result(*values):
+            return Relation((Column("x", "Int64", True),),
+                            tuple(Row(smt.TRUE, {"x": v}) for v in values), sequence=True)
+
+        left = result(x, missing, x, missing, x, missing)
+        moved = result(x, x, x, missing, missing, missing)
+        fewer = result(x, x, missing, missing, missing, missing)
+        for right, ordered, expected in ((moved, False, True), (moved, True, False), (fewer, False, False)):
+            scalar = Mock(wraps=Encoder(smt.Script()))
+            same = observation.relations_equal(left, right, scalar, ordered)
+            self.assertEqual(same, smt.bool_value(expected))
+            self.assertEqual(scalar.not_distinct.call_count, 4)
+
     def test_duplicates_nulls_and_guarded_slots(self):
         scalar = Encoder(smt.Script())
         for (lhs, left), (rhs, right) in product(sequences("a", -1), sequences("b", 9)):

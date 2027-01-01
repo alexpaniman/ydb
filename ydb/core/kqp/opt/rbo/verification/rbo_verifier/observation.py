@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from . import smt
+from .scalar import memoized_comparison
 
 if TYPE_CHECKING:
     from .rows import Outcome, Relation, RelationFamily, Row
@@ -92,6 +93,8 @@ def bag_equal(left: Relation, right: Relation, scalar: ScalarEncoder) -> smt.Ter
     left_rows = tuple(row for row in left.rows if row.present != smt.FALSE)
     right_rows = tuple(row for row in right.rows if row.present != smt.FALSE)
 
+    cell_equal = memoized_comparison(scalar.not_distinct)
+
     def row_equal(
         first: Row,
         first_names: tuple[str, ...],
@@ -100,7 +103,7 @@ def bag_equal(left: Relation, right: Relation, scalar: ScalarEncoder) -> smt.Ter
     ) -> smt.Term:
         return smt.and_(
             *(
-                scalar.not_distinct(first.values[first_name], second.values[second_name])
+                cell_equal(first.values[first_name], second.values[second_name])
                 for first_name, second_name in zip(first_names, second_names)
             )
         )
@@ -157,10 +160,12 @@ def sequence_equal(left: Relation, right: Relation, scalar: ScalarEncoder) -> sm
     left_names = tuple(column.name for column in left.columns)
     right_names = tuple(column.name for column in right.columns)
 
+    cell_equal = memoized_comparison(scalar.not_distinct)
+
     def values_equal(left_row: Row, right_row: Row) -> smt.Term:
         return smt.and_(
             *(
-                scalar.not_distinct(
+                cell_equal(
                     left_row.values[left_name],
                     right_row.values[right_name],
                 )

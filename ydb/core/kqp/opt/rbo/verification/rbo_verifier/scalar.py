@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Callable, Mapping, NamedTuple, TypeAlias
+from typing import Callable, Mapping, NamedTuple, TypeAlias, TypeVar
 
 from . import decimal, floating, products, smt, stable_pickle, temporal, text_facts
 from .arithmetic_proof import ArithmeticProof
@@ -187,6 +187,33 @@ class Value:
             raise smt.SmtError("a Decimal magnitude bound requires a Decimal value and a nonnegative integer")
         if self.binary64_state is not None and self.type != DOUBLE:
             raise smt.SmtError("only a Double carries binary64 physical state")
+
+
+_Comparison = TypeVar("_Comparison")
+
+
+def memoized_comparison(
+    compare: Callable[[Value, Value], _Comparison], *, capacity: int = 4096,
+) -> Callable[[Value, Value], _Comparison]:
+    """Reuse a pure cell comparison within one operation.
+
+    A join can copy a single aggregate expression to many output slots.
+    Comparing every pair of rows then repeatedly walks the same two term
+    graphs. Keep both cells alive and use identity alone for cache hits.
+    The cap bounds auxiliary storage when no cells repeat.
+    """
+    pairs: dict[tuple[int, int], tuple[Value, Value, _Comparison]] = {}
+
+    def cached(left: Value, right: Value) -> _Comparison:
+        key = id(left), id(right)
+        if (entry := pairs.get(key)) is not None:
+            return entry[2]
+        result = compare(left, right)
+        if len(pairs) < capacity:
+            pairs[key] = left, right, result
+        return result
+
+    return cached
 
 
 def max_selected_text_bytes(values):

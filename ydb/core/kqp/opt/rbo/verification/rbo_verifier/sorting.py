@@ -176,6 +176,7 @@ def _ranked_family(
             choices = tuple(replace(choice, candidate=smt.ZERO) for choice in slots)
             enabled = smt.and_(enabled, *(clause for choice in choices for clause in choice.range_constraints()))
             radix = smt.int_value(len(live_indices))
+        less = ordering.row_comparator(order)
         ordinals = [smt.ZERO] * len(relation.rows)
         for slot, index in enumerate(live_indices):
             row = relation.rows[index]
@@ -184,7 +185,7 @@ def _ranked_family(
                     smt.ite(
                         smt.and_(
                             relation.rows[other].present,
-                            ordering.row_less(relation.rows[other], row, order),
+                            less(relation.rows[other], row),
                         ),
                         smt.ONE,
                         smt.ZERO,

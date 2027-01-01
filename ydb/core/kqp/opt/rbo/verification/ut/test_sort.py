@@ -2328,6 +2328,20 @@ class PreferredKeyedMismatchTest(unittest.TestCase):
 
 
 class SortConcreteDifferentialTest(unittest.TestCase):
+    def test_cells_reused_across_keys_keep_their_own_direction_and_null_order(self):
+        order = (SortOrder("a", True, True), SortOrder("b", False, False))
+        less = ordering.row_comparator(order)
+        cells = (Value("Int64", smt.TRUE, smt.ZERO), Value("Int64", smt.FALSE, smt.ZERO),
+                 Value("Int64", smt.FALSE, smt.ONE))
+        # Compare each ordered pair on the first key, then the same two
+        # objects as the deciding second key after a tied first key.
+        for i, j in product(range(len(cells)), repeat=2):
+            a, b = cells[i], cells[j]
+            self.assertEqual(less(Row(smt.TRUE, {"a": a, "b": a}), Row(smt.TRUE, {"a": b, "b": b})),
+                             smt.bool_value(i < j))
+            self.assertEqual(less(Row(smt.TRUE, {"a": b, "b": a}), Row(smt.TRUE, {"a": b, "b": b})),
+                             smt.bool_value(i > j))
+
     def test_priority_sort_matches_every_tie_permutation_and_page(self):
         parsed = parse_snapshot(snapshot([scan()], "scan"))
         script = smt.Script()
