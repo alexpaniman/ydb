@@ -267,6 +267,16 @@ class ExpressionRendererTest(unittest.TestCase):
             ),
             (
                 ir.Expr(
+                    kind="product",
+                    args=(one, _column()),
+                    result_type="Tuple<Int64,Int32?>",
+                    nullable=False,
+                ),
+                'product(type="Tuple<Int64,Int32?>", nullable=false, '
+                'args=[literal(type="Int64", value=1), column("x")])',
+            ),
+            (
+                ir.Expr(
                     kind="opaque",
                     args=(_column(),),
                     result_type="Bool",

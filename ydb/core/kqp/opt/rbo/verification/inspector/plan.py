@@ -168,6 +168,8 @@ def render_expression(expression: ir.Expr) -> str:
         names = ("condition", "then", "else") if kind == "if" else ("optional", "present", "missing")
         fields = [f"{name}={render_expression(arg)}" for name, arg in zip(names, expression.args, strict=True)]
         return f"{kind}({', '.join(fields)}, {_result_type(expression)})"
+    if kind == "product":
+        return f"product({_result_type(expression)}, args={_list(expression.args, render_expression)})"
     if kind == "text_call":
         name = _required(expression.fingerprint, "name")
         return (f"text_call(name={_quote(name)}, {_result_type(expression)}, "
