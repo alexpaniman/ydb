@@ -565,6 +565,45 @@ by explicit SMT, a missed or unconfirmed witness, or a failed control makes
 the command fail. Inconclusive samples are counted separately. Findings here
 refer to deliberately changed plans and cannot establish a bug in YDB.
 
+### Replay one input
+
+Use the verdict object containing `witness` and optional `parameters`.
+For a multi-bound run, select one verdict from `results`. The command
+checks the supplied rows in a fresh explicit comparison of the saved
+logical pair. It ignores any verdict, proof or bound in the input file.
+The row counts of the supplied tables determine the replay bounds.
+
+```bash
+python3 -m offline replay "$corpora/logical" --solver "$solver" \
+  --case tpch-q2-s0 --input witness.json
+```
+
+With `--edit KIND NODE` the comparison instead uses the optimized
+plan and one typed edit of it. Use `--change` with the exact text
+from the mutation record if the kind and node are ambiguous. A
+confirmed edit demonstrates a test of the verifier. It gives no
+evidence of an optimizer bug.
+
+```bash
+python3 -m offline replay "$corpora/logical" --solver "$solver" \
+  --case clickbench-q29-s0 --edit remove_filter o5 --copies 100001 > replay.json
+python3 -m offline replay "$corpora/logical" --solver "$solver" \
+  --case clickbench-q29-s0 --edit remove_filter o5 --input replay.json
+```
+
+`--copies N` searches for a difference in **presence** after a keyed
+`COUNT` without allocating `N` rows. The [compact check](../TRUSTED_CORE.md#repeating-one-input-row-for-a-count-threshold)
+requires one table and a repeatable, total row pipeline. To expand
+`repeated_witness`, copy `row` exactly `copies` times, setting
+`sequence_column` to the zero-based row index when it is present.
+The ClickBench example varies `WatchID` and keeps `Referer` empty.
+The original returns no group. Removing the predicate returns one.
+
+Either form accepts its saved successful JSON report with `--input`.
+The case digest and selected edit must match. Exit code 0 confirms
+a difference, 1 leaves it unconfirmed and 2 reports an invalid or
+unsupported request. This command never certifies equivalence.
+
 ### Audit a corpus of logical results
 
 The wider modes keep every selected result slot, including identical

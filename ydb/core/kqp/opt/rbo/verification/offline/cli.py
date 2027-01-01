@@ -37,6 +37,17 @@ def parser():
     stage.add_argument("--stage", required=True)
     check = commands.add_parser("check", help="verify all corpus identities and saved bytes")
     check.add_argument("corpus", type=Path)
+    replay = commands.add_parser("replay", help="check a concrete input against one saved logical pair")
+    replay.add_argument("corpus", type=Path)
+    replay.add_argument("--case", required=True, help="native-pair identifier")
+    replay.add_argument("--solver", type=Path, required=True)
+    replay.add_argument("--timeout-ms", type=int, default=10000)
+    inputs = replay.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--input", type=Path, help="a verdict with decoded rows or a previous replay report")
+    inputs.add_argument("--copies", type=int, help="search for a presence difference on N repeated rows")
+    replay.add_argument("--edit", nargs=2, metavar=("KIND", "NODE"),
+                        help="compare the optimized plan with an injected edit of that plan")
+    replay.add_argument("--change", help="exact change text to disambiguate edits at the same node")
     run = commands.add_parser("run", help="run current Python source serially; never build native programs")
     run.add_argument("corpus", type=Path)
     run.add_argument("--output", type=Path, required=True)
@@ -139,6 +150,11 @@ def main(arguments=None):
                                    per_case=options.per_case, proof_bound=options.proof_bound,
                                    all_edits=options.all_edits, workers=options.workers,
                                    selected=options.selected, progress=_progress if options.progress else None)
+        elif options.command == "replay":
+            from .replay import run_replay
+            result = run_replay(options.corpus, options.case, options.solver, input_file=options.input,
+                                copies=options.copies, edit=options.edit, change=options.change,
+                                timeout_ms=options.timeout_ms)
         elif options.command == "check":
             corpus = load_corpus(options.corpus)
             result = {"status": "INTEGRITY_OK", "cases": len(corpus["cases"]),
@@ -158,6 +174,8 @@ def main(arguments=None):
         else:
             result = compare_runs(options.before, options.after)
         print(json.dumps(result, sort_keys=True, indent=2))
+        if options.command == "replay":
+            return 0 if result["confirmed"] else 1
         if options.command == "run":
             accepted = "VERIFIED_BOUNDED_CONDITIONAL" if options.assume_total_udfs else "VERIFIED_BOUNDED"
             return 0 if set(result["counts"]) <= {accepted} else 1

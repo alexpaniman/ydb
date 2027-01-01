@@ -2,12 +2,11 @@
 
 from dataclasses import dataclass, replace
 
-from native_adapter.cli import load_for_verification
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.deadline import construction_deadline
 from rbo_verifier.ir import Aggregate, Expr, Filter, Join, Limit, MarkJoin, Project, Projection, Scan, Snapshot, Sort
 
-from .corpus import OfflineError, relative_file
+from .logical_input import load_role
 
 
 @dataclass(frozen=True)
@@ -113,19 +112,8 @@ def schema(snapshot):
 
 def load_seed(root, case, timeout_ms):
     """Retain the original observation while testing only changes to the optimized side."""
-    def load(role):
-        entry = case["inputs"][role]
-        path = relative_file(root, entry["path"])
-        try:
-            plan, sha = load_for_verification(path, observation=role == "observation")
-        except ValueError:
-            plan, sha = load_for_verification(path, observation=role == "observation", explicit_rows=True)
-        if sha != entry["sha256"]:
-            raise OfflineError("native archive changed during mutation run")
-        return plan
-
     with construction_deadline(timeout_ms):
-        base = load("after")
+        base = load_role(root, case, "after")
         if base.stage_graph is not None:
             return None
-        return base, load("observation"), schema(base)
+        return base, load_role(root, case, "observation"), schema(base)
