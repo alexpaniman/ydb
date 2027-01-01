@@ -18,6 +18,7 @@ from rbo_verifier.evidence import Origin
 from rbo_verifier.expression_types import TYPE_HANDLERS
 from rbo_verifier.list_parameters import LIST_TYPES
 from rbo_verifier.method_examples import EXAMPLES
+from rbo_verifier.dq_hash import RoutingEvidence
 from rbo_verifier.methods import Method, ReportMethod, WitnessMethod
 from rbo_verifier.problem import ResultStatus
 from rbo_verifier.scalar import VALUE_HANDLERS
@@ -247,6 +248,9 @@ class ReferenceTest(unittest.TestCase):
         for check in WitnessCheck:
             self.assertIn(check.name, text)
             self.assertIn(check.value, reference.describe(check.name))
+        for routing in RoutingEvidence:
+            self.assertIn(routing.value, text)
+            self.assertIn(routing.value, reference.describe(routing.value))
         for method in WitnessMethod:
             self.assertIn(method.code, text)
 

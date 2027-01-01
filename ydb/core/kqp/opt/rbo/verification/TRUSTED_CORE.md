@@ -1323,8 +1323,33 @@ stored codes. The [join proof](rbo_verifier/physical_folding.py) needs
 a stronger fact. Every matching pair must have equal codes in every
 position of the routing vector. Both checks use the
 [type rules](rbo_verifier/types.py). The router allows collisions.
-A counterexample using a particular task assignment still needs runtime
-confirmation.
+
+For staged counterexamples, `witness_routing` records which choices
+the [replay](rbo_verifier/replay.py) ruled out.
+
+* `symbolic_tasks` means the SAT model used a possible assignment.
+  The input alone need not reproduce that assignment on YDB.
+* `routing_independent` means no permitted assignment can make the
+  plans agree or reach a model exclusion on the same input.
+* `dq_hash_v2_two_tasks` uses [ground equations](rbo_verifier/dq_hash.py)
+  for calls to the shared two-output DQ HashV2 function. The replay
+  first finds an in-domain SAT difference with these equations. It then
+  pins the input, retains the equations and refutes agreement and every
+  exclusion. Both checks are necessary. Inconsistent equations could
+  make the second query vacuously UNSAT. The solver's original task
+  choices never enter the second query. A failed trial cannot prove equality.
+
+Ground evaluation assumes little-endian 64-bit YDB with the bundled libc++.
+For each numeric key in order, combine the running hash (initially zero)
+with the unwrapped value hash or zero for NULL. Spread the result once
+and take its low bit. Float and Double use their stored IEEE bits, with
+one code for both zeros and an all-ones hash for NaN. Replay samples
+at most 64 tuples per function and 256 total, with at most eight keys
+per vector. Other calls, source placements, private shard mappings and
+HashV1 remain free. The [native routing vectors](routing_ut/decimal_shuffle_ut.cpp)
+and [replay tests](ut/test_dq_hash.py) include a split and a collision.
+The [binary64 witness check](#checking-a-witness-with-abstract-functions)
+still requires disjoint nonempty outcome sets on the chosen input.
 
 DQ HashV2 uses the same partition function for equal mathematical integers
 across supported widths on the 64-bit YDB runtime built with bundled libc++.

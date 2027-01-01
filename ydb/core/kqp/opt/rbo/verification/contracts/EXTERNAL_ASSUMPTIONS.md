@@ -329,7 +329,10 @@ the SMT obligation itself:
 - runtime HashV2 routes equal stored hash inputs, including two NULL keys,
   to the same task. Equal Decimal values at different scales can have
   different inputs. HashV1 uses row encoding when multiple HashV1 edges
-  enter the same stage. See the [shuffle contract](../TRUSTED_CORE.md#comparing-shuffle-keys).
+  enter the same stage. Only `dq_hash_v2_two_tasks` witness replay
+  assumes the numeric hash values of little-endian 64-bit YDB with its
+  bundled libc++ and exactly two output channels.
+  See the [shuffle contract](../TRUSTED_CORE.md#comparing-shuffle-keys).
   A nonparallel `UnionAll` consumer has one task, and no later
   physical rule erases or bypasses the explicit Aggregate-to-window stage
   boundary installed by `70ab3d3631c`;

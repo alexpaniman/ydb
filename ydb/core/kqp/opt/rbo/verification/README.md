@@ -322,6 +322,17 @@ python3 -m native_adapter verify before.json after.json --observation initial.js
 To audit a physical rewrite, pass the Initial and routed Final archives
 or the complete capture. Both commands use the captured connections and
 model two tasks with [symbolic routing](TRUSTED_CORE.md#comparing-shuffle-keys).
+For a staged counterexample, check `witness_routing`.
+
+| Value | What the input shows |
+|---|---|
+| `routing_independent` | The plans differ under every allowed task assignment. |
+| `dq_hash_v2_two_tasks` | The difference survives with the two-output DQ HashV2 results on sampled keys. Other assignments remain free. |
+| `symbolic_tasks` | One modeled assignment exposes a difference. Verify that the runtime can make that assignment. |
+
+Use `--explain witnesses` for the separate requirements on arithmetic
+and other abstract functions. None of the routing labels implies an
+execution on a cluster.
 
 ```bash
 v=ydb/core/kqp/opt/rbo/verification

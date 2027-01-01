@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Callable, TypeAlias
 
-from . import aggregate, decimal, floating, smt
+from . import aggregate, decimal, dq_hash, smt
 from . import keys as key_facts
 from .analysis import AnalysisError, AnalyzedPlan, analyze_snapshot
 from .ir import (
@@ -28,9 +28,9 @@ from .rows import (
     NodeObserver, Occurrence, PartitionFact, Relation, RelationFamily, Row, combine_families, map_family, single,
 )
 from .sorting import merge_family
-from .scalar import Encoder as ScalarEncoder, Value
+from .scalar import Encoder as ScalarEncoder
 from .stage_validation import local_hash_routes
-from .types import DOUBLE, FLOAT_TYPES, shuffle_payload_type
+from .types import DOUBLE, shuffle_payload_type
 from .value_transport import ValueTransportError, merge_exclusive_values
 
 
@@ -59,6 +59,9 @@ class Router:
         self._sources: dict[tuple[str, int], smt.Term] = {}
         self._hashes: dict[tuple[str, tuple[str, ...]], smt.Function] = {}
 
+    def hash_v2_functions(self) -> dq_hash.Functions:
+        return tuple((slots, f) for (name, slots), f in self._hashes.items() if name == "HashV2")
+
     def source_task(self, table: str, slot: int) -> smt.Term:
         key = (table, slot)
         if key not in self._sources:
@@ -79,7 +82,7 @@ class Router:
         arguments = tuple(
             term
             for value in values
-            for term in (value.is_null, _canonical(value, hash_function))
+            for term in dq_hash.arguments(hash_function, value.type, value.is_null, value.value)
         )
         if function is None:
             function = self.script.fresh_function(
@@ -479,13 +482,6 @@ def _pad_merge_alternatives(family: RelationFamily, scalar: ScalarEncoder) -> Re
         )
 
     return map_family(family, pad)
-
-
-def _canonical(value: Value, hash_function: str) -> smt.Term:
-    if hash_function == "HashV2" and value.type in FLOAT_TYPES:
-        return smt.ite(value.is_null, smt.ZERO, floating.hash_key(floating.operand(value.type, value.value)))
-    default = smt.FALSE if value.value.sort == smt.BOOL else smt.ZERO
-    return smt.ite(value.is_null, default, value.value)
 
 
 def _gathered_unique_key(

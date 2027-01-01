@@ -10,9 +10,46 @@ from __future__ import annotations
 from heapq import nsmallest
 from typing import Iterator, Mapping
 
-from . import floating, smt
+from . import decimal, dq_hash, floating, smt
 from .problem import Problem
-from .types import FLOAT_TYPES, INTEGER_TYPES, STRING_TYPES, integer_bounds
+from .types import FLOAT_TYPES, INTEGER_TYPES, STRING_TYPES, TEMPORAL_LAYOUTS, integer_bounds
+
+
+def shuffle_sample(problem: Problem) -> tuple[smt.Term, tuple[tuple[str, dq_hash.Payload], ...]]:
+    """Try small equal keys stored in different representations and split groups."""
+    samples = {}
+    hints = []
+
+    def suggest(cell):
+        dtype = cell.type
+        if dtype not in samples:
+            numbers = (1, -1, 2, 0, 3)
+            if dtype in FLOAT_TYPES:
+                options = tuple(floating.exact_bits(n, dtype) for n in numbers)
+            elif dtype in INTEGER_TYPES or dtype in TEMPORAL_LAYOUTS:
+                options = tuple(map(smt.int_value, numbers))
+            elif dtype == "Bool":
+                options = (smt.FALSE, smt.TRUE)
+            elif dtype in STRING_TYPES and cell.is_null != smt.FALSE:
+                # The hash of NULL is known without hashing any string.
+                options = ()
+            elif (d := decimal.parse_type(dtype)) is not None:
+                options = tuple(smt.int_value(n * 10**d.scale) for n in numbers)
+            else:
+                return
+            samples[dtype] = options
+        hints.append(smt.or_(cell.is_null, *(smt.eq(cell.value, term) for term in samples[dtype])))
+
+    for rows in problem.witness.values():
+        hints.extend(smt.not_(row.present) for row in rows[2:])
+        for row in rows[:2]:
+            for cell in row.cells.values():
+                suggest(cell)
+    for cell in problem.parameters.values():
+        suggest(cell)
+    inputs = tuple((dtype, value) for dtype, options in samples.items()
+                   for value in (*(term.atom for term in options), None))
+    return smt.and_(*hints), inputs
 
 
 def literal_text(problem: Problem) -> smt.Term | None:

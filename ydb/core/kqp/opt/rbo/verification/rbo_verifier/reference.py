@@ -13,6 +13,7 @@ from typing import get_args
 
 from . import construction, decimal, effects, ir, join, operations, products, types
 from .conditions import Condition
+from .dq_hash import RoutingEvidence
 from .expression_types import TYPE_HANDLERS
 from .input_options import RESTRICTIONS
 from .list_parameters import LIST_TYPES
@@ -406,6 +407,13 @@ def _limits():
     )
 
 
+_ROUTING = {
+    RoutingEvidence.SYMBOLIC: "One permitted task assignment exposes a difference. Check the actual partitioner.",
+    RoutingEvidence.INDEPENDENT: "The difference survives every permitted task assignment on this input.",
+    RoutingEvidence.HASH_V2: "Two-output DQ HashV2 equations suffice. Unobserved calls and source placement remain free.",
+}
+
+
 def _witnesses():
     def evidence(check):
         if check.accepts(None):
@@ -419,6 +427,13 @@ def _witnesses():
         ("Code", "Accepted evidence", "Required check"),
         tuple((check.name, evidence(check), check.value) for check in WitnessCheck),
         sources=("witness_policy", "replay"),
+    )
+    yield Table(
+        "Routing evidence for staged counterexamples",
+        "Read witness_routing alongside the witness method. These checks never establish equivalence.",
+        ("witness_routing", "What it establishes"),
+        tuple((kind.value, _ROUTING[kind]) for kind in RoutingEvidence),
+        sources=("dq_hash", "replay"),
     )
 
 
@@ -519,6 +534,9 @@ def describe(topic: str | None) -> str:
         return "\n\n".join(checks)
     if topic in WitnessCheck.__members__:
         return f"{topic}\n{WitnessCheck[topic].value}\n\nSource  rbo_verifier/witness_policy.py"
+    for kind in RoutingEvidence:
+        if topic == kind.value:
+            return f"{topic}\n{_ROUTING[kind]}\n\nSource  rbo_verifier/dq_hash.py"
     for table in _methods():
         for code, source, claim in table.rows:
             if topic == code:

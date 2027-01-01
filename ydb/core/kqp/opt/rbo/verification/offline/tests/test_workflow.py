@@ -511,6 +511,14 @@ time.sleep(5)
             decode(1, status="COUNTEREXAMPLE", witness={"T": [{}]}, witness_error_side="both")
         witness = {"witness": {"T": [{}]}, "witness_method": "function_independent"}
         self.assertEqual(decode(1, status="COUNTEREXAMPLE", **witness)["witness_method"], "function_independent")
+        for routing in ("routing_independent", "dq_hash_v2_two_tasks", "symbolic_tasks"):
+            result = decode(1, status="COUNTEREXAMPLE", witness=witness["witness"], witness_routing=routing)
+            self.assertEqual(result["witness_routing"], routing)
+        for invalid in ("symbolic_tasks", "guess", None):
+            with self.assertRaisesRegex(OfflineError, "routing evidence"):
+                decode(1, status="COUNTEREXAMPLE", witness_routing=invalid, **witness)
+        with self.assertRaisesRegex(OfflineError, "routing evidence"):
+            decode(0, status="VERIFIED_BOUNDED", witness_routing="dq_hash_v2_two_tasks")
         for side in ("before", "after"):
             result = decode(1, status="COUNTEREXAMPLE", witness_error_side=side, **witness)
             self.assertEqual(result["witness_error_side"], side)

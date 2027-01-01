@@ -17,6 +17,7 @@ TEST_SRCS(
     test_binary32.py
     test_floating_casts.py
     test_double_split.py
+    test_dq_hash.py
     test_full_join.py
     test_integral_average.py
     test_integral_variance.py

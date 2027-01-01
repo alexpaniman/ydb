@@ -792,6 +792,10 @@ class ProofEvidenceTest(unittest.TestCase):
             ("VERIFIED_BOUNDED", {"witness": {}}),
             ("VERIFIED_BOUNDED", {"in_domain_proof_method": Method.GUARDED.code}),
             ("UNKNOWN", {"witness_error_side": "before"}),
+            ("UNKNOWN", {"witness_routing": "symbolic_tasks"}),
+            ("COUNTEREXAMPLE", {"witness": {}, "witness_routing": "guessed"}),
+            ("COUNTEREXAMPLE", {"witness": {}, "witness_routing": "symbolic_tasks",
+                                "witness_method": "function_independent"}),
             ("COUNTEREXAMPLE", {"witness": {}, "witness_method": Method.BAG.code}),
             ("COUNTEREXAMPLE", {"witness": {}, "parameters": {"$x": 1}, "parameter_types": {}}),
         ):

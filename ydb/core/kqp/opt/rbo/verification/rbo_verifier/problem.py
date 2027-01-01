@@ -13,6 +13,7 @@ from typing import Any, Iterable, Iterator, Literal, Mapping, get_args
 
 from . import smt, smt_render
 from .bounds import RowBound, as_table_bounds, bound_json, default_rows
+from .dq_hash import RoutingEvidence
 from .errors import RelationError, VerificationError
 from .evidence import Evidence, Step
 from .ir import BINARY64_SEMANTIC_MODE
@@ -402,6 +403,7 @@ class Result:
     in_domain_proof_method: str | None = None
     input_semantic_mode: str | None = None
     witness_method: str | None = None
+    witness_routing: str | None = None
 
     def __post_init__(self):
         default_rows(self.row_bound)
@@ -421,7 +423,7 @@ class Result:
             if self.status == "COUNTEREXAMPLE" and not self.reason:
                 raise VerificationError("a missing witness needs an explanation")
             if any(field is not None for field in (
-                self.parameters, self.parameter_types, self.witness_error_side, self.witness_method,
+                self.parameters, self.parameter_types, self.witness_error_side, self.witness_method, self.witness_routing,
             )):
                 raise VerificationError("witness metadata requires a decoded input")
             return
@@ -437,6 +439,10 @@ class Result:
         replay = next((m for m in WitnessMethod if m.code == self.witness_method), None)
         if self.witness_method is not None and replay is None:
             raise VerificationError("unknown witness method")
+        if self.witness_routing is not None and self.witness_routing not in {r.value for r in RoutingEvidence}:
+            raise VerificationError("unknown witness routing")
+        if replay and self.witness_routing == RoutingEvidence.SYMBOLIC.value:
+            raise VerificationError("replayed witnesses must survive arbitrary ungrounded task choices")
         if WitnessCheck.DISJOINT.accepts(replay) != (self.input_semantic_mode is not None):
             raise VerificationError("disjoint outcome evidence requires the binary64 outcome comparison")
         if self.parameter_types is not None and (
@@ -454,6 +460,8 @@ class Result:
             result["witness"] = self.witness
             if self.witness_method is not None:
                 result["witness_method"] = self.witness_method
+            if self.witness_routing is not None:
+                result["witness_routing"] = self.witness_routing
             if self.witness_error_side is not None:
                 result["witness_error_side"] = self.witness_error_side
         if self.in_domain_proof_method is not None:

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Literal, Mapping, TypeAlias
 
 from . import smt, smt_render
+from .dq_hash import RoutingEvidence
 from .errors import SolverError
 from .list_parameters import ListWitnessError
 from .methods import Method, ReportMethod, WitnessMethod
@@ -47,10 +48,13 @@ class SolverQuery:
     evidence: QueryPhase | WitnessMethod = QueryPhase.CHECK
     witness_error_side: str | None = None
     in_domain: Method | ReportMethod | None = None
+    routing: RoutingEvidence | None = None
 
     def __post_init__(self):
         if self.status not in ("sat", "unsat", "unknown"):
             raise SolverError(f"unknown solver status {self.status!r}")
+        if self.routing is not None and (self.status != "sat" or not isinstance(self.routing, RoutingEvidence)):
+            raise SolverError("only a SAT answer can carry routing evidence")
         if self.witness_error_side not in (None, "before", "after"):
             raise SolverError("invalid error side")
         if self.status != "sat" and (self.values or self.witness_error_side is not None):

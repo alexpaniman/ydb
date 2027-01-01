@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from enum import Enum, unique
 from typing import TYPE_CHECKING
 
-from . import floating
+from . import dq_hash, floating
 from .errors import VerificationError
 from .methods import WitnessMethod
 
@@ -50,6 +50,9 @@ class ModelSemantics:
     # A common failure in a dropped result can hide a difference in a sibling slot.
     omitted_text_error: bool = False
     binary64_primitives: floating.Primitives = ()
+    # None for logical comparisons. A staged comparison with only
+    # symbolic routes (e.g. private shard mappings) has an empty tuple.
+    routes: dq_hash.Functions | None = None
     # Discovery only. A cast can reverse the promotion used by a comparison.
     floating_to_integer: frozenset[tuple[str, str]] = frozenset()
 
@@ -63,10 +66,13 @@ class ModelSemantics:
         )):
             raise VerificationError("model abstraction flags must be Boolean")
         object.__setattr__(self, "binary64_primitives", tuple(self.binary64_primitives))
+        if self.routes is not None:
+            object.__setattr__(self, "routes", tuple((tuple(slots), f) for slots, f in self.routes))
         object.__setattr__(self, "floating_to_integer", frozenset(self.floating_to_integer))
 
     @classmethod
-    def encoded(cls, database: Database, scalar: Encoder, *, omitted_text_error: bool = False) -> ModelSemantics:
+    def encoded(cls, database: Database, scalar: Encoder, *, omitted_text_error: bool = False,
+                routes: dq_hash.Functions | None = None) -> ModelSemantics:
         return cls(
             semantic_mode=scalar.semantic_mode,
             abstract_udf=scalar.uses_abstract_udf or database.has_abstract_inputs,
@@ -74,6 +80,7 @@ class ModelSemantics:
             abstract_integral_average=scalar.uses_abstract_integral_average,
             omitted_text_error=omitted_text_error,
             binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
+            routes=routes,
             floating_to_integer=scalar.binary64.integer_destinations if scalar.binary64 is not None else frozenset(),
         )
 
@@ -112,6 +119,8 @@ class ModelSemantics:
                             "the abstract integral AVG carrier admits a possible mismatch; exact binary64 replay is required"))
         if not sources:
             raise VerificationError("an exact input needs no abstract replay")
+        if self.routes is not None:
+            sources.append(("symbolic task routing", ""))
         if len(sources) == 1:
             return sources[0][1]
         labels = ", ".join(label for label, _ in sources)

@@ -199,6 +199,7 @@ class Evaluation:
     scalar: ScalarEncoder
     exclusions: list[MismatchBranch] = field(default_factory=list)
     router: Router = field(init=False)
+    _staged: bool = field(init=False, default=False)
 
     def __post_init__(self):
         if self.database.script is not self.scalar.script:
@@ -232,7 +233,10 @@ class Evaluation:
             scalar.script, self.database.witness, mismatch, self.domain_exclusions(),
             row_bound=row_bound, method=method, solver_row_bound=solver_row_bound,
             compared_terminal_inputs=compared_terminal_inputs,
-            model=ModelSemantics.encoded(self.database, scalar, omitted_text_error=omitted_text_error),
+            model=ModelSemantics.encoded(
+                self.database, scalar, omitted_text_error=omitted_text_error,
+                routes=self.router.hash_v2_functions() if self._staged else None,
+            ),
             parameters=scalar.parameters, list_parameters=scalar.list_parameters,
         )
 
@@ -277,6 +281,7 @@ class Evaluation:
                         evaluator, result, self.exclusions, side, complete_output=complete_output, page=page,
                         global_page=global_page)
             return result
+        self._staged = True
         return StageEvaluator(
             snapshot, self.database, self.scalar, self.router,
             node_observer=observed,

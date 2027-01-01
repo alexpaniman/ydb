@@ -11,7 +11,8 @@ from functools import cached_property
 from pathlib import Path
 from typing import Iterator, Mapping
 
-from . import floating, smt, smt_process, witness_search
+from . import dq_hash, floating, smt, smt_process, witness_search
+from .dq_hash import RoutingEvidence
 from .errors import SolverError, VerificationError
 from .methods import WitnessMethod
 from .outcomes import MismatchBranch, Side
@@ -194,6 +195,13 @@ class _Search:
     budget: SolverBudget
     predicate: smt.Term
     observations: tuple[smt.Term, ...]
+    route_samples: tuple[tuple[str, dq_hash.Payload], ...] = ()
+
+    @cached_property
+    def hash_facts(self) -> smt.Term:
+        if not self.route_samples:
+            return smt.TRUE
+        return dq_hash.replay_facts(self.problem.model.routes or (), self.route_samples)
 
     @cached_property
     def primitive_facts(self) -> smt.Term:
@@ -203,11 +211,70 @@ class _Search:
 
     def _trial(self, name: str, *hints: smt.Term, ground: bool = False) -> _Trial:
         facts = self.primitive_facts if ground else smt.TRUE
-        branch = MismatchBranch(name, smt.and_(self.predicate, facts, *hints))
+        branch = MismatchBranch(name, smt.and_(self.predicate, facts, self.hash_facts, *hints))
         answer = smt_process.query_obligation(
             self.problem.probe(branch), self.solver, self.observations, self.budget, branch,
         )
         return _Trial(answer, ground)
+
+    @cached_property
+    def refutation(self) -> smt.Term:
+        problem = self.problem
+        # A binary64 replay must exclude *any* shared outcome. Ordinary
+        # replay refutes equality of the complete outcome languages.
+        if problem.witness_check is WitnessCheck.DISJOINT:
+            blocker = problem.disjointness_blocker
+            if blocker is None:
+                raise VerificationError("disjointness replay needs an outcome overlap test")
+        else:
+            blocker = _language_agreement(problem.script, problem.semantic_mismatch.predicate)
+        guard = problem.soundness_exclusion
+        return smt.or_(guard.predicate, blocker) if guard is not None else blocker
+
+    def confirm(self, trial: _Trial) -> SolverQuery | None:
+        """Only input pins and independently computed equations survive discovery."""
+        problem, candidate = self.problem, trial.answer
+        if candidate.status != "sat" or text_witness_error(problem, candidate.values):
+            return None
+        facts = self.primitive_facts if trial.use_primitive_facts else smt.TRUE
+        fixed = smt.and_(facts, self.hash_facts, input_constraints(problem, candidate.values))
+        agreement = MismatchBranch("agreement_on_candidate", smt.and_(fixed, self.refutation))
+        check = smt_process.query_obligation(problem.probe(agreement), self.solver, (), self.budget, agreement)
+        if check.status != "unsat":
+            return None
+        evidence = QueryPhase.CHECK
+        if problem.witness_check is WitnessCheck.DISJOINT:
+            evidence = WitnessMethod.DISJOINT_OUTCOMES if facts == smt.TRUE else WitnessMethod.BINARY64_GROUND
+        elif problem.witness_check is WitnessCheck.FUNCTIONS:
+            evidence = WitnessMethod.FUNCTION_INDEPENDENT
+        routing = None
+        if problem.model.routes is not None:
+            routing = RoutingEvidence.INDEPENDENT if self.hash_facts == smt.TRUE else RoutingEvidence.HASH_V2
+        side = _replayed_error_side(problem, self.solver, self.budget, fixed)
+        return replace(candidate, evidence=evidence, routing=routing, witness_error_side=side)
+
+    def replay_routes(self, values: Mapping[str, bool | int | str]) -> SolverQuery | None:
+        """Check feasibility and refute agreement with the same HashV2 equations.
+
+        A symbolic model may rely on a split where DQ collides. Prefer a
+        small reproducible split, then try the original values. Neither a
+        failed search nor a collision discharges a comparison obligation.
+        """
+        problem = self.problem
+        if not problem.model.routes:
+            return None
+        hint, samples = witness_search.shuffle_sample(problem)
+        original = tuple(_input_samples(problem, values))
+        for pins, codes in ((hint, samples), (input_constraints(problem, values), original)):
+            if self.budget.remaining_ms() == 0:
+                break
+            routed = replace(self, route_samples=codes)
+            if routed.hash_facts == smt.TRUE:
+                continue
+            trial = routed._trial("dq_hash_v2_candidate", pins)
+            if witness := routed.confirm(trial):
+                return witness
+        return None
 
     def trials(self, ground_hint: smt.Term | None) -> Iterator[_Trial]:
         if ground_hint is not None:
@@ -285,31 +352,46 @@ def confirm_witness(
     # decides which values can cross into the second query.
     observations = tuple(dict.fromkeys((*problem.witness_values(), *requested)))
     search = _Search(problem, solver, budget, predicate, observations)
-    # Negating a universal difference could miss an agreeing pair among
-    # other outcomes. Binary64 replay must exclude every such pair.
-    if problem.witness_check is WitnessCheck.DISJOINT:
-        blocker = problem.disjointness_blocker
-        if blocker is None:
-            raise VerificationError("disjointness replay needs an outcome overlap test")
-        method = WitnessMethod.DISJOINT_OUTCOMES
-    else:
-        blocker = _language_agreement(problem.script, problem.semantic_mismatch.predicate)
-        method = WitnessMethod.FUNCTION_INDEPENDENT
-    guard = problem.soundness_exclusion.predicate if problem.soundness_exclusion is not None else smt.FALSE
-    refutation = smt.or_(guard, blocker)
+    first = None
     for trial in search.trials(ground_hint):
-        candidate = trial.answer
-        if candidate.status != "sat" or text_witness_error(problem, candidate.values):
-            continue
-        # No hint, schedule or modeled function value enters the proof.
-        facts = search.primitive_facts if trial.use_primitive_facts else smt.TRUE
-        fixed_input = smt.and_(facts, input_constraints(problem, candidate.values))
-        agreement = MismatchBranch("agreement_on_candidate", smt.and_(fixed_input, refutation))
-        check = smt_process.query_obligation(problem.probe(agreement), solver, (), budget, agreement)
-        if check.status == "unsat":
-            side = _replayed_error_side(problem, solver, budget, fixed_input)
-            evidence = method if facts == smt.TRUE else WitnessMethod.BINARY64_GROUND
-            return replace(candidate, evidence=evidence, witness_error_side=side)
-        if check.status != "sat":
-            break
+        if witness := search.confirm(trial):
+            return witness
+        if first is None and trial.answer.status == "sat":
+            first = trial.answer.values
+        if budget.remaining_ms() == 0:
+            return None
+    if first is not None and ground_hint is None:
+        return search.replay_routes(first)
     return None
+
+
+def _input_samples(problem: Problem, values: Mapping[str, bool | int | str]) -> Iterator[tuple[str, dq_hash.Payload]]:
+    """Suggest actual scalar inputs for DQ calls. Never read a task assignment."""
+    for rows in problem.witness.values():
+        for row in rows:
+            if term_value(row.present, values):
+                for cell in row.cells.values():
+                    yield cell.type, None if term_value(cell.is_null, values) else term_value(cell.value, values)
+    for cell in problem.parameters.values():
+        yield cell.type, None if term_value(cell.is_null, values) else term_value(cell.value, values)
+
+
+def qualify_routing(
+    problem: Problem, solver: str | Path, requested: RequestedValues, budget: SolverBudget, answer: SolverQuery,
+) -> SolverQuery:
+    """Optionally strengthen an already established symbolic counterexample."""
+    if problem.model.routes is None or problem.witness_check is not WitnessCheck.DIRECT:
+        return answer
+    symbolic = replace(answer, routing=RoutingEvidence.SYMBOLIC)
+    if problem.list_parameters or (probe := budget.share(2, 1500)) is None:
+        return symbolic
+    try:
+        # The deferred request here can only be the input columns.
+        inputs = problem.witness_values()
+        projection = inputs if callable(requested) else tuple(dict.fromkeys((*inputs, *requested)))
+        search = _Search(problem, solver, probe, problem.candidate_predicate(), projection)
+        return search.confirm(_Trial(answer, False)) or search.replay_routes(answer.values) or symbolic
+    except SolverError:
+        # A diagnostic caller may have requested only a subset of the
+        # input. Optional replay never invalidates the first SAT answer.
+        return symbolic

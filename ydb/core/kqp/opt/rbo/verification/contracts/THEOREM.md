@@ -158,8 +158,12 @@ functions. The method `binary64_ground_replay` requires agreement with
 and leaves all other calls unconstrained. Both methods check disjointness
 over every allowed interpretation. [Search hints](../rbo_verifier/witness_search.py)
 can select a function result or a schedule during discovery. Only the
-decoded input and, when requested, the independent
-[primitive facts](../rbo_verifier/floating.py) enter [replay](../rbo_verifier/replay.py).
+decoded input and, when requested, independently computed
+[primitive facts](../rbo_verifier/floating.py) and
+[HashV2 calls](../rbo_verifier/dq_hash.py) enter [replay](../rbo_verifier/replay.py).
+For staged witnesses, [`witness_routing`](../TRUSTED_CORE.md#comparing-shuffle-keys)
+records which task choices were left free. A direct `symbolic_tasks`
+witness may depend on a placement the runtime never uses.
 An unconfirmed abstract mismatch stays `UNKNOWN`.
 Omitting the mode preserves the default comparison and
 its existing admission rules.

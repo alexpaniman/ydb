@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from . import replay, smt, smt_process, witness_search
 from .bounds import RowBound
+from .dq_hash import RoutingEvidence
 from .errors import SolverError, VerificationError
 from .list_parameters import ListWitnessError
 from .methods import Method, ReportMethod, WitnessMethod
@@ -103,6 +104,7 @@ class _ComparisonSolver:
         if problem.script.bounded_text_inputs and (reason := text_witness_error(problem, answer.values)):
             return SolverQuery("unknown", {}, reason, QueryPhase.UNCONFIRMED)
         if self.requested:
+            answer = replay.qualify_routing(problem, self.solver, self.requested, self.budget, answer)
             return replay.explain_quantified_error(problem, self.solver, self.budget, answer)
         return answer
 
@@ -355,6 +357,12 @@ def _verdict(problem: Problem, query: SolverQuery, *, fixed_input: bool) -> Resu
     replay = query.evidence if isinstance(query.evidence, WitnessMethod) else None
     if problem.semantic_proof or not problem.witness_check.accepts(replay):
         raise SolverError("solver evidence does not establish a witness under this comparison's semantics")
+    routing = query.routing
+    if ((routing is not None and problem.model.routes is None)
+            or (routing is RoutingEvidence.HASH_V2 and not problem.model.routes)):
+        raise SolverError("routing evidence does not match the encoded task assignments")
+    if problem.model.routes is not None and routing is None:
+        routing = RoutingEvidence.SYMBOLIC
     disjoint = problem.witness_check is WitnessCheck.DISJOINT
     try:
         inputs = decode_model_inputs(problem, query.values, binary64_bits=disjoint)
@@ -362,4 +370,5 @@ def _verdict(problem: Problem, query: SolverQuery, *, fixed_input: bool) -> Resu
         return Result("UNKNOWN", row_bound, reason=str(error), semantic_mode=problem.semantic_mode)
     return Result("COUNTEREXAMPLE", row_bound, witness_error_side=query.witness_error_side,
                   witness_method=replay.code if replay is not None else None,
+                  witness_routing=routing.value if routing is not None else None,
                   input_semantic_mode=problem.semantic_mode if disjoint else None, **inputs)

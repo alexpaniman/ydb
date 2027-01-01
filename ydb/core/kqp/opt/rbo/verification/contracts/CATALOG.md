@@ -131,6 +131,16 @@ A model suggesting a difference must satisfy the input domain. Missing replay ev
 | `DISJOINT` | disjoint_outcomes or binary64_ground_replay | Fix the input and rule out empty languages or any shared outcome across schedules. |
 | `UNAVAILABLE` | None | The model can suggest a difference. A witness needs evidence outside this comparison. |
 
+## Routing evidence for staged counterexamples
+
+Read witness_routing alongside the witness method. These checks never establish equivalence. See [rbo_verifier/dq_hash.py](../rbo_verifier/dq_hash.py) and [rbo_verifier/replay.py](../rbo_verifier/replay.py).
+
+| witness_routing | What it establishes |
+| --- | --- |
+| `symbolic_tasks` | One permitted task assignment exposes a difference. Check the actual partitioner. |
+| `routing_independent` | The difference survives every permitted task assignment on this input. |
+| `dq_hash_v2_two_tasks` | Two-output DQ HashV2 equations suffice. Unobserved calls and source placement remain free. |
+
 ## Scalar types
 
 NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Float and Double storage require explicit binary64 semantics and Double ordering needs a checked comparison tag. Opaque values support transport only.

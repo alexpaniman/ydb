@@ -310,11 +310,23 @@ row for NOT EXISTS and works in both input directions (cases 17–20).
 
 Run `--native-endpoint` on the initial and final history snapshots with
 `--rows 1`. Its default symbolic partition functions permit collisions and
-splits. For a concrete check, `routing_ut/decimal_shuffle_ut.cpp` exercises
+splits. Look for [`witness_routing`](TRUSTED_CORE.md#comparing-shuffle-keys)
+equal to `dq_hash_v2_two_tasks` for the finite split. A `routing_independent`
+result can identify a separate comparison issue at NaN. For a concrete
+check, `routing_ut/decimal_shuffle_ut.cpp` exercises
 the two production output channels. `test_decimal_shuffle_precedes_join_conversion`
 pins the corresponding task decisions and values in the explicit SMT model.
 The control values 3 and 3.0 reach task 0 together. The broadcast plans
 (cases 36–39) preserve matches for all inputs at the tested bounds.
+
+On the December 26 build (`32979253d20`), fresh captures of cases
+17–20 cast the key before the shuffle. At one row per table with
+`max_decimal_abs_sum` of 99999999999 on each key, both the normal and
+explicit checks prove all four comparisons. Moving that cast after the
+shuffle with [`late_cast`](offline/history/native_edits.py) reproduces
+all four differences under `dq_hash_v2_two_tasks`. The finite bound
+isolates this failure. With special values admitted, cases 19, 20, 38
+and 39 instead give routing-independent NaN differences on that build.
 
 ## JSON_VALUE can change DISTINCT results on ColumnShard subcolumns
 
