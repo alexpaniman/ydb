@@ -6,10 +6,11 @@ import unittest
 
 from native_adapter import AdapterError
 from native_adapter.lower import Lowerer
-from native_adapter.scalars import Scalar, numeric_cast
+from native_adapter.scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
 from native_adapter.tests.test_adapter import Fixture, data_type, hx, row_type, solve_pair
-from rbo_verifier import floating, smt
+from rbo_verifier import decimal, floating, smt
 from rbo_verifier.scalar import Encoder, Value
+from rbo_verifier.snapshot_reader import parse_expression
 from rbo_verifier.types import INTEGER_TYPES, integer_bounds
 
 
@@ -68,6 +69,36 @@ def captured_key_join(lhs, rhs, null_safe, *, materialized):
 
 
 class JoinKeyTest(unittest.TestCase):
+    def test_distinct_uses_ordinary_equality_only_for_different_slots(self):
+        enc = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
+        p, q = "Decimal(10,0)", "Decimal(12,1)"
+        for lhs, rhs, x, y, expected in (
+            ("Float", "Float", 0x7FC00001, 0x7FC00002, True),
+            ("Float", "Double", 0x7FC00001, 0x7FF8000000000032, False),
+            ("Float", "Double", 1 << 31, 0, True),
+            (p, p, decimal.NAN, decimal.NAN, True),
+            (p, q, decimal.NAN, decimal.NAN, False),
+            (p, q, decimal.INF, decimal.INF, True),
+            (p, q, 1, 10, True),
+            (p, q, 1, 1, False),
+            (q, "Int32", 10, 1, True),
+        ):
+            for name in ("IsNotDistinctFrom", "IsDistinctFrom"):
+                for a, b in ((False, False), (False, True), (True, False), (True, True)):
+                    args = [Scalar({"kind": "column", "column": k}, t, opt)
+                            for k, t, opt in (("x", lhs, a), ("y", rhs, b))]
+                    result = DEFAULT_SCALAR_HANDLERS[name](name, args)
+                    self.assertEqual(result.signature, ("Bool", False))
+                    expr = parse_expression(result.expression, "condition")
+                    for missing_x, missing_y in ((False, False), (a, b)):
+                        row = {"x": Value(lhs, smt.bool_value(missing_x), smt.int_value(x)),
+                               "y": Value(rhs, smt.bool_value(missing_y), smt.int_value(y))}
+                        same = missing_x == missing_y if missing_x or missing_y else expected
+                        with self.subTest(args=args, x=x, y=y, call=name, missing=(missing_x, missing_y)):
+                            value = enc.evaluate(expr, row)
+                            self.assertEqual(value.is_null, smt.FALSE)
+                            self.assertEqual(value.value, smt.bool_value(same == (name == "IsNotDistinctFrom")))
+
     def test_strict_integer_cast_admission_uses_the_entire_domain(self):
         for lhs in INTEGER_TYPES:
             low, high = integer_bounds(lhs)

@@ -4,7 +4,7 @@ from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, WINDOW_PARTITION_KINDS, W
 from rbo_verifier.types import FLOAT_TYPES, INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
-from .scalars import Scalar, _comparison, _exists, _just, numeric_cast
+from .scalars import Scalar, _exists, _just, numeric_cast
 
 
 def column(output, source):
@@ -46,7 +46,10 @@ def split_join_keys(node, left, right):
         # YQL JOIN groups NaNs together. BlockHashJoin canonicalizes NaNs
         # and both zeros while returning the original payload bits. Use
         # group equality and exclude the two-NULL case for ordinary keys.
-        comparisons.append(_comparison("IsNotDistinctFrom", args).expression)
+        # The join compares keys *after* promotion. A mixed scalar
+        # IsNotDistinctFrom instead compares present values with SQL =.
+        comparisons.append({"kind": "eq", "left": args[0].expression, "right": args[1].expression,
+                            "null_safe": True})
         if not null_safe and all(arg.nullable for arg in args):
             comparisons.append(_exists("Exists", args[:1]).expression)
     return exact, comparisons

@@ -51,6 +51,20 @@ EQUALITY_CALLS = ("==", "!=", *NULL_SAFE_EQUALITY)
 COMPARISON_CALLS = (*EQUALITY_CALLS, "<", "<=", ">", ">=")
 
 
+def _mixed_distinct(name, args):
+    """YQL unwraps optionals before choosing equality on different numeric slots.
+
+    OptimizeDistinctFrom selects ordinary equality for two present
+    operands of different types. In particular two NaNs compare unequal.
+    AggrEqualOpt still equates two missing inputs.
+    """
+    same = _comparison("==", args)
+    if same.nullable:
+        present = _boolean_call("Or", [_exists("Exists", [a]) for a in args])
+        same = _coalesce("Coalesce", [same, _boolean_call("Not", [present])])
+    return same if name == "IsNotDistinctFrom" else _boolean_call("Not", [same])
+
+
 def _comparison(name, args):
     equality = name in EQUALITY_CALLS
     null_safe = name in NULL_SAFE_EQUALITY
@@ -58,6 +72,9 @@ def _comparison(name, args):
     require(len(args) == 2, "comparison needs two operands")
     if name in AGGREGATE_EQUALITY:
         require(args[0].signature == args[1].signature, f"{name} requires identical operand types")
+    elif (null_safe and args[0].type != args[1].type
+          and any(a.type in FLOAT_TYPES or is_decimal_type(a.type) for a in args)):
+        return _mixed_distinct(name, args)
     if args[0].type != args[1].type and temporal_peers(args[0].type, args[1].type):
         # Compare exact signed microseconds. The core deliberately rejects
         # raw comparisons between different temporal slots.
@@ -78,8 +95,6 @@ def _comparison(name, args):
     expression = {"kind": "eq" if equality else {"<": "lt", "<=": "lte", ">": "gt", ">=": "gte"}[name],
                   "left": args[0].expression, "right": args[1].expression}
     if null_safe:
-        require(args[0].type == args[1].type or not any(is_decimal_type(arg.type) for arg in args),
-                "null-safe Decimal equality requires the same type")
         expression["null_safe"] = True
     if name in {"!=", "IsDistinctFrom", "AggrNotEquals"}:
         expression = {"kind": "not", "arg": expression}

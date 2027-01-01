@@ -433,6 +433,14 @@ eight or sixteen lowercase hex digits respectively. A result comparison
 observes the bits. Ordinary equality rejects every NaN and equates the
 two zeros. Group equality also treats all NaNs as peers.
 
+Scalar `IS NOT DISTINCT FROM` distinguishes types before promotion.
+For identical underlying slots YQL can use `AggrEquals`. With different
+floating or Decimal slots it unwraps optionals, equates two NULLs and
+compares present values with ordinary `=`. In particular a Float NaN
+and a Double NaN differ here. A hash join can still compare the
+promoted keys as peers. The [adapter tests](native_adapter/tests/test_join_keys.py)
+exercise both rules and both NULL bits independently.
+
 The [comparison kernel](rbo_verifier/floating.py) compares mixed widths
 using an exact widening for finite values, including all 23 possible
 leading bits of a binary32 subnormal. Infinities keep their signs.
