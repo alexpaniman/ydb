@@ -4,6 +4,7 @@ import unittest
 from dataclasses import replace
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan,
     ScanColumn, Snapshot, SortOrder, Table, UnionAll, UnionInput,
@@ -58,7 +59,50 @@ def _tagged(tags, *, join=None, count=False, empty=False, fail=False, disjunctio
     return Snapshot((table,), Plan(tuple(nodes), nodes[-1].id, ("value",), ()))
 
 
+def _branches(*, last=3, field="x", optional=False, computed=False, disjunction=False, empty=False):
+    """Three grouped uses of a table, each requesting one key value."""
+    table = Table("facts", (Column("x", "Int64", True), Column("y", "Int64", True)), ())
+    nodes = []
+    for side, value in zip("abc", (1, 2, last)):
+        name, key = side + "input", side + "key"
+        source = field if side == "c" else "x"
+        scan = Scan(side, table.name, (ScanColumn(source, name),), None, None)
+        expression = _literal(3) if side == "c" and computed else _col(name)
+        alias = Project(side + "p", scan.id, (Projection(key, expression),), False)
+        group = Aggregate(side + "g", alias.id, (key,), (), "undefined", False)
+        test = Expr("eq", (_literal(value), _col(key)))
+        if side == "c" and disjunction:
+            test = Expr("or", (test, _TRUE))
+        nodes.extend((scan, alias, group, Filter(side + "f", group.id, test)))
+    nodes.append(Join("ab", "af", "bf", "cross", (), _TRUE))
+    nodes.append(Join("all", "ab", "cf", "left" if optional else "cross", (), _TRUE))
+    if empty:
+        nodes.append(Filter("empty", "all", replace(_TRUE, value=False)))
+    return Snapshot((table,), Plan(tuple(nodes), nodes[-1].id, ("akey",), ()))
+
+
 class EmptySelectionTest(unittest.TestCase):
+    def test_compare_required_stored_values_with_the_specific_table_cap(self):
+        roots = ValidatedPlan(_branches()), ValidatedPlan(_branches(empty=True))
+        self.assertTrue(total_empty_results(roots, TableRowBounds(10**18, {"facts": 2})))
+        self.assertFalse(total_empty_results(roots, 3))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_distinct_values_need_distinct_rows_only_on_mandatory_ports(self):
+        control = _branches(empty=True)
+        for rows, empty, options in (
+            (2, True, {}), (3, False, {}), (2, False, {"last": 2}),
+            (2, False, {"field": "y"}), (2, False, {"optional": True}),
+            (2, False, {"computed": True}), (2, False, {"disjunction": True}),
+        ):
+            with self.subTest(rows=rows, **options):
+                plan = _branches(**options)
+                self.assertEqual(total_empty_results((ValidatedPlan(plan), ValidatedPlan(control)), rows), empty)
+                problem = build_logical_kernel_problem_for_tests(plan, control, rows, 5000)
+                self.assertIsNone(problem.proof_method)
+                self.assertEqual(solve(problem, SOLVER, rows, 5000).status,
+                                 "VERIFIED_BOUNDED" if empty else "COUNTEREXAMPLE")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_absent_union_tag_uses_actual_ports_and_required_join_inputs(self):
         for tags, empty, options in (

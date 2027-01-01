@@ -1383,6 +1383,16 @@ can introduce padding, so only an input required even on a miss qualifies.
 Grouping with keys needs input, while a global aggregate can create a
 row on empty input. A literal false filter or a zero cap prevents output.
 
+Several required filters can also demand more distinct integer values
+of one stored column than its table has rows. Follow direct copies
+through projections, grouping keys and joins. A padded NULL cannot
+supply a non-NULL integer. Compare the number of different required
+values for each `(table, column)` separately with that table's cap.
+For example, TPC-DS Q31 needs three quarters in one date column.
+It cannot produce a row with at most two dates. A third branch using
+a different field or contributing only on an optional join port does
+not justify this argument.
+
 An equality on a UNION ALL column also excludes every arm if each arm
 projects a different literal from the required one. Check each arm's
 actual port and require identical integer, Boolean or string types.

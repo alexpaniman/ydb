@@ -1,7 +1,11 @@
 """An empty logical result needs both a row argument and a totality check."""
 
+from collections import defaultdict
+
 from . import join
-from .ir import Aggregate, Filter, Join, Limit, MarkJoin, Project, Snapshot, Sort, UnionAll, _conjuncts
+from .bounds import table_rows
+from .group_cardinality import scan_source
+from .ir import Aggregate, Filter, Join, Limit, MarkJoin, Project, Sort, UnionAll, _conjuncts
 from .logical_algebra import result_signature
 from .logical_terms import OutsideAlgebra
 from .types import BOOL, INTEGER_TYPES, STRING_TYPES
@@ -36,11 +40,37 @@ def _excludes_all_arms(where: Filter, nodes) -> bool:
     return False
 
 
-def _empty_on_success(snapshot: Snapshot) -> bool:
+def _integer_requirements(plan, nodes, where: Filter):
+    """Each successful equality needs that value in the original stored column.
+
+    Follow only direct copies, including grouping keys. Join padding
+    cannot supply an integer. The two sides can have different integer
+    widths since the comparison uses their mathematical values.
+    """
+    for term in _conjuncts(where.predicate):
+        if term.kind != "eq" or term.null_safe:
+            continue
+        column, literal = term.args
+        if column.kind == "literal":
+            column, literal = literal, column
+        if (column.kind != "column" or literal.kind != "literal" or literal.result_type not in INTEGER_TYPES
+                or type(literal.value) is not int):
+            continue
+        field = plan.schemas[where.input].get(column.column)
+        if field is None or field.type not in INTEGER_TYPES:
+            continue
+        if origin := scan_source(plan, nodes, where.input, column.column):
+            yield origin, literal.value
+
+
+def _empty_on_success(plan, bound) -> bool:
     """Every result row needs a row from each visited input occurrence."""
+    snapshot = plan.snapshot
     if snapshot.stage_graph is not None or snapshot.semantic_mode is not None or snapshot.has_scan_error:
         return False
     nodes = snapshot.plan.node_map()
+    tables = snapshot.table_map()
+    required = defaultdict(set)
     pending, seen = [snapshot.plan.root], set()
     while pending:
         name = pending.pop()
@@ -66,6 +96,12 @@ def _empty_on_success(snapshot: Snapshot) -> bool:
                 test = node.predicate
                 if (test.kind == "literal" and test.value is False) or _excludes_all_arms(node, nodes):
                     return True
+                for origin, value in _integer_requirements(plan, nodes, node):
+                    table = tables[origin[0]]
+                    if table.derived_from is None:
+                        required[origin].add(value)
+                        if len(required[origin]) > table_rows(bound, table):
+                            return True
             if isinstance(node, (Limit, Sort)):
                 count = node.count if isinstance(node, Limit) else node.limit
                 if count is not None and count.kind == "literal" and count.value == 0:
@@ -80,7 +116,7 @@ def total_empty_results(roots, bound):
     Check the original roots. A scalar cardinality error, a checked
     conversion or an overflowing aggregate can precede a zero Take.
     """
-    if not all(_empty_on_success(v.snapshot) for v in roots):
+    if not all(_empty_on_success(v, bound) for v in roots):
         return False
     for root in roots:
         identifiers = {}
