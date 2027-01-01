@@ -26,6 +26,29 @@ def _narrow(value):
 
 class FloatingCastTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_exact_round_trip_for_every_non_nan_binary32_payload(self):
+        script = smt.Script()
+        source = floating.Binary32(script.fresh_constant("source", smt.INT))
+        script.assert_term(smt.and_(floating.domain(source), smt.not_(floating.is_nan(source))))
+        widened, _ = floating.comparison_pair(source, floating.ZERO)
+        recovered = floating._narrow_non_nan(widened)
+        script.assert_obligation(smt.not_(smt.eq(recovered.bits, source.bits)))
+        answer = smt_process.run_solver(SOLVER, script.render(timeout_ms=10000), 15)
+        self.assertEqual(answer.stdout.strip(), "unsat", answer.stderr)
+
+    def test_aligned_comparison_rejects_a_rounded_match(self):
+        for raw in (0, 1, 0x7fffff, 0x800000, 0x3f800000, 0x7f7fffff, 0x7f800000, 0x7fc00000):
+            for sign in (0, 1 << 31):
+                bits = raw | sign
+                first = _float(bits)
+                small = floating.Binary32(smt.int_value(bits))
+                for other in (first, -first, math.nextafter(first, 0), math.nextafter(first, math.inf),
+                              math.nextafter(first, -math.inf), 2.**128, math.nan):
+                    wide = floating.Binary64(floating.exact_bits(other))
+                    for pair in ((small, wide), (wide, small)):
+                        self.assertEqual(floating.equal_via_float(*pair), smt.bool_value(first == other))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_promotion_abstraction_is_one_way_and_respects_both_slots(self):
         def query(abstract, source, target, *, constant=False):
             proof = ArithmeticProof()

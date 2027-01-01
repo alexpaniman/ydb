@@ -224,13 +224,14 @@ _EMPTY_BINDINGS = _Bindings(MappingProxyType({}))
 
 class Encoder:
     def __init__(self, script: smt.Script, *, semantic_mode: str | None = None,
-                 text_size_exclusions: dict[smt.Term, None] | None = None) -> None:
+                 text_size_exclusions: dict[smt.Term, None] | None = None, align_float_casts: bool = False) -> None:
         if semantic_mode not in {None, floating.SEMANTIC_MODE}:
             raise smt.SmtError(f"unknown scalar semantic mode {semantic_mode!r}")
         self.script = script
         self.arithmetic_proof = ArithmeticProof()
         self.semantic_mode = semantic_mode
         self.binary64 = floating.Kernel(script) if semantic_mode is not None else None
+        self._floating_equal = floating.equal_via_float if align_float_casts else floating.equal
         self._opaque: dict[tuple[object, ...], _OpaqueFunctions] = {}
         self.text_functions: dict[str, smt.Function] = {}
         self.date_literals: set[int] = set()
@@ -1154,7 +1155,7 @@ class Encoder:
                                smt.and_(smt.not_(right.is_null), floating.aggregate_equal(lhs, rhs)))
                 return Value(BOOL, smt.FALSE, same)
             if kind == "eq":
-                compared = floating.equal(lhs, rhs)
+                compared = self._floating_equal(lhs, rhs)
             elif kind in {"lt", "lte"}:
                 compared = floating.less(lhs, rhs)
             else:

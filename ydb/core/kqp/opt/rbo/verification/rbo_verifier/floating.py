@@ -282,6 +282,27 @@ def equal(left: Operand, right: Operand) -> smt.Term:
     return smt.and_(smt.not_(is_nan(left)), smt.not_(is_nan(right)), smt.eq(*_order_keys(left, right)))
 
 
+def _narrow_non_nan(value: Binary64) -> Binary32:
+    magnitude = floating_casts.narrow_magnitude(absolute(value).bits)
+    sign = smt.ite(smt.lt(value.bits, smt.int_value(value.sign)), smt.ZERO, smt.int_value(Binary32.sign))
+    return Binary32(smt.add(magnitude, sign))
+
+
+def equal_via_float(left: Operand, right: Operand) -> smt.Term:
+    """Share the exact narrowing and round-trip test with a StrictCast.
+
+    A Double equal to a Float is representable in binary32. Its rounded
+    value must equal both operands. Conversely those two equalities imply
+    the original comparison, including infinities and both signs of zero.
+    The Double comparison rejects NaN regardless of the narrowed bits.
+    """
+    if type(left) is type(right):
+        return equal(left, right)
+    small, large = (left, right) if isinstance(left, Binary32) else (right, left)
+    candidate = _narrow_non_nan(large)
+    return smt.and_(equal(small, candidate), equal(large, candidate))
+
+
 def aggregate_equal(left: Operand, right: Operand) -> smt.Term:
     """MiniKQL AggrEquals groups both signs of zero and all NaN payloads."""
     if type(left) is type(right) and left.bits == right.bits:
@@ -416,9 +437,7 @@ class Kernel:
             converted = _widen_for_comparison(value)
         else:
             target = Binary32
-            magnitude = floating_casts.narrow_magnitude(absolute(value).bits)
-            sign = smt.ite(smt.lt(value.bits, smt.int_value(value.sign)), smt.ZERO, smt.int_value(target.sign))
-            converted = Binary32(smt.add(magnitude, sign))
+            converted = _narrow_non_nan(value)
         nan = is_nan(value)
         if nan == smt.FALSE:
             return converted

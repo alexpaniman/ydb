@@ -13,7 +13,7 @@ from . import logical_scalar, smt
 from .analysis import AnalyzedPlan, ValidatedPlan, analyze_validated
 from .bounds import RowBound, at_most_rows, cap_scalar_tables
 from .errors import RelationError, VerificationError
-from .ir import Aggregate, Project, Snapshot, query_parameters
+from .ir import Aggregate, Project, Snapshot, query_parameters, snapshot_expressions
 from .methods import Method
 from .problem import Problem, assemble_problem
 from .outcomes import FamilyMismatch, MismatchBranch, ScalarGuard, ScheduleProof, Side
@@ -183,7 +183,12 @@ def required_totality_observer(
 
 def shared_encoder(script: smt.Script, snapshots: tuple[Snapshot, ...]) -> ScalarEncoder:
     """One mode, parameter namespace and function interpretation for the whole query."""
-    encoder = ScalarEncoder(script, semantic_mode=snapshots[0].semantic_mode, text_size_exclusions={})
+    mode = snapshots[0].semantic_mode
+    # A direct widening is cheaper unless the pair already contains the
+    # inverse conversion. Both encodings implement the same comparison.
+    narrow = mode is not None and any(e.kind == "cast_float" and e.source_type == "Double"
+                                      for snapshot in snapshots for e in snapshot_expressions(snapshot))
+    encoder = ScalarEncoder(script, semantic_mode=mode, text_size_exclusions={}, align_float_casts=narrow)
     for snapshot in snapshots:
         if snapshot.semantic_mode != encoder.semantic_mode:
             raise VerificationError("comparison requires a common scalar mode")

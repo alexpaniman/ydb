@@ -483,6 +483,14 @@ has separate normal and subnormal rounding paths, preserves the sign
 of zero and overflows to signed infinity. Both conversions preserve
 the NaN class and leave the exact NaN bits to a shared function.
 
+When a pair already narrows Double to Float, the [comparison kernel](rbo_verifier/floating.py)
+can reuse that conversion in an ordinary equality. A Float equals a
+Double exactly when both equal the rounded Float. Requiring the Double
+to equal the rounded result excludes every lossy match. Either NaN
+fails ordinary equality and the signs of zero still compare equal.
+The [round-trip test](ut/test_floating_casts.py) proves with SMT that
+every non-NaN binary32 pattern survives widening followed by narrowing.
+
 The [explicit conversion kernel](rbo_verifier/floating_casts.py)
 normalizes a present integer in six fixed shifts. The leading bit ends
 at position 63. It then rounds once to 24 or 53 significant bits,
