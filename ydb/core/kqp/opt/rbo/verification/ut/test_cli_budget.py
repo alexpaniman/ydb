@@ -237,7 +237,7 @@ class ConstructionDeadlineTest(unittest.TestCase):
             pair = names[id(before)] + names[id(after)]
             method = Method.BAG if pair == "ab" else None
             return SimpleNamespace(pair=pair, observation_kind="bag", method=method, semantic_mode=None, evidence=None,
-                                   proof_method=method.code if method else None,
+                                   proof_method=method.code if method else None, soundness_exclusions=(),
                                    model=ModelSemantics(), solver_row_bound=None, can_check_disjointness=False)
 
         for last_link, endpoint in (("VERIFIED_BOUNDED", None), ("COUNTEREXAMPLE", "VERIFIED_BOUNDED"),
