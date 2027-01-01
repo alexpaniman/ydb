@@ -570,8 +570,12 @@ class _Fold:
 
     def _project(self, node, count):
         effects = project_effects(node)
-        numbers = [rank for rank in effects.ranks if rank.kind == "window_row_number"]
-        if bool(effects.row_windows or numbers) != node.logical_window:
+        # A logical Window emits a bag. Admission checked that no consumer
+        # can read its task-local sort. A transported ANSI Rank may instead
+        # be a plain Project. It never uses an occurrence's tie position.
+        numbers = [call for call in effects.ranks if call.uses_peer_order]
+        if (node.logical_window and not (effects.row_windows or effects.ranks)
+                or not node.logical_window and (effects.row_windows or numbers)):
             return None
         if numbers:
             # All functions in this Window share one validated partition.

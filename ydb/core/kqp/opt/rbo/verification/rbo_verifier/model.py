@@ -75,7 +75,6 @@ WINDOW_ORDERED_KINDS = WINDOW_RANKING_KINDS | WINDOW_FRAME_KINDS
 WINDOW_ROWS_KINDS = frozenset({"window_rows_sum", "window_rows_max"})
 WINDOW_PARTITION_KINDS = frozenset({"window_sum", "window_avg", "window_count", "window_min", "window_max"})
 WINDOW_KINDS = WINDOW_ORDERED_KINDS | WINDOW_ROWS_KINDS | WINDOW_PARTITION_KINDS
-WINDOW_PEER_ORDER_KINDS = WINDOW_ROWS_KINDS | {"window_row_number"}
 WINDOW_ROWS_PARTITION_TYPE = "Int64"
 WINDOW_ROWS_ORDER_TYPE = DATE
 Q51_PRICE_TYPE = "Decimal(7,2)"
@@ -229,6 +228,13 @@ class Expr:
     parameter: str | None = None
     parameter_type: str | None = None
     ansi: bool | None = None
+
+    @property
+    def uses_peer_order(self) -> bool:
+        """A tied permutation changes the position observed by this call."""
+        return (self.kind == "window_row_number" or self.kind in WINDOW_ROWS_KINDS
+                or self.kind in WINDOW_FRAME_KINDS and isinstance(self.window_frame, WindowFrame)
+                and self.window_frame.unit == "rows")
 
 
 def column_scan_limit(requested: int) -> int | None:

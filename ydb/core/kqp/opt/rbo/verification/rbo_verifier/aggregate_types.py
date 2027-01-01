@@ -44,17 +44,21 @@ def validate_aggregate_options(node: Aggregate, path: str) -> None:
             _bool(trait.state.nullable, f"{location}.state.nullable")
 
 
-def stable_companion(trait: AggregateTrait) -> bool:
-    """This lane is independent of every choice of representative and visit.
+def order_independent_reduction(function: str, output_type: str) -> bool:
+    """For the same multiset of typed arguments every visit order agrees.
 
     Counts and integer sums use modular addition. Exact extrema cannot
     observe a different payload from an equally ranked occurrence.
     """
-    if trait.distinct or trait.unwrap or trait.state is not None:
-        return False
-    return (trait.function == "count" and trait.output_type == "Uint64"
-            or trait.function in {"min", "max"} and is_exact_group_type(trait.output_type)
-            or trait.function == "sum" and trait.output_type in INTEGER_TYPES)
+    return (function == "count" and output_type == "Uint64"
+            or function in {"min", "max"} and is_exact_group_type(output_type)
+            or function == "sum" and output_type in INTEGER_TYPES)
+
+
+def stable_companion(trait: AggregateTrait) -> bool:
+    """A plain lane that can accompany a separate representative choice."""
+    return (not trait.distinct and not trait.unwrap and trait.state is None
+            and order_independent_reduction(trait.function, trait.output_type))
 
 
 def infer_aggregate_schema(

@@ -29,7 +29,7 @@ from .model import (  # noqa: F401
     STAGE_CONNECTION_KINDS, ScalarSubplan, Scan, ScanColumn, SnapshotError, Sort, SortOrder, Stage, StageEdge,
     StageGraph, StageOutput, Subplan, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey, VERSION, ValueType,
     VarianceStateType, WHOLE_PARTITION_DECIMAL_SUM_TYPE, WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_ORDERED_KINDS,
-    WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS, WINDOW_RANKING_KINDS, WINDOW_RANK_FRAME,
+    WINDOW_PARTITION_KINDS, WINDOW_RANKING_KINDS, WINDOW_RANK_FRAME,
     WINDOW_RANK_ORDER_TYPE, WINDOW_RANK_RESULT_TYPE, WINDOW_ROWS_KINDS, WINDOW_ROWS_ORDER_TYPE,
     WINDOW_ROWS_PARTITION_TYPE, WindowFrame, _bool, _checked_concat_count, _conjuncts,
     _disjuncts, _expression_kind_count, _fail, _index, _node_expressions, _plan_descendants, _shard_origin,

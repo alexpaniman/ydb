@@ -28,6 +28,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_problem,
+    build_transformation_pair_problem,
     solve,
 )
 
@@ -329,7 +330,7 @@ def _concrete_rank_values(keys):
     return ranks, ranked, values, enabled, choices, script
 
 
-def framed(connection=None, *, unit="rows", kind="window_frame_count", private=True):
+def framed(connection=None, *, unit="rows", start=None, kind="window_frame_count", private=True):
     raw = _staged_snapshot(connection, 1) if connection else _snapshot(1)
     raw["unordered_result"] = private
     node = raw["plan"]["nodes"][-1]
@@ -337,8 +338,28 @@ def framed(connection=None, *, unit="rows", kind="window_frame_count", private=T
     expr = node["columns"][-1]["expression"]
     expr.update(kind=kind, partition_by=["key_a"], order_by=[dict(column="id", ascending=True, nulls_first=True)])
     if kind == "window_frame_count":
-        expr.update(input="id", frame=dict(unit=unit, start=None, end=0))
+        expr.update(input="id", frame=dict(unit=unit, start=start, end=0))
     return parse_snapshot(raw)
+
+
+def tied_frames(shared):
+    """The two answers must agree when their positions are chosen together."""
+    snapshot = framed()
+    scan, window = snapshot.plan.nodes
+    count = window.columns[-1]
+    count = replace(count, expression=replace(count.expression, order_by=(SortOrder("key_b", True, True),)))
+    window = replace(window, columns=(*window.columns[:-1], count))
+    number = replace(count, output="pos", expression=replace(
+        count.expression, kind="window_row_number", window_name="number", execution_order=int(shared),
+        window_frame="rows_unbounded_preceding_current_row", window_input=None,
+    ))
+    if shared:
+        nodes = (scan, replace(window, columns=(*window.columns, number)))
+    else:
+        copy = replace(count, expression=Expr("column", column=count.output))
+        second = replace(window, id="second", input=window.id, columns=(*window.columns[:-1], copy, number))
+        nodes = (scan, window, second)
+    return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes, root=nodes[-1].id, output=("id", count.output, "pos")))
 
 
 class WindowRankTest(unittest.TestCase):
@@ -415,6 +436,46 @@ class WindowRankTest(unittest.TestCase):
                     after = framed(route, unit=unit, kind=kind)
                     problem = build_problem(before, after, 2, 5000, use_physical_congruence=True)
                     self.assertEqual(solve(problem, SOLVER, 2, 5000).status, expected)
+
+    def test_capacity_and_placement_are_required_at_large_bounds(self):
+        for frame in (dict(unit="rows"), dict(unit="range", start=-1), dict(kind="window_dense_rank"),
+                      dict(kind="window_row_number")):
+            before = framed(**frame)
+            for key, colocated in (("key_a", True), ("id", False)):
+                with self.subTest(key=key, frame=frame):
+                    route = dict(kind="hash_shuffle", keys=[key], hash_function="HashV2", use_spilling=False)
+                    after = framed(route, **frame)
+                    def prove(bound):
+                        return build_problem(before, after, bound, use_physical_congruence=True, structural_only=True)
+
+                    proof = prove(10**18)
+                    if colocated:
+                        self.assertEqual(proof.proof_method, "physical_plan_congruence")
+                        self.assertIsNone(prove(1 << 64))
+                    else:
+                        self.assertIsNone(proof)
+
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_matching_order_does_not_hide_frame_changes(self):
+        before = framed()
+        route = dict(kind="hash_shuffle", keys=["key_a"], hash_function="HashV2", use_spilling=False)
+        for frame in (dict(unit="range"), dict(start=0), dict(kind="window_dense_rank")):
+            with self.subTest(frame=frame):
+                after = framed(route, **frame)
+                self.assertIsNone(build_problem(before, after, 10**18, use_physical_congruence=True, structural_only=True))
+                problem = build_problem(before, after, 2, 5000, use_physical_congruence=True)
+                self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires the pinned solver")
+    def test_splitting_a_shared_tie_order_can_separate_count_from_position(self):
+        before, after = tied_frames(True), tied_frames(False)
+        def pair(right, bound, *, structural=True):
+            return build_transformation_pair_problem(
+                before, right, bound, 5000, observation_snapshot=before, structural_only=structural)
+
+        self.assertEqual(pair(before, 10**18).proof_method, "logical_bag_congruence")
+        self.assertIsNone(pair(after, 10**18))
+        self.assertEqual(solve(pair(after, 2, structural=False), SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
 
     def test_running_sum_and_row_number_share_a_tie_order(self):
         project = parse_snapshot(_snapshot(2)).plan.nodes[1]

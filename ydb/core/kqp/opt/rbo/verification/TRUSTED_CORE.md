@@ -2052,6 +2052,21 @@ bag, partition, peer order, argument and window occurrence. A repeated visit
 to a shared running Window requires the row evaluator. Prefix SUM also
 requires enough Decimal headroom for every subset of the input.
 
+For a general ordered Window, the [logical comparison](rbo_verifier/logical_algebra.py)
+matches the input occurrences, partition, every directed key including its
+NULL and floating comparator, argument, frame unit and both inclusive ends.
+It requires fewer than 2⁶⁴ rows per partition. RANK, DENSE_RANK and RANGE
+see peers together. Nonzero RANGE offsets here require integer keys. ROWS
+and ROW_NUMBER use [one shared permutation](rbo_verifier/model.py) per Window,
+also used by the [row evaluator](rbo_verifier/window_evaluation.py). Couple
+that permutation in either direction on the same bag of occurrences. Each
+frame then has the same members. COUNT, modular integer SUM and exact
+MIN/MAX [agree on every visit order](rbo_verifier/aggregate_types.py).
+An observed task-local sort or a split partition blocks the stage argument.
+The [negative tests](ut/test_window_rank.py) change frame boundaries,
+replace a frame with a rank, split a partition and give two positions
+independent tie orders.
+
 ### Matching scalar errors inside membership tests
 
 A closed IN set may be built by a filter that compares an unfiltered table

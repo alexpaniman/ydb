@@ -148,7 +148,7 @@ class WindowEvaluator:
 
             # Admission requires one shared definition for moving reductions
             # and ROW_NUMBER, so both see exactly the same peer permutation.
-            if numbers is None and (call.kind == "window_row_number" or frame is not None and frame.unit == "rows"):
+            if numbers is None and call.uses_peer_order:
                 numbers, enabled, choices = number_rows(call, partitions)
 
             if call.kind == "window_row_number":

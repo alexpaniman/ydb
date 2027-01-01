@@ -14,6 +14,7 @@ from typing import Mapping, NamedTuple
 from . import decimal, window_lookup
 from .aggregate_inputs import fold_argument_deduplication
 from .aggregate_stability import common_rounded_integer, power_of_two_divisor, stable_decimal_sum
+from .aggregate_types import order_independent_reduction
 from .analysis import closed_single_pick
 from .bounds import (
     RowBound, column_decimal_abs_sum, column_integer_range, column_text_limit, requires_value, table_dependencies,
@@ -23,7 +24,7 @@ from .group_cardinality import singleton_numbered_group
 from .ir import (
     Aggregate, AggregateTrait, Column, EmptySource, ExistsSubplan, Expr, Filter, InSubplan,
     Join, Limit, MarkJoin, OuterBind, Project, ScalarSubplan, Scan, Snapshot, SnapshotError, Sort,
-    UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS, WINDOW_PEER_ORDER_KINDS,
+    UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, WINDOW_PARTITION_KINDS,
     _closed_probe_input, _conjuncts, _plan_descendants, _total_probe_expression, checked_concat_corridor,
     expression_columns, has_bound_body, plan_node_inputs, snapshot_expressions,
 )
@@ -184,8 +185,9 @@ def _passive_floating_storage(nodes, schemas):
                     continue
                 if expr.kind in {"void", "literal"} and expr.result_type not in FLOAT_TYPES:
                     continue
-                if (expr.kind in WINDOW_PARTITION_KINDS and expr.result_type not in FLOAT_TYPES
-                        and (expr.kind == "window_count" or schemas[node.input][expr.window_input].type not in FLOAT_TYPES)):
+                if (expr.kind in WINDOW_KINDS and expr.result_type not in FLOAT_TYPES
+                        and (expr.window_input is None or expr.kind in {"window_count", "window_frame_count"}
+                             or schemas[node.input][expr.window_input].type not in FLOAT_TYPES)):
                     continue
                 return False
         elif isinstance(node, Aggregate):
@@ -603,7 +605,7 @@ class _Algebra:
                 for sub in self.bindings[node.id]}}
 
         choice = None
-        if node.logical_window and any(c.expression.kind in WINDOW_PEER_ORDER_KINDS for c in node.columns):
+        if node.logical_window and any(c.expression.uses_peer_order for c in node.columns):
             # All functions of one native Window see the same tie order.
             # Separate invocations can choose independently. A producer
             # shared by two consumers would have to preserve their joint
@@ -657,11 +659,17 @@ class _Algebra:
                 # The folded lookup saw the unit on the grouped side only.
                 argument = self.terms.scalar(VOID_LITERAL, {})
             whole_partition = expr.kind in WINDOW_PARTITION_KINDS
-            if expr.kind in WINDOW_FRAME_KINDS or expr.kind == "window_dense_rank" or (
-                    whole_partition and expr.result_type in {DOUBLE, "Interval"}):
-                # Keep frame membership, exactness and accumulator
-                # obligations in the row evaluator.
+            if whole_partition and expr.result_type in {DOUBLE, "Interval"}:
                 raise OutsideAlgebra
+            if expr.kind in WINDOW_FRAME_KINDS:
+                # The exact frame and key terms below preserve membership.
+                # Still require every possible visit order to agree within
+                # that frame. Nonzero RANGE offsets use widened integers.
+                if not order_independent_reduction(expr.kind.removeprefix("window_frame_"), expr.result_type):
+                    raise OutsideAlgebra
+                if expr.window_frame.uses_key_distance and (
+                        schema is None or schema[expr.order_by[0].column].type not in INTEGER_TYPES):
+                    raise OutsideAlgebra
             # Rank, row numbers and COUNT restart in each partition. Even a
             # large join can have a small bound once these keys are fixed.
             if (self.before_evaluation and (not whole_partition or expr.kind == "window_count")
@@ -689,17 +697,17 @@ class _Algebra:
             # ANSI Rank gives ties one rank. Whole-partition reductions
             # depend only on this input bag and the current row's keys.
             spec = replace(expr, partition_by=None, order_by=None, window_input=None)
-            if expr.kind in WINDOW_PEER_ORDER_KINDS:
+            if expr.uses_peer_order:
                 if choice is None or (expr.kind == "window_row_number" and not partition and not order):
                     raise OutsideAlgebra
                 # Couple a permutation of this exact bag within each peer
-                # group. The selected prefix includes this row occurrence.
+                # group. Every frame uses this row's position as its origin.
                 spec = replace(spec, window_name=None, execution_order=None)
                 return self.intern(("rows window", domain, spec, partition, order, argument, choice))
-            if expr.kind == "window_rank":
-                # The definition name is local to this Project. ANSI ranks
-                # use the partition and peer order and emit no ordering.
-                spec = replace(spec, window_name=None)
+            if expr.kind in WINDOW_FRAME_KINDS or expr.kind in {"window_rank", "window_dense_rank"}:
+                # RANGE and the two ranks treat all tied rows alike. Their
+                # definition slots are local to the Window.
+                spec = replace(spec, window_name=None, execution_order=None)
             value = self.intern(("window", domain, spec, partition, order, argument))
             if whole_partition and expr.nullable is False:
                 # Each reached row contributes its own required argument. On
