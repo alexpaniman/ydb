@@ -114,6 +114,27 @@ def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
                     *(small(c) for c in problem.parameters.values()))
 
 
+def nan_membership(problem: Problem) -> smt.Term | None:
+    """Probe the distinction between ordinary equality and join peers."""
+    active = problem.model.membership_floats
+    if not active:
+        return None
+    samples = []
+    single = []
+    for rows in problem.witness.values():
+        if not rows:
+            continue
+        single.extend((rows[0].present, *(smt.not_(row.present) for row in rows[1:])))
+        for cell in rows[0].cells.values():
+            if (cell.value, cell.type) in active:
+                nan = 0x7FC00000 if cell.type == "Float" else 0x7FF8000000000000
+                special = smt.eq(cell.value, smt.int_value(nan))
+                samples.append(special)
+                one = smt.eq(cell.value, floating.exact_bits(1, cell.type))
+                single.extend((smt.not_(cell.is_null), smt.or_(special, one)))
+    return smt.and_(*single, smt.or_(*samples)) if samples else None
+
+
 def precision_collisions(problem: Problem) -> Iterator[smt.Term]:
     """Try adjacent integers which round to the same floating join key.
 

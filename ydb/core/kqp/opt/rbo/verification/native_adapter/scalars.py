@@ -12,7 +12,7 @@ from rbo_verifier.types import (
     ASCII_PREDICATES, FLOAT_TYPES,
     DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, bit_result, equality_comparison_compatible, integer_bounds,
     integer_arithmetic_type, integer_cast_is_complete, integer_fits_utc, is_ascii_needle, is_decimal_type,
-    ordering_comparison_compatible,
+    comparison_slots, ordering_comparison_compatible,
     supports_scalar_extrema,
     INTERVALS, TEMPORAL_LAYOUTS, UTC_TYPES, narrows_time, supports_stable_pickle, temporal_arithmetic, temporal_peers,
 )
@@ -70,11 +70,11 @@ def floating_operands(args):
     The encoder aligns two floating widths for comparison without a
     materialized cast. Neither original payload is replaced.
     """
-    slots = {arg.type for arg in args}
-    target = "Double" if "Double" in slots else "Float"
-    require(target in slots and slots <= FLOAT_TYPES | INTEGER_TYPES, f"unsupported {target} comparison operands")
-    return [numeric_cast("Convert", arg, (target, arg.nullable)) if arg.type in INTEGER_TYPES else arg
-            for arg in args]
+    slots = comparison_slots(args[0].type, args[1].type)
+    target = "Double" if any(a.type == "Double" for a in args) else "Float"
+    require(slots is not None and set(slots) <= FLOAT_TYPES, f"unsupported {target} comparison operands")
+    return [numeric_cast("Convert", arg, (target, arg.nullable)) if arg.type != target else arg
+            for arg, target in zip(args, slots, strict=True)]
 
 
 def _comparison(name, args):
@@ -90,7 +90,7 @@ def _comparison(name, args):
     if args[0].type != args[1].type and temporal_peers(args[0].type, args[1].type):
         # Compare exact signed microseconds. The core deliberately rejects
         # raw comparisons between different temporal slots.
-        common = "Interval64" if args[0].type in INTERVALS else "Timestamp64"
+        common, _ = comparison_slots(args[0].type, args[1].type)
         args = [numeric_cast("SafeCast", arg, (common, arg.nullable)) for arg in args]
     if any(arg.type in FLOAT_TYPES for arg in args):
         args = floating_operands(args)

@@ -996,8 +996,6 @@ def _parse_subplan_output(value: Any, path: str) -> SubplanOutput:
     obj = _object(value, path)
     _keys(obj, {"column", "type", "nullable"}, path)
     scalar_type = _scalar_type(obj["type"], f"{path}.type")
-    if scalar_type == DOUBLE:
-        _fail(f"{path}.type", "subplans may not transport Double")
     return SubplanOutput(
         column=_string(obj["column"], f"{path}.column"),
         type=scalar_type,

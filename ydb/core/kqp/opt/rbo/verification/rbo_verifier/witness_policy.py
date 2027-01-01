@@ -57,11 +57,13 @@ class ModelSemantics:
     # Discovery only. A cast can reverse the promotion used by a comparison.
     floating_to_integer: frozenset[tuple[str, str]] = frozenset()
     integer_promotions: frozenset[tuple[smt.Term, str, str]] = frozenset()
+    membership_floats: frozenset[tuple[smt.Term, str]] = frozenset()
 
     def __post_init__(self):
         if self.semantic_mode not in (None, floating.SEMANTIC_MODE):
             raise VerificationError("unknown scalar model semantics")
-        if (self.binary64_primitives or self.floating_to_integer or self.integer_promotions) and self.semantic_mode is None:
+        if (self.semantic_mode is None and (self.binary64_primitives or self.floating_to_integer
+                                            or self.integer_promotions or self.membership_floats)):
             raise VerificationError("binary64 replay facts require binary64 semantics")
         if any(type(flag) is not bool for flag in (
             self.abstract_udf, self.abstract_text, self.abstract_integral_average, self.omitted_text_error,
@@ -72,6 +74,7 @@ class ModelSemantics:
             raise VerificationError("expected the registered staged routing functions")
         object.__setattr__(self, "floating_to_integer", frozenset(self.floating_to_integer))
         object.__setattr__(self, "integer_promotions", frozenset(self.integer_promotions))
+        object.__setattr__(self, "membership_floats", frozenset(self.membership_floats))
 
     @classmethod
     def encoded(cls, database: Database, scalar: Encoder, *, omitted_text_error: bool = False,
@@ -86,6 +89,7 @@ class ModelSemantics:
             routes=routes,
             floating_to_integer=scalar.binary64.integer_destinations if scalar.binary64 is not None else frozenset(),
             integer_promotions=scalar.arithmetic_proof.promotions,
+            membership_floats=frozenset(scalar.membership_floats),
         )
 
     def witness_check(self, *, overlap_test: bool, lists: bool) -> WitnessCheck:

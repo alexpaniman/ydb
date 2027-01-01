@@ -1140,8 +1140,11 @@ class Evaluator:
             for item in right.rows:
                 group = smt.and_(item.present, *(self._key_matches(k, probe, item) for k in node.keys))
                 # With zero mark keys only the group test remains (EXISTS).
-                comparisons = (self.scalar.equal(probe.values[k.left], item.values[k.right], equal_nan=k.equal_nan)
-                               for k in node.mark_keys)
+                comparisons = (
+                    self.scalar.membership_equal(probe.values[k.left], item.values[k.right],
+                                                 mark=True, equal_nan=k.equal_nan)
+                    for k in node.mark_keys
+                )
                 candidates.append(self.scalar.conjunction((Value(BOOL, smt.FALSE, group), *comparisons)))
             mark = self.scalar.disjunction(tuple(candidates))
             rows.append(Row(probe.present, {**probe.values, node.output: mark},

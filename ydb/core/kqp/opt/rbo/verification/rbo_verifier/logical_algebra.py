@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Mapping, NamedTuple
 
-from . import decimal, products, window_lookup
+from . import decimal, window_lookup
 from .aggregate_inputs import fold_argument_deduplication
 from .aggregate_stability import common_rounded_integer, power_of_two_divisor, stable_decimal_sum
 from .analysis import closed_single_pick
@@ -35,7 +35,16 @@ from .logical_terms import (
     VOID_LITERAL,
 )
 from .row_cardinality import grouping_subset
-from .types import DOUBLE, FLOAT_TYPES, INTEGER_TYPES, REFLEXIVE_TYPES, STORED_TEXT_BYTES, STRING_TYPES, integer_bounds, is_exact_group_type
+from .types import (
+    DOUBLE, FLOAT_TYPES, INTEGER_TYPES, REFLEXIVE_TYPES, STORED_TEXT_BYTES, STRING_TYPES,
+    equality_comparison_compatible, integer_bounds, is_exact_group_type,
+)
+
+
+def _direct_membership(left, right):
+    """The term algebra uses equality on the two original cell codes."""
+    return (equality_comparison_compatible(left, right)
+            and not decimal.is_type(left) and not decimal.is_type(right))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -860,11 +869,10 @@ class _Algebra:
             if self.schemas is None:
                 raise OutsideAlgebra
             pairs = tuple((left.columns[k.left], right.columns[k.right]) for k in node.mark_keys)
-            operands = [self.schemas[side][name] for k in node.mark_keys
-                        for side, name in ((node.left, k.left), (node.right, k.right))]
-            if any(decimal.is_type(c.type) or c.type in FLOAT_TYPES for c in operands):
+            operands = [(self.schemas[node.left][k.left], self.schemas[node.right][k.right]) for k in node.mark_keys]
+            if not all(_direct_membership(x.type, y.type) for x, y in operands):
                 raise OutsideAlgebra
-            nullable = any(c.nullable or products.has_nullable_field(c.type) for c in operands)
+            nullable = any(c.nullable for pair in operands for c in pair)
             value = self.terms.membership(right, keys, pairs, nullable)
             return replace(left, columns=left.columns | {node.output: value})
         columns = left.columns | right.columns
@@ -1049,7 +1057,7 @@ class _Algebra:
                 assert isinstance(sub, InSubplan)
                 # Only a positive Filter conjunct can identify SQL UNKNOWN with FALSE.
                 # Preserve all three outcomes wherever membership itself is observed.
-                if any(decimal.is_type(t) or t in FLOAT_TYPES for t in (sub.lookup.type, sub.output.type)):
+                if not _direct_membership(sub.lookup.type, sub.output.type):
                     raise OutsideAlgebra
                 deps = {k: columns[k] for k in sub.dependencies}
                 scope = deps | inner.columns

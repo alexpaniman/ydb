@@ -337,6 +337,30 @@ def equality_comparison_compatible(left: str, right: str) -> bool:
     )
 
 
+def comparison_slots(left: str, right: str) -> tuple[str, str] | None:
+    """Operand slots for ordinary YQL equality before key packing.
+
+    Time comparisons use signed microseconds. An integer compared with
+    Float or Double rounds to the floating operand's precision. Two
+    floating operands retain their widths through the comparison.
+    """
+    if left != right and temporal_peers(left, right):
+        target = "Interval64" if left in INTERVALS else "Timestamp64"
+        return target, target
+    slots = {left, right}
+    if slots & FLOAT_TYPES and slots <= FLOAT_TYPES | INTEGER_TYPES:
+        target = DOUBLE if DOUBLE in slots else FLOAT
+        return (target if left in INTEGER_TYPES else left,
+                target if right in INTEGER_TYPES else right)
+    return (left, right) if equality_comparison_compatible(left, right) else None
+
+
+def membership_comparison_compatible(left: str, right: str) -> bool:
+    # Field-level NULLs in a product need their own result-nullability
+    # and marker contracts. Column nullability alone is insufficient.
+    return not products.parse_type(left) and comparison_slots(left, right) is not None
+
+
 def static_in_comparison_compatible(left: str, right: str) -> bool:
     """Static IN admits lossless integers and raw-byte String/Utf8 equality."""
 

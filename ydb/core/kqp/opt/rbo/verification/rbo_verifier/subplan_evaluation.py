@@ -164,9 +164,7 @@ def binding_value(
             outer_value = outer_row.values[subplan.lookup.column]
             inner_value = (inner_row.values[subplan.output.column] if subplan.element is None
                            else scalar.evaluate(subplan.element, scope))
-            # Payload identity is not SQL equality for Decimal. Align scales
-            # and compare special values just as for a mark join.
-            equal = scalar.equal(outer_value, inner_value)
+            equal = scalar.membership_equal(outer_value, inner_value)
             if subplan.nullable:
                 unknowns.append(smt.and_(match, equal.is_null))
             match = smt.and_(match, scalar.is_true(equal))

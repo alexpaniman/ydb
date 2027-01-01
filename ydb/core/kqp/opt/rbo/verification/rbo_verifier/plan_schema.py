@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING, Mapping, Sequence
 from .effects import total_probe_expression
 from . import decimal, products
 from .types import (
-    BOOL, DOUBLE, INTEGER_TYPES, VOID, equality_comparison_compatible, integer_cast_is_complete,
-    integer_comparison_compatible, ordinary_integer_comparison_compatible, supports_null_equal_join,
+    BOOL, DOUBLE, FLOAT_TYPES, INTEGER_TYPES, VOID, equality_comparison_compatible, integer_cast_is_complete,
+    integer_comparison_compatible, membership_comparison_compatible, ordinary_integer_comparison_compatible,
+    supports_null_equal_join, temporal_peers,
 )
 from .expression_types import infer_expression, validate_order_column
 from .operations import check_shape
@@ -167,7 +168,8 @@ def infer_plan_schemas(
             if node.output in left or node.output in right:
                 _fail(f"node {node.id!r}.output", "mark join requires a fresh output column")
             _validate_join_keys(node.keys, left, right, f"node {node.id!r}.keys")
-            _validate_join_keys(node.mark_keys, left, right, f"node {node.id!r}.mark_keys")
+            _validate_join_keys(node.mark_keys, left, right, f"node {node.id!r}.mark_keys",
+                                mark=True, binary64_mode=binary64_mode)
             result = left | {node.output: Column(node.output, BOOL, True)}
         elif isinstance(node, Join):
             result = _join(node, schema_for(node.left), schema_for(node.right), binary64_mode)
@@ -423,6 +425,9 @@ def _validate_join_keys(
     left: Mapping[str, Column],
     right: Mapping[str, Column],
     path: str,
+    *,
+    mark: bool = False,
+    binary64_mode: bool = False,
 ) -> None:
     for index, key in enumerate(keys):
         key_path = f"{path}[{index}]"
@@ -448,6 +453,12 @@ def _validate_join_keys(
             or ordinary_integer_comparison_compatible(left_column.type, right_column.type)
         ):
             _fail(key_path, "null-equal join keys require identical reviewed scalar types or two integers")
+        if mark:
+            a, b = left_column.type, right_column.type
+            if (not membership_comparison_compatible(a, b)
+                    or not binary64_mode and FLOAT_TYPES.intersection((a, b))):
+                _fail(key_path, f"unsupported mark comparison between {a} and {b}")
+            continue
         if left_column.type == DOUBLE or right_column.type == DOUBLE:
             _fail(key_path, "join keys may not consume Double")
         if not equality_comparison_compatible(
@@ -483,6 +494,14 @@ def _packed_key(key, left, right, kind, *, mark=False):
         # A tuple with a NULL field can be present as a whole. Neither
         # its packed equality nor its hash follows from scalar SQL '='.
         _fail("join key", "physical product key packing is not modeled")
+    if mark and lhs != rhs:
+        # The mark join retains the left slot. Admit only complete
+        # conversions preserving presence and all comparison outcomes.
+        if FLOAT_TYPES.intersection((lhs, rhs)) and (lhs, rhs) != ("Double", "Float"):
+            _fail("mark key", "lossy floating mark comparison needs an explicit conversion")
+        if temporal_peers(lhs, rhs) and not (lhs in {"Timestamp64", "Interval64"}
+                                             or lhs == "Timestamp" and rhs in {"Date", "Datetime"}):
+            _fail("mark key", "lossy temporal mark comparison needs an explicit conversion")
     if ordinary_integer_comparison_compatible(lhs, rhs):
         # A failed StrictCast cannot create an ordinary match. It CAN
         # match a NULL group key or change a FALSE mark to UNKNOWN.

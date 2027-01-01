@@ -5490,25 +5490,40 @@ class InSubplanValidationTest(unittest.TestCase):
         parse_snapshot(raw)
 
         for lookup_type, output_type in (
-            ("String", "Utf8"),
-            ("String", "Int32"),
+            ("String", "Int32"), ("Date", "Interval"), ("Float", "Decimal(8,2)"),
         ):
             with self.subTest(
                 lookup_type=lookup_type,
                 output_type=output_type,
             ):
                 raw = _in_snapshot(scalar_type=lookup_type)
+                raw["semantic_mode"] = "binary64_uf_universal_v1"
                 raw["plan"]["subplans"][0]["output"]["type"] = output_type
-                with self.assertRaisesRegex(
-                    SnapshotError,
-                    "types must match exactly",
-                ):
+                with self.assertRaisesRegex(SnapshotError, "unsupported IN comparison"):
                     parse_snapshot(raw)
 
         raw = _in_snapshot(scalar_type="Decimal(7,2)")
         raw["plan"]["subplans"][0]["output"]["type"] = "Decimal(8,2)"
         with self.assertRaisesRegex(SnapshotError, "declared IN output schema does not match"):
             parse_snapshot(raw)
+
+    def test_dynamic_in_matches_actual_slots_before_comparison(self):
+        for needle, member in (
+            ("String", "Utf8"), ("Utf8", "String"), ("Date", "Timestamp64"), ("Interval64", "Interval"),
+            ("Int32", "Float"), ("Float", "Double"), ("Double", "Double"), ("Double", "Uint64"),
+        ):
+            with self.subTest(needle=needle, member=member):
+                raw = _in_snapshot(scalar_type=needle, lookup_nullable=True, output_nullable=True)
+                raw["plan"]["subplans"][0]["output"]["type"] = member
+                if {"Double", "Float"}.intersection((needle, member)):
+                    with self.assertRaises(SnapshotError):
+                        parse_snapshot(raw)
+                    raw["semantic_mode"] = "binary64_uf_universal_v1"
+                if needle != member:
+                    with self.assertRaisesRegex(SnapshotError, "declared IN output schema does not match"):
+                        parse_snapshot(raw)
+                raw["schema"]["tables"][1]["columns"][0]["type"] = member
+                parse_snapshot(raw)
 
     def test_nullable_integral_binding_must_be_a_direct_positive_conjunct(self):
         positive = _in_snapshot(

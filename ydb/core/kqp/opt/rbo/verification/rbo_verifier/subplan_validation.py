@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Mapping
 
 from .effects import closed_probe_input, total_probe_expression
-from .types import BOOL, FLOAT_TYPES, equality_comparison_compatible, string_comparison_compatible
+from .types import BOOL, FLOAT_TYPES, membership_comparison_compatible
 from .expression_types import infer_expression
 from .model import (
     Aggregate, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter, InSubplan, LateralApply, Limit,
@@ -140,10 +140,12 @@ def subplan_columns(
     virtual_columns: dict[str, dict[str, Column]] = {}
     for index, subplan in enumerate(snapshot.plan.subplans):
         path = f"snapshot.plan.subplans[{index}]"
-        if isinstance(subplan, (ScalarSubplan, InSubplan)) and subplan.output.type in FLOAT_TYPES:
+        if isinstance(subplan, ScalarSubplan) and subplan.output.type in FLOAT_TYPES:
             _fail(path, f"subplans may not transport {subplan.output.type}")
-        if isinstance(subplan, InSubplan) and subplan.lookup.type in FLOAT_TYPES:
-            _fail(path, f"subplans may not transport {subplan.lookup.type}")
+        if isinstance(subplan, InSubplan) and snapshot.semantic_mode != BINARY64_SEMANTIC_MODE:
+            for operand in (subplan.lookup, subplan.output):
+                if operand.type in FLOAT_TYPES:
+                    _fail(path, f"subplans may not transport {operand.type} without binary64 mode")
         if subplan.root not in nodes:
             _fail(f"{path}.root", f"unknown node {subplan.root!r}")
         if not subplan.consumers:
@@ -489,12 +491,9 @@ def validate_subplans(
                     _fail(f"{path}.predicate", "EXISTS predicate must be Boolean")
         else:
             assert isinstance(subplan, InSubplan)
-            # Membership uses the same ordinary equality as a mark key.
-            # Keep String and Utf8 descriptors distinct at the list boundary.
             lookup, output = subplan.lookup, subplan.output
-            if (not equality_comparison_compatible(lookup.type, output.type)
-                    or lookup.type != output.type and string_comparison_compatible(lookup.type, output.type)):
-                _fail(path, "IN operand types must match exactly or admit numeric comparison")
+            if not membership_comparison_compatible(lookup.type, output.type):
+                _fail(path, f"unsupported IN comparison between {lookup.type} and {output.type}")
             actual_output = schema.get(subplan.output.column)
             expected_output = Column(
                 subplan.output.column,

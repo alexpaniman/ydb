@@ -4,14 +4,15 @@ from dataclasses import replace
 from itertools import product
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt, verify
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, ExistsSubplan, Expr, InSubplan, JoinKey, Limit, MarkJoin, Plan, Project, Projection, Scan, ScanColumn,
     Snapshot, SnapshotError, SubplanOutput, Table,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Relation, Row
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.plan_schema import resolve_physical_keys
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.boolean_lookup import domain_mark_probes
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_congruence import subquery_observation
 
@@ -50,6 +51,52 @@ def sql_in(probe, candidates):
 
 
 class MarkJoinTest(unittest.TestCase):
+    def test_membership_uses_the_common_comparison_slot_and_preserves_nulls(self):
+        enc = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
+        day = 86_400_000_000
+        for lhs, a, rhs, b, same in (
+            ("Date", 1, "Timestamp", day, True),
+            ("Date", 1, "Timestamp", 1, False),
+            ("Datetime64", -1, "Timestamp64", -1_000_000, True),
+            ("Interval", 2, "Interval64", 2, True),
+            ("Int32", 2**24 + 1, "Float", 0x4b800000, True),
+            ("Int32", 2**24 + 1, "Double", 0x4170000000000000, False),
+            ("Uint64", 2**53 + 1, "Double", 0x4340000000000000, True),
+            ("Float", 1 << 31, "Double", 0, True),
+            ("Float", 1, "Double", 0x36a0000000000000, True),
+            ("Float", 0x7fc00000, "Double", 0x7ff8000000000001, False),
+            ("Double", 0x7ff8000000000001, "Double", 0xfff8000000000002, False),
+        ):
+            x = Value(lhs, smt.FALSE, smt.int_value(a))
+            y = Value(rhs, smt.FALSE, smt.int_value(b))
+            for left, right in ((x, y), (y, x)):
+                for mark in (False, True):
+                    with self.subTest(left=left, right=right, mark=mark):
+                        result = enc.membership_equal(left, right, mark=mark)
+                        peers = rhs == "Double" and b in {0x7ff8000000000001, 0xfff8000000000002}
+                        self.assertEqual(result.is_null, smt.FALSE)
+                        self.assertEqual(result.value, smt.bool_value(same or mark and peers))
+                        missing = enc.membership_equal(replace(left, is_null=smt.TRUE), right, mark=mark)
+                        self.assertEqual(missing.is_null, smt.TRUE)
+
+    def test_a_packed_mark_may_only_convert_the_member_losslessly(self):
+        original = snapshot(fields="x")
+        for probe, item, valid in (
+            ("Float", "Float", True), ("Double", "Float", True), ("Float", "Double", False),
+            ("Int32", "Float", False), ("Timestamp", "Date", True), ("Timestamp", "Date32", False),
+            ("Date", "Timestamp", False), ("Timestamp64", "Datetime64", True),
+        ):
+            with self.subTest(probe=probe, item=item):
+                tables = tuple(replace(t, columns=tuple(replace(c, type=dtype) if c.name == "x" else c
+                                                        for c in t.columns))
+                               for t, dtype in zip(original.tables, (probe, item)))
+                plan = ValidatedPlan(replace(original, tables=tables, semantic_mode=floating.SEMANTIC_MODE))
+                if valid:
+                    resolve_physical_keys(plan.snapshot, plan.schemas)
+                else:
+                    with self.assertRaisesRegex(SnapshotError, "lossy .* mark comparison"):
+                        resolve_physical_keys(plan.snapshot, plan.schemas)
+
     def test_row_equality_and_null_precedence(self):
         _, _, evaluator, node = _evaluator(snapshot())
         pairs = tuple(product((None, 0, 1), repeat=2))

@@ -24,6 +24,7 @@ from .types import (
     microsecond_type,
     narrows_time,
     temporal_int_fits,
+    comparison_slots,
     MAX_FORMATTED_INTEGER_BYTES,
     BOOL, DATE, DATE_TIME_BOUNDS, DOUBLE, FLOAT, FLOAT_FORMATS, FLOAT_TYPES, INTEGER_TYPES, MICROS_PER_UNIT, STRING_TYPES, VOID,
     ScalarKind, integer_bounds, integer_width, is_scalar_type, scalar_kind, smt_sort, supports_parameter,
@@ -231,6 +232,7 @@ class Encoder:
         self.arithmetic_proof = ArithmeticProof()
         self.semantic_mode = semantic_mode
         self.binary64 = floating.Kernel(script) if semantic_mode is not None else None
+        self.membership_floats: set[tuple[smt.Term, str]] = set()
         self._floating_equal = floating.equal_via_float if align_float_casts else floating.equal
         self._opaque: dict[tuple[object, ...], _OpaqueFunctions] = {}
         self.text_functions: dict[str, smt.Function] = {}
@@ -997,6 +999,29 @@ class Encoder:
     def is_true(value: Value) -> smt.Term:
         assert value.type == BOOL
         return smt.and_(smt.not_(value.is_null), value.value)
+
+    def membership_equal(self, left: Value, right: Value, *, mark: bool = False, equal_nan: bool = False) -> Value:
+        """IN uses scalar equality. A floating join key also matches NaN peers."""
+        slots = comparison_slots(left.type, right.type)
+        if slots is None or self.binary64 is None and FLOAT_TYPES.intersection(slots):
+            raise smt.SmtError("unsupported IN comparison")
+
+        def convert(value: Value, target: str) -> Value:
+            if value.type in FLOAT_TYPES:
+                self.membership_floats.add((value.value, value.type))
+            if value.type == target:
+                return value
+            if target in FLOAT_TYPES:
+                bits = self.arithmetic_proof.promote_integer(value.value, value.type, target)
+            else:
+                bits = temporal.convert(f"to_{target.lower()}", value.type, value.value)
+            return Value(target, value.is_null, bits)
+
+        a, b = convert(left, slots[0]), convert(right, slots[1])
+        if mark and a.type in FLOAT_TYPES:
+            matched = floating.aggregate_equal(self._floating_operand(a), self._floating_operand(b))
+            return Value(BOOL, smt.or_(a.is_null, b.is_null), matched)
+        return self.equal(a, b, equal_nan=equal_nan)
 
     def equal(self, left: Value, right: Value, *, equal_nan: bool = False, null_safe: bool = False) -> Value:
         """SQL equality, NULL-safe equality or packed Decimal key equality."""

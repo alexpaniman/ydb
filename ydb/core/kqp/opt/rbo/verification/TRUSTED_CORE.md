@@ -5191,6 +5191,13 @@ comparison among present rows produces UNKNOWN. An empty bag produces
 FALSE even for a NULL lookup. A Boolean binding can collapse UNKNOWN to
 FALSE only at its validated positive filter use.
 Each eligible row uses [ordinary equality](rbo_verifier/subplan_evaluation.py).
+The [operand slots](rbo_verifier/types.py) are shared with scalar comparison.
+String and Utf8 compare bytes. Instants compare signed microseconds, as
+do durations with other durations. An integer rounds to the floating
+operand's precision. Float and Double use the exact mixed-width comparison
+in the explicit floating model. Only the Boolean escapes the subplan.
+The [term algebra](rbo_verifier/logical_algebra.py) declines membership
+identities that would need a conversion or different NaN handling.
 For Decimal, equal values can have different scaled integers and NaN never
 matches itself. A proof that substitutes grouping identity for equality
 therefore excludes Decimal on either side of the comparison. The
@@ -5204,7 +5211,15 @@ occurrence. Parameter identity matches two NULLs. A membership test uses
 ordinary equality between the needle and each eligible value, so a NULL
 element can still produce UNKNOWN. An empty comparison tuple tests
 existence. A required binding gets a required Boolean again before use.
-The [tests](ut/test_mark_join.py) change each comparison independently.
+Unlike the SQL test, a floating mark key matches two present NaN peers.
+The [tests](ut/test_mark_join.py) change each comparison independently
+and check presence, the first rounding collision and signed instants.
+For a staged mark the [key checker](rbo_verifier/plan_schema.py) rejects
+an implicit conversion that could create a NULL or change a value.
+The [witness search](rbo_verifier/witness_search.py) can try one row with
+a quiet NaN or one in each floating comparison slot. Only a separate
+fixed-input replay can confirm the candidate.
+
 The check also admits an unordered scan followed by a terminal slice
 when the entire projection, order and slice match. It excludes a prefix
 inside either input that could change the set of parameters or candidates.
