@@ -11,7 +11,7 @@ from typing import Callable, TypeAlias
 
 from . import logical_scalar, smt
 from .analysis import AnalyzedPlan, ValidatedPlan, analyze_validated
-from .bounds import RowBound, at_most_rows, cap_scalar_tables
+from .bounds import RowBound, at_most_rows, cap_tables_at_one
 from .errors import RelationError, VerificationError
 from .ir import Aggregate, Project, Snapshot, query_parameters, snapshot_expressions
 from .methods import Method
@@ -227,7 +227,7 @@ class Evaluation:
         if solver_row_bound is not None and returned_scalar_tables:
             raise VerificationError("cannot combine a row lifting proof with a buffered reduction")
         expected = (at_most_rows(row_bound, solver_row_bound) if solver_row_bound is not None
-                    else cap_scalar_tables(row_bound, returned_scalar_tables))
+                    else cap_tables_at_one(row_bound, returned_scalar_tables))
         if self.database.row_bound != expected:
             raise VerificationError("encoded database does not match the comparison domain")
         scalar = self.scalar

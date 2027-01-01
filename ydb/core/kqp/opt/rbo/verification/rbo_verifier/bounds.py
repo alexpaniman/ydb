@@ -122,8 +122,8 @@ def at_most_rows(bound: RowBound, maximum: int) -> RowBound:
     return replace(bound, default=maximum) if isinstance(bound, TableRowBounds) else maximum
 
 
-def cap_scalar_tables(bound: RowBound, tables: frozenset[str]) -> RowBound:
-    """Keep inputs where the indicated whole-table scalar results can succeed."""
+def cap_tables_at_one(bound: RowBound, tables: frozenset[str]) -> RowBound:
+    """Restrict selected tables to at most one row, preserving tighter caps."""
     if not tables:
         return bound
     original = as_table_bounds(bound)

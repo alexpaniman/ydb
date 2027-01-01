@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import bundle, smt, solver, 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bound_reports import implied_proof, sampled_witness, sweep_witness
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import (
-    FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows, cap_scalar_tables, resolve_table_bounds,
+    FunctionalDependency, KeyRowBound, TableRowBounds, at_most_rows, cap_tables_at_one, resolve_table_bounds,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.evaluation import Evaluation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -344,7 +344,7 @@ class ProofDomainTest(unittest.TestCase):
 
     def test_only_a_database_in_the_claimed_domain_can_supply_the_residual(self):
         bound = TableRowBounds(5, {"A": 0}, {("A", "k"): (1, 7)})
-        self.assertEqual(cap_scalar_tables(bound, frozenset({"A"})), bound)
+        self.assertEqual(cap_tables_at_one(bound, frozenset({"A"})), bound)
         script = smt.Script()
         db = Database(_snapshot(), bound, script)
         state = Evaluation(db, Encoder(script))

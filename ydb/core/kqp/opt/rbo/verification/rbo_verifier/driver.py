@@ -52,7 +52,10 @@ def _lookup_witness(problem, solver, bound, timeout_ms):
         result = solve(problem, solver, problem.row_bound, timeout_ms)
     except VerificationError:
         return None
-    return sampled_witness(result, bound, sparse=True)
+    verdict = sampled_witness(result, bound, sparse=True)
+    if verdict is not None and problem.observation_kind is not None:
+        verdict["observation_kind"] = problem.observation_kind
+    return verdict
 
 
 def _capture_identity(pairs, hashes):
@@ -250,8 +253,13 @@ class _Inconclusive:
             raise VerificationError("a diagnostic cannot establish a comparison verdict")
 
 
-def _lookup_problem(request: _Comparison, solver_ms: int) -> Problem | None:
-    if not (request.native and request.physical and solver_ms >= 1000):
+def _early_sample(request: _Comparison, solver_ms: int) -> RowBound | None:
+    if solver_ms < 1000 or request.options.solver is None:
+        return None
+    if request.pair_diagnostics and not request.boundaries:
+        from .row_samples import join_sample
+        return join_sample(request.pair, request.bound)
+    if not (request.native and request.physical):
         return None
     from .physical_scalar import lookup_source_bound
 
@@ -262,14 +270,18 @@ def _lookup_problem(request: _Comparison, solver_ms: int) -> Problem | None:
         # before expanding large products. Only a decoded mismatch lifts.
         if any(isinstance(after, Snapshot) and after.has_decimal_peer_key for _, after in request.pairs):
             sample = at_most_rows(request.bound, 1)
-    if sample is None:
-        return None
+    return sample
+
+
+def _sample_problem(request: _Comparison, sample: RowBound, solver_ms: int) -> Problem | None:
     try:
+        if request.pair_diagnostics:
+            return request.build(solver_ms, bound=sample)
         # Even the other slots must be checked. Their errors could mask
         # a mismatch at the checked join.
         if request.bundle:
-            return build_bundle_problem(request.pairs, sample, solver_ms // 3)
-        return build_problem(*request.pair, sample, solver_ms // 3)
+            return build_bundle_problem(request.pairs, sample, solver_ms)
+        return build_problem(*request.pair, sample, solver_ms)
     except VerificationError:
         return None  # Try the original problem and its full diagnostics.
 
@@ -634,8 +646,28 @@ def check(options, native_loader, native_capture_loader, comparison_scope, nativ
                 options, metadata, native_loader, native_capture_loader,
                 native_observation_loader, native_context_prover,
             )
-            lookup = _lookup_problem(request, solver_ms)
+            sample = _early_sample(request, solver_ms)
+            # A full structural proof is cheaper than constructing a
+            # join even on the smaller input. It has no row assumptions
+            # beyond those in the original comparison.
+            if sample is not None and request.pair_diagnostics:
+                certified = request.build(solver_ms, structural_only=True)
+            else:
+                certified = None
+        if certified is not None:
+            code, verdict = _finish(request, certified, solver_ms, started, None, native_function_example)
+            return code, scoped(verdict, comparison_scope, metadata)
         construction_ms = _remaining(started, options.construction_timeout_ms)
+        lookup = None
+        if sample is not None:
+            # Never spend the full construction budget on a heuristic.
+            sample_ms = max(1, construction_ms // 3) if construction_ms is not None else solver_ms // 3
+            try:
+                with construction_deadline(sample_ms):
+                    lookup = _sample_problem(request, sample, solver_ms // 3)
+            except (ConstructionTimeout, DeadlineUnavailable):
+                pass  # An optional probe must not require a separate timer.
+            construction_ms = _remaining(started, options.construction_timeout_ms)
         if lookup is not None:
             probe_start = time.monotonic()
             hit = _lookup_witness(lookup, options.solver, request.bound, solver_ms // 3)

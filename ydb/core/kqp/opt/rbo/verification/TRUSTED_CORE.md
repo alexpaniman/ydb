@@ -5157,6 +5157,18 @@ observation. Replay tokens have no scalar semantics. A changed input,
 an unresolved native obligation or an assigned join cannot enter this
 retry. Arithmetic limits use the separate cap check above.
 
+For logical joins with at least three scans and two base tables, the
+[driver](rbo_verifier/driver.py) tries a full structural proof first.
+It can then cap each table at one row, or at two when either plan
+scans the table more than once. Two aliases may select different rows.
+Counting reads is a search hint only. The comparison retains the
+original observation and intersects the smaller caps with the input
+domain. A [decoded witness](rbo_verifier/bound_reports.py) must fit
+the requested caps and preserve the column restrictions. Agreement,
+an incomplete model or a failed search returns control to the full
+comparison. The [tests](ut/test_cli_budget.py) include a case that
+needs two rows even in a table read only once.
+
 The [small-input search](rbo_verifier/row_samples.py) can handle a
 logical pair or one routed result that exhausted its row construction
 budget after structural checks. Keep every input

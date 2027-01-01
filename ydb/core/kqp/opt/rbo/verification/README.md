@@ -204,6 +204,12 @@ the reported database fits both bounds. Agreement on that smaller
 domain cannot prove the original comparison. If a direct pair sweep
 already includes two rows, the verifier reuses that check.
 
+For logical joins with at least three reads, the verifier can first
+try one row per table and two for tables read more than once.
+`witness_table_row_bounds` records these caps. They keep all declared
+input restrictions. An unsuccessful search falls back to the full
+comparison. Use `--explicit-rows` to skip this search and plan proofs.
+
 For `UNKNOWN` on an aggregate rewrite, look for
 [`schedule_independent_projection`](native_adapter/README.md#comparing-possible-rounded-results).
 It lists columns proved equal **together at the requested bound**, including

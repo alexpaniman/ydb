@@ -19,6 +19,73 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.witness_policy import ModelS
 from .test_join import SOLVER
 
 
+@unittest.skipUnless(SOLVER, "requires Z3")
+class LogicalJoinSearchTest(unittest.TestCase):
+    @staticmethod
+    def plan(*, changed=False, needs_pair=False):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+            Aggregate, AggregateTrait, Column, Expr, Filter, Join, Plan, Scan, ScanColumn, Snapshot, Table,
+        )
+
+        def scan(name, table):
+            return Scan(name, table, (ScanColumn("k", name),), None, None)
+
+        tables = tuple(Table(t, (Column("k", "Int32", False),), ()) for t in ("A", "B"))
+        truth = Expr("literal", result_type="Bool", nullable=False, value=True)
+        a = Join("pairs", "l", "r", "cross", (), truth)
+        lt = Expr("lt", (Expr("column", column="l"), Expr("column", column="r")))
+        nodes = [scan("l", "A"), scan("r", "A"), a, Filter("f", a.id, lt), scan("b", "B")]
+        if needs_pair:
+            count = AggregateTrait("b", "count", "n", "Uint64", False, False, False)
+            group = Aggregate("counts", "b", (), (count,), "undefined", False)
+            one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+            nodes.extend((group, Filter("many", group.id, Expr("gt", (Expr("column", column="n"), one)))))
+        nodes.append(Join("product", "f", nodes[-1].id, "cross", (), truth))
+        gate = Expr("literal", result_type="Bool", nullable=False, value=not changed)
+        nodes.append(Filter("out", "product", gate))
+        return Snapshot(tables, Plan(tuple(nodes), "out", ("l",), ()))
+
+    def check(self, *args, bound=2, changed=True, needs_pair=False):
+        left = self.plan(needs_pair=needs_pair)
+        right = self.plan(changed=changed, needs_pair=needs_pair)
+        plans = {"a": left, "b": right, "original": left}
+        options = ["a", "b", "--observation", "original", "--diagnostic-transformation-pair",
+                   "--solver", str(SOLVER), "--rows", str(bound), *args]
+        return cli.run(options, native_loader=lambda path: (plans[path.name], path.name))[1]
+
+    def test_repeated_reads_keep_both_rows_and_preserve_the_original_domain(self):
+        for bound in (2, 10**18):
+            result = self.check("--integer-range", "A.k=8..9", "--table-rows", "B=2", bound=bound)
+            self.assertEqual(result["status"], "COUNTEREXAMPLE")
+            self.assertEqual(result["observation_kind"], "bag")
+            self.assertEqual((result["row_bound"], result["witness_row_bound"]), (bound, 2))
+            self.assertEqual(result["table_row_bounds"], {"B": 2})
+            self.assertEqual(result["witness_table_row_bounds"], {"A": 2, "B": 1})
+            self.assertEqual(sorted(r["k"] for r in result["witness"]["A"]), [8, 9])
+
+    def test_agreement_on_the_smaller_domain_does_not_transfer(self):
+        with mock.patch.object(driver, "_sample_problem", wraps=driver._sample_problem) as probe:
+            result = self.check(needs_pair=True)
+            probe.assert_called_once()
+        self.assertEqual(result["status"], "COUNTEREXAMPLE")
+        self.assertEqual(len(result["witness"]["B"]), 2)
+        self.assertNotIn("witness_row_bound", result)
+
+    def test_proof_priority_and_explicit_rows(self):
+        with mock.patch.object(driver, "_sample_problem") as probe:
+            self.assertEqual(self.check(changed=False)["status"], "VERIFIED_BOUNDED")
+            full = self.check("--explicit-rows")
+            self.assertEqual(full["status"], "COUNTEREXAMPLE")
+            self.assertNotIn("witness_table_row_bounds", full)
+            probe.assert_not_called()
+
+    def test_interrupted_sample_falls_back_to_the_requested_domain(self):
+        with mock.patch.object(driver, "_sample_problem", side_effect=ConstructionTimeout):
+            result = self.check()
+        self.assertEqual(result["status"], "COUNTEREXAMPLE")
+        self.assertNotIn("witness_table_row_bounds", result)
+
+
 class LoweredPlanDiagnosticsTest(unittest.TestCase):
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_routed_order_witness_reaches_the_offset_without_lifting_agreement(self):

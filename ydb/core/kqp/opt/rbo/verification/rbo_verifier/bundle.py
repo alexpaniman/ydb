@@ -15,7 +15,7 @@ from . import smt
 from .admission import SnapshotPair, admit_bundle
 from .aggregate_inputs import aggregate_groups, moment_requirements
 from .analysis import AnalysisError, project_effects
-from .bounds import RowBound, cap_scalar_tables, table_rows
+from .bounds import RowBound, cap_tables_at_one, table_rows
 from .conditions import Condition
 from .database import Database
 from .errors import RelationError, VerificationError
@@ -205,7 +205,7 @@ def _build_bundle(pairs, row_bound, timeout_ms, boundary_observer, use_physical_
                 table for i in certified if (table := returned_scalar_table(validated[i][0].snapshot)) is not None
                 and table_rows(row_bound, tables[table]) > 1)
             if scalar_tables:
-                input_bound = cap_scalar_tables(row_bound, scalar_tables)
+                input_bound = cap_tables_at_one(row_bound, scalar_tables)
                 certify(input_bound, capped=True)
                 if len(certified) == len(validated):
                     return record(certified_problem(admitted, row_bound, scalar, Method.BUFFERED_SCALAR))

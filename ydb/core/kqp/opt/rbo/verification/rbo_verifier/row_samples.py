@@ -6,12 +6,41 @@ Only a concrete difference on the unmodified plans can be lifted.
 
 from __future__ import annotations
 
-from .bounds import RowBound, at_most_rows, default_rows, table_rows
-from .ir import Aggregate, Filter, Limit, Project, Scan, Snapshot, Sort
+from collections import Counter
+
+from .bounds import RowBound, at_most_rows, cap_tables_at_one, default_rows, table_rows
+from .ir import Aggregate, Filter, Join, Limit, Project, Scan, Snapshot, Sort
 from .terminal_order import through_slice
 
 
 MAX_PAGE_SAMPLE = 16
+
+
+def join_sample(snapshots: tuple[Snapshot, Snapshot], bound: RowBound) -> RowBound | None:
+    """Try one row per table and two for tables read under several aliases.
+
+    Two filters on the same table can require distinct rows. Count the
+    reads in each plan separately, taking the larger count per table.
+    All the original predicates and row occurrences are evaluated.
+    """
+    if default_rows(bound) < 2 or any(s.stage_graph is not None for s in snapshots):
+        return None
+    reads = Counter()
+    has_product = False
+    for snapshot in snapshots:
+        nodes = snapshot.plan.nodes
+        tables = snapshot.table_map()
+        scans = Counter(tables[n.table].derived_from or n.table for n in nodes if isinstance(n, Scan))
+        reads |= scans
+        if sum(scans.values()) >= 3 and any(isinstance(n, Join) for n in nodes):
+            has_product = True
+    if not has_product or len(reads) < 2:
+        return None
+    once = frozenset(table for table, count in reads.items() if count == 1)
+    sample = cap_tables_at_one(at_most_rows(bound, 2), once)
+    if any(table_rows(sample, t) < table_rows(bound, t) for s in snapshots for t in s.tables):
+        return sample
+    return None
 
 
 def _page_interval(snapshot):
