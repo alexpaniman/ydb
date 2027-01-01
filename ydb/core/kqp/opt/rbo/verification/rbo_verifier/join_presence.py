@@ -9,10 +9,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from .effects import total_paired_input
-from .ir import Aggregate, Expr, Filter, Join, JoinKey, Limit, Project, Sort
+from .ir import Aggregate, Expr, Filter, Join, JoinKey, Limit, Project, Scan, Sort
 from .join import Payload, shape
-from .predicate_facts import required_by_filter
 from .operations import ARITHMETIC
+from .predicate_facts import equality_components, required_by_filter
 from .types import INTEGER_TYPES, REFLEXIVE_TYPES
 
 if TYPE_CHECKING:
@@ -20,10 +20,66 @@ if TYPE_CHECKING:
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
+_MATCHED = {"inner", "left_semi", "right_semi"}
+
+
+def _same_lookup(context: AnalyzedPlan, root: Join, column: str) -> str | None:
+    """Two scan occurrences tied on a full unique key denote one stored row.
+
+    Every result of an inner or semi join needs a match from both ports.
+    Pick one witness for each semi join. Use only strict equalities on
+    identical reflexive types to link stored columns. Stop on a repeated
+    producer so that two uses never share a row variable by accident.
+    """
+    seen, present, links = set(), {}, []
+
+    def visit(name):
+        if name in seen:
+            return {}
+        seen.add(name)
+        node = context.nodes[name]
+        if isinstance(node, Scan):
+            return {c.output: (name, c.source) for c in node.columns}
+        if not isinstance(node, Join) or node.kind not in _MATCHED:
+            return {}
+        left, right = visit(node.left), visit(node.right)
+        for key in node.keys:
+            if not key.sql_equality:
+                continue
+            a, b = left.get(key.left), right.get(key.right)
+            for value in (a, b):
+                if value is not None:
+                    present[value] = name
+            if a and b:
+                lhs = context.schemas[node.left][key.left]
+                rhs = context.schemas[node.right][key.right]
+                if lhs.type == rhs.type and lhs.type in REFLEXIVE_TYPES:
+                    links.append((a, b))
+        if node.kind == "inner":
+            return left | right
+        return left if node.kind == "left_semi" else right
+
+    origin = visit(root.id).get(column)
+    if not origin or not links:
+        return None
+    scan, field = origin
+    table = context.snapshot.table_map()[context.nodes[scan].table]
+    leaders, _ = equality_components(links)
+    for (peer, stored), test in present.items():
+        if peer == scan or field != stored or context.nodes[peer].table != table.name:
+            continue
+        # A nullable UNIQUE constraint suffices. Every link witnesses
+        # a non-NULL equality, including every component of the key.
+        for key in table.unique_keys:
+            if key.columns and all((scan, k) in leaders and leaders[scan, k] == leaders.get((peer, k))
+                                   for k in key.columns):
+                return f"strict join {test} on {peer}.{field}, same row as {scan} by {key.columns}"
+    return None
 
 
 def _input_presence(context: AnalyzedPlan, source: str, column: str) -> str | None:
     """Find an earlier check of this exact value on every contributing row."""
+    in_match = False
     while True:
         node = context.nodes[source]
         if source in context.subplans_by_consumer:
@@ -47,10 +103,13 @@ def _input_presence(context: AnalyzedPlan, source: str, column: str) -> str | No
             for index, port in enumerate((node.left, node.right)):
                 if shape(node.kind).payloads[index] is not Payload.PRESENT or column not in context.schemas[port]:
                     continue
-                if node.kind in {"inner", "left_semi", "right_semi"}:
+                if node.kind in _MATCHED:
                     for key in node.keys:
                         if key.sql_equality and column == (key.left, key.right)[index]:
                             return f"strict join {source}.{column}"
+                    if not in_match and (lookup := _same_lookup(context, node, column)):
+                        return lookup
+                in_match = node.kind in _MATCHED
                 source = port
                 break
             else:
@@ -58,6 +117,7 @@ def _input_presence(context: AnalyzedPlan, source: str, column: str) -> str | No
             continue
         elif not isinstance(node, (Sort, Limit)):
             return None
+        in_match = False
         source = node.input
 
 

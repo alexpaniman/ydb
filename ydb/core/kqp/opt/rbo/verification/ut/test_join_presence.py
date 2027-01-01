@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.effects import closed_probe_input, total_paired_input
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn,
-    Snapshot, Table, UnionAll, UnionInput,
+    Snapshot, Table, UnionAll, UnionInput, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.predicate_facts import required_by_filter
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projection_match
@@ -117,6 +117,48 @@ class JoinPresenceTest(unittest.TestCase):
         match = projection_match(a, b, require_layout_change=False)
         self.assertEqual(match.observation, "bag")
         self.assertFalse(match.check.children)
+
+    def test_strict_lookup_needs_the_entire_identity_of_the_same_stored_row(self):
+        stored = ("id", "tenant", "label", "other")
+        key = UniqueKey(("id", "tenant"), True)
+        table = Table("items", tuple(Column(k, "Int64", True) for k in stored), (key,))
+        first = Scan("first", table.name, tuple(ScanColumn(k, k) for k in stored), None, None)
+        peer = Scan("peer", table.name, tuple(ScanColumn(k, "p_" + k) for k in stored), None, None)
+        links = (JoinKey("id", "p_id"), JoinKey("tenant", "p_tenant"))
+
+        def make(mode, *, keys=links, kind="left_semi", same=True, tested="label"):
+            item = peer if same else replace(peer, table="another")
+            tables = (table, *TABLES) if same else (table, replace(table, name=item.table), *TABLES)
+            eligible = Join("eligible", item.id, "r", "left_semi", (JoinKey("p_" + tested, "b"),), TRUE)
+            matched = Join("matched", first.id, eligible.id, kind, keys, TRUE)
+            final = Join("final", matched.id, "s", "inner", (JoinKey("label", "c", mode),), TRUE)
+            return replace(plan((first, item, RIGHT, eligible, matched, OTHER, final), "label"), tables=tables)
+
+        for kind in ("left_semi", "inner"):
+            self.compare(make(False, kind=kind), make(True, kind=kind), rule="required_join_keys")
+        nullable = (links[0], replace(links[1], equal_nulls=True))
+        for options in ({"keys": links[:1]}, {"keys": nullable}, {"same": False}, {"tested": "other"},
+                        {"kind": "left"}, {"kind": "left_anti"}):
+            with self.subTest(options=options):
+                self.compare(make(False, **options), make(True, **options), status="COUNTEREXAMPLE")
+
+    def test_shared_scan_has_independent_occurrences_at_two_semi_join_ports(self):
+        table = replace(TABLES[0], unique_keys=(UniqueKey(("x",), True),))
+        peer = replace(LEFT, id="peer", columns=(ScanColumn("x", "k"), ScanColumn("z", "z")))
+        eligible = Join("eligible", peer.id, "s", "left_semi", (JoinKey("z", "c"),), TRUE)
+        # RIGHT is shared. The two uses can bind a different b and
+        # therefore a different stored L row, even with a unique x.
+        has_left = Join("left", "l", "r", "left_semi", (JoinKey("a", "b"),), TRUE)
+        has_peer = Join("right", "r", eligible.id, "left_semi", (JoinKey("b", "k"),), TRUE)
+        both = Join("both", has_left.id, has_peer.id, "left_semi", (), TRUE)
+        target = replace(OTHER, id="target", columns=(ScanColumn("z", "probe"),))
+
+        def make(mode):
+            final = Join("final", both.id, target.id, "inner", (JoinKey("d", "probe", mode),), TRUE)
+            nodes = (LEFT, RIGHT, OTHER, peer, eligible, has_left, has_peer, both, target, final)
+            return replace(plan(nodes, "d"), tables=(table, *TABLES[1:]))
+
+        self.compare(make(False), make(True), status="COUNTEREXAMPLE")
 
     def test_strict_arithmetic_sibling_after_a_matched_sum(self):
         stored = Column("v", "Decimal(12,2)", True)

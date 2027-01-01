@@ -60,6 +60,17 @@ strict match. With OR, every accepting arm must require that field.
 Facts stop at the input of an operator that can add NULLs to that
 port, including a previous outer join.
 
+Two scans of the same table can supply a [shared presence fact](rbo_verifier/join_presence.py)
+when the row witnesses of an inner or semi join agree on every
+column of a stored unique key. Only strict comparisons of identical
+reflexive slots connect columns. These links establish presence even
+for a nullable UNIQUE key permitting repeated NULLs. A strict test
+of one stored field then applies to the same field of the other
+scan. A second use of a shared producer introduces no link. The
+[negative cases](ut/test_join_presence.py) cover two independent
+uses of a scan, partial keys, a NULL-safe key component, a different
+table or field, anti joins and outer joins.
+
 A separate `rejected_null_pairs` step covers two adjacent inner joins
 with constant TRUE residuals. Changing a NULL-safe key to ordinary
 equality discards only pairs whose compared values are both NULL.
