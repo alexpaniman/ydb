@@ -5576,6 +5576,13 @@ ordinary equality from NULL-safe equality when reattaching a mean.
 The sample retains all predicates, hidden keys and input constraints.
 Its suggested NULLs and amounts occur only in a search for a mismatch.
 
+For a direct lower bound on COUNT the [sample](rbo_verifier/row_samples.py)
+can use the first passing group size on one input and a single row on
+each lookup. The [witness search](rbo_verifier/witness_search.py) tries
+one common integer value while allowing a missing value on each singleton
+input. This exposes NULL-safe joins that alone admit a whole group. Unread
+fields remain free to satisfy the original storage keys.
+
 [Repeated lookups](rbo_verifier/lookup_samples.py) can require different
 groups on several branches of the same comparison. Equalities with
 integer literals suggest lookup rows. A partial key and two complete

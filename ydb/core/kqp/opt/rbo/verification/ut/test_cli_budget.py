@@ -127,6 +127,30 @@ class LogicalJoinSearchTest(unittest.TestCase):
         self.assertEqual(len({r["id"] for r in rows}), 10)
         self.assertEqual({r["k"] for r in rows}, {result["witness"]["D"][0]["k"]})
 
+    def test_count_sample_can_match_two_missing_lookup_values(self):
+        from dataclasses import replace
+
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, JoinKey, Scan, ScanColumn, Table
+
+        base = self._count_plan()
+        dimension, facts = base.tables
+        nullable = Column("month", "Int32", True)
+        tables = (replace(dimension, columns=(*dimension.columns, nullable)), facts, Table("T", (nullable,), ()))
+        d, f, common, group, gate, top = base.plan.nodes
+        d = replace(d, columns=(*d.columns, ScanColumn("month", "x")))
+        t = Scan("t", "T", (ScanColumn("month", "y"),), None, None)
+
+        def make(null_safe):
+            attach = replace(common, id="attach", left=common.id, right=t.id, keys=(JoinKey("x", "y", null_safe),))
+            nodes = (d, f, common, t, attach, replace(group, input=attach.id), gate, top)
+            return replace(base, tables=tables, plan=replace(base.plan, nodes=nodes))
+
+        result = self.check(bound=10**18, pair=(make(False), make(True)))
+        self.assertEqual(result["status"], "COUNTEREXAMPLE")
+        self.assertEqual(result["witness_table_row_bounds"], {"D": 1, "T": 1, "F": 10})
+        for name in ("D", "T"):
+            self.assertIsNone(result["witness"][name][0]["month"])
+
     def test_count_sample_respects_threshold_direction_and_existing_caps(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_samples import join_sample

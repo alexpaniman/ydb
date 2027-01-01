@@ -435,8 +435,9 @@ def joined_group(problem: Problem) -> smt.Term | None:
     """Try one common integer key across many rows of one joined input.
 
     Leave storage-only fields free. A hidden key can make all input rows
-    unique while every visible join key is identical. In a two-row input,
-    try distinct keys and a larger first amount to exceed the group mean.
+    unique while every visible join key is identical. A one-row lookup
+    can also supply a NULL key or an absent scalar value. In a two-row
+    input, try distinct keys and a larger first amount to exceed the group mean.
     """
     if not _can_sample_rows(problem) or len(problem.witness) < 2:
         return None
@@ -456,6 +457,9 @@ def joined_group(problem: Problem) -> smt.Term | None:
             first = True
             for name, cell in row.cells.items():
                 if cell.value not in visible:
+                    continue
+                if len(table) == 1 and cell.type in INTEGER_TYPES:
+                    pins.append(smt.or_(cell.is_null, smt.eq(cell.value, smt.ONE)))
                     continue
                 pins.append(smt.not_(cell.is_null))
                 if cell.type in INTEGER_TYPES:
