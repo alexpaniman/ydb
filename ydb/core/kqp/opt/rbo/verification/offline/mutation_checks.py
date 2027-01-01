@@ -34,6 +34,12 @@ class Trial:
     def evaluate(self, rows, *, explicit=False, structural=False, candidate=None):
         """None means no structural certificate applies. Failures are verdicts."""
         try:
+            if candidate is not None and explicit and not self.endpoint:
+                return verify.replay_transformation_input(
+                    self.before, self.mutant.after, rows, self.solver,
+                    candidate["witness"], candidate.get("parameters"), observation_snapshot=self.observation,
+                    timeout_ms=self.timeout_ms, construction_timeout_ms=self.timeout_ms,
+                ).to_json()
             problem = self._build(rows, explicit, structural)
             if problem is None:
                 return None
@@ -77,7 +83,6 @@ class Trial:
         if fixed_input is not None:
             response["fixed_replay"] = self.evaluate(rows, explicit=True, candidate={"witness": fixed_input})
         return response
-
 
     def sample(self, rows):
         """Seek a small difference first. Only the requested bound can settle agreement."""

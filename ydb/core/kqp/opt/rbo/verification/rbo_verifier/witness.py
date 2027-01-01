@@ -6,100 +6,12 @@ from typing import Any, Mapping
 
 from . import smt
 from .errors import SolverError, VerificationError
-from .snapshot_reader import floating_literal_bits
-from .ir import BINARY64_SEMANTIC_MODE, SnapshotError
+from .input_binding import bind_input as bind_input
 from .list_parameters import decode_lists
 from .problem import Problem
 from .database import WitnessRow
 from .scalar import Value
-from .string_order import MAX_STRING_BYTES
 from .types import BOOL, FLOAT_WIDTHS, STRING_TYPES, valid_numeric_payload
-
-
-def _checked_payload(cell: Value, value: Any, label: str, *, binary64: bool) -> str | int | bool | None:
-    """Validate a non-symbolic input before adding any constraints to the script."""
-    if value is None:
-        if cell.is_null == smt.FALSE:
-            raise VerificationError(f"{label} is NULL for a non-nullable value")
-        return None
-    if cell.type == BOOL and type(value) is bool:
-        return value
-    if cell.type in STRING_TYPES and type(value) is str:
-        try:
-            size = len(value.encode("utf-8", errors="strict"))
-        except UnicodeError as error:
-            raise VerificationError(f"{label} is not valid Unicode") from error
-        if size > MAX_STRING_BYTES:
-            raise VerificationError(f"{label} exceeds the witness cell-size audit cap")
-        return value
-    if cell.type in FLOAT_WIDTHS and binary64:
-        try:
-            return floating_literal_bits(value, label, cell.type)
-        except SnapshotError as error:
-            raise VerificationError(str(error)) from error
-    if valid_numeric_payload(cell.type, value):
-        return value
-    raise VerificationError(f"{label} is outside {cell.type} or has no concrete input encoding")
-
-
-def bind_input(problem: Problem, tables: Mapping[str, list[dict[str, Any]]],
-               parameters: Mapping[str, Any] | None = None) -> dict[str, list[dict[str, Any]]]:
-    """Pin only the input. Routing, plan choices and function interpretations stay free.
-
-    Place the present rows in the first slots. Leave the payload of each
-    NULL unconstrained. Validate the entire input before changing the SMT
-    script, including text atoms whose order may already be sealed.
-    """
-    problem.require_original_domain()
-    if not isinstance(tables, Mapping) or tables.keys() != problem.witness.keys():
-        raise VerificationError("witness table identities do not exactly match the catalog")
-    if parameters is None:
-        parameters = {}
-    if (problem.list_parameters or not isinstance(parameters, Mapping)
-            or parameters.keys() != problem.parameters.keys()):
-        raise VerificationError("witness must supply exactly the captured scalar parameters")
-    binary64 = problem.semantic_mode == BINARY64_SEMANTIC_MODE
-    cells = [(cell, _checked_payload(cell, parameters[name], name, binary64=binary64))
-             for name, cell in problem.parameters.items()]
-    normalized = {}
-    constraints = []
-    for table, slots in problem.witness.items():
-        rows = tables[table]
-        if not isinstance(rows, list):
-            raise VerificationError(f"witness rows for table {table!r} must be an array")
-        if len(rows) > len(slots):
-            raise VerificationError(f"witness rows for table {table!r} exceed the declared row bound")
-        normalized[table] = []
-        for i, slot in enumerate(slots):
-            if i >= len(rows):
-                constraints.append(smt.not_(slot.present))
-                continue
-            row = rows[i]
-            if not isinstance(row, Mapping) or row.keys() != slot.cells.keys():
-                raise VerificationError(f"witness row {i} columns for table {table!r} do not match its schema")
-            constraints.append(slot.present)
-            for name, cell in slot.cells.items():
-                label = f"witness[{table!r}][{i}][{name!r}]"
-                cells.append((cell, _checked_payload(cell, row[name], label, binary64=binary64)))
-            normalized[table].append(dict(row))
-
-    try:
-        for cell, value in cells:
-            if value is None:
-                constraints.append(cell.is_null)
-                continue
-            if type(value) is str:
-                term = problem.script.string_atom(value)
-            elif type(value) is bool:
-                term = smt.bool_value(value)
-            else:
-                term = smt.int_value(value)
-            constraints.extend((smt.not_(cell.is_null), smt.eq(cell.value, term)))
-        for condition in constraints:
-            problem.script.assert_global(condition)
-    except smt.SmtError as error:
-        raise VerificationError(str(error)) from error
-    return normalized
 
 
 def text_witness_error(problem, values):

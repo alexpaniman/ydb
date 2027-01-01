@@ -1747,7 +1747,7 @@ unchanged; the proof still must rule them out. Counterexample output includes a
 | [Admission](rbo_verifier/admission.py), [bounds](rbo_verifier/bounds.py), [methods](rbo_verifier/methods.py) | Check the observation and the input domain. Distinguish reductions, diagnostics and replay. |
 | [Pair construction](rbo_verifier/verify.py), [bundles](rbo_verifier/bundle.py), [evaluation](rbo_verifier/evaluation.py) | Select reductions or explicit evaluation. Share inputs and collect mandatory exclusions for every result slot. |
 | [Problem](rbo_verifier/problem.py), [solver](rbo_verifier/solver.py), [protocol](rbo_verifier/smt_process.py) | Associate evidence with a bounded claim. Interpret each answer under the original deadline and require full coverage before proving equality. |
-| [Replay](rbo_verifier/replay.py), [witness](rbo_verifier/witness.py) | Decode concrete inputs, check realizability and replay abstract candidates without fixing the solver's choice of functions. |
+| [Replay](rbo_verifier/replay.py), [input binding](rbo_verifier/input_binding.py), [witness](rbo_verifier/witness.py) | Decode concrete inputs, check realizability and replay abstract candidates without fixing the solver's choice of functions. |
 
 The [renderer](rbo_verifier/smt_render.py) writes a shared subexpression
 once and refers to it by a local `let` name. For example, two references

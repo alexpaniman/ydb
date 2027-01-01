@@ -215,6 +215,54 @@ class ProofDomainTest(unittest.TestCase):
                     bundle.build_bundle_problem(pairs, 2, use_physical_congruence=True)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_early_replay_cannot_weaken_the_input_domain_or_prove_equality(self):
+        source = _snapshot()
+        table, = source.tables
+        key, = table.columns
+        # A nullable key can have at most one missing occurrence.
+        unique = replace(table, columns=(replace(key, nullable=True),),
+                         unique_keys=(UniqueKey(("k",), False),))
+        source = replace(source, tables=(unique,))
+        scan, keep = source.plan.nodes
+        discard = replace(keep, predicate=replace(keep.predicate, value=False))
+        changed = replace(source, plan=replace(source.plan, nodes=(scan, discard)))
+        bound = TableRowBounds(2, {}, {("A", "k"): (1, 2)})
+        for keys, detected in (([], False), ([None], True), ([2, None], True), ([1, 2], True),
+                               ([1, 1], False), ([None, None], False), ([0], False)):
+            tables = {"A": [{"k": k} for k in keys]}
+            with self.subTest(keys=keys):
+                original = verify.build_transformation_pair_problem(
+                    source, changed, bound, 5000, observation_snapshot=source, explicit_rows=True)
+                late = verify.replay_input(original, SOLVER, tables)
+                with patch.object(verify, "solve_observed", wraps=solver.solve_observed) as check:
+                    early = verify.replay_transformation_input(
+                        source, changed, bound, SOLVER, tables, observation_snapshot=source, timeout_ms=5000)
+                self.assertEqual(early.status, "COUNTEREXAMPLE" if detected else "WITNESS_NOT_REPRODUCED")
+                self.assertEqual(early.status, late.status)
+                if detected:
+                    self.assertEqual(early.witness, tables)
+                restricted = check.call_args.args[0]
+                self.assertTrue(restricted.script.restricted)
+                with self.assertRaisesRegex(verify.VerificationError, "extra assumptions"):
+                    verify.solve(restricted, SOLVER)
+
+    def test_early_replay_keeps_full_input_and_plan_validation(self):
+        source = _snapshot()
+
+        def replay(tables, after=source, params=None):
+            return verify.replay_transformation_input(
+                source, after, 1, "unused", tables, params, observation_snapshot=source)
+
+        for invalid in ({}, {"A": [{}]}, {"A": [{"k": None}]}, {"A": [{"k": False}]},
+                        {"A": [{"k": 1 << 64}]}, {"A": [{"k": 1}, {"k": 2}]}):
+            with self.subTest(invalid=invalid), self.assertRaises(verify.VerificationError):
+                replay(invalid)
+        with self.assertRaisesRegex(verify.VerificationError, "scalar parameters"):
+            replay({"A": []}, params={"unexpected": 0})
+        with self.assertRaisesRegex(verify.VerificationError, "logical plans"):
+            replay({"A": []}, after=_snapshot(staged=True))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_fixed_input_agreement_cannot_be_presented_as_a_general_proof(self):
         before, after = _snapshot(), _snapshot(staged=True)
         scan, keep = after.plan.nodes

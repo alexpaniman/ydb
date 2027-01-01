@@ -46,6 +46,25 @@ choices stay free. A successful replay returns `COUNTEREXAMPLE`.
 input, which can also happen for an infeasible input. An unresolved
 check returns `UNKNOWN`. Replay never issues a bounded proof.
 
+For two logical plans, `replay_transformation_input` can bind the
+database earlier. The [input binder](../rbo_verifier/input_binding.py)
+checks each row against the original symbolic catalog. One assignment
+list supplies both the constants seen by the row evaluator and the
+equations asserted on the original input symbols. It can replace
+presence, NULL flags and direct numeric or Boolean payloads. Missing
+payloads, text ranks and parameters keep their original terms. Both
+plans and all index views receive the same substitutions. Thus each
+substitution is an equality on every admitted valuation of the pinned
+input, including for self-joins. Key, storage and range constraints
+still apply to the original symbols. A duplicate key can make replay
+infeasible even if the two specialized operators would differ.
+
+Only the explicit evaluator can use these substitutions. The binder
+asserts the equations after the comparison is marked, so the script
+is restricted even for an empty database. [The replay tests](../ut/test_proof_contract.py)
+compare early and late binding and require the ordinary proof entry
+point to reject the restricted script.
+
 The [script](../rbo_verifier/smt.py) records when a caller adds constraints
 after the [builder](../rbo_verifier/problem.py) marks the comparison.
 `solve` rejects that script. `query_solver` still answers the restricted

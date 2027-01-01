@@ -311,7 +311,7 @@ class MutationTest(unittest.TestCase):
                 report = Path(temp) / "report.json"
                 with mock.patch("offline.mutations.controls", return_value=[control]), \
                         mock.patch("offline.mutation_checks.verify.solve", side_effect=answers[:2]), \
-                        mock.patch("offline.mutation_checks.verify.replay_input", side_effect=answers[2:]):
+                        mock.patch("offline.mutation_checks.verify.replay_transformation_input", side_effect=answers[2:]):
                     summary = run_mutations(report, Path(__file__))
                 self.assertEqual(summary["passed"], passed)
                 row, = read_json(report)["controls"]["results"]

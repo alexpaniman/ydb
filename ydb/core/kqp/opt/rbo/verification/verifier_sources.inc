@@ -51,6 +51,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/grouped_lookup.py
     rbo_verifier/grouped_join.py
     rbo_verifier/guard_probe.py
+    rbo_verifier/input_binding.py
     rbo_verifier/input_options.py
     rbo_verifier/integer.py
     rbo_verifier/integral_average.py

@@ -4,15 +4,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum, auto
-from typing import Callable, TypeAlias
+from pathlib import Path
+from typing import Any, Callable, Mapping, TypeAlias
 
 from . import admission, evaluation, join_lifting, logical_scalar, smt, terminal_order, unwrap_guard
 from .admission import ValidatedPair, native_context_requirement
 from .analysis import AnalysisError, analyze_validated
 from .bounds import RowBound, at_most_rows, default_rows, validate_domain
+from .comparison_proofs import FamilyComparison
+from .database import Database
+from .deadline import construction_deadline
 from .errors import ObservationSchemaMismatch, RelationError, SchemaMismatch, SolverError, VerificationError
 from .evaluation import BoundaryObserver, INTEGRAL_AVG_EXCLUSION
 from .evidence import Step, step
+from .family_comparison import compare_families, endpoint_bag_mismatch, family_mismatch
+from .input_binding import TableData, TablePins
 from .ir import (
     NativeContextBoundary, NativeWindowProgram, ResultObservation, Snapshot, plan_node_inputs,
 )
@@ -23,21 +29,19 @@ from .outcomes import FamilyMismatch, Side
 from .problem import (
     Problem, Result, certified_problem, discharged_mismatch, discharged_problem, outcome_equality_metadata,
 )
-from .comparison_proofs import FamilyComparison
-from .database import Database
-from .family_comparison import compare_families, endpoint_bag_mismatch, family_mismatch
-from .rows import NodeObserver, RelationFamily
 from .row_lifting import bag_shape, single_row_shape
+from .rows import NodeObserver, RelationFamily
 from .scalar import Encoder as ScalarEncoder
 from .stages import EdgeObserver, StageError
 from .smt_process import SolverQuery
-from .solver import query_diagnostic_obligations, query_solver, replay_input, solve
+from .solver import query_diagnostic_obligations, query_solver, replay_input, solve, solve_observed
 from .witness import decode_model_inputs, decode_parameters, decode_string_atom, decode_witness, term_value
 
 __all__ = [
     "Problem", "Result", "SolverQuery", "VerificationError", "SchemaMismatch", "ObservationSchemaMismatch",
     "WindowBoundError", "SolverError", "build_problem", "build_transformation_pair_problem",
-    "build_transformation_prefix_problem", "native_context_requirement", "solve", "replay_input", "query_solver",
+    "build_transformation_prefix_problem", "native_context_requirement", "solve", "replay_input",
+    "replay_transformation_input", "query_solver",
     "query_diagnostic_obligations", "decode_model_inputs", "decode_parameters", "decode_string_atom",
     "decode_witness", "term_value", "outcome_equality_metadata", "INTEGRAL_AVG_EXCLUSION",
 ]
@@ -189,6 +193,68 @@ def build_transformation_prefix_problem(
     ))
 
 
+def _transformation_inputs(before, after, observation_snapshot, row_bound):
+    # A thin interface fixes the observation. A full initial plan can
+    # supply it during execution if it is already the left comparison root.
+    anchor = None
+    left, right, original = admission.validate_transformation(before, after, observation_snapshot, row_bound)
+    roots = left, right
+    if isinstance(original, ResultObservation):
+        ordered = original.ordered
+    elif original is left:
+        ordered = False if before.unordered_result else None
+    elif bag_shape(original.snapshot, plain_only=True) is not None:
+        ordered = False
+    else:
+        anchor, ordered = original, None
+    return roots, ordered, anchor
+
+
+def _anchor_order(anchor):
+    try:
+        return analyze_validated(anchor).logical_result_ordered()
+    except AnalysisError as error:
+        raise VerificationError(str(error)) from error
+
+
+def replay_transformation_input(
+    before: Snapshot,
+    after: Snapshot,
+    row_bound: RowBound,
+    solver: str | Path,
+    tables: TableData,
+    parameters: Mapping[str, Any] | None = None,
+    *,
+    observation_snapshot: Snapshot | ResultObservation,
+    timeout_ms: int | None = None,
+    construction_timeout_ms: int | None = None,
+) -> Result:
+    """Check one concrete database on the original logical pair.
+
+    Specialization and pinning use the same validated assignments. The
+    resulting restricted comparison can only replay this database.
+    """
+    if any(not isinstance(s, Snapshot) or s.stage_graph is not None for s in (before, after)):
+        raise VerificationError("early witness replay requires two logical plans")
+    with construction_deadline(construction_timeout_ms):
+        roots, ordered, anchor = _transformation_inputs(before, after, observation_snapshot, row_bound)
+        if anchor is not None:
+            ordered = _anchor_order(anchor)
+        request = _Request((before, after), roots, row_bound, timeout_ms, _Scope.TRANSFORMATION,
+                           _Strategy.EXPLICIT, ordered=ordered, anchor=observation_snapshot)
+        problem = _build_problem(request, fixed=_FixedInput(tables, parameters))
+    if problem is None or problem.proof_method or not problem.script.restricted:
+        raise VerificationError("fixed input requires a restricted explicit comparison")
+    result, _ = solve_observed(problem, solver, (), timeout_ms, fixed_input=True)
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class _FixedInput:
+    tables: TableData
+    parameters: Mapping[str, Any] | None
+
+
 def build_transformation_pair_problem(
     before: Snapshot | NativeWindowProgram,
     after: Snapshot | NativeWindowProgram,
@@ -246,19 +312,7 @@ def build_transformation_pair_problem(
     if required_native_context is not None and native_context_prover is None and not native_boundaries:
         raise VerificationError(f"native boundary requires a contextual proof: {required_native_context}")
 
-    # A thin interface fixes the observation. A full initial plan can
-    # supply it during execution if it is already the left comparison root.
-    anchor = None
-    left, right, original = admission.validate_transformation(before, after, observation_snapshot, row_bound)
-    roots = left, right
-    if isinstance(original, ResultObservation):
-        ordered = original.ordered
-    elif original is left:
-        ordered = False if before.unordered_result else None
-    elif bag_shape(original.snapshot, plain_only=True) is not None:
-        ordered = False
-    else:
-        anchor, ordered = original, None
+    roots, ordered, anchor = _transformation_inputs(before, after, observation_snapshot, row_bound)
 
     if required_native_context is not None or (native_context_prover is not None and anchor is not None):
         # Contextual equality proves both observations. Try it before computing
@@ -274,10 +328,7 @@ def build_transformation_pair_problem(
             raise VerificationError(f"native contexts differ: {required_native_context}")
         native_context_prover = None
     if anchor is not None:
-        try:
-            ordered = analyze_validated(anchor).logical_result_ordered()
-        except AnalysisError as error:
-            raise VerificationError(str(error)) from error
+        ordered = _anchor_order(anchor)
     return _build_problem(_Request(
         (before, after), roots, row_bound, timeout_ms, _Scope.TRANSFORMATION, strategy,
         _Observers(boundary=boundary_observer), ordered=ordered, native_prover=native_context_prover,
@@ -466,13 +517,19 @@ def _compare_rows(
     return family_mismatch(*families, scalar, observed_order=ordered), method
 
 
-def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) -> Problem | None:
+def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder,
+                 fixed: _FixedInput | None = None) -> Problem | None:
     reduction = _row_reduction(request, inputs)
     bound = request.bound if reduction is None else at_most_rows(request.bound, reduction.rows)
     # Direct kernel checks and observer diagnostics retain the reference
     # row layout. Endpoint and rewrite checks can use propagated keys.
     compact = request.scope is not _Scope.DIRECT and not request.observers.active
     database = Database(inputs.plans[0].snapshot, bound, scalar.script, logical_key_compaction=compact)
+    if fixed is not None:
+        if request.strategy is not _Strategy.EXPLICIT or reduction is not None or inputs.terminals is not None:
+            raise VerificationError("fixed inputs require the original explicit comparison")
+        pins = TablePins.check(database.witness, fixed.tables, binary64=scalar.binary64 is not None)
+        pins.specialize(database)
     state = evaluation.Evaluation(database, scalar)
     families = _evaluate_pair(request, inputs, reduction, state)
     ordered = families[0].sequence if request.transformation and inputs.ordered is None else inputs.ordered
@@ -512,10 +569,13 @@ def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder) -> P
         check = step("compare_terminal_inputs", (check,))
     if inputs.endpoint_terminal:
         check = step("common_terminal_order", (check,))
-    return request.record(problem, check, reduced_inputs=inputs.endpoint_terminal)
+    result = request.record(problem, check, reduced_inputs=inputs.endpoint_terminal)
+    if fixed is not None:
+        pins.bind(result, fixed.parameters)
+    return result
 
 
-def _build_problem(request: _Request) -> Problem | None:
+def _build_problem(request: _Request, *, fixed: _FixedInput | None = None) -> Problem | None:
     """Select a checked proof, then construct the exact residual if needed."""
     try:
         inputs = _select_inputs(request)
@@ -524,14 +584,14 @@ def _build_problem(request: _Request) -> Problem | None:
             return certificate
         if request.strategy is _Strategy.STRUCTURAL:
             return None
-        problem = _encode_rows(request, inputs, scalar)
+        problem = _encode_rows(request, inputs, scalar, fixed)
         if problem is not None:
             return problem
         # The terminal slice could not be reconstructed. Retry once with the
         # original validated roots and a fresh script, retaining no assumptions.
         original = _Inputs(request.roots, request.ordered)
         scalar = evaluation.shared_encoder(smt.Script(request.timeout_ms), request.originals)
-        problem = _encode_rows(request, original, scalar)
+        problem = _encode_rows(request, original, scalar, fixed)
         if problem is None:
             raise VerificationError("an explicit comparison cannot leave an unresolved terminal slice")
         return problem

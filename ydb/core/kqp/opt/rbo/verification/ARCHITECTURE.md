@@ -396,6 +396,13 @@ always conjoins the hint with the real mismatch and the domain checks.
 Dropping a hint can cost time. Adding a bad one can miss a witness on that
 attempt. Neither change alters the claim that a successful search must satisfy.
 
+For a known logical witness, the [input binder](rbo_verifier/input_binding.py)
+passes direct assignments to the row evaluator before it builds joins.
+The same assignments remain constraints on the original database.
+This can remove impossible pairs before sorting or grouping. The
+[replay contract](contracts/THEOREM.md) allows a difference on this
+input. Agreement on it has no implication for any other database.
+
 [Bound reports](rbo_verifier/bound_reports.py) handle reuse between checks.
 A proof for ten rows also holds for two under the same assumptions. A
 two-row witness works at ten only if the decoded rows fit every table
