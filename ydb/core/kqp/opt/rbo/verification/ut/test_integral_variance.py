@@ -165,7 +165,13 @@ class IntegralVarianceTest(unittest.TestCase):
         rows = result.witness["T"]
         self.assertEqual([(r["k"], r["v"]) for r in rows], [(11, -1), (11, 3), (23, -1), (23, 3)])
         self.assertEqual(len({r["id"] for r in rows}), 4)
-        self.assertEqual(replay_input(build(), SOLVER, result.witness, timeout_ms=10000).status, "COUNTEREXAMPLE")
+        repeated = replay_input(build(), SOLVER, result.witness, timeout_ms=10000)
+        self.assertEqual(repeated.status, "COUNTEREXAMPLE", repeated.reason)
+        self.assertEqual(repeated.witness_method, "binary64_ground_replay")
+        # Replacing one measurement in each pair by its peer gives
+        # zero deviation. The same replay path must reject these rows.
+        same = {"T": [{**r, "v": 3} for r in rows]}
+        self.assertNotEqual(replay_input(build(), SOLVER, same, timeout_ms=5000).status, "COUNTEREXAMPLE")
 
     def test_scan_choices_match_after_splitting_a_filter(self):
         # Both plans admit these two different answers for the same three rows.

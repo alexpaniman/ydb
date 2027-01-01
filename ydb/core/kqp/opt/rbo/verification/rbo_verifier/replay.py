@@ -281,7 +281,12 @@ class _Search:
         facts = self.primitive_facts if trial.use_primitive_facts else smt.TRUE
         fixed = smt.and_(facts, self.hash_facts, input_constraints(problem, candidate.values))
         agreement = MismatchBranch("agreement_on_candidate", smt.and_(fixed, self.refutation))
-        check = smt_process.query_obligation(problem.probe(agreement), self.solver, (), self.budget, agreement)
+        # The default portfolio spends most of this check preprocessing
+        # the Welford recurrence under symbolic permutations. A direct
+        # SMT check retains the shared terms and all the same choices.
+        deviation = trial.use_primitive_facts and "sqrt" in dict(problem.model.binary64_primitives)
+        check = smt_process.query_obligation(
+            problem.probe(agreement), self.solver, (), self.budget, agreement, direct_smt=deviation)
         if check.status != "unsat":
             return None
         evidence = QueryPhase.CHECK

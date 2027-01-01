@@ -75,6 +75,23 @@ class ModelProtocolTest(unittest.TestCase):
                     smt_process.query_obligation(problem, "unused", (), smt_process.SolverBudget.start(1000), branch)
             run.assert_not_called()
 
+    def test_direct_smt_preserves_check_and_model_assertions(self):
+        script = smt.Script()
+        flag = script.fresh_constant("live", smt.BOOL)
+        problem = one_query(script, flag)
+        def commands(direct):
+            responses = [subprocess.CompletedProcess([], 0, text, "") for text in
+                         ("sat\n", f"sat\n(({flag.atom} true))\n")]
+            with mock.patch.object(smt_process, "run_solver", side_effect=responses) as run:
+                answer = smt_process.query_obligation(
+                    problem, "unused", (flag,), smt_process.SolverBudget.start(None),
+                    problem.semantic_mismatch, direct_smt=direct)
+            self.assertEqual(answer.values, {flag.atom: True})
+            return [call.args[1] for call in run.call_args_list]
+
+        prefix = "(set-option :tactic.default_tactic smt)\n"
+        self.assertEqual(commands(True), [prefix + formula for formula in commands(False)])
+
     def test_only_the_requested_symbols_at_their_declared_sorts_are_accepted(self):
         script = smt.Script()
         present = script.fresh_constant("present", smt.BOOL)

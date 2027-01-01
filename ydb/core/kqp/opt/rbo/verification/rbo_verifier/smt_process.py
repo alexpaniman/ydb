@@ -143,6 +143,7 @@ def _execute(
     *,
     check_limit_ms: int | None = None,
     projection: tuple[smt.ModelValue, ...] = (),
+    direct_smt: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Render the same predicate for check and model, charging both to one deadline."""
     timeout_ms = budget.remaining_ms()
@@ -159,6 +160,10 @@ def _execute(
 
     progress = smt_render.Progress(check_time) if budget.deadline is not None else None
     formula = problem.branch_formula(branch, projection, timeout_ms, progress=progress)
+    if direct_smt:
+        # Select Z3's general SMT engine without changing any assertion
+        # or the timeout. The exported SMT-LIB remains solver independent.
+        formula = "(set-option :tactic.default_tactic smt)\n" + formula
     check_time()
     try:
         # Only the first check may have a shorter limit. Once SAT is established,
@@ -180,10 +185,11 @@ def query_obligation(
     check_limit_ms: int | None = None,
     *,
     witness_errors: tuple[smt.Term, smt.Term] | None = None,
+    direct_smt: bool = False,
 ) -> SolverQuery:
     """Run one check, deferring model creation until an on-time SAT answer."""
     try:
-        first = _execute(problem, solver, budget, branch, check_limit_ms=check_limit_ms)
+        first = _execute(problem, solver, budget, branch, check_limit_ms=check_limit_ms, direct_smt=direct_smt)
     except ProcessDeadlineExceeded as error:
         return SolverQuery("unknown", {}, str(error))
     _ensure_clean(first)
@@ -216,7 +222,7 @@ def query_obligation(
 
     projection = tuple(dict.fromkeys(requested)) + flags
     try:
-        second = _execute(problem, solver, budget, branch, projection=projection)
+        second = _execute(problem, solver, budget, branch, projection=projection, direct_smt=direct_smt)
     except ProcessDeadlineExceeded as error:
         return SolverQuery.missing_model(f"counterexample found, but {error}")
     responses = _responses(second.stdout)
