@@ -1,4 +1,4 @@
-"""Preserve logical row visits when a filtered product becomes inner joins.
+"""Preserve logical row visits across filter and inner join rewrites.
 
 The leftmost scan and any repeating inputs drive both trees in the
 same order. All other inputs contribute at most one row per probe.
@@ -15,6 +15,7 @@ from .ir import (
     _closed_probe_input, _plan_descendants, _total_probe_expression, checked_concat_corridor, plan_node_inputs,
     snapshot_expressions,
 )
+from .join_traversal import traversal_changes
 from .keys import direct_equalities, scan_unique_key
 from .logical_congruence import input_cardinality_bound, joint_reduction_observation, proven_observation
 from .logical_reductions import scheduled_trait
@@ -198,7 +199,7 @@ def _membership_bodies(context, product):
     return bodies
 
 
-def _product(context, root):
+def _product(context, root, *, inner_traversal=None):
     """Check left-major enumeration. The caller must validate all consumers."""
     nodes, snapshot = context.nodes, context.snapshot
 
@@ -230,10 +231,19 @@ def _product(context, root):
     if not isinstance(node, Scan) or node.pushed_limit is not None:
         return None
     joins.reverse()
-    drivers = _driving_reads(context, root, node, joins)
-    if drivers is None:
-        return None
     reads = (node, *(right for _, right in joins))
+    if inner_traversal is not None:
+        # With inner joins on both sides every occurrence can drive a
+        # visit. In reference order each port extends the live prefix
+        # in scan order, including all duplicates of a non-unique key.
+        # A compact left lookup can reverse that nesting.
+        if kind != "inner" or any(join.id in inner_traversal for join, _ in joins):
+            return None
+        drivers = tuple(range(len(reads)))
+    else:
+        drivers = _driving_reads(context, root, node, joins)
+        if drivers is None:
+            return None
     keep = _plan_descendants(nodes, root)
     if any(len(context.parents[k]) != 1 for k in keep if k != root):
         return None
@@ -345,16 +355,19 @@ def product_reduction_observation(before, after, row_bound):
     first, second = _reduction_sources(before), _reduction_sources(after)
     if not first or len(first) != len(second):
         return None
-    changed = [(x, y) for (x, lhs), (y, rhs) in zip(first, second) if lhs != rhs]
-    if not changed:
+    sources = [(x, y, lhs == rhs == "inner") for (x, lhs), (y, rhs) in zip(first, second)
+               if "inner" in (lhs, rhs)]
+    if not sources:
         return None
     try:
         left, right = analyze_validated(before), analyze_validated(after)
+        left_order, right_order = traversal_changes(left), traversal_changes(right)
         pairs = []
-        for x, y in changed:
+        for x, y, both_inner in sources:
             if not _feeds_groups(left, x, row_bound) or not _feeds_groups(right, y, row_bound):
                 return None
-            a, b = _product(left, x), _product(right, y)
+            a = _product(left, x, inner_traversal=left_order if both_inner else None)
+            b = _product(right, y, inner_traversal=right_order if both_inner else None)
             if a is None or b is None or (aligned := _aligned_inputs(a, b)) is None:
                 return None
             pairs.append(aligned)

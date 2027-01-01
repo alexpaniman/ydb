@@ -9,7 +9,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, ExistsSubplan, Expr, Filter,
     INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, Limit, Plan, Project, Projection, ScalarSubplan,
-    Scan, ScanColumn, Snapshot, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey,
+    Scan, ScanColumn, Snapshot, SubplanOutput, Table, UnionAll, UnionInput, UniqueKey, VarianceStateType,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.product_reduction import product_reduction_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
@@ -36,6 +36,24 @@ def products(*, key=("k",), nullable=False, unique_driver=False):
     group = Aggregate("avg", "rows", (), (mean,), "undefined", False)
     return tuple(Snapshot(tables, Plan((*scans, *body, group), "avg", ("mean",), ()),
                           semantic_mode=BINARY64_SEMANTIC_MODE) for body in ((cross, condition), (lookup,)))
+
+
+def filtered_inner(*, unique_driver=False):
+    """Push k > 0 below both sides of an inner join, preserving all matching pairs."""
+    _, src = products(key=(), nullable=True, unique_driver=unique_driver)
+    left, right, join, group = src.plan.nodes
+    mean, = group.aggregates
+    sd = replace(mean, function="stddev_samp", output="sd", state=VarianceStateType("Int64", True))
+    group = replace(group, keys=("k",), aggregates=(mean, sd))
+
+    def positive(name):
+        return Expr("gt", (col(name), Expr("literal", result_type="Int64", nullable=False, value=0)))
+
+    before = replace(join, id="pairs"), Filter("rows", "pairs", positive("k"))
+    after = (Filter("positive_t", left.id, positive("i")), Filter("positive_s", right.id, positive("k")),
+             replace(join, left="positive_t", right="positive_s"))
+    return tuple(replace(src, plan=Plan((left, right, *body, group), group.id, ("k", "mean", "sd"), ()))
+                 for body in (before, after))
 
 
 def pruned_products():
@@ -170,6 +188,29 @@ class ProductReductionTest(unittest.TestCase):
     def test_missing_or_incomplete_key(self):
         for key in ((), ("k", "w"), ("w",)):
             self.assertRejected(*products(key=key))
+
+    def test_pushed_filters_keep_repeated_matches_inside_each_group(self):
+        left, right = filtered_inner()
+        for a, b in ((left, right), (right, left)):
+            proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+            self.assertEqual(proof.proof_method, "logical_product_reduction")
+        self.assertRejected(left, change(right, "positive_t", predicate=boolean(False)))
+        self.assertRejected(left, change(right, "rows", keys=(JoinKey("v", "k"),)))
+        mean, sd = right.plan.node_map()["avg"].aggregates
+        self.assertRejected(left, change(right, "avg", aggregates=(mean, replace(sd, input="v"))))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_inner_visits_match_unless_a_compact_lookup_reverses_the_ports(self):
+        pair = filtered_inner()
+        for compact in (False, True):
+            self.assertEqual(self.stream_mismatch(pair, compact, "baseline"), "unsat")
+        # A residual equality does not enable a left lookup. Moving it
+        # to a key reverses the live visits for some storage orders.
+        left, right = filtered_inner(unique_driver=True)
+        left = change(left, "pairs", keys=(), predicate=Expr("eq", (col("i"), col("k"))))
+        self.assertRejected(left, right)
+        self.assertEqual(self.stream_mismatch((left, right), False, "baseline"), "unsat")
+        self.assertEqual(self.stream_mismatch((left, right), True, "baseline"), "sat")
 
     def test_restore_fields_for_bag_equality_only(self):
         left, right = pruned_products()
