@@ -279,6 +279,25 @@ def _date_facts(script, functions, days):
             script.assert_global(smt.eq(value(term), smt.int_value(index)))
 
 
+def constrain_utf8_inputs(script: smt.Script, functions: Mapping[str, smt.Function], tables, parameters) -> None:
+    """A byte string equal to a present Utf8 input must pass validation.
+
+    An arbitrary rank can stand for invalid bytes, even though its printable
+    witness representative is valid UTF-8. Only constrain the typed sources.
+    """
+    valid = functions.get("ValidateUtf8")
+    if valid is None:
+        return
+    for rows in tables.values():
+        for row in rows:
+            for cell in row.cells.values():
+                if cell.type == "Utf8":
+                    script.assert_global(smt.or_(smt.not_(row.present), cell.is_null, valid(cell.value)))
+    for value in parameters.values():
+        if value.type == "Utf8":
+            script.assert_global(smt.or_(value.is_null, valid(value.value)))
+
+
 def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function], *, date_literals=()) -> None:
     """Constrain deterministic functions on a small set of exact byte arguments."""
     cases = [name for name in ASCII_CASE if name in functions]

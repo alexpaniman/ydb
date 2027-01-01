@@ -161,6 +161,19 @@ class TextFunctionTest(unittest.TestCase):
             self.assertEqual(result.status, "COUNTEREXAMPLE")
             self.assertEqual(result.witness["T"][0]["x"], "2001-01-12")
 
+    def test_validation_preserves_matches_against_typed_utf8_inputs(self):
+        x = Expr("column", column="x")
+        valid = Expr("exists", (_text_call("ValidateUtf8", x, nullable=True),))
+        yes = _literal(True, "Bool")
+        for source in (Expr("column", column="y"),
+                       Expr("parameter", parameter="$p", result_type="Utf8", nullable=True)):
+            gate = Expr("eq", (x, source))
+            self.assertEqual(self.compare(valid, yes, gate=gate, x_type="String").status, "VERIFIED_BOUNDED")
+            # A missing Utf8 input puts no constraint on a String.
+            absent = Expr("not", (Expr("exists", (source,)),))
+            self.assertEqual(self.compare(valid, yes, gate=absent, x_type="String").status, "UNKNOWN")
+        self.assertEqual(self.compare(valid, yes, x_type="String").status, "UNKNOWN")
+
     def test_utf8_bytes_commutes_with_optional_lift(self):
         def lift(value, kind):
             absent = Expr("null", result_type=kind, nullable=True)

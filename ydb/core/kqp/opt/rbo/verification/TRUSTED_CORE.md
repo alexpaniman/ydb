@@ -778,6 +778,14 @@ Fix a concatenated result only when its bytes also appear in the selected
 set. Skipping literals admits extra interpretations. A representative
 chosen to display a string rank supplies no such facts.
 
+For `ValidateUtf8`, every present, non-NULL `Utf8` cell and every
+non-NULL `Utf8` parameter supplies one positive validity fact. MiniKQL
+checks [the same encoding](../../../../../../yql/essentials/minikql/mkql_type_ops.cpp)
+for typed values and conversions. A `String` matching that input by
+bytes must therefore survive conversion. An arbitrary `String` may still
+contain invalid bytes. [Tests](ut/test_string_proof.py) guard against
+inferring validity from a missing input or from the printed witness.
+
 Integer parsing shares three functions of the byte rank across all widths.
 They give a mathematical integer, validity in the union of supported ranges,
 and the presence of a leading minus. A successful cast also requires that

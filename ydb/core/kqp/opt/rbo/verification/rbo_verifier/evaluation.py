@@ -236,7 +236,8 @@ class Evaluation:
                 proof = ScheduleProof((MismatchBranch("shared_arithmetic_calls", abstract),))
                 mismatch = replace(mismatch, sufficient_proofs=(proof, *mismatch.sufficient_proofs))
         if scalar.text_functions:
-            from .text_facts import constrain_literals
+            from .text_facts import constrain_literals, constrain_utf8_inputs
+            constrain_utf8_inputs(scalar.script, scalar.text_functions, self.database.witness, scalar.parameters)
             constrain_literals(scalar.script, scalar.text_functions, date_literals=scalar.date_literals)
         return assemble_problem(
             scalar.script, self.database.witness, mismatch, self.domain_exclusions(),
