@@ -180,6 +180,20 @@ class MembershipSupportTest(unittest.TestCase):
         self.assertEqual(solve(problem, SOLVER, LARGE, 10000).status, "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_float_flags_replay_without_pinning_group_representatives(self):
+        before = global_flags(initial("Float"))
+        match = before.plan.node_map()["pairs"]
+        for predicate in (FALSE, replace(match.predicate, null_safe=True)):
+            after = change(before, match, predicate=predicate)
+            problem = build_transformation_pair_problem(before, after, LARGE, 10000, observation_snapshot=before)
+            self.assertIs(problem.method, Method.JOIN_SUPPORT)
+            verdict = solve(problem, SOLVER, LARGE, 10000)
+            self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+            full = build_transformation_pair_problem(before, after, 2, 10000, observation_snapshot=before,
+                                                     explicit_rows=True)
+            self.assertEqual(replay_input(full, SOLVER, verdict.witness, timeout_ms=10000).status, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_the_original_pair_is_checked_in_both_directions(self):
         for correlated in (False, True):
             before = initial(correlated=correlated)

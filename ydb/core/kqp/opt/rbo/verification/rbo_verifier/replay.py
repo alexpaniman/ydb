@@ -295,6 +295,13 @@ class _Search:
                 return witness
         return None
 
+    @cached_property
+    def initial_schedule(self) -> tuple[smt.Term, ...]:
+        # Discovery only. Zero selects the unswapped visit, a single
+        # flush epoch, left folds and the first representative.
+        choices = self.problem.script.quantified_choice_dependencies((self.predicate,))
+        return tuple(smt.eq(c, smt.ZERO) for c in choices)
+
     def trials(self, ground_hint: smt.Term | None) -> Iterator[_Trial]:
         if ground_hint is not None:
             yield self._trial("single_double_input", ground_hint, ground=True)
@@ -304,11 +311,13 @@ class _Search:
         binary64 = problem.witness_check is WitnessCheck.DISJOINT
         if (hint := witness_search.literal_text(problem)) is not None:
             yield self._trial("literal_input", hint)
+        if binary64 and len(problem.witness) == 2 and self.initial_schedule:
+            for name, pins in witness_search.floating_join_inputs(problem):
+                if budget := self.budget.share(4, 2000):
+                    probe = replace(self, budget=budget)
+                    yield probe._trial(name, pins, *self.initial_schedule, ground=True)
         if binary64 and (pair := witness_search.double_pair(problem)) is not None:
-            # Try one simple schedule for discovery only. Zero selects
-            # the unswapped visit, a single flush epoch and left folds.
-            choices = problem.script.quantified_choice_dependencies((self.predicate,))
-            initial = tuple(smt.eq(c, smt.ZERO) for c in choices)
+            initial = self.initial_schedule
             # AVG already got a separate one-row search budget. For
             # selectors, replaying an entire two-row family can be much
             # harder than replaying the same wrong binding on one row.

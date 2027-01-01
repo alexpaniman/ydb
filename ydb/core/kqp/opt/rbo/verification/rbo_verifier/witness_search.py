@@ -114,6 +114,35 @@ def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
                     *(small(c) for c in problem.parameters.values()))
 
 
+def _quiet_nan(dtype: str) -> smt.Term:
+    return smt.int_value(0x7FC00000 if dtype == "Float" else 0x7FF8000000000000)
+
+
+def floating_join_inputs(problem: Problem) -> Iterator[tuple[str, smt.Term]]:
+    """Try a single common key before enumerating floating group choices.
+
+    A finite match exposes a lost predicate. Two NaNs expose the difference
+    between ordinary equality and peer equality, even if neither plan
+    retains an explicit IN. Pin unrelated numeric columns only in discovery.
+    """
+    sources = problem.witness.values()
+    if len(sources) != 2 or not all(sources):
+        return
+    keys, values = [], []
+    for rows in sources:
+        keys.append(rows[0].present)
+        keys.extend(smt.not_(row.present) for row in rows[1:])
+        for cell in rows[0].cells.values():
+            if cell.type in FLOAT_TYPES:
+                keys.append(smt.not_(cell.is_null))
+                values.append(cell)
+            elif cell.type in INTEGER_TYPES:
+                keys.extend((smt.not_(cell.is_null), smt.eq(cell.value, smt.ONE)))
+    if values:
+        yield "finite_join", smt.and_(*keys, *(smt.eq(c.value, floating.exact_bits(1, c.type)) for c in values))
+        yield "nan_join", smt.and_(*keys, *(smt.eq(c.value, _quiet_nan(c.type)) for c in values))
+
+
 def nan_membership(problem: Problem) -> smt.Term | None:
     """Probe the distinction between ordinary equality and join peers."""
     active = problem.model.membership_floats
@@ -127,8 +156,7 @@ def nan_membership(problem: Problem) -> smt.Term | None:
         single.extend((rows[0].present, *(smt.not_(row.present) for row in rows[1:])))
         for cell in rows[0].cells.values():
             if (cell.value, cell.type) in active:
-                nan = 0x7FC00000 if cell.type == "Float" else 0x7FF8000000000000
-                special = smt.eq(cell.value, smt.int_value(nan))
+                special = smt.eq(cell.value, _quiet_nan(cell.type))
                 samples.append(special)
                 one = smt.eq(cell.value, floating.exact_bits(1, cell.type))
                 single.extend((smt.not_(cell.is_null), smt.or_(special, one)))
