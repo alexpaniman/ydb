@@ -1272,7 +1272,7 @@ class Encoder:
             )
         else:
             assert kind in ("lt", "lte", "gt", "gte")
-            less = smt.bool_lt if left.type == BOOL else smt.lt
+            less = smt.bool_lt if left.type == BOOL else smt.scalar_lt
             if kind in ("gt", "lte"):
                 left_value, right_value = right_value, left_value
             comparison = less(left_value, right_value)

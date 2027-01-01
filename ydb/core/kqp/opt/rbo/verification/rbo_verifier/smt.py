@@ -419,12 +419,21 @@ def lt(left: Term, right: Term) -> Term:
     if left.operation == "int" and right.operation == "int":
         assert isinstance(left.atom, int) and isinstance(right.atom, int)
         return bool_value(left.atom < right.atom)
-    if left.operation == "int":
-        # Use the same cut for n < x and x >= n + 1. SMT Int has no
-        # wraparound, even at the edge of a YQL column's value range.
-        assert isinstance(left.atom, int)
-        return not_(Term(BOOL, "<", (right, int_value(left.atom + 1))))
     return Term(BOOL, "<", (left, right))
+
+
+def scalar_lt(left: Term, right: Term) -> Term:
+    """Use one cut for n < x and x >= n + 1 on symbolic input cells.
+
+    SMT Int has no wraparound at a column's endpoints. Keep internal
+    permutation bounds and computed ranks in their original form for
+    quantified schedules.
+    """
+    if left.operation == "int" and right.operation == "symbol":
+        _require(left, INT)
+        assert isinstance(left.atom, int)
+        return not_(lt(right, int_value(left.atom + 1)))
+    return lt(left, right)
 
 
 def ite(condition: Term, when_true: Term, when_false: Term) -> Term:
