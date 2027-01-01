@@ -2624,10 +2624,22 @@ largest Uint64 do not match.
 
 | Key comparison | NULL against NULL | Decimal NaN against Decimal NaN |
 |---|---|---|
-| Ordinary logical equality | No match | No match |
+| Scalar `=` or ordinary untagged semantic key | No match | No match |
+| Native YQL logical join key | No match | Match |
 | Staged key with a lossless conversion | No match | Match |
 | Staged key with a lossy strict conversion | No match | No match |
 | Explicit `equal_nulls: true` | Match | Match |
+
+The [YQL JOIN contract](../../../../../../yql/essentials/docs/en/syntax/join.md)
+groups NaNs. The [adapter](native_adapter/relational.py) recognizes
+native logical Decimal keys, including mark keys, and records
+`yql_decimal_peers_v1` in the semantic IR. A native archive cannot
+choose this tag. It is valid only on two Decimal fields with
+`equal_nulls` false and no stage graph. Legacy untagged semantic keys
+retain ordinary equality. Moving a scalar predicate into a join key can
+therefore change the result, including under NOT EXISTS or a scalar
+cardinality check. An original IN compares its elements with scalar
+equality. A mark with a NULL operand contributes UNKNOWN.
 
 Logical integer keys compare mathematical values across all eight
 fixed-width types. Two missing values match only with `equal_nulls`.
@@ -2690,8 +2702,8 @@ widening has no equality filter and preserves NaN. The conversion stays
 at the captured projection, so hashing before it can still lose matches.
 
 [Schema validation](rbo_verifier/plan_schema.py) derives `JoinKey.equal_nan`
-from a staged plan and the two column types. The wire format cannot set
-it. A proof that removes routing, reorders keys or reverses a join must
+from a staged plan and the two column types. A staged snapshot cannot
+override this decision. A proof that removes routing, reorders keys or reverses a join must
 carry the comparison along. The [row evaluator](rbo_verifier/relation.py)
 uses the same comparison on join and mark keys. In a mark comparison a
 NULL operand gives UNKNOWN, which matters when there is no true match.
@@ -2700,8 +2712,11 @@ rejected.
 
 The [bag proof](rbo_verifier/logical_algebra.py) can replace packed
 equality with ordinary equality when at least one operand cannot be
-NaN. It can use null-safe equality when the operands cannot both be
-NULL. Bounds on the magnitude of finite values alone do not rule out
+NaN. In particular, converting an integer to Decimal may produce either
+infinity but cannot produce NaN. This fact alone gives no finiteness
+guarantee for arithmetic. The proof can use null-safe equality when the
+operands have the same type and cannot both be NULL.
+Bounds on the magnitude of finite values alone do not rule out
 nonfinite results. The [term analysis](rbo_verifier/logical_terms.py)
 checks the untruncated sum of magnitudes for addition and subtraction.
 For same-type Decimal multiplication it rounds the absolute scaled

@@ -260,7 +260,7 @@ def _lookup_problem(request: _Comparison, solver_ms: int) -> Problem | None:
         # A single matching pair can distinguish a packed NaN key from
         # scalar equality. Solve the complete comparison on that subset
         # before expanding large products. Only a decoded mismatch lifts.
-        if any(isinstance(after, Snapshot) and after.has_packed_decimal_key for _, after in request.pairs):
+        if any(isinstance(after, Snapshot) and after.has_decimal_peer_key for _, after in request.pairs):
             sample = at_most_rows(request.bound, 1)
     if sample is None:
         return None

@@ -1,6 +1,6 @@
 """Logical operators whose implementations reuse semantic projections."""
 
-from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, WINDOW_PARTITION_KINDS, WindowFrame
+from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, DECIMAL_PEER_COMPARISON, WINDOW_PARTITION_KINDS, WindowFrame
 from rbo_verifier.types import FLOAT_TYPES, INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type, temporal_peers
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
@@ -39,6 +39,21 @@ def _floating_join_predicates(fields, args, null_safe, logical):
     return result
 
 
+def join_key(key, left, right, *, logical):
+    """Only native logical equijoin keys imply Decimal peer comparison.
+
+    Scalar predicates retain ordinary equality. Staged joins require a
+    separate check on the conversions in the chosen implementation.
+    """
+    keys(key, {"left", "right", "equal_nulls"})
+    lkey, rkey = string(key["left"]), string(key["right"])
+    require(lkey in left and rkey in right, "join key missing from its input")
+    null_safe = boolean(key["equal_nulls"])
+    if logical and not null_safe and is_decimal_type(left[lkey][0]) and is_decimal_type(right[rkey][0]):
+        return dict(key, comparison=DECIMAL_PEER_COMPARISON)
+    return key
+
+
 def split_join_keys(node, left, right, *, logical):
     """Keep lossy conversions out of the IR's exact key equalities.
 
@@ -50,10 +65,9 @@ def split_join_keys(node, left, right, *, logical):
     exact, comparisons = [], []
     floating = False
     fields = node["fields"]
-    for key in fields["keys"]:
-        lkey, rkey = string(key["left"]), string(key["right"])
-        require(lkey in left and rkey in right, "join key missing from its input")
-        null_safe = boolean(key["equal_nulls"])
+    for raw in fields["keys"]:
+        key = join_key(raw, left, right, logical=logical)
+        lkey, rkey, null_safe = key["left"], key["right"], key["equal_nulls"]
         lhs, rhs = left[lkey][0], right[rkey][0]
         mixed_time = lhs != rhs and temporal_peers(lhs, rhs)
         if not mixed_time and not FLOAT_TYPES.intersection((lhs, rhs)):

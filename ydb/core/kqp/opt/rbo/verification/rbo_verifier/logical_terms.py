@@ -16,7 +16,7 @@ from typing import NamedTuple
 from . import decimal, smt
 from .aggregate_stability import power_of_two_divisor
 from .integral_average import rounded_integer
-from .effects import STRUCTURAL_TERMS, TOTAL_TEXT_TERMS
+from .effects import STRUCTURAL_TERMS, TOTAL_TEXT_TERMS, decimal_excludes_nan
 from .ir import Expr, WINDOW_PARTITION_KINDS, _conjuncts, _disjuncts
 from .predicate_facts import PredicateFacts, integer_comparison_interval
 from .row_cardinality import RowCardinality
@@ -99,6 +99,8 @@ class LogicalTerms:
         self.finite_totals: dict[tuple[int, int], int] = {}
         self.absolute_decimals: set[int] = set()
         self.finite_decimals: set[int] = set()
+        # These can include either infinity. Never use them for SUM bounds.
+        self.decimals_without_nan: set[int] = set()
         self.sum_bound_terms: dict[int, tuple[int, ...]] = {}
 
         # Exact integer facts used in reduction order and rounding checks.
@@ -293,6 +295,8 @@ class LogicalTerms:
             self.conditions.equality_types[key] = expr.result_type
         kind = decimal.parse_type(expr.result_type) if expr.result_type is not None else None
         if kind is not None:
+            if decimal_excludes_nan(expr):
+                self.decimals_without_nan.add(key)
             if expr.kind == "decimal_abs":
                 self.absolute_decimals.add(key)
                 # Taking the absolute value preserves each finite magnitude

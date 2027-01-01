@@ -58,6 +58,7 @@ DOUBLE_UNARY = DOUBLE_TESTS | {
     "negate_double", "abs_double", "sqrt_double", "floor_double", "ceil_double", "trunc_double",
 }
 BINARY64_ORDER_COMPARISON = "binary64_total_v1"
+DECIMAL_PEER_COMPARISON = "yql_decimal_peers_v1"
 WHOLE_PARTITION_DECIMAL_SUM_TYPE = "Decimal(35,2)"
 WINDOW_RANK_ORDER_TYPE = "Decimal(15,4)"
 WINDOW_RANK_RESULT_TYPE = "Uint64"
@@ -495,9 +496,9 @@ class JoinKey:
     left: str
     right: str
     equal_nulls: bool = False
-    # Derived from the staged join and the checked input types. Keep it
-    # when a proof erases routing or reverses the two inputs. The wire
-    # format cannot assert that a logical equality matches Decimal NaN.
+    # Native YQL keys can match two Decimal NaNs even though a scalar
+    # equality cannot. Staged keys derive this from the actual conversions.
+    # Retain this distinction when folding stages or reversing the inputs.
     equal_nan: bool = False
 
     @property

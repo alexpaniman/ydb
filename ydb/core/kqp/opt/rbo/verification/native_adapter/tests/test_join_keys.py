@@ -9,7 +9,7 @@ from native_adapter.lower import Lowerer
 from native_adapter.scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
 from native_adapter.tests.test_adapter import Fixture, data_type, hx, row_type, solve_pair
 from rbo_verifier import decimal, floating, smt
-from rbo_verifier.ir import SnapshotError
+from rbo_verifier.ir import DECIMAL_PEER_COMPARISON, SnapshotError, parse_snapshot
 from rbo_verifier.scalar import Encoder, Value
 from rbo_verifier.snapshot_reader import parse_expression
 from rbo_verifier.types import (
@@ -107,6 +107,34 @@ def correlated_join(lhs, rhs, *, anti=False, safe=False):
 
 
 class JoinKeyTest(unittest.TestCase):
+    def test_native_decimal_join_comparison_is_derived_and_type_checked(self):
+        _, after = correlated_join("Decimal(10,0)", "Decimal(12,2)")
+        wire = Lowerer(after).run()
+        key, = next(n["keys"] for n in wire["plan"]["nodes"] if n["op"] == "join")
+        self.assertEqual(key["comparison"], DECIMAL_PEER_COMPARISON)
+        self.assertTrue(parse_snapshot(wire).has_decimal_peer_key)
+        key["comparison"] = "future"
+        with self.assertRaisesRegex(SnapshotError, "unsupported join key comparison"):
+            parse_snapshot(wire)
+        key.update(comparison=DECIMAL_PEER_COMPARISON, equal_nulls=True)
+        with self.assertRaisesRegex(SnapshotError, "stored Decimal equality"):
+            parse_snapshot(wire)
+        key["equal_nulls"] = False
+        wire["stage_graph"] = dict(root_stage="stage", stages=[], edges=[], assumptions=[])
+        with self.assertRaisesRegex(SnapshotError, "staged Decimal comparisons"):
+            parse_snapshot(wire)
+
+        # A caller cannot override the comparison in a native archive.
+        after["operators"][1]["fields"]["keys"][0]["comparison"] = DECIMAL_PEER_COMPARISON
+        with self.assertRaises(AdapterError):
+            Lowerer(after).run()
+        _, other = correlated_join("Int32", "Int64")
+        wire = Lowerer(other).run()
+        key, = next(n["keys"] for n in wire["plan"]["nodes"] if n["op"] == "join")
+        key["comparison"] = DECIMAL_PEER_COMPARISON
+        with self.assertRaisesRegex(SnapshotError, "stored Decimal equality"):
+            parse_snapshot(wire)
+
     @unittest.skipUnless(os.environ.get("RBO_Z3"), "set RBO_Z3 to run the bounded check")
     def test_where_equality_to_semi_or_anti_key(self):
         # A floating key matches NaN peers. Ordinary equality in a
@@ -116,6 +144,9 @@ class JoinKeyTest(unittest.TestCase):
             ("Float", "Float", False, True),
             ("Float", "Float", True, False),
             ("Double", "Float", False, True),
+            ("Decimal(10,0)", "Decimal(10,0)", False, True),
+            ("Decimal(10,0)", "Decimal(10,0)", True, False),
+            ("Decimal(10,0)", "Decimal(12,2)", False, True),
             ("Date32", "Timestamp", False, False),
             ("Int32", "Int64", False, False),
         ):

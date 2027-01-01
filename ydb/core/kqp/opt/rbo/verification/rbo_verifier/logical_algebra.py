@@ -846,10 +846,12 @@ class _Algebra:
                 # Packed equality includes NaN but rejects NULL. It agrees
                 # with SQL equality if even one operand excludes NaN, and
                 # with NOT DISTINCT if both cannot be NULL together.
-                if any(value in self.terms.finite_decimals for value in pair):
+                if any(value in self.terms.finite_decimals or value in self.terms.decimals_without_nan for value in pair):
                     return self.terms.call(Expr("eq"), pair)
-                if self.schemas is None or (
-                        self.schemas[node.left][k.left].nullable and self.schemas[node.right][k.right].nullable):
+                if self.schemas is None:
+                    return self.intern(("packed decimal equality", *sorted(pair)))
+                a, b = self.schemas[node.left][k.left], self.schemas[node.right][k.right]
+                if a.type != b.type or a.nullable and b.nullable:
                     return self.intern(("packed decimal equality", *sorted(pair)))
             if k.equal_nulls or k.equal_nan:
                 # For exact scalar keys the two comparisons differ only
@@ -1168,6 +1170,8 @@ class _Algebra:
             key = self.intern(("group key", group, value))
             if value in self.terms.finite_decimals:
                 self.terms.finite_decimals.add(key)
+            if value in self.terms.decimals_without_nan:
+                self.terms.decimals_without_nan.add(key)
             if value in self.text.stored:
                 self.text.stored[key] = self.text.stored[value]
             if value in self.conditions.equality_types:

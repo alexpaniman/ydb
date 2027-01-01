@@ -743,20 +743,18 @@ class Lowerer:
         self.roles(node, set())
         predicates = array(fields["predicates"])
         key_pairs = array(fields["keys"])
-        for key in key_pairs:
-            keys(key, {"left", "right", "equal_nulls"})
+        logical = self.execution is None and node["id"] not in self.unstaged_joins
         if native_kind == "LeftMark":
             require(node["id"] not in self.unstaged_joins, "unstaged mark join is unsupported")
             require(not predicates, "mark joins cannot have residual filters")
             mark_keys = array(fields["mark_keys"])
-            for key in mark_keys:
-                keys(key, {"left", "right", "equal_nulls"})
+            key_pairs = [relational.join_key(key, left, right, logical=logical) for key in key_pairs]
+            mark_keys = [relational.join_key(key, left, right, logical=logical) for key in mark_keys]
             if self.execution is not None:
                 require(fields.get("use_block_hash_join") is True, "mark join requires captured BlockHashJoin selection")
             return {"op": "mark_join", "left": node["children"][0], "right": node["children"][1],
                     "keys": key_pairs, "mark_keys": mark_keys, "output": string(fields["mark_output"])}
         require(native_kind != "Cross" or not key_pairs, "Cross join with equality keys")
-        logical = self.execution is None and node["id"] not in self.unstaged_joins
         key_pairs, conditions, floating = relational.split_join_keys(node, left, right, logical=logical)
         if floating:
             self.uses_binary64 = True

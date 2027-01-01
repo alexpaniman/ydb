@@ -17,6 +17,7 @@ from .snapshot import Snapshot
 from .model import (
     AGGREGATE_STATES,
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column,
+    DECIMAL_PEER_COMPARISON,
     DECIMAL_KEY_ORDERS, EmptySource, ExistsSubplan, Expr, FORMAT, Filter, INTEGRAL_AVG_RANK_COMPARISON,
     INTEGRAL_DOUBLE_AVERAGE_STATE, InSubplan, Join, JoinKey, LateralApply, Limit, LookupKey, MarkJoin, MAX_BOUND_DEPTH,
     MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_STATIC_IN_ITEMS, ModuloShards, OPAQUE_DOUBLE_FINGERPRINT_PREFIX, OuterBind, Plan,
@@ -599,7 +600,9 @@ def _join_keys(items: Any, path: str, budget: _ExprBudget) -> tuple[JoinKey, ...
     for index, raw_key in enumerate(_array(items, path)):
         key_path = f"{path}[{index}]"
         key = _object(raw_key, key_path)
-        _keys(key, {"left", "right"}, key_path, {"equal_nulls"})
+        _keys(key, {"left", "right"}, key_path, {"equal_nulls", "comparison"})
+        if "comparison" in key and key["comparison"] != DECIMAL_PEER_COMPARISON:
+            _fail(key_path, "unsupported join key comparison")
         # Preserve the old complete-predicate audit bound: one equality
         # and its two column leaves became this side-explicit descriptor.
         for _ in range(3):
@@ -609,6 +612,7 @@ def _join_keys(items: Any, path: str, budget: _ExprBudget) -> tuple[JoinKey, ...
                 _string(key["left"], f"{key_path}.left"),
                 _string(key["right"], f"{key_path}.right"),
                 _bool(key.get("equal_nulls", False), f"{key_path}.equal_nulls"),
+                equal_nan="comparison" in key,
             )
         )
     return tuple(keys)
@@ -1175,4 +1179,6 @@ def _decode_snapshot(value: Any) -> Snapshot:
             else _parse_stage_graph(obj["stage_graph"], "snapshot.stage_graph", plan)
         ),
     )
+    if snapshot.stage_graph is not None and snapshot.has_decimal_peer_key:
+        _fail("snapshot.plan", "staged Decimal comparisons are derived from the typed join implementation")
     return snapshot

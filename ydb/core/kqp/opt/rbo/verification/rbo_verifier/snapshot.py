@@ -37,7 +37,7 @@ class Snapshot:
         return any(isinstance(n, Scan) and n.can_fail for n in self.plan.nodes)
 
     @property
-    def has_packed_decimal_key(self) -> bool:
+    def has_decimal_peer_key(self) -> bool:
         for node in self.plan.nodes:
             if isinstance(node, (Join, MarkJoin)) and any(k.equal_nan for k in node.keys):
                 return True

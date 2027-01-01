@@ -25,6 +25,12 @@ from .types import (
 )
 
 
+def decimal_excludes_nan(term: Expr) -> bool:
+    """A present result can be infinite even though it cannot be NaN."""
+    return (term.kind == "cast_decimal" and term.source_type in INTEGER_TYPES
+            or term.kind == "literal" and isinstance(term.value, decimal.Literal) and term.value.kind != decimal.NAN_KIND)
+
+
 class Evaluation(Enum):
     INPUT = "binding or value"
     SCALAR = "row expression"

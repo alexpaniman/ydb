@@ -12,6 +12,7 @@ from dataclasses import replace
 
 from . import decimal
 from .analysis import ValidatedPlan
+from .effects import decimal_excludes_nan
 from .grouped_lookup import bind_inner, filtered_parameter_rows, inner_group_key
 from .ir import (
     Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey,
@@ -195,7 +196,7 @@ def _reflexive_needle(nodes, source, lookup):
         if isinstance(node, Project):
             term = next(c.expression for c in node.columns if c.output == name)
             if term.kind != "column":
-                return term.kind == "cast_decimal" and term.source_type in INTEGER_TYPES
+                return decimal_excludes_nan(term)
             name = term.column
         node = nodes[node.input]
     return False

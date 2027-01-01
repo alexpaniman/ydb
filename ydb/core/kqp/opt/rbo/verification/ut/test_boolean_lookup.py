@@ -219,6 +219,10 @@ class BooleanLookupTest(unittest.TestCase):
         initial = source(lookup="Decimal(5,2)", member="Decimal(8,3)", projected=True)
         after, = membership_values(ValidatedPlan(initial), LARGE, compact=True)
         self.check(initial, after)
+        hit = next(n for n in after.plan.nodes if isinstance(n, Join) and len(n.keys) == 2)
+        link, member = hit.keys
+        peers = change(after, hit, keys=(link, replace(member, equal_nan=True)))
+        self.check(initial, peers, witness={t: [{"k": 1, "v": decimal.NAN}] for t in ("A", "B")})
         computed = next(n for n in after.plan.nodes if isinstance(n, Project)
                         and any(c.output == "hit" for c in n.columns))
 
@@ -259,6 +263,9 @@ class BooleanLookupTest(unittest.TestCase):
                           plan=replace(initial.plan, nodes=(a, cast, b, replace(use, input=cast.id))))
         after, = membership_values(ValidatedPlan(initial), LARGE, compact=True)
         self.check(initial, after)
+        hit = next(n for n in after.plan.nodes if isinstance(n, Join) and len(n.keys) == 2)
+        link, member = hit.keys
+        self.check(initial, change(after, hit, keys=(link, replace(member, equal_nan=True))))
 
     def test_saturated_members_are_not_unique_matches(self):
         # With one integral digit after alignment, 10 and 11 both
