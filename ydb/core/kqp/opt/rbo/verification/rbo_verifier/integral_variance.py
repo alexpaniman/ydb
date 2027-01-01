@@ -18,7 +18,7 @@ def integral_deviation_input(trait, *, allow_distinct=False):
             and trait.state.source_type in INTEGER_TYPES)
 
 
-def _rounded_sqrt(value):
+def rounded_sqrt(value):
     """Correctly round the square root of a nonnegative normal binary64 variance."""
     if value == 0:
         return 0.0
@@ -46,7 +46,7 @@ def sequential_sample_deviation(values: tuple[int, ...]) -> float:
         delta = float(value) - mean
         mean += delta / (count + 1)
         m2 += delta * delta * count / (count + 1)
-    return _rounded_sqrt(m2 / (len(values) - 1))
+    return rounded_sqrt(m2 / (len(values) - 1))
 
 
 class _StateBudgetExceeded(Exception):
@@ -131,7 +131,7 @@ class _DeviationRanges:
         # The final mean is unobserved by STDDEV_SAMPLE. Division and square
         # root are monotone, so only the extreme final M2 values need finishing.
         moments = [m2 for _, m2 in self.states(bag)]
-        return tuple(_rounded_sqrt(x / (len(bag) - 1)) for x in (min(moments), max(moments)))
+        return tuple(rounded_sqrt(x / (len(bag) - 1)) for x in (min(moments), max(moments)))
 
     def proper_subbags_stable(self, full):
         # _reduce tries every distinct singleton removal. Once the full bag

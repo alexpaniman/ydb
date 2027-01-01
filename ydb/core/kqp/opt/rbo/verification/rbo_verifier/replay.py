@@ -12,7 +12,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Iterator, Mapping
 
-from . import column_shard, dq_hash, floating_replay, smt, smt_process, witness_search
+from . import column_shard, dq_hash, floating_replay, moment_inputs, smt, smt_process, witness_search
 from .dq_hash import RoutingEvidence
 from .errors import SolverError, VerificationError
 from .methods import WitnessMethod
@@ -196,6 +196,7 @@ class SearchKind(Enum):
     TEXT_JOIN = "short_join_input"
     FLOATING = "single_double_input"
     INTEGER_MEAN = "integer_mean_input"
+    DEVIATION = "deviation_input"
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,8 +350,9 @@ class _Search:
                 problem.probe(branch), self.solver, self.observations, self.budget, branch,
             )
             return _Trial(feasible, False)
-        ground = hint.kind in (SearchKind.FLOATING, SearchKind.INTEGER_MEAN)
-        visit = self.initial_schedule if hint.kind is SearchKind.INTEGER_MEAN else ()
+        moment = hint.kind in (SearchKind.INTEGER_MEAN, SearchKind.DEVIATION)
+        ground = hint.kind is SearchKind.FLOATING or moment
+        visit = self.initial_schedule if moment else ()
         return self._trial(hint.kind.value, hint.predicate, *visit, ground=ground)
 
     def trials(self) -> Iterator[_Trial]:
@@ -367,7 +369,7 @@ class _Search:
                 if budget := self.budget.share(4, 2000):
                     probe = replace(self, budget=budget)
                     yield probe._trial(name, pins, *self.initial_schedule, ground=True)
-        if binary64 and (triple := witness_search.integer_mean_triple(problem)) is not None:
+        if binary64 and (triple := moment_inputs.integer_mean_triple(problem)) is not None:
             if budget := self.budget.share(2, 4000):
                 probe = replace(self, budget=budget)
                 yield probe._trial("integer_mean_input", triple, *self.initial_schedule, ground=True)
@@ -380,7 +382,7 @@ class _Search:
                 if (single := witness_search.single_floating(problem)) is not None:
                     yield self._trial("single_floating_input", single, *initial, ground=True)
             yield self._trial("double_pair_input", pair, *initial, ground=True)
-            if (triple := witness_search.double_mean_triple(problem)) is not None:
+            if (triple := moment_inputs.double_mean_triple(problem)) is not None:
                 yield self._trial("double_mean_input", triple, *initial, ground=True)
         # A SAT mismatch may just reflect two different schedules. Check
         # whether any input can pass replay before sampling more models.

@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
-from . import replay, smt, smt_process, witness_search
+from . import moment_inputs, replay, smt, smt_process, witness_search
 from .bounds import RowBound
 from .dq_hash import RoutingEvidence
 from .errors import SolverError, VerificationError
@@ -121,7 +121,7 @@ class _ComparisonSolver:
         reason = "could not rule out a model-domain exclusion: " + (answer.reason or "solver returned unknown")
         return SolverQuery("unknown", {}, reason, QueryPhase.DOMAIN)
 
-    def try_mean_witness(self) -> SolverQuery | None:
+    def try_moment_witness(self) -> SolverQuery | None:
         """A fixed input can discharge its own rounding guard much faster.
 
         A grouped AVG can make even the all-input domain check expensive.
@@ -130,13 +130,19 @@ class _ComparisonSolver:
         no information about the domain or the mismatch.
         """
         problem = self.problem
-        if (not self.requested or problem.semantic_proof or problem.witness_check is not WitnessCheck.DISJOINT
-                or not problem.soundness_exclusions):
+        if not self.requested or problem.semantic_proof or problem.witness_check is not WitnessCheck.DISJOINT:
             return None
-        hint = witness_search.integer_mean_triple(problem, fixed_group=True)
+        hint = moment_inputs.deviation_groups(problem)
+        if hint is not None:
+            kind = replay.SearchKind.DEVIATION
+        elif problem.soundness_exclusions:
+            hint = moment_inputs.integer_mean_triple(problem, fixed_group=True)
+            kind = replay.SearchKind.INTEGER_MEAN
+        else:
+            return None
         if hint is None or not (budget := self.budget.share(2, 6800)):
             return None
-        suggestion = replay.Suggestion(replay.SearchKind.INTEGER_MEAN, hint)
+        suggestion = replay.Suggestion(kind, hint)
         return replay.confirm_witness(problem, self.solver, self.requested, budget, suggestion=suggestion)
 
     def _reachable_exclusion(self) -> SolverQuery:
@@ -286,7 +292,7 @@ def query_solver(
     """Check the current script, including any extra assumptions, without issuing a verdict."""
     problem.require_comparison()
     session = _ComparisonSolver(problem, solver, requested_values, timeout_ms)
-    if (answer := session.try_mean_witness()) is not None:
+    if (answer := session.try_moment_witness()) is not None:
         return answer
     if (answer := session.check_domain()) is not None:
         return answer

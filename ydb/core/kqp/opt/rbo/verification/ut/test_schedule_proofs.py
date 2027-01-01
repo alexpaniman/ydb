@@ -15,7 +15,7 @@ except ImportError:
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.problem import assemble_problem
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
-    replay as replay_checks, smt_process, solver as verdicts, witness_search,
+    moment_inputs, replay as replay_checks, smt_process, solver as verdicts, witness_search,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
     family_comparison, floating, floating_replay, ordinal_proof, relation, small_result, smt, verify,
@@ -146,7 +146,7 @@ class ScheduleProofTest(unittest.TestCase):
             data = {"T": (relation.WitnessRow(present, {}),)}
             problem = assemble_problem(script, data, mismatch, [relation.MismatchBranch("guard", outside)],
                                        row_bound=1, model=model)
-            with (self.subTest(overlap=overlap), patch.object(witness_search, "integer_mean_triple", return_value=present),
+            with (self.subTest(overlap=overlap), patch.object(moment_inputs, "integer_mean_triple", return_value=present),
                   patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as calls):
                 result = verify.solve(problem, SOLVER, 1, 5000)
                 names = [call.args[4].name for call in calls.call_args_list]
@@ -470,6 +470,18 @@ class ScheduleProofTest(unittest.TestCase):
                 expected_value = math.floor(x / factor + 0.5) * factor
                 check(kernel.round_decimal(floating.literal_bits(bits(x)), smt.int_value(precision)), expected_value)
         check(kernel.sqrt(kernel.div(floating.ZERO, floating.ZERO)), math.nan)
+        for width in (8, 16, 32, 64):
+            for x, y in ((-1, 3), (3, -1)):
+                a, b = (kernel.from_integer(smt.int_value(v), f"Int{width}") for v in (x, y))
+                check(a, float(x))
+                first = kernel.variance_init(a)
+                for state in (kernel.variance_update(first, b), kernel.variance_merge(first, kernel.variance_init(b))):
+                    check(state.mean, 1.)
+                    check(state.count, 2.)
+                    check(state.m2, 8.)
+                    deviation = kernel.stddev_sample_finish(state)
+                    check(deviation, math.sqrt(8.))
+                    check(kernel.div(deviation, state.mean), math.sqrt(8.))
         facts = floating_replay.replay_facts(kernel.primitives)
         script.assert_obligation(smt.TRUE)
         for query, answer in ((facts, "sat"), (smt.and_(facts, smt.not_(smt.and_(*expected))), "unsat")):

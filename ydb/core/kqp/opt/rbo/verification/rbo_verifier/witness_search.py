@@ -368,69 +368,6 @@ def double_pair(problem: Problem) -> smt.Term | None:
     return smt.and_(*hints)
 
 
-def integer_mean_triple(problem: Problem, *, fixed_group=False) -> smt.Term | None:
-    """Try AVG versus AVG(DISTINCT) on the first distinguishing bag size.
-
-    The compact encoder uses from_Int64 for the final rounded total and
-    from_Uint64 for the count. Keep primary keys free to vary and allow
-    other columns to form a single group. These are discovery hints only.
-    """
-    operations = {"add", "div", "from_Uint64", "from_Int64"}
-    if not operations <= dict(problem.model.binary64_primitives).keys() or len(problem.witness) != 1:
-        return None
-    rows, = problem.witness.values()
-    if len(rows) < 3:
-        return None
-
-    def present(cells, values):
-        return smt.and_(*(smt.and_(smt.not_(c.is_null), smt.eq(c.value, smt.int_value(x)))
-                          for c, x in zip(cells, values, strict=True)))
-
-    hints = [row.present for row in rows[:3]]
-    hints.extend(smt.not_(row.present) for row in rows[3:])
-    candidates = []
-    prefix = []
-    for name, first in rows[0].cells.items():
-        cells = tuple(row.cells[name] for row in rows[:3])
-        if fixed_group and first.type in FLOAT_TYPES:
-            two = floating.exact_bits(2, first.type)
-            for c in cells:
-                prefix.extend((smt.not_(c.is_null), smt.eq(c.value, two)))
-        if first.type not in INTEGER_TYPES:
-            continue
-        candidate = present(cells, (1, 1, 4))
-        candidates.append(candidate)
-        hints.append(smt.or_(candidate, smt.and_(*(c.is_null for c in cells)),
-                             present(cells, (1, 2, 3)), present(cells, (1, 1, 1))))
-        if fixed_group:
-            # Unit equalities let the solver propagate the first two
-            # occurrences through the grouping program immediately.
-            # A required integer often carries a unique key.
-            for i, c in enumerate(cells, 1):
-                prefix.append(smt.not_(c.is_null))
-                if first.is_null == smt.FALSE:
-                    prefix.append(smt.eq(c.value, smt.int_value(i)))
-                elif i <= 2:
-                    prefix.append(smt.eq(c.value, smt.ONE))
-    return smt.and_(*hints, smt.or_(*candidates), *prefix) if candidates else None
-
-
-def double_mean_triple(problem: Problem) -> smt.Term | None:
-    """Distinguish a bag mean of 2 from a distinct mean of 2.5 in every visit."""
-    if len(problem.witness) != 1 or not {"add", "div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys():
-        return None
-    rows, = problem.witness.values()
-    if len(rows) < 3 or not any(c.type == "Double" for c in rows[0].cells.values()):
-        return None
-    hints = [smt.not_(row.present) for row in rows[3:]]
-    for row, value in zip(rows[:3], (1, 1, 4), strict=True):
-        hints.append(row.present)
-        for cell in row.cells.values():
-            if cell.type == "Double":
-                hints.extend((smt.not_(cell.is_null), smt.eq(cell.value, floating.exact_bits(value))))
-    return smt.and_(*hints)
-
-
 def repeated_numeric(problem: Problem) -> smt.Term | None:
     """Try equal numeric values within a group, allowing one varying integer key field."""
     hints = []

@@ -949,6 +949,18 @@ distinguish two filters that compare these results with zero.
   any shared result for the chosen data. In particular it drops all
   suggested visit orders. The ordinary proof path still needs the
   original universal domain check.
+* For grouped integer `STDDEV_SAMP` the [input search](rbo_verifier/moment_inputs.py)
+  tries `−1, 3` in each of two groups. It can trace a pair of literal
+  comparisons through conditional selections to suggest group labels.
+  The search uses consecutive integer keys and one row in the other
+  tables. Replay keeps only the decoded data from discovery. The
+  [ground equations](rbo_verifier/floating_replay.py) cover
+  both visit orders and the merge of two singletons. The mean is 1 and
+  the sample variance is 8. The square root is rounded once using
+  [integer midpoint comparisons](rbo_verifier/integral_variance.py).
+  Dividing that result by the mean preserves its bits. The [group
+  test](ut/test_integral_variance.py) changes a threshold from 1.5 to 3
+  and rechecks the difference on a fresh four-row model.
 * Floor, ceiling and truncation preserve both zeros, 1, 2 and 4. The
   fractional samples ±0.5 and ±1.5 distinguish all three functions.
   At −0.5, floor returns −1 while ceiling and truncation return −0.

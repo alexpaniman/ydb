@@ -5,13 +5,13 @@ from itertools import combinations
 import math
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, floating, moment_inputs, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_inputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.integral_variance import (
-    _rounded_sqrt, deviation_profile, sequential_sample_deviation, stable_variance_domain,
+    rounded_sqrt, deviation_profile, sequential_sample_deviation, stable_variance_domain,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, Expr, Filter, Join, Project, Projection, ScanColumn, SnapshotError, VarianceStateType, parse_snapshot,
@@ -19,7 +19,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Database, Evaluator, Relation, Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, solve
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, replay_input, solve
 from .test_integral_average import SOLVER, snapshot
 
 
@@ -136,6 +136,37 @@ class DistinctDeviationTest(unittest.TestCase):
 
 
 class IntegralVarianceTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_paired_groups_expose_a_changed_coefficient_filter(self):
+        base = _distinct_deviation()
+        scan, group = base.plan.nodes
+        keys = tuple(Expr("eq", (Expr("column", column="k"),
+                                Expr("literal", result_type="Int32", nullable=False, value=k))) for k in (11, 23))
+        keep = Filter("keep", scan.id, Expr("or", keys))
+        mean = parse_snapshot(snapshot("Int64", True, grouped=True, binary64=True)).plan.nodes[1].aggregates[0]
+        group = replace(group, input=keep.id, aggregates=(replace(group.aggregates[0], distinct=False), mean))
+        ratio = Expr("div", (Expr("column", column="sd"), Expr("column", column="avg")),
+                     result_type="Double", nullable=True)
+
+        def threshold(cutoff):
+            value = Expr("literal", value=floating.exact_bits(cutoff).atom, nullable=False, result_type="Double")
+            node = Filter("having", group.id, Expr("gt", (ratio, value)))
+            return replace(base, plan=replace(base.plan, nodes=(scan, keep, group, node), root=node.id))
+
+        before, after = threshold(1.5), threshold(3.)
+
+        def build():
+            return build_transformation_pair_problem(before, after, 4, observation_snapshot=before, explicit_rows=True)
+
+        problem = build()
+        self.assertIsNotNone(moment_inputs.deviation_groups(problem))
+        result = solve(problem, SOLVER, 4, 10000)
+        self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "binary64_ground_replay"))
+        rows = result.witness["T"]
+        self.assertEqual([(r["k"], r["v"]) for r in rows], [(11, -1), (11, 3), (23, -1), (23, 3)])
+        self.assertEqual(len({r["id"] for r in rows}), 4)
+        self.assertEqual(replay_input(build(), SOLVER, result.witness, timeout_ms=10000).status, "COUNTEREXAMPLE")
+
     def test_scan_choices_match_after_splitting_a_filter(self):
         # Both plans admit these two different answers for the same three rows.
         self.assertNotEqual(sequential_sample_deviation((1, 9, 10)), sequential_sample_deviation((1, 10, 9)))
@@ -295,8 +326,8 @@ class IntegralVarianceTest(unittest.TestCase):
         for exp in range(-120, 132):
             value = math.ldexp(1.0, exp)
             for x in (value, math.nextafter(value, 0), math.nextafter(value, math.inf), 1.5*value):
-                self.assertEqual(_rounded_sqrt(x), math.sqrt(x))
-        self.assertEqual(_rounded_sqrt(0.0), 0.0)
+                self.assertEqual(rounded_sqrt(x), math.sqrt(x))
+        self.assertEqual(rounded_sqrt(0.0), 0.0)
 
     def test_conditional_self_join_rechecks_the_permuted_inputs(self):
         raw = snapshot("Int64", True, grouped=True, binary64=True)

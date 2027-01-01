@@ -7,19 +7,58 @@ proof uses this module to restrict the primitive functions.
 
 from . import smt
 from .floating import Binary64, INTEGER_PRECISION_LIMIT, Primitives, ZERO, exact_bits, is_nan
+from .integral_variance import rounded_sqrt
 
 
+DEVIATION_PAIR = (-1, 3)
 INTEGERS = (0, 1, 2, 4)
 OPERANDS = (*INTEGERS, 0.5)
 FRACTIONS = (-1.5, -0.5, 0.5, 1.5)
 ROUNDING_RESULTS = {"floor": (-2, -1, 0, 1), "ceil": (-1, -0.0, 1, 2), "trunc": (-1, -0.0, 0, 1)}
 
 
+def _deviation_pair_facts(functions: dict[str, smt.Function]) -> smt.Term:
+    """Calls for both orders of (-1, 3), including a merge of two singletons.
+
+    The mean is 1, the sum of squared deviations is 8 and the sample
+    divisor is 1. Only the square root needs rounding. Keep the final
+    division by the mean explicit for a coefficient of variation.
+    """
+    if not {"add", "sub", "mul", "div", "sqrt"} <= functions.keys():
+        return smt.TRUE
+    facts = []
+    for name, function in functions.items():
+        if name.startswith("from_Int"):
+            for value in DEVIATION_PAIR:
+                facts.append(smt.eq(function(smt.int_value(value)), exact_bits(value)))
+
+    def check(op, result, *values):
+        call = functions[op](*(exact_bits(v) for v in values))
+        facts.append(smt.eq(call, exact_bits(result)))
+
+    for a, b in (DEVIATION_PAIR, DEVIATION_PAIR[::-1]):
+        delta = b - a
+        check("sub", delta, b, a)
+        check("div", delta // 2, delta, 2)
+        check("add", 1, a, delta // 2)
+        check("mul", 16, delta, delta)
+        check("mul", a, a, 1)
+        check("add", 2, a, b)
+    check("mul", 16, 16, 1)
+    check("div", 8, 16, 2)
+    check("add", 8, 0, 8)
+    check("div", 8, 8, 1)
+    root = rounded_sqrt(8.)
+    check("sqrt", root, 8)
+    check("div", root, root, 1)
+    return smt.and_(*facts)
+
+
 def replay_facts(primitives: Primitives) -> smt.Term:
     """Only for disjointness replay. Never assume these facts in a proof.
 
     The integer conversion boundary uses ties to even. Arithmetic samples
-    have exactly representable finite results, with positive zero for
+    use exact finite results or a checked square root, with positive zero for
     cancellation and fmod. Floor, ceil and trunc retain signed zero. The one
     composed call preserves the NaN classification without fixing its bits.
     """
@@ -98,4 +137,5 @@ def replay_facts(primitives: Primitives) -> smt.Term:
         # Two copies of the same small integer instead give sqrt(+0).
         quotient = functions["div"](ZERO.bits, ZERO.bits)
         facts.append(is_nan(Binary64(functions["sqrt"](quotient))))
+        facts.append(_deviation_pair_facts(functions))
     return smt.and_(*facts)
