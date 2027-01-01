@@ -221,6 +221,20 @@ def _page_order(nodes, source) -> tuple[SortOrder, ...]:
     return order if isinstance(node, Join) else ()
 
 
+def _retains_inner_page(node: Limit, nodes) -> bool:
+    """A plain outer Take at least as large as the SQL page is an identity."""
+    if node.offset is not None:
+        return False
+    source = nodes[node.input]
+    while _plain_projection(source):
+        source = nodes[source.input]
+    if not isinstance(source, Limit) or source.ensure_at_most_one or source.phase != "undefined":
+        return False
+    outer, inner = node.count, source.count
+    return (all(n.kind == "literal" and n.result_type == "Uint64" and type(n.value) is int
+                for n in (inner, outer)) and 0 < inner.value <= outer.value)
+
+
 def returned_page(original: Snapshot) -> ReturnedPage | None:
     """Read the original slice even when the comparison stripped a common sort."""
     if original.stage_graph is not None or original.plan.subplans:
@@ -239,6 +253,9 @@ def returned_page(original: Snapshot) -> ReturnedPage | None:
             if isinstance(node, Limit):
                 if node.ensure_at_most_one:
                     return None
+                if count is None and _retains_inner_page(node, nodes):
+                    node = nodes[node.input]
+                    continue
                 if node.offset is not None:
                     if not bounded_page(node):
                         return None

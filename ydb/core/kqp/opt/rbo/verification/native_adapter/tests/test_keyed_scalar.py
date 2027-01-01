@@ -942,7 +942,28 @@ class KeyedScalarTests(unittest.TestCase):
             self.assertEqual(page and (page.skip, page.count), None if cap == 1 else (1, min(2, cap - 1)))
         another = Limit("again", "take", ONE, None, "undefined")
         nested = replace(b, plan=replace(b.plan, root="again", nodes=(*b.plan.nodes, another)))
-        self.assertIsNone(returned_page(nested))
+        self.assertEqual(returned_page(nested), returned_page(b))
+        self.assertIsNone(returned_page(change(nested, "again", offset=ONE)))
+        self.assertIsNone(returned_page(change(nested, "again", count=replace(ONE, value=0))))
+        self.assertIsNone(returned_page(change(nested, "take", count=replace(ONE, value=2))))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_outer_take_retains_the_original_returned_page(self):
+        def client_cap(s):
+            aliases = Project("aliases", s.plan.root, tuple(Projection(k, col(k)) for k in s.plan.output), True)
+            cap = Limit("client", aliases.id, replace(ONE, value=1001), None, "undefined")
+            return replace(s, plan=replace(s.plan, root=cap.id, nodes=(*s.plan.nodes, aliases, cap)))
+
+        # A mandatory read at offset one still needs the skipped probe
+        # and the first returned probe, even with an extra client cap.
+        for cutoff, expected in ((-1, "VERIFIED_BOUNDED"), (-2, "UNKNOWN")):
+            a, b = map(client_cap, self_lookup_page(cutoff, 1))
+            for bound in (4, 10**18):
+                p = verify.build_transformation_pair_problem(
+                    a, b, bound, 15000, observation_snapshot=a, explicit_rows=bound == 4)
+                self.assertEqual(verify.solve(p, SOLVER, bound, 15000).status, expected, (cutoff, bound))
+                if bound == 10**18:
+                    self.assertEqual(p.solver_row_bound, 4)
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_page_example_keeps_rows_that_hide_a_failing_lookup(self):
