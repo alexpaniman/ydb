@@ -773,8 +773,9 @@ class Lowerer:
             return {"op": "mark_join", "left": node["children"][0], "right": node["children"][1],
                     "keys": key_pairs, "mark_keys": mark_keys, "output": string(fields["mark_output"])}
         require(native_kind != "Cross" or not key_pairs, "Cross join with equality keys")
-        key_pairs, conditions = relational.split_join_keys(node, left, right)
-        if conditions:
+        logical = self.execution is None and node["id"] not in self.unstaged_joins
+        key_pairs, conditions, floating = relational.split_join_keys(node, left, right, logical=logical)
+        if floating:
             self.uses_binary64 = True
             if self.execution is not None:
                 # Non-block implementations may compare raw bytes, e.g.
@@ -845,7 +846,7 @@ class Lowerer:
                 local, outer = string(item["local"]), string(item["outer"])
                 require(local in self.archive.registry and outer in self.archive.registry and local not in scope,
                         "invalid AddDependencies binding")
-                name, nullable = scalar_type(item["type"])
+                name, nullable = scalar_type(item["type"], allow_float=True)
                 scope[local] = name, nullable
                 binding = {"op": "outer_bind", "input": input_id, "dependency": outer, "output": local,
                            "type": name, "nullable": nullable}

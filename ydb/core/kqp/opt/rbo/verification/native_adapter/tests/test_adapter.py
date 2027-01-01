@@ -2353,8 +2353,11 @@ class AdapterTest(unittest.TestCase):
                             with self.assertRaisesRegex(AdapterError, "remove NULL"):
                                 numeric_cast("StrictCast", key, (target, False))
                         narrow = f"Decimal({digits + scale - 1},{scale})"
-                        with self.assertRaisesRegex(AdapterError, "entire input range"):
-                            numeric_cast("StrictCast", key, (narrow, optional))
+                        if optional:
+                            self.assertEqual(numeric_cast("StrictCast", key, (narrow, True)).expression["kind"], "if")
+                        else:
+                            with self.assertRaisesRegex(AdapterError, "entire input range"):
+                                numeric_cast("StrictCast", key, (narrow, False))
 
     def test_strict_decimal_join_keys_require_exact_widening(self):
         from native_adapter.scalars import Scalar, numeric_cast

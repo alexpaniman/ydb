@@ -173,7 +173,7 @@ def sum_result_type(input_type: str) -> str | None:
 
 # Separate allowlists for two independent runtime implementations.
 # Decimal also requires validation of its precision and scale.
-NULL_EQUAL_JOIN_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "Timestamp"}
+NULL_EQUAL_JOIN_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, *TEMPORAL_LAYOUTS}
 STABLE_PICKLE_TYPES = INTEGER_TYPES | STRING_TYPES | {BOOL, DATE, "Datetime", "Timestamp"}
 # Opaque input tokens support identity and transport only. Their arbitrary
 # SMT representatives cannot be decoded into concrete database witnesses.

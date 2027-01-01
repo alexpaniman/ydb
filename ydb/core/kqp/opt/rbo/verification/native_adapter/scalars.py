@@ -503,22 +503,56 @@ def _from_bool(source, target):
                    "type": name, "nullable": nullable}, *target)
 
 
-def _strict_decimal(source, name, nullable):
-    """Match CastResult and ExpandCastOverOptionalData<true> in YQL."""
-    src, dst = decimal.parse_type(source.type), decimal.parse_type(name)
-    require(decimal.cast_is_possible(src, dst) and dst.integral_digits >= 1, "impossible Decimal StrictCast")
-    value = numeric_cast("SafeCast", source, (name, source.nullable))
-    if dst.scale >= src.scale and dst.integral_digits >= src.integral_digits:
-        # Exact widening preserves specials, including NaN.
-        return _just("Just", [value]) if nullable and not source.nullable else value
-    require(nullable, "lossy Decimal StrictCast needs an optional result")
-    # Keep the weak cast only if YQL equality succeeds. This also handles
-    # non-finite inputs, which a check on the scaled integer would miss.
+def _strict_result(source, value, target, *, may_lose):
+    """Apply the equality filter in ExpandCastOverOptionalData<true>.
+
+    Failure of the weak cast propagates. Only MayLoseData conversions
+    test equality. A complete Decimal widening must keep a NaN.
+    """
+    name, nullable = target
+    require(value.type == name and (nullable or not value.nullable), "StrictCast cannot remove NULL")
+    if not may_lose:
+        return _just("Just", [value]) if nullable and not value.nullable else value
+    require(nullable, "lossy StrictCast needs an optional result")
     keep = _comparison("==", [source, value])
     if keep.nullable:
         keep = _coalesce("Coalesce", [keep, Scalar({"kind": "literal", "type": "Bool", "value": False}, "Bool", False)])
     missing = Scalar({"kind": "null", "type": name}, name, True)
     return _conditional("If", [keep, value, missing])
+
+
+def _strict_cast(source, target):
+    """Check YQL CastResult for non-integral pairs before applying the weak cast."""
+    name, nullable = target
+    require(nullable or not source.nullable, "StrictCast cannot remove NULL")
+    if name == "Double" and source.type in INTEGER_TYPES:
+        # Comparing the integer to its cast promotes it again. Even a
+        # rounded value passes, e.g. an Int64 just beyond 2**53.
+        value = numeric_cast("Convert", source, (name, source.nullable))
+        return _strict_result(source, value, target, may_lose=False)
+    if source.type in STRING_TYPES and name in STRING_TYPES:
+        # String -> Utf8 can fail validation. It never replaces bytes.
+        return numeric_cast("SafeCast", source, target)
+    if temporal_peers(source.type, name):
+        loses_units = MICROS_PER_UNIT[source.type] < MICROS_PER_UNIT[name]
+        value = numeric_cast("SafeCast", source, target)
+        return _strict_result(source, value, target, may_lose=loses_units)
+
+    src, dst = decimal.parse_type(source.type), decimal.parse_type(name)
+    if dst and (src or source.type in INTEGER_TYPES):
+        require(dst.integral_digits >= 1 and (not src or decimal.cast_is_possible(src, dst)),
+                "impossible Decimal StrictCast")
+        complete = (dst.scale >= src.scale and dst.integral_digits >= src.integral_digits
+                    if src else decimal.integral_cast_is_complete(source.type, name))
+        require(complete or nullable, "required Decimal StrictCast must cover the entire input range")
+        value = numeric_cast("SafeCast", source, (name, source.nullable))
+        return _strict_result(source, value, target, may_lose=not complete)
+    if src and name in INTEGER_TYPES:
+        require(src.integral_digits > 0 and nullable, "Decimal to integer StrictCast requires an optional result")
+        value = numeric_cast("SafeCast", source, target)
+        # For a scale-zero source, every successful cast is already exact.
+        return _strict_result(source, value, target, may_lose=src.scale > 0)
+    raise AdapterError("unsupported StrictCast type pair")
 
 
 def _integer_cast(callable_name, source, target):
@@ -555,21 +589,7 @@ def numeric_cast(callable_name, source, target):
     if source.type in INTEGER_TYPES and name in INTEGER_TYPES:
         return _integer_cast(callable_name, source, target)
     if callable_name == "StrictCast":
-        require(nullable or not source.nullable, "StrictCast cannot remove NULL")
-        if name == "Double" and source.type in INTEGER_TYPES:
-            # ExpandOptionalDataCast tests source == converted. This also
-            # promotes the source to Double, so every present integer passes,
-            # even if two different integers round to the same finite value.
-            value = numeric_cast("Convert", source, (name, source.nullable))
-            return _just("Just", [value]) if nullable and not source.nullable else value
-        if is_decimal_type(source.type) and is_decimal_type(name):
-            return _strict_decimal(source, name, nullable)
-        if source.type in INTEGER_TYPES and is_decimal_type(name):
-            require(decimal.integral_cast_is_complete(source.type, name),
-                    "Decimal StrictCast must cover the entire input range")
-            value = numeric_cast("SafeCast", source, (name, source.nullable))
-            return _just("Just", [value]) if nullable and not source.nullable else value
-        raise AdapterError("unsupported StrictCast type pair")
+        return _strict_cast(source, target)
     if source.signature == target:
         return source
     if name == source.type and nullable:

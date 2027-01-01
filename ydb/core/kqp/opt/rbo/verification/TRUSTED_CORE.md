@@ -306,12 +306,25 @@ one optional cast only when the present branch converts the bound item
 and the missing branch preserves NULL. The core still rejects raw
 comparisons of different slots.
 
+Logical join keys follow the same rule. A comparison of different
+temporal slots stays inside the join predicate so a failure to match
+still preserves the required side of an outer join. A staged plan must
+show the conversion. The original columns still determine routing.
+Identical slots support null-equal keys, including extended dates and
+durations. These conversions are deterministic and can return NULL
+without raising an error, so a closed correlated probe can reuse them.
+
 [MiniKQL casts](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_convert.cpp)
 check the nonnegative input range before narrowing an instant.
 Signed [unit conversion](rbo_verifier/temporal.py) truncates toward zero.
 Consequently one microsecond before the epoch casts to day zero as
 `Date32` and to NULL as `Date`. Duration narrowing uses the signed
 `Interval` bounds instead.
+
+For `StrictCast` a successful range check is only the first step.
+Conversion to coarser units must also preserve the instant. For example,
+one microsecond before the epoch fails a strict conversion to `Date32`.
+Exactly one day before the epoch succeeds.
 
 An integer cast to Date, Datetime or Timestamp is already in days,
 seconds or microseconds respectively. The [encoder](rbo_verifier/scalar.py)
@@ -2481,9 +2494,15 @@ enough digits before the point for the entire source type.
 [CastResult](../../../../../../yql/essentials/core/yql_expr_type_annotation.cpp)
 uses [3, 5, 10 or 20 digits](../../../../../../yql/essentials/public/udf/udf_data_type.cpp)
 for 8, 16, 32 or 64 bits. In this case [scaling the integer](rbo_verifier/decimal.py)
-cannot saturate. Source NULLs propagate. A smaller target remains outside
-this rule even if the current witness would fit. The cast stays at the
-captured projection, so hashing before conversion can still lose matches.
+cannot saturate. Source NULLs propagate. A smaller target with at least
+one integral digit requires an optional result. The
+[adapter](native_adapter/scalars.py) follows
+[ExpandCastOverOptionalData](../../../../../../yql/essentials/core/peephole_opt/yql_opt_peephole_physical.cpp)
+and checks equality of the source and converted value. Thus saturation
+of a finite integer yields NULL. In the reverse direction, failed
+range checks and fractional values yield NULL. A complete Decimal
+widening has no equality filter and preserves NaN. The conversion stays
+at the captured projection, so hashing before it can still lose matches.
 
 [Schema validation](rbo_verifier/plan_schema.py) derives `JoinKey.equal_nan`
 from a staged plan and the two column types. The wire format cannot set

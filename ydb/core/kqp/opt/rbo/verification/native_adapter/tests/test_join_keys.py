@@ -9,9 +9,12 @@ from native_adapter.lower import Lowerer
 from native_adapter.scalars import DEFAULT_SCALAR_HANDLERS, Scalar, numeric_cast
 from native_adapter.tests.test_adapter import Fixture, data_type, hx, row_type, solve_pair
 from rbo_verifier import decimal, floating, smt
+from rbo_verifier.ir import SnapshotError
 from rbo_verifier.scalar import Encoder, Value
 from rbo_verifier.snapshot_reader import parse_expression
-from rbo_verifier.types import INTEGER_TYPES, integer_bounds
+from rbo_verifier.types import (
+    DATE_TIME_BOUNDS, INTEGER_TYPES, MICROS_PER_UNIT, TEMPORAL_LAYOUTS, integer_bounds, temporal_peers,
+)
 
 
 def join_plan(left_type="Int64", right_type="Double", *, nullable=True):
@@ -69,6 +72,73 @@ def captured_key_join(lhs, rhs, null_safe, *, materialized):
 
 
 class JoinKeyTest(unittest.TestCase):
+    def test_exact_temporal_keys_compare_instants_or_durations(self):
+        enc = Encoder(smt.Script())
+        for lhs in TEMPORAL_LAYOUTS:
+            for rhs in TEMPORAL_LAYOUTS:
+                for null_safe in (False, True):
+                    with self.subTest(lhs=lhs, rhs=rhs, null_safe=null_safe):
+                        raw, join, left, right = join_plan(lhs, rhs)
+                        join["fields"]["keys"][1]["equal_nulls"] = null_safe
+                        if not temporal_peers(lhs, rhs):
+                            with self.assertRaisesRegex(SnapshotError, "join key"):
+                                Lowerer(raw).run(parsed=True)
+                            continue
+                        snapshot = Lowerer(raw).run(parsed=True)
+                        self.assertIsNone(snapshot.semantic_mode)
+                        node = snapshot.plan.node_map()["o1"]
+                        self.assertEqual(len(node.keys), 1 + (lhs == rhs))
+                        if lhs == rhs:
+                            continue
+                        unit = max(MICROS_PER_UNIT[lhs], MICROS_PER_UNIT[rhs])
+                        x, y = unit // MICROS_PER_UNIT[lhs], unit // MICROS_PER_UNIT[rhs]
+                        for a, b, same in ((x, y, True), (x, y + 1, False), (None, y, False), (None, None, null_safe)):
+                            row = {"1": Value(lhs, smt.bool_value(a is None), smt.int_value(a or 0)),
+                                   "3": Value(rhs, smt.bool_value(b is None), smt.int_value(b or 0))}
+                            self.assertEqual(enc.is_true(enc.evaluate(node.predicate, row)), smt.bool_value(same))
+                        reader = Lowerer(raw)
+                        reader.execution = {}
+                        with self.assertRaisesRegex(AdapterError, "materialized conversion"):
+                            reader.join(join, left, right)
+
+    def test_strict_cast_preserves_only_exact_temporal_and_decimal_results(self):
+        day = 86_400_000_000
+        limit = DATE_TIME_BOUNDS["Interval"][1]
+        for lhs, rhs, cases in (
+            ("Timestamp", "Date", ((day, 1), (day + 1, None), (0, 0))),
+            ("Timestamp64", "Date32", ((-day, -1), (-1, None), (day - 1, None))),
+            ("Date32", "Date", ((-1, None), (0, 0), (1, 1))),
+            ("Datetime", "Timestamp64", ((1, 1_000_000),)),
+            ("Interval64", "Interval", ((-limit, None), (limit, None), (1 - limit, 1 - limit))),
+            ("Int32", "Decimal(6,2)", ((-10000, None), (-9999, -999900), (9999, 999900), (10000, None))),
+            ("Decimal(6,2)", "Int32", ((100, 1), (-100, -1), (-101, None), (99, None),
+                                       (decimal.NAN, None), (decimal.INF, None))),
+            ("Decimal(4,0)", "Int8", ((-128, -128), (128, None), (decimal.NAN, None))),
+        ):
+            for optional in (False, True):
+                source = Scalar({"kind": "column", "column": "k"}, lhs, optional)
+                expr = parse_expression(numeric_cast("StrictCast", source, (rhs, True)).expression, "cast")
+                if optional or any(y is None for x, y in cases):
+                    with self.assertRaises(AdapterError):
+                        numeric_cast("StrictCast", source, (rhs, False))
+                examples = cases + ((None, None),) if optional else cases
+                for x, expected in examples:
+                    with self.subTest(lhs=lhs, rhs=rhs, optional=optional, x=x):
+                        value = Value(lhs, smt.bool_value(x is None), smt.int_value(x or 0))
+                        actual = Encoder(smt.Script()).evaluate(expr, {"k": value})
+                        self.assertEqual(actual.type, rhs)
+                        self.assertEqual(actual.is_null, smt.bool_value(expected is None))
+                        if expected is not None:
+                            self.assertEqual(actual.value, smt.int_value(expected))
+
+    def test_strict_text_cast_preserves_bytes_or_validates_utf8(self):
+        for lhs, rhs in (("String", "Utf8"), ("Utf8", "String")):
+            source = Scalar({"kind": "column", "column": "k"}, lhs, True)
+            self.assertEqual(numeric_cast("StrictCast", source, (rhs, True)),
+                             numeric_cast("SafeCast", source, (rhs, True)))
+            with self.assertRaises(AdapterError):
+                numeric_cast("StrictCast", source, (rhs, False))
+
     def test_distinct_uses_ordinary_equality_only_for_different_slots(self):
         enc = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
         p, q = "Decimal(10,0)", "Decimal(12,1)"

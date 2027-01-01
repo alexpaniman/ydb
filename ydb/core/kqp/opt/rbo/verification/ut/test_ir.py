@@ -2200,7 +2200,7 @@ class SnapshotTest(unittest.TestCase):
         for left_type, right_type in (("String", "Utf8"),
                                       ("Decimal(15,2)", "Decimal(15,3)"),
                                       ("Decimal(15,2)", "Decimal(16,2)"),
-                                      ("Timestamp64", "Timestamp64")):
+                                      ("Timestamp64", "Timestamp")):
             value = shared_join_snapshot()
             for table, scalar_type in zip(value["schema"]["tables"], (left_type, right_type)):
                 table["columns"][0]["type"] = scalar_type

@@ -1,17 +1,17 @@
 """Logical operators whose implementations reuse semantic projections."""
 
 from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, WINDOW_PARTITION_KINDS, WindowFrame
-from rbo_verifier.types import FLOAT_TYPES, INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type
+from rbo_verifier.types import FLOAT_TYPES, INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type, temporal_peers
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
-from .scalars import Scalar, _exists, _just, numeric_cast
+from .scalars import Scalar, _comparison, _exists, _just, numeric_cast
 
 
 def column(output, source):
     return {"output": output, "expression": {"kind": "column", "column": source}}
 
 
-def split_join_keys(node, left, right):
+def split_join_keys(node, left, right, *, logical):
     """Keep lossy conversions out of the IR's exact key equalities.
 
     SQL compares an integer with a Double *after* rounding. It is unsafe to
@@ -20,6 +20,7 @@ def split_join_keys(node, left, right):
     outer and existence joins. Physical exchange keys are left untouched.
     """
     exact, comparisons = [], []
+    floating = False
     fields = node["fields"]
     kind = fields["join_kind"]
     for key in fields["keys"]:
@@ -27,18 +28,26 @@ def split_join_keys(node, left, right):
         require(lkey in left and rkey in right, "join key missing from its input")
         null_safe = boolean(key["equal_nulls"])
         lhs, rhs = left[lkey][0], right[rkey][0]
-        if not FLOAT_TYPES.intersection((lhs, rhs)):
+        mixed_time = lhs != rhs and temporal_peers(lhs, rhs)
+        if not mixed_time and not FLOAT_TYPES.intersection((lhs, rhs)):
             exact.append(key)
             continue
-        require(not null_safe or lhs == rhs, "mixed null-equal join keys are unsupported")
         require(left.keys().isdisjoint(right), "ambiguous column in promoted join comparison")
+        args = [Scalar({"kind": "column", "column": name}, *schema[name])
+                for name, schema in ((lkey, left), (rkey, right))]
+        if mixed_time:
+            # The predicates compare instants or durations in microseconds.
+            # A staged join needs the conversion site and its failure mode.
+            require(logical, "mixed temporal join keys require a materialized conversion after implementation selection")
+            comparisons.append(_comparison("IsNotDistinctFrom" if null_safe else "==", args).expression)
+            continue
+        floating = True
+        require(not null_safe or lhs == rhs, "mixed null-equal join keys are unsupported")
         # GetJoinKeyTypes chooses the retained side's type on a sided join.
         # A Double -> integer StrictCast has a different failure condition.
         require(lhs == rhs or (not kind.startswith("Left") or lhs == "Double")
                 and (not kind.startswith("Right") or rhs == "Double"),
                 "join would narrow a Double to the preserved key")
-        args = [Scalar({"kind": "column", "column": name}, *schema[name])
-                for name, schema in ((lkey, left), (rkey, right))]
         if not {lhs, rhs} <= FLOAT_TYPES:
             require("Double" in (lhs, rhs), "unsupported Float join conversion")
             require(lhs in INTEGER_TYPES or rhs in INTEGER_TYPES, "unsupported Double join conversion")
@@ -52,7 +61,7 @@ def split_join_keys(node, left, right):
                             "null_safe": True})
         if not null_safe and all(arg.nullable for arg in args):
             comparisons.append(_exists("Exists", args[:1]).expression)
-    return exact, comparisons
+    return exact, comparisons, floating
 
 
 def dependent_join(node, nodes, schemas, registry, subplans, allocate):

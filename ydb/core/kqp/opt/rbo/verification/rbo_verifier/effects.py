@@ -20,7 +20,7 @@ from .model import (
 )
 from .operations import ARITHMETIC, COMPARISONS, OPERATIONS, TEXT_ARITIES
 from .types import (
-    BIT_OPERATIONS, INTEGER_TYPES, SCALAR_EXTREMA, STRING_TYPES, TEMPORAL_UNARY,
+    BIT_OPERATIONS, INTEGER_TYPES, SCALAR_EXTREMA, STRING_TYPES, TEMPORAL_CASTS, TEMPORAL_UNARY,
     TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES, UNICODE_CASE, UNICODE_TEXT, UTC_TYPES,
 )
 
@@ -126,8 +126,12 @@ EFFECTS = _registry(OPERATIONS, (
     ({"widen_integral", "wrap_integral"}, Effects(Nulls.PROPAGATE, probe=Probe.INTEGER)),
     ({"cast_integral", "decimal_to_int", "temporal_to_int"}, Effects(Nulls.PARTIAL, probe=Probe.INTEGER)),
     ({"int_to_utc"}, Effects(Nulls.PARTIAL, probe=Probe.UTC)),
-    (TEMPORAL_UNARY - {"int_to_utc", "temporal_to_int"}, Effects(Nulls.OVERLOAD)),
-    ({"utf8_bytes", "integer_abs", "decimal_abs", "cast_double", *DOUBLE_UNARY}, Effects(Nulls.PROPAGATE)),
+    # A range failure produces a SQL NULL. Reuse of these expressions on
+    # the same input cannot change whether a correlated probe succeeds.
+    (TEMPORAL_CASTS.keys(), Effects(Nulls.OVERLOAD, probe=Probe.ALWAYS)),
+    (TEMPORAL_UNARY - {"int_to_utc", "temporal_to_int", *TEMPORAL_CASTS}, Effects(Nulls.OVERLOAD)),
+    ({"utf8_bytes", "cast_double"}, Effects(Nulls.PROPAGATE, probe=Probe.ALWAYS)),
+    ({"integer_abs", "decimal_abs", *DOUBLE_UNARY}, Effects(Nulls.PROPAGATE)),
     ({"double_to_int"}, Effects(Nulls.PARTIAL)),
     ({"round_double", *SCALAR_EXTREMA, *BIT_OPERATIONS}, Effects(Nulls.OVERLOAD)),
     ({"stable_pickle"}, Effects(Nulls.NEVER, failure=Failure.SIZE)),

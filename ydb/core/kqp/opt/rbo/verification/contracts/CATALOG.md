@@ -143,13 +143,13 @@ NULL uses a separate Boolean flag. Sort means ordinary ORDER BY. Float and Doubl
 | `String` | byte string | Int | yes | yes | yes | yes | yes |
 | `Utf8` | byte string | Int | yes | yes | yes | yes | yes |
 | `Date` | date, time or interval | Int | yes | yes | yes | yes | yes |
-| `Date32` | date, time or interval | Int | yes | yes | yes | no | no |
+| `Date32` | date, time or interval | Int | yes | yes | yes | yes | no |
 | `Datetime` | date, time or interval | Int | yes | yes | yes | yes | yes |
-| `Datetime64` | date, time or interval | Int | yes | yes | yes | no | no |
-| `Interval` | date, time or interval | Int | yes | yes | yes | no | no |
-| `Interval64` | date, time or interval | Int | yes | yes | yes | no | no |
+| `Datetime64` | date, time or interval | Int | yes | yes | yes | yes | no |
+| `Interval` | date, time or interval | Int | yes | yes | yes | yes | no |
+| `Interval64` | date, time or interval | Int | yes | yes | yes | yes | no |
 | `Timestamp` | date, time or interval | Int | yes | yes | yes | yes | yes |
-| `Timestamp64` | date, time or interval | Int | yes | yes | yes | no | no |
+| `Timestamp64` | date, time or interval | Int | yes | yes | yes | yes | no |
 | `TzTimestamp` | derived UTC timestamp | Int | no | no | no | no | no |
 | `Int16` | fixed-width integer | Int | yes | yes | yes | yes | yes |
 | `Int32` | fixed-width integer | Int | yes | yes | yes | yes | yes |
@@ -259,7 +259,7 @@ Read each row after type checking. Effects describe a single operation. Reusing 
 | `binding or value` | input declaration | no local error | same inputs | admit | no | column |
 | `binding or value` | input declaration | no local error | same inputs | admit | yes | bound, literal, null, parameter, void |
 | `three-valued fold` | three-valued logic | no local error | same inputs | admit | yes | and, or |
-| `row expression` | propagate | no local error | same inputs | admit | yes | cast_decimal, in, not |
+| `row expression` | propagate | no local error | same inputs | admit | yes | cast_decimal, cast_double, in, not, utf8_bytes |
 | `row expression` | required | no local error | same inputs | admit | no | decimal_column_lt, decimal_row_lt |
 | `row expression` | required if null-safe | no local error | same inputs | admit | yes | eq, gt, gte, lt, lte |
 | `row expression` | lookup and list mode | no local error | same inputs | decline | no | in_parameter |
@@ -269,8 +269,9 @@ Read each row after type checking. Effects describe a single operation. Reusing 
 | `row expression` | propagate | no local error | same inputs | integer result | yes | widen_integral, wrap_integral |
 | `row expression` | may return NULL | no local error | same inputs | integer result | yes | cast_integral, decimal_to_int, temporal_to_int |
 | `row expression` | may return NULL | no local error | same inputs | UTC result | yes | int_to_utc |
-| `row expression` | type-specific | no local error | same inputs | decline | yes | bit_and, bit_not, bit_or, bit_xor, greatest, interval_from_days, interval_from_hours, interval_from_microseconds, interval_from_milliseconds, interval_from_minutes, interval_from_seconds, least, rotate_left, rotate_right, round_double, shift_left, shift_right, timestamp_from_microseconds, timestamp_from_milliseconds, timestamp_from_seconds, to_date, to_date32, to_datetime, to_datetime64, to_days, to_hours, to_interval, to_interval64, to_microseconds, to_milliseconds, to_minutes, to_seconds, to_timestamp, to_timestamp64, utc_day, utc_hour, utc_iso_week, utc_microsecond, utc_millisecond, utc_minute, utc_month, utc_ordinal, utc_second, utc_start_day, utc_start_month, utc_start_quarter, utc_start_week, utc_start_year, utc_week, utc_weekday, utc_year |
-| `row expression` | propagate | no local error | same inputs | decline | yes | abs_double, cast_double, ceil_double, decimal_abs, floor_double, integer_abs, is_finite_double, is_inf_double, is_nan_double, negate_double, sqrt_double, trunc_double, utf8_bytes |
+| `row expression` | type-specific | no local error | same inputs | admit | yes | to_date, to_date32, to_datetime, to_datetime64, to_interval, to_interval64, to_timestamp, to_timestamp64 |
+| `row expression` | type-specific | no local error | same inputs | decline | yes | bit_and, bit_not, bit_or, bit_xor, greatest, interval_from_days, interval_from_hours, interval_from_microseconds, interval_from_milliseconds, interval_from_minutes, interval_from_seconds, least, rotate_left, rotate_right, round_double, shift_left, shift_right, timestamp_from_microseconds, timestamp_from_milliseconds, timestamp_from_seconds, to_days, to_hours, to_microseconds, to_milliseconds, to_minutes, to_seconds, utc_day, utc_hour, utc_iso_week, utc_microsecond, utc_millisecond, utc_minute, utc_month, utc_ordinal, utc_second, utc_start_day, utc_start_month, utc_start_quarter, utc_start_week, utc_start_year, utc_week, utc_weekday, utc_year |
+| `row expression` | propagate | no local error | same inputs | decline | yes | abs_double, ceil_double, decimal_abs, floor_double, integer_abs, is_finite_double, is_inf_double, is_nan_double, negate_double, sqrt_double, trunc_double |
 | `row expression` | may return NULL | no local error | same inputs | decline | yes | double_to_int |
 | `row expression` | required | byte bound | same inputs | decline | yes | stable_pickle |
 | `typed call` | call signature | see named call | same inputs | see named call | no | text_call |
