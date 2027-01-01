@@ -232,6 +232,27 @@ class GroupReductions:
         )
         return facts, divisor, converted
 
+    def redundant_decimal_distinct(self, trait: AggregateTrait) -> bool:
+        """Can this complete group compute its Decimal AVG without DISTINCT?
+
+        NULL inputs contribute nothing. With at most two non-NULL inputs,
+        either no value repeats or every contribution is identical. In
+        the latter case the finite sum must fit before division. Repeating
+        one infinity or NaN leaves that same special value. This check is
+        separate from stability under reordering, which permits saturation.
+        """
+        if (not trait.distinct or trait.function != "avg" or trait.unwrap or self.node.phase != "undefined"
+                or trait.state is None or trait.state.kind != "decimal"):
+            return False
+        value = self.source.columns[trait.input]
+        maximum = self.counts.joined_row_bound(self.source, self.keys, nonnull=(value,))
+        if maximum <= 1:
+            return True
+        if maximum >= 1 << 64 or maximum > 2 and value not in self.keys:
+            return False
+        amount = self.terms.finite_bound(self.source, self.node.input, trait.input)
+        return amount is not None and maximum * amount < decimal.INF
+
     def _copies_per_value(self, t: AggregateTrait, value: int) -> int:
         # DISTINCT keeps one occurrence of each source integer
         # before conversion. Different integers can still round

@@ -1206,6 +1206,7 @@ class _Algebra:
         if schedule is not None and node.id not in schedule.sites:
             schedule = None
         kind = GroupKind.ORDINARY
+        reductions = None
         if self.before_evaluation:
             assumptions = self.premises.group(self.snapshot, self.nodes, node, source, keys)
             reductions = GroupReductions(self.snapshot, self.nodes, self.terms, *group_input)
@@ -1290,6 +1291,10 @@ class _Algebra:
                     and trait.state.kind == "binary64_variance_v1")
             ):
                 spec = replace(trait, input="", output="")
+                if (reductions is not None and kind is GroupKind.ORDINARY
+                        and schedule is None and not moved and not selected
+                        and reductions.redundant_decimal_distinct(trait)):
+                    spec = replace(spec, distinct=False)
                 output = self.intern(("aggregate", group, spec, arguments[trait.input]))
                 columns[trait.output] = output
                 if trait.function == "count":

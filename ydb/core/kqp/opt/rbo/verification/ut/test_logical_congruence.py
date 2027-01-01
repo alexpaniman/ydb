@@ -210,6 +210,58 @@ def split_distinct_pair(grouped, average=False, required_value=None, source_type
     return before, replace(before, plan=replace(before.plan, nodes=nodes, root=nodes[-1].id))
 
 
+class DecimalMeanDistinctTest(unittest.TestCase):
+    @staticmethod
+    def pair(dtype="Decimal(12,2)", *, keys=()):
+        distinct, _ = split_distinct_pair(False, distinct="avg", argument_type=dtype)
+        scan, group = distinct.plan.nodes
+        first, companion = group.aggregates
+
+        def plan(use_distinct):
+            traits = (replace(first, distinct=use_distinct), companion)
+            node = replace(group, keys=keys, aggregates=traits)
+            return replace(distinct, plan=Plan((scan, node), node.id, (*keys, "n", "m"), ()))
+
+        return plan(True), plan(False)
+
+    def test_only_the_local_group_size_matters(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound
+
+        def proved(pair, bound):
+            result = build_transformation_pair_problem(
+                *pair, bound, 5000, observation_snapshot=pair[0], structural_only=True)
+            return result is not None and result.unconditional_certificate
+
+        global_mean = self.pair()
+        per_key = self.pair(keys=("k",))
+        local = TableRowBounds(10**18, {}, key_row_bounds=(KeyRowBound("t", ("k",), 2),))
+        self.assertTrue(proved(global_mean, 2))
+        self.assertFalse(proved(global_mean, 3))
+        self.assertTrue(proved(per_key, local))
+        self.assertFalse(proved(global_mean, local))
+        self.assertTrue(proved(self.pair(keys=("x",)), 10**18))
+        self.assertFalse(proved(self.pair(keys=("x",)), 1 << 64))
+        self.assertTrue(proved(self.pair("Decimal(35,2)"), 1))
+        self.assertFalse(proved(self.pair("Decimal(35,2)"), 2))
+        self.assertFalse(proved(self.pair("Decimal(35,2)", keys=("x",)), 2))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_exact_decimal_states_with_duplicate_values(self):
+        def replay(values, *, dtype="Decimal(12,2)", keys=()):
+            pair = self.pair(dtype, keys=keys)
+            data = {"t": [{"k": None, "x": price, "v": 1} for price in values]}
+            result = verify.replay_transformation_input(
+                *pair, len(values), SOLVER, data, observation_snapshot=pair[0], timeout_ms=5000)
+            return result.status
+
+        for value in (None, -35, 100, decimal.INF, -decimal.INF, decimal.NAN):
+            with self.subTest(value=value):
+                self.assertEqual(replay([value, value]), "WITNESS_NOT_REPRODUCED")
+                self.assertEqual(replay([value] * 3, keys=("x",)), "WITNESS_NOT_REPRODUCED")
+        self.assertEqual(replay([100, 100, 400]), "COUNTEREXAMPLE")
+        self.assertEqual(replay([decimal.INF - 1] * 2, dtype="Decimal(35,2)"), "COUNTEREXAMPLE")
+
+
 class LogicalCongruenceTest(unittest.TestCase):
     def _check_split_visits(self, a, b, bound):
         # A trace correspondence can match the rounded results. Keep

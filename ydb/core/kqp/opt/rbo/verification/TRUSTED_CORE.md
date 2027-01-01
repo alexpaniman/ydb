@@ -4090,6 +4090,18 @@ The original accumulator headroom and binary64 conditions still apply.
 Float/Double/Bool AVG remains unsupported. A counterexample involving the abstract
 non-binary64 result carrier still requires runtime replay.
 
+The [logical reduction check](rbo_verifier/logical_reductions.py) can
+remove DISTINCT from the signature of a complete Decimal AVG. It needs
+an ordinary, stable group with no moved predicates or matched visits.
+With at most two contributing rows, either all values are distinct or
+all are the same. Grouping by the argument also ensures the latter.
+Repeating a single finite value preserves the mean when every addition
+fits and the Uint64 count cannot wrap. Repeated copies of one infinity
+or NaN return that same value. NULLs contribute to neither state. Even
+at two rows, order independence alone would allow a finite sum to
+saturate. The [tests](ut/test_logical_congruence.py) check saturation,
+special values, per-key limits and three rows with unequal frequencies.
+
 ### Shared visit order for SOME
 
 Logical SOME uses a shared arbitrary row order for all SOME
