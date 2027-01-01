@@ -12,7 +12,7 @@ from .bounds import RowBound, default_rows
 from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from .errors import VerificationError
 from .ir import Aggregate, Join, Scan, Snapshot
-from .lookup_inputs import Field, Inputs, collect, unit as field_unit
+from .lookup_inputs import Field, Inputs, collect
 from .problem import Result
 from .types import INTEGER_TYPES, STRING_TYPES
 
@@ -134,8 +134,8 @@ def _extra_lookup(inputs: Inputs, data, facts, changed):
             yield {**extra, fact: [*rows, row]}
 
 
-def _mean_inputs(inputs: Inputs, metric: Field):
-    """Give one value two occurrences and another value one.
+def _duplicate_inputs(inputs: Inputs, metric: Field, *, mean: bool):
+    """Repeat one value. A mean needs another value with a lower frequency.
 
     A measure can belong to the referencing table or to the lookup.
     In the latter case repeat the reference, keeping the lookup key
@@ -143,48 +143,52 @@ def _mean_inputs(inputs: Inputs, metric: Field):
     """
     name, column = metric
     target = inputs.tables[name]
-    unit = field_unit(target.column_map()[column])
-    if type(unit) is not int:
-        return
     base = inputs.defaults()
+    value = base[name][column]
+    if value is None or (mean and type(value) is not int):
+        return
 
     def repeat(table, field, first, last):
         hidden = inputs.hidden_keys(inputs.tables[table])
+        values = (first, first, last) if mean else (first, first)
         return [{**base[table], **{k: i for k in hidden}, field: value}
-                for i, value in enumerate((first, first, last), start=1)]
+                for i, value in enumerate(values, start=1)]
 
     data = {n: [row] for n, row in base.items()}
     if not target.primary_key or inputs.hidden_keys(target):
-        yield {**data, name: repeat(name, column, unit, 4 * unit)}
+        yield {**data, name: repeat(name, column, value, 4 * value if mean else None)}
         return
-    if len(target.primary_key) != 1 or column in target.primary_key:
+    if len(target.primary_key) != 1 or (mean and column in target.primary_key):
         return
     key, = target.primary_key
-    data[name] = [{**base[name], key: i, column: m * unit} for i, m in ((1, 1), (2, 4))]
+    if mean:
+        data[name] = [{**base[name], key: i, column: m * value} for i, m in ((1, 1), (2, 4))]
     for fact, reference in sorted(inputs.links.get((name, key), ())):
         table = inputs.tables[fact]
         if not table.primary_key or inputs.hidden_keys(table):
-            yield {**data, fact: repeat(fact, reference, 1, 2)}
+            yield {**data, fact: repeat(fact, reference, data[name][0][key], 2)}
 
 
-def has_distinct_mean(snapshot, bound: RowBound) -> bool:
-    """Different frequencies need at least three input rows in this search."""
-    return (default_rows(bound) >= 3 and isinstance(snapshot, Snapshot)
-            and any(t.function == "avg" and t.distinct
+def has_duplicate_probe(snapshot, bound: RowBound) -> bool:
+    """Two equal values affect counts and sums. A mean needs a third row."""
+    rows = default_rows(bound)
+    return (rows >= 2 and isinstance(snapshot, Snapshot)
+            and any(t.distinct and (t.function in ("sum", "count") or (t.function == "avg" and rows >= 3))
                     for n in snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates))
 
 
 def _suggest(snapshot, bound, changed_keys):
     reads = [s.table for s in snapshot.plan.nodes if isinstance(s, Scan)]
-    if not has_distinct_mean(snapshot, bound) and not 2 <= len(set(reads)) < len(reads):
+    if not has_duplicate_probe(snapshot, bound) and not 2 <= len(set(reads)) < len(reads):
         return
     inputs = collect(snapshot)
     changed = {inputs.sources[c] for c in changed_keys if c in inputs.sources}
-    if default_rows(bound) >= 3:
-        for _, metric in sorted(inputs.distinct):
-            for data in _mean_inputs(inputs, metric):
-                if sample := inputs.sample(bound, data):
-                    yield sample
+    for function, metric in sorted(inputs.distinct):
+        if function == "avg" and default_rows(bound) < 3:
+            continue
+        for data in _duplicate_inputs(inputs, metric, mean=function == "avg"):
+            if sample := inputs.sample(bound, data):
+                yield sample
     for name in sorted(inputs.tests):
         table = inputs.tables[name]
         if inputs.reads[name] < 2 or not table.primary_key or len(table.primary_key) != 1:

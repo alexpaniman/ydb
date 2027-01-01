@@ -7,12 +7,13 @@ requested comparison. Every database needs a fresh explicit replay.
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import date, timedelta
 
 from . import decimal
 from .bounds import RowBound, at_most_rows, cap_table_rows, table_rows
 from .input_binding import TableData
 from .ir import Aggregate, Expr, Filter, Join, Project, Scan, Snapshot, Table, _conjuncts, _disjuncts
-from .types import BOOL, STRING_TYPES, valid_numeric_payload
+from .types import BOOL, MAX_DATE, STRING_TYPES, valid_numeric_payload
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,11 @@ def _literal(test: Expr, sources):
     key, value = test.args[:2]
     if test.kind == "eq" and key.kind == "literal":
         key, value = value, key
+    if (key.kind == "text_call" and key.fingerprint == "ParseDate" and len(key.args) == 1
+            and key.args[0].kind == "column" and key.args[0].column in sources
+            and value.kind == "literal" and value.result_type == "Date"
+            and type(value.value) is int and 0 <= value.value < MAX_DATE):
+        return sources[key.args[0].column], (date(1970, 1, 1) + timedelta(days=value.value)).isoformat()
     if (key.kind == "column" and value.kind == "literal" and type(value.value) in (str, int)
             and key.column in sources):
         return sources[key.column], value.value
@@ -132,8 +138,10 @@ def collect(snapshot: Snapshot) -> Inputs:
                     links[b].add(a)
         elif isinstance(node, Aggregate):
             for trait in node.aggregates:
-                if trait.function in ("sum", "avg") and trait.input in sources:
+                if trait.input not in sources:
+                    continue
+                if trait.function in ("sum", "avg"):
                     metrics.add(sources[trait.input])
-                    if trait.distinct and trait.function == "avg":
-                        distinct.add((trait.function, sources[trait.input]))
+                if trait.distinct and trait.function in ("avg", "count", "sum"):
+                    distinct.add((trait.function, sources[trait.input]))
     return Inputs(tables, visible, links, reads, sources, tests, literals, metrics, distinct)

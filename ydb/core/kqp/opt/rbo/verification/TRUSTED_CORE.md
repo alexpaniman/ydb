@@ -5704,12 +5704,14 @@ add a different value and a fourth fact referencing it.
 
 The search fills a referencing table with one row per lookup, varying
 one aggregate input at a time. It tries up to four databases of at
-most six rows per table. A `DISTINCT` mean can also suggest a value
-that occurs twice and one that occurs once. If the measured column
+most six rows per table. For a `DISTINCT` count or sum, try a repeated
+value. For a mean, add a third row carrying a different value. If the measured column
 belongs to a lookup with a visible unique key, repeat the *reference*,
 keeping the two lookup rows distinct. The reference can come from
 a fact table with an unread column in its primary key. Equality and
-membership predicates suggest values for other columns. Inferred
+membership predicates suggest values for other columns, including
+the ISO spelling of a day compared to `ParseDate`. The [input hints](rbo_verifier/lookup_inputs.py)
+are separate from the evaluator that checks the actual filters. Inferred
 source names, key relationships and payloads are search hints only.
 
 Each proposed database goes through the [fixed input checker](rbo_verifier/input_binding.py)

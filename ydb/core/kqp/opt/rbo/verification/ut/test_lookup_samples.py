@@ -101,6 +101,51 @@ def _means(metric):
 
 
 class LookupSamplesTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_repeat_a_qualifying_value_behind_a_date_filter(self):
+        events = Table("events", (Column("id", "Uint64", False), Column("v", "Int32", True),
+                                  Column("day", "Utf8", False)), (UniqueKey(("id",), False),), primary_key=("id",))
+        scan = Scan("s", "events", (ScanColumn("day", "day"), ScanColumn("v", "v")), None, None)
+        parsed = Expr("text_call", (Expr("column", column="day"),), result_type="Date",
+                      nullable=True, fingerprint="ParseDate")
+        allowed = tuple(Expr("literal", result_type="Date", value=v, nullable=False) for v in (1, 2))
+        filtered = Filter("f", "s", Expr("in", (parsed, *allowed)))
+
+        def plan(function, distinct):
+            output = "Int64" if function == "sum" else "Uint64"
+            trait = AggregateTrait("v", function, "y", output, function == "sum", distinct, False)
+            group = Aggregate("g", "f", (), (trait,), "undefined", False)
+            return Snapshot((events,), Plan((scan, filtered, group), "g", ("y",), ()))
+
+        for function in ("sum", "count"):
+            pair = plan(function, False), plan(function, True)
+            self.assertFalse(list(lookup_samples(pair, TableRowBounds(2, {"events": 1}))))
+            sample, = lookup_samples(pair, 2)
+            self.assertEqual(sample.tables["events"], [
+                {"id": 1, "day": "1970-01-02", "v": 1}, {"id": 2, "day": "1970-01-02", "v": 1},
+            ])
+            for sides in (pair, pair[::-1]):
+                check = lookup_difference(sides, 10**18, SOLVER, pair[0], 5000)
+                self.assertEqual(check.status, "COUNTEREXAMPLE")
+                self.assertEqual(check.witness, sample.tables)
+            fixed = TableRowBounds(2, {}, integer_ranges={("events", "v"): (0, 0)})
+            self.assertIsNone(lookup_difference(pair, fixed, SOLVER, pair[0], 5000))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_distinct_count_can_repeat_a_reference_to_one_key(self):
+        def count(snapshot):
+            group = snapshot.plan.nodes[-1]
+            trait, = group.aggregates
+            trait = replace(trait, function="count", output_type="Uint64", output_nullable=False, state=None)
+            plan = replace(snapshot.plan, nodes=(*snapshot.plan.nodes[:-1], replace(group, aggregates=(trait,))))
+            return replace(snapshot, plan=plan)
+
+        pair = tuple(count(s) for s in _means("price"))
+        sample, = lookup_samples(pair, 2)
+        self.assertEqual(len(sample.tables["regions"]), 1)
+        self.assertEqual([r["region"] for r in sample.tables["quotes"]], [1, 1])
+        self.assertEqual(lookup_difference(pair, 2, SOLVER, pair[0], 5000).status, "COUNTEREXAMPLE")
+
     def test_repeat_quotes_or_references_with_unequal_frequency(self):
         for field in ("price", "bid"):
             with self.subTest(field=field):
