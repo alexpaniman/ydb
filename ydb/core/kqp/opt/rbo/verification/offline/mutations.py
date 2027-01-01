@@ -2,7 +2,7 @@
 
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
@@ -156,43 +156,75 @@ def _prioritized(base):
                 yield edit
 
 
-def _audit_case(case, *, root, solver, rows, proof_bound, timeout_ms):
+@dataclass(frozen=True)
+class _Audit:
+    """Select the edits before looking at their verdicts."""
+
+    proof_bound: int | None
+    # None selects the default strategy. The empty set selects every kind.
+    all_edits: frozenset[str] | None
+
+    @property
+    def mode(self):
+        if self.proof_bound is not None:
+            return "structural_proofs"
+        return "all_edits" if self.all_edits is not None else "per_case"
+
+    def candidates(self, base):
+        if self.mode == "per_case":
+            yield from _prioritized(base)
+            return
+        for edit in mutations(base, extended=True):
+            if not self.all_edits or edit.kind in self.all_edits:
+                yield edit
+
+    def check(self, case, trial, rows, skipped):
+        mutant = trial.mutant
+        if self.proof_bound is None:
+            record = _record(case, trial.sample(rows))
+        else:
+            proof = trial.evaluate(self.proof_bound, structural=True)
+            if proof is None:
+                skipped["no structural proof"] += 1
+                return None
+            if proof["status"] != "VERIFIED_BOUNDED" or not proof.get("proof_method"):
+                skipped["structural check failed"] += 1
+                return _record(case, {"kind": mutant.kind, "node": mutant.node, "change": mutant.detail,
+                                      "verdict": proof, "explicit": {"status": "NOT_RUN"}}, proof=True)
+            record = _record(case, trial.compare(rows, primary=proof), proof=True)
+        if record["outcome"] == "INCONCLUSIVE" and mutant.kind in ("allow_null", "null_equality"):
+            # A local result can explain a key change. It cannot settle
+            # surrounding guards, rounding, visits or output multiplicity.
+            before, after = trial.before, mutant.after
+            if mutant.kind == "null_equality":
+                before, after = after, before
+            local = null_key_check(before, after, mutant.node, rows, trial.solver, trial.timeout_ms)
+            if local is not None:
+                record["join_key_check"] = local
+        return record
+
+
+def _audit_case(case, *, root, solver, rows, audit, timeout_ms):
     skipped, sampled, results = Counter(), Counter(), []
     seed = _seed(root, case, timeout_ms, skipped)
     if seed is None:
         return skipped, sampled, results
     base, observation, schema = seed
-    candidates = _prioritized(base) if proof_bound is None else mutations(base, extended=True)
-    for mutant in candidates:
+    for mutant in audit.candidates(base):
         if not _applicable(mutant, schema, timeout_ms, skipped):
             continue
         sampled[mutant.kind] += 1
         trial = Trial(base, mutant, observation, solver, timeout_ms)
-        if proof_bound is None:
-            results.append(_record(case, trial.sample(rows)))
-            break
-        proof = trial.evaluate(proof_bound, structural=True)
-        if proof is None:
-            skipped["no structural proof"] += 1
-        elif proof["status"] == "VERIFIED_BOUNDED" and proof.get("proof_method"):
-            record = _record(case, trial.compare(rows, primary=proof), proof=True)
-            if record["outcome"] == "INCONCLUSIVE" and mutant.kind == "allow_null":
-                # This explains a local proof when guards, rounding or
-                # visit order prevent a full explicit cross-check. Keep
-                # both verdicts and the original audit failure intact.
-                local = null_key_check(base, mutant.after, mutant.node, rows, solver, timeout_ms)
-                if local is not None:
-                    record["join_key_check"] = local
+        record = audit.check(case, trial, rows, skipped)
+        if record is not None:
             results.append(record)
-        else:
-            skipped["structural check failed"] += 1
-            results.append(_record(case, {"kind": mutant.kind, "node": mutant.node, "change": mutant.detail,
-                                          "verdict": proof, "explicit": {"status": "NOT_RUN"}}, proof=True))
+        if audit.mode == "per_case":
+            break
     return skipped, sampled, results
 
 
-def _audit(root, cases, solver, rows, timeout_ms, workers, proof_bound, progress):
-    job = partial(_audit_case, root=root, solver=solver, rows=rows, timeout_ms=timeout_ms, proof_bound=proof_bound)
+def _audit(root, cases, solver, rows, timeout_ms, workers, audit, progress):
+    job = partial(_audit_case, root=root, solver=solver, rows=rows, timeout_ms=timeout_ms, audit=audit)
     responses = {}
 
     def finished(index, response):
@@ -220,25 +252,28 @@ def _audit(root, cases, solver, rows, timeout_ms, workers, proof_bound, progress
         if not kinds:
             uncovered.append(case["id"])
         results.extend(records)
-    return {"mode": "per_case" if proof_bound is None else "structural_proofs",
-            "cases": len(cases), "without_candidate": uncovered, "proof_bound": proof_bound,
+    return {"mode": audit.mode, "requested_kinds": sorted(audit.all_edits or ()),
+            "cases": len(cases), "without_candidate": uncovered, "proof_bound": audit.proof_bound,
             "counts": Counter(r["outcome"] for r in results), "sampled": sampled, "skipped": skipped,
             "results": results}
 
 
 def run_mutations(output, solver, *, root=None, rule=None, rows=2, per_kind=4, timeout_ms=10000,
-                  per_case=False, proof_bound=None, workers=1, selected=None, progress=None):
+                  per_case=False, proof_bound=None, all_edits=None, workers=1, selected=None, progress=None):
     if rows < 2 or timeout_ms <= 0 or per_kind <= 0 or workers < 1:
         raise OfflineError("require at least two rows and positive mutation, worker and time budgets")
-    bulk = per_case or proof_bound is not None
+    if sum((per_case, proof_bound is not None, all_edits is not None)) > 1:
+        raise OfflineError("select only one mutation audit mode")
+    bulk = per_case or proof_bound is not None or all_edits is not None
+    audit = _Audit(proof_bound, None if all_edits is None else frozenset(all_edits))
     if (bulk or rule or selected) and not root:
         raise OfflineError("selecting a rule, cases or an audit mode requires a corpus")
-    if proof_bound is not None and (per_case or proof_bound < rows):
-        raise OfflineError("a proof audit requires a bound at least as large as --rows and excludes --per-case")
+    if proof_bound is not None and proof_bound < rows:
+        raise OfflineError("a proof audit requires a bound at least as large as --rows")
     if workers > 1 and not bulk:
-        raise OfflineError("parallel workers require --per-case or --audit-proofs-at")
+        raise OfflineError("parallel workers require a mutation audit mode")
     if progress is not None and not bulk:
-        raise OfflineError("progress requires --per-case or --audit-proofs-at")
+        raise OfflineError("progress requires a mutation audit mode")
     if output.exists():
         raise OfflineError("use a new mutation report file")
     verifier_root = Path(__file__).resolve().parents[1]
@@ -268,7 +303,7 @@ def run_mutations(output, solver, *, root=None, rule=None, rows=2, per_kind=4, t
                  and (not rule or case["provenance"].get("event", {}).get("name") == rule)]
         if not cases or selected and set(selected) != {case["id"] for case in cases}:
             raise OfflineError("select native pair cases present in the requested corpus and rule")
-        report["captured"] = (_audit(root, cases, solver, rows, timeout_ms, workers, proof_bound, progress) if bulk
+        report["captured"] = (_audit(root, cases, solver, rows, timeout_ms, workers, audit, progress) if bulk
                               else _captured(root, cases, per_kind, solver, rows, timeout_ms))
         if digest(manifest) != report["corpus_sha256"]:
             raise OfflineError("corpus changed during mutation testing")
@@ -279,12 +314,22 @@ def run_mutations(output, solver, *, root=None, rule=None, rows=2, per_kind=4, t
                         and not any(counts.get(k) for k in ("CONFLICT", "MISSED", "UNCONFIRMED")))
     if bulk:
         captured = report["captured"]
-        report["passed"] &= bool(counts) and not (
-            captured["without_candidate"] or counts.get("INCONCLUSIVE") or captured["skipped"]["validation timeout"])
+        skipped = captured["skipped"]
+        report["passed"] &= bool(counts) and not (counts.get("INCONCLUSIVE") or skipped["validation timeout"])
+        if all_edits is None:
+            report["passed"] &= not captured["without_candidate"]
+        else:
+            # A join-only audit can legitimately cover no edits on a scan.
+            # Missing inputs and requested kinds absent everywhere still fail.
+            missing = sorted(set(all_edits) - captured["sampled"].keys())
+            captured["missing_kinds"] = missing
+            report["passed"] &= not (missing or skipped["seed unavailable"] or skipped["staged"])
     atomic_json(output, report)
     summary = {"passed": report["passed"], "controls": report["controls"]["counts"],
                "captured": counts, "report": str(output)}
     if bulk:
         summary.update(cases=captured["cases"], candidates=sum(captured["sampled"].values()),
                        without_candidate=len(captured["without_candidate"]), row_bound=rows, proof_bound=proof_bound)
+    if all_edits is not None:
+        summary["missing_kinds"] = captured["missing_kinds"]
     return summary

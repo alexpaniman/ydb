@@ -71,7 +71,9 @@ def parser():
     sampling.add_argument("--per-case", action="store_true", help="try one predetermined edit per captured result")
     sampling.add_argument("--audit-proofs-at", dest="proof_bound", type=int, metavar="N",
                           help="check structural proofs at N against explicit rows at --rows")
-    mutate.add_argument("--workers", type=int, default=1, help="parallel cases for --per-case or --audit-proofs-at")
+    sampling.add_argument("--all-edits", nargs="*", metavar="KIND",
+                          help="check every eligible edit, optionally restricted to the listed categories")
+    mutate.add_argument("--workers", type=int, default=1, help="parallel cases for mutation audits")
     mutate.add_argument("--progress", action="store_true", help="print one JSON line per completed audit case to stderr")
     mutate.add_argument("--timeout-ms", type=int, default=10000)
     history = commands.add_parser("history", help="inject historical optimizer faults into typed or captured plans")
@@ -134,7 +136,8 @@ def main(arguments=None):
             from .mutations import run_mutations
             result = run_mutations(options.output, options.solver, root=options.corpus, rule=options.rule,
                                    rows=options.rows, per_kind=options.per_kind, timeout_ms=options.timeout_ms,
-                                   per_case=options.per_case, proof_bound=options.proof_bound, workers=options.workers,
+                                   per_case=options.per_case, proof_bound=options.proof_bound,
+                                   all_edits=options.all_edits, workers=options.workers,
                                    selected=options.selected, progress=_progress if options.progress else None)
         elif options.command == "check":
             corpus = load_corpus(options.corpus)

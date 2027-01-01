@@ -567,9 +567,9 @@ refer to deliberately changed plans and cannot establish a bug in YDB.
 
 ### Audit a corpus of logical results
 
-The two wider modes keep every selected result slot, including identical
+The wider modes keep every selected result slot, including identical
 captures from different queries. Supply `--case ID` one or more times to
-repeat individual checks. Both commands compare a captured optimized
+repeat individual checks. Each command compares a captured optimized
 plan with one edit of that plan under the original result observation.
 An existing difference from the initial plan cannot count as a detection.
 
@@ -577,11 +577,13 @@ An existing difference from the initial plan cannot count as a detection.
 python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
   --per-case --rows 2 --workers 2 --output edits.json
 python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
+  --all-edits allow_null null_equality --rows 2 --workers 2 --progress --output null-keys.json
+python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
   --audit-proofs-at 1000000000000000000 --rows 2 --workers 2 --progress --output proofs.json
 ```
 
-* `--progress` writes one JSON line to stderr as each case finishes in
-  either audit mode. The report keeps corpus order. Only the final report
+* `--progress` writes one JSON line to stderr as each audit case
+  finishes. The report keeps corpus order. Only the final report
   includes the completed integrity checks and witness replays.
 * `--per-case` chooses one type-preserving edit before seeing a verdict.
   It prefers filter removal, a dropped join key, removing DISTINCT,
@@ -592,6 +594,16 @@ python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
   a `COUNT` threshold of up to 16. Only a difference ends the
   search early. Each verdict records the actual bound, including any
   table caps. `EQUIVALENT` requires agreement at the requested bound.
+* `--all-edits` runs that same check at **every** eligible site. Supply
+  a space-separated list of categories to narrow the run. For example,
+  `allow_null` enables NULL matches on an ordinary join key and
+  `null_equality` turns them off. Other categories are `drop_key`,
+  `drop_mark`, `residual`, `join_kind`, `remove_filter`, `comparison`,
+  `empty_scan`, `error_timing`, `order`, `group_key`, `distinct`,
+  `dedup` and `extremum`. Each comparison changes only one site.
+  A scan with no join belongs in `without_candidate` on a join-only run.
+  A requested category with no eligible site anywhere appears in
+  `missing_kinds` and fails the audit.
 * `--audit-proofs-at N` tries every supported single edit, including
   individual join keys and NULL policies. It rechecks each successful
   structural proof at `N` with explicit rows at `--rows`. A smaller
@@ -599,16 +611,18 @@ python3 -m offline mutate --solver "$solver" --corpus "$corpora/logical" \
   checks succeeded. The explicit test alone establishes nothing at a
   larger bound. See `captured.skipped` for invalid edits, changes to
   output types and cases without a structural proof.
-  An inconclusive NULL policy edit also gets a `join_key_check`.
-  An `arbitrary_key_pair` compares the two match conditions on one
-  unconstrained row per input using the actual key types. If those can
-  differ, `join_inputs` compares an inner join on the edited key alone,
-  retaining the captured input subtrees at `--rows`. A local difference
-  can be hidden downstream. A local agreement leaves the full explicit
-  verdict, `INCONCLUSIVE` count and audit exit status unchanged.
 
-The audit fails on an uncovered result, an inconclusive cross-check or
-an empty set of checks, as well as on the failures listed above. Check
+An inconclusive NULL policy edit can also get a `join_key_check`.
+An `arbitrary_key_pair` compares the two match conditions on one
+unconstrained row per input using the actual key types. If those can
+differ, `join_inputs` compares an inner join on the edited key alone,
+retaining the captured input subtrees at `--rows`. A local difference
+can be hidden downstream. A local agreement leaves the full explicit
+verdict, `INCONCLUSIVE` count and audit exit status unchanged.
+
+An inconclusive cross-check, an empty set of checks or a missing seed
+fails the audit. The `--per-case` and `--audit-proofs-at` modes also
+require an eligible edit on every selected result. Check
 `captured.results` for the edited node, operation, input digests and
 verdict pair. The two paths share scalar semantics. The audit can expose
 regressions in proof shortcuts. A passing run cannot certify every

@@ -74,6 +74,39 @@ class MutationTest(unittest.TestCase):
                 self.assertEqual(record["verdict"]["row_bound"], 1)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_all_edits_covers_every_selected_site_and_reports_missing_kinds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            source, root = path / "plan.json", path / "corpus"
+            for name, plan in (("filter", Fixture().raw), ("scan", Fixture().drop_filter())):
+                atomic_json(source, plan)
+                import_case(root, name, {"export_kind": "synthetic", "description": "category check"},
+                            scope="native-pair", before=source, after=source, observation=source)
+
+            def audit(label, kinds):
+                report = path / (label + ".json")
+                with mock.patch("offline.mutations.controls", return_value=()):
+                    summary = run_mutations(report, Path(SOLVER), root=root, all_edits=kinds)
+                return summary, read_json(report)["captured"]
+
+            summary, data = audit("filtered", ["remove_filter", "comparison"])
+            self.assertTrue(summary["passed"])
+            self.assertEqual(data["mode"], "all_edits")
+            self.assertEqual(data["without_candidate"], ["scan"])
+            self.assertEqual(data["sampled"], {"remove_filter": 1, "comparison": 1})
+            self.assertEqual(data["counts"], {"DETECTED": 2})
+            self.assertTrue(all(r["replay"] == "COUNTEREXAMPLE" for r in data["results"]))
+
+            summary, data = audit("all", [])
+            self.assertTrue(summary["passed"])
+            self.assertEqual(data["sampled"], {"empty_scan": 2, "remove_filter": 1, "comparison": 1})
+            self.assertEqual(len(data["results"]), 4)
+            summary, data = audit("missing", ["remove_filter", "allow_null"])
+            self.assertFalse(summary["passed"])
+            self.assertEqual(summary["missing_kinds"], ["allow_null"])
+            self.assertEqual(data["counts"], {"DETECTED": 1})
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_cross_check_a_proof_and_reject_a_forged_one(self):
         # A required key has no NULLs to match. A real semi-to-anti
         # mutation, on the other hand, must contradict a forged proof.
@@ -143,7 +176,9 @@ class MutationTest(unittest.TestCase):
 
     def test_incompatible_audit_options_are_rejected(self):
         for options in ({"per_case": True}, {"workers": 2}, {"progress": print}, {"root": Path("."), "workers": 0},
-                        {"root": Path("."), "proof_bound": 1},
+                        {"root": Path("."), "proof_bound": 1}, {"all_edits": []},
+                        {"root": Path("."), "all_edits": [], "proof_bound": 10},
+                        {"root": Path("."), "all_edits": ["allow_null"], "per_case": True},
                         {"root": Path("."), "per_case": True, "proof_bound": 10}):
             with self.subTest(options=options), self.assertRaises(OfflineError):
                 run_mutations(Path("unused.json"), Path(__file__), **options)
