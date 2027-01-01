@@ -624,6 +624,17 @@ to neighboring binary32 values and check both sides of each floating
 exponent boundary. The reduction kernel can still abstract a conversion
 inside a large arithmetic tree.
 
+For an inequality between a promoted integer and a finite literal in
+the same floating slot, [predicate facts](rbo_verifier/predicate_facts.py)
+can use an integer cut. For `<` and `>=` the cut K is the ceiling of the
+literal. For `<=` and `>` it is one plus the floor. Require K to fit the
+source slot and both K−1 and K to be exactly representable in the
+destination. Round to nearest is monotone, so no integer can cross
+that cut. The expression evaluates the original nullable operand once.
+The [explicit evaluator](rbo_verifier/scalar.py) retains the full
+conversion. The tests ask SMT for a disagreement on any Int64 input at
+fractional, signed zero, integral and precision limits in both formats.
+
 For arithmetic producing Float, computing in binary64 could miss
 rounding. The adapter handles one exact case. For integer zero and a
 normal Float literal, addition in either order and subtracting zero

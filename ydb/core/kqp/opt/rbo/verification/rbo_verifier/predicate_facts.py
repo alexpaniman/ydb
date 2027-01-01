@@ -7,9 +7,11 @@ In particular, one join cannot make a nullable key present in a sibling.
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+import math
+import struct
 
 from .ir import Expr
-from .types import INTEGER_TYPES, integer_bounds
+from .types import FLOAT, INTEGER_TYPES, integer_bounds
 
 
 def required_by_filter(predicate: Expr) -> frozenset[str]:
@@ -25,6 +27,37 @@ def required_by_filter(predicate: Expr) -> frozenset[str]:
     if predicate.kind in {"exists", "eq", "lt", "lte", "gt", "gte"} and not predicate.null_safe:
         return frozenset(arg.column for arg in predicate.args if arg.kind == "column")
     return frozenset()
+
+
+def integer_cut(expr: Expr) -> Expr:
+    """Use a cut between adjacent exactly representable source integers.
+
+    If K-1 and K are exact in the destination, monotonic nearest
+    rounding preserves which side of that cut an integer is on.
+    Equality at the precision boundary can fail just outside this
+    interval. Leave the full conversion to the explicit evaluator.
+    """
+    if expr.kind not in ("lt", "lte", "gt", "gte") or expr.null_safe:
+        return expr
+    kind = expr.kind
+    cast, literal = expr.args
+    if cast.kind == "literal":
+        cast, literal = literal, cast
+        kind = {"lt": "gt", "lte": "gte", "gt": "lt", "gte": "lte"}[kind]
+    if (cast.kind not in ("cast_double", "cast_float") or cast.source_type not in INTEGER_TYPES
+            or literal.kind != "literal" or literal.result_type != cast.result_type or literal.nullable
+            or type(literal.value) is not int):
+        return expr
+    width, precision = (4, 24) if cast.result_type == FLOAT else (8, 53)
+    value, = struct.unpack(">f" if width == 4 else ">d", literal.value.to_bytes(width, "big"))
+    if not math.isfinite(value):
+        return expr
+    threshold = math.ceil(value) if kind in ("lt", "gte") else math.floor(value) + 1
+    low, end = integer_bounds(cast.source_type)
+    if not (low <= threshold < end and -(1 << precision) < threshold <= 1 << precision):
+        return expr
+    constant = replace(literal, result_type=cast.source_type, value=threshold)
+    return replace(expr, kind="lt" if kind in ("lt", "lte") else "gte", args=(cast.args[0], constant))
 
 
 def integer_comparison_interval(dtype, op, literal, *, reverse=False):

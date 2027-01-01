@@ -18,7 +18,7 @@ from .aggregate_stability import power_of_two_divisor
 from .integral_average import rounded_integer
 from .effects import STRUCTURAL_TERMS, TOTAL_TEXT_TERMS, decimal_excludes_nan
 from .ir import Expr, WINDOW_PARTITION_KINDS, _conjuncts, _disjuncts
-from .predicate_facts import PredicateFacts, integer_comparison_interval
+from .predicate_facts import PredicateFacts, integer_comparison_interval, integer_cut
 from .row_cardinality import RowCardinality
 from .scalar import Encoder, decimal_additive_finite_abs_bound, decimal_integral_arithmetic_finite_abs_bound
 from .text_bounds import TextBounds
@@ -387,6 +387,8 @@ class LogicalTerms:
             return project_window(expr)
         if expr.kind == "column":
             return columns[expr.column]
+        if self.before_evaluation:
+            expr = integer_cut(expr)
         pure_text = expr.kind == "text_call" and expr.fingerprint in TOTAL_TEXT_TERMS
         if expr.kind == "text_call" and expr.fingerprint in UNICODE_CASE:
             # A stored string is at most 2**31-1 bytes. Changing the case of a valid

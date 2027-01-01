@@ -8,8 +8,12 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, floating_casts, smt, smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.arithmetic_proof import Abstraction, ArithmeticProof
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import infer_expression
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SnapshotError, ValueType
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Column, Expr, Filter, Plan, Scan, ScanColumn, Snapshot, SnapshotError, Table, ValueType,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.predicate_facts import integer_cut
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import INTEGER_TYPES, integer_bounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem
 from .test_integral_average import SOLVER
 
 
@@ -22,6 +26,74 @@ def _narrow(value):
         return int.from_bytes(struct.pack(">f", value), "big")
     except OverflowError:
         return 0x7f800000 if value > 0 else 0xff800000
+
+
+class IntegerCutTest(unittest.TestCase):
+    @staticmethod
+    def comparison(target, kind, value, source="Int64", *, reverse=False):
+        col = Expr("column", column="x")
+        cast = Expr("cast_" + target.lower(), (col,), result_type=target, source_type=source, nullable=True)
+        bits = int.from_bytes(struct.pack(">f" if target == "Float" else ">d", value), "big")
+        literal = Expr("literal", result_type=target, value=bits, nullable=False)
+        return Expr(kind, (literal, cast) if reverse else (cast, literal))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_exact_promotion_agrees_on_every_int64_input(self):
+        for target in ("Float", "Double"):
+            script = smt.Script()
+            x = script.fresh_constant("x", smt.INT)
+            low, end = integer_bounds("Int64")
+            script.assert_term(smt.and_(smt.not_(smt.lt(x, smt.int_value(low))), smt.lt(x, smt.int_value(end))))
+            promoted = floating.operand(target, floating_casts.from_integer(x, "Int64", target))
+            differences = []
+            limit = 1 << (24 if target == "Float" else 53)
+            for value in (-limit, -1.5, -0.0, 0.9, 2.0, limit):
+                for kind in ("lt", "lte"):
+                    original = self.comparison(target, kind, value)
+                    normal = integer_cut(original)
+                    if (value, kind) in ((-limit, "lt"), (limit, "lte")):
+                        self.assertIs(normal, original)
+                        continue
+                    self.assertEqual(normal.kind, "lt")
+                    self.assertEqual(normal.args[0], Expr("column", column="x"))
+                    translated = smt.lt(x, smt.int_value(normal.args[1].value))
+                    fixed = floating.operand(target, smt.int_value(original.args[1].value))
+                    explicit = (floating.less(promoted, fixed) if kind == "lt"
+                                else smt.not_(floating.less(fixed, promoted)))
+                    differences.append(smt.not_(smt.eq(explicit, translated)))
+            script.assert_obligation(smt.or_(*differences))
+            answer = smt_process.run_solver(SOLVER, script.render(timeout_ms=6000), 8)
+            self.assertEqual(answer.stdout.strip(), "unsat", answer.stderr)
+
+    def test_reverse_nullable_and_out_of_range_operands(self):
+        for forward, reverse in (("lte", "gte"), ("gt", "lt"), ("gte", "lte"), ("lt", "gt")):
+            original = self.comparison("Double", forward, -0.7)
+            expected = integer_cut(original)
+            self.assertEqual(expected.args[1].value, 0)
+            self.assertEqual(integer_cut(self.comparison("Double", reverse, -0.7, reverse=True)), expected)
+        for dtype, value in (("Int64", math.nan), ("Int64", math.inf), ("Uint64", -3), ("Int8", 127)):
+            original = self.comparison("Float", "lte", value, dtype)
+            self.assertIs(integer_cut(original), original)
+        original = self.comparison("Double", "lte", 0.7)
+        cast, literal = original.args
+        for other in (replace(literal, nullable=True), replace(literal, result_type="Float")):
+            expr = replace(original, args=(cast, other))
+            self.assertIs(integer_cut(expr), expr)
+
+    def test_only_a_fractional_cut_makes_adjacent_comparisons_agree(self):
+        table = Table("data", (Column("x", "Int64", True),), ())
+        scan = Scan("read", table.name, (ScanColumn("x", "x"),), None, None)
+
+        def filtered(kind, value):
+            pred = self.comparison("Double", kind, value)
+            where = Filter("selected", scan.id, pred)
+            return Snapshot((table,), Plan((scan, where), where.id, ("x",), ()), semantic_mode=floating.SEMANTIC_MODE)
+
+        for value, equivalent in ((0.9, True), (1.0, False), (1 << 53, False)):
+            before, after = filtered("lt", value), filtered("lte", value)
+            proof = build_transformation_pair_problem(
+                before, after, 10**18, 6000, observation_snapshot=before, structural_only=True)
+            self.assertEqual(proof is not None and proof.unconditional_certificate, equivalent)
 
 
 class FloatingCastTest(unittest.TestCase):
