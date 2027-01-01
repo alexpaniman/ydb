@@ -93,6 +93,19 @@ class JoinPresenceTest(unittest.TestCase):
             self.assertNotIn("a", required_by_filter(predicate))
             self.compare(filtered(predicate, False), filtered(predicate, True), status="COUNTEREXAMPLE")
 
+    def test_distinct_uses_its_declared_aliases_for_presence(self):
+        test = Filter("selected", LEFT.id, exists("a"))
+        aliases = tuple(AggregateTrait(x, "distinct", y, "Int64", True, False, False)
+                        for x, y in (("a", "d"), ("d", "a")))
+        group = Aggregate("g", test.id, ("a", "d"), aliases, "undefined", True)
+
+        def make(field, mode):
+            join = Join("j", group.id, RIGHT.id, "inner", (JoinKey(field, "b", mode),), TRUE)
+            return plan((LEFT, test, group, RIGHT, join), field)
+
+        self.compare(make("d", False), make("d", True), rule="required_join_keys")
+        self.compare(make("a", False), make("a", True), status="COUNTEREXAMPLE")
+
     def test_strict_neighbor_before_or_after_the_changed_site(self):
         for swapped, field in product((False, True), ("a", "b")):
             def make(first=False, second=False):

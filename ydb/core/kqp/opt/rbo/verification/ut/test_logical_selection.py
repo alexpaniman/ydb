@@ -82,6 +82,43 @@ def _branches(*, last=3, field="x", optional=False, computed=False, disjunction=
 
 
 class EmptySelectionTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_distinct_output_names_can_exchange_group_keys(self):
+        plan = _branches()
+        # The third filter still requests ckey=3. This output is a
+        # copy of y, so a table with just x=1 and x=2 can supply it.
+        nodes = plan.plan.node_map()
+        nodes["c"] = replace(nodes["c"], columns=(ScanColumn("x", "cinput"), ScanColumn("y", "y")))
+        nodes["cp"] = replace(nodes["cp"], columns=(*nodes["cp"].columns, Projection("y", _col("y"))))
+        traits = tuple(AggregateTrait(a, "distinct", b, "Int64", True, False, False)
+                       for a, b in (("y", "ckey"), ("ckey", "y")))
+        nodes["cg"] = replace(nodes["cg"], keys=("ckey", "y"), aggregates=traits, distinct_all=True)
+        changed = replace(plan, plan=replace(plan.plan, nodes=tuple(nodes.values())))
+        control = _branches(empty=True)
+        problem = build_logical_kernel_problem_for_tests(changed, control, 2, 5000)
+        self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
+        self.assertFalse(total_empty_results((ValidatedPlan(changed), ValidatedPlan(control)), 2))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_one_sided_join_only_copies_the_visible_port(self):
+        plan = _branches()
+        for kind, empty in (("left_semi", True), ("right_semi", False)):
+            # Both inputs call their column cinput. Only the left port
+            # reads x. The right port reads the independent value y.
+            branch = []
+            for node in plan.plan.nodes:
+                if node.id == "cp":
+                    other = Scan("other", "facts", (ScanColumn("y", "cinput"),), None, None)
+                    branch.extend((other, Join("one", "c", other.id, kind, (), _TRUE)))
+                    node = replace(node, input="one")
+                branch.append(node)
+            changed = replace(plan, plan=replace(plan.plan, nodes=tuple(branch)))
+            control = _branches(empty=True)
+            problem = build_logical_kernel_problem_for_tests(changed, control, 2, 5000)
+            self.assertEqual(solve(problem, SOLVER, 2, 5000).status,
+                             "VERIFIED_BOUNDED" if empty else "COUNTEREXAMPLE")
+            self.assertEqual(total_empty_results((ValidatedPlan(changed), ValidatedPlan(control)), 2), empty)
+
     def test_compare_required_stored_values_with_the_specific_table_cap(self):
         roots = ValidatedPlan(_branches()), ValidatedPlan(_branches(empty=True))
         self.assertTrue(total_empty_results(roots, TableRowBounds(10**18, {"facts": 2})))

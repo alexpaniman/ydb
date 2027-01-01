@@ -95,8 +95,10 @@ def _input_presence(context: AnalyzedPlan, source: str, column: str) -> str | No
             column = field.expression.column
         elif isinstance(node, Aggregate):
             # A nonempty grouping key comes from an actual contributor.
-            if node.phase != "undefined" or column not in node.keys or any(t.output == column for t in node.aggregates):
+            keys = node.copied_keys((column,))
+            if node.phase != "undefined" or len(keys) != 1:
                 return None
+            column, = keys
         elif isinstance(node, Join):
             # Resolve the original port before inspecting any key. One-sided
             # joins can have overlapping names and outer joins add new NULLs.

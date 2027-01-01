@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence, TypeAlias
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Sequence, TypeAlias
 
 from . import decimal, join
 from .list_parameters import LIST_TYPES
@@ -511,6 +511,17 @@ class Aggregate:
     aggregates: tuple[AggregateTrait, ...]
     phase: str
     distinct_all: bool
+
+    def copied_keys(self, outputs: Iterable[str]) -> frozenset[str]:
+        """Which input keys do these output fields copy, after validation?
+
+        A normal group forwards its keys by name. DistinctAll exposes
+        only its declared aliases, which may reuse other keys' names.
+        """
+        fields = frozenset(outputs)
+        if self.distinct_all:
+            return frozenset(t.input for t in self.aggregates if t.output in fields)
+        return fields.intersection(self.keys)
 
     def has_floating_keys(self, source: Mapping[str, Column]) -> bool:
         """A group may choose among different payloads for a single key."""

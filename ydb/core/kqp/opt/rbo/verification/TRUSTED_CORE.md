@@ -1386,7 +1386,10 @@ row on empty input. A literal false filter or a zero cap prevents output.
 Several required filters can also demand more distinct integer values
 of one stored column than its table has rows. Follow direct copies
 through projections, grouping keys and joins. A padded NULL cannot
-supply a non-NULL integer. Compare the number of different required
+supply a non-NULL integer. For `DistinctAll` follow each declared output
+alias back to its input, even if the output has another key's name.
+For a one-sided join, follow only the emitted port. Both ports may use
+the same name. Compare the number of different required
 values for each `(table, column)` separately with that table's cap.
 For example, TPC-DS Q31 needs three quarters in one date column.
 It cannot produce a row with at most two dates. A third branch using

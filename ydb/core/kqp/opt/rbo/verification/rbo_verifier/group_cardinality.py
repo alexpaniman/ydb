@@ -6,6 +6,7 @@ import struct
 from .bounds import rows_with_fixed_columns
 from .integral_average import rounded_integer
 from .ir import Aggregate, Filter, Join, Limit, Project, Scan, Sort, _conjuncts, _plan_descendants, plan_node_inputs
+from .join import Payload, shape
 from .types import DOUBLE, INTEGER_TYPES, integer_bounds
 
 
@@ -20,7 +21,7 @@ def trace_group_input(nodes, input_id, keys):
         elif isinstance(node, Aggregate):
             if node.phase != "undefined" or not node.keys:
                 break
-            fixed.intersection_update(node.keys)
+            fixed = node.copied_keys(fixed)
         node = nodes[node.input]
     return node, fixed
 
@@ -34,7 +35,17 @@ def scan_source(plan, nodes, root, column=None):
                 return None
             column, = fields
         if isinstance(node, Join):
-            root = node.left if column is None or column in plan.schemas[node.left] else node.right
+            if column is None:
+                root = node.left
+                continue
+            # One-sided joins can reuse a name on the hidden port. A
+            # present value must come from the emitted input even when
+            # that port can also contribute NULL padding.
+            ports = [port for port, payload in zip((node.left, node.right), shape(node.kind).payloads, strict=True)
+                     if payload is not Payload.ABSENT and column in plan.schemas[port]]
+            if len(ports) != 1:
+                return None
+            root, = ports
             continue
         if not isinstance(node, Scan):
             return None
