@@ -19,7 +19,7 @@ from .ir import (
     plan_node_inputs,
 )
 from .outcomes import GuardKind, MismatchBranch, ScalarGuard, Side
-from .rows import Relation
+from .rows import Relation, RelationFamily, live_row_count
 from .scalar_decision import ReadConditions, ScalarDecision, supports_decision
 from .scalar_inputs import bounded_page, has_only_blocking_limits
 from .types import INTEGER_TYPES, is_exact_group_type
@@ -88,49 +88,77 @@ def result_source(nodes, plan, *, through_computed=False):
     Never infer a read from an argument inside a computed expression.
     Structural comparison still stops at the entire computed map.
     """
+    node, visible, consumer, _ = _trace_outputs(nodes, plan, through_computed=through_computed)
+    return node, visible, consumer
+
+
+def _trace_outputs(nodes, plan, *, through_computed=False, count_pages=False):
     node = nodes[plan.root]
     visible = set(plan.output)
     consumer = None
-    while ((isinstance(node, Project) and not node.logical_window)
-           or (isinstance(node, Sort) and node.limit is None)):
-        if isinstance(node, Project):
+    capacity = None
+    while True:
+        if isinstance(node, Project) and not node.logical_window:
             if not through_computed and not _plain_projection(node):
                 break
             visible = _visible_inputs(node, visible)
             consumer = node.id
+        elif isinstance(node, Sort) and node.limit is None:
+            pass
+        elif count_pages and isinstance(node, (Sort, Limit)) and node.phase == "undefined":
+            if isinstance(node, Limit) and (node.offset is not None or node.ensure_at_most_one):
+                break
+            count = node.limit if isinstance(node, Sort) else node.count
+            if count.kind != "literal" or not count.value:
+                break
+            capacity = count.value if capacity is None else min(capacity, count.value)
+        else:
+            break
         node = nodes[node.input]
-    return node, visible, consumer
+    return node, visible, consumer, capacity
 
 
-def result_concats(snapshot: Snapshot, nodes: Mapping[str, PlanNode]) -> Mapping[str, frozenset[str]]:
-    """Find Concat outputs read on every row of a complete logical result.
+@dataclass(frozen=True)
+class ResultConcats:
+    producer: str
+    columns: frozenset[str]
+    capacity: int | None
 
-    Walk back only through direct copies and full sorts. A filter below
-    the producer defines its input. A filter above it can skip its value.
-    Restrict the input to a single scan with no other consumers or slices.
+    def required(self, node_id: str, inputs: RelationFamily) -> frozenset[str]:
+        if node_id != self.producer:
+            return frozenset()
+        # The path consists only of copies, sorts and unoffset pages.
+        # Count actual slots, including every possible join match. When
+        # they all fit, each present row must contribute its result. No
+        # claim about a request for end-of-input is needed here.
+        if self.capacity is not None and any(live_row_count(o.relation) > self.capacity for o in inputs.outcomes):
+            return frozenset()
+        return self.columns
+
+
+def result_concats(snapshot: Snapshot, nodes: Mapping[str, PlanNode]) -> ResultConcats | None:
+    """Identify directly visible Concat calls in a complete logical result.
+
+    Demand concerns the output of this Project only. The operators below
+    it determine which rows reach it. Nested calls still get their own
+    size exclusions, as do calls in a hidden sibling.
     """
     if snapshot.stage_graph is not None or snapshot.plan.subplans:
-        return {}
-    producer, visible, _ = result_source(nodes, snapshot.plan)
+        return None
+    producer, visible, _, capacity = _trace_outputs(nodes, snapshot.plan, count_pages=True)
     if not isinstance(producer, Project) or producer.logical_window:
-        return {}
+        return None
     required = set()
     for column in producer.columns:
         if _plain_value(column):
             continue
         expr = column.expression
         if (column.error_on_null or column.require_total or column.require_at_most_one is not None
-                or expr.kind != "text_call" or expr.fingerprint != "Concat"
-                or any(arg.kind not in {"column", "literal", "parameter"} for arg in expr.args)):
-            return {}
+                or expr.kind != "text_call" or expr.fingerprint != "Concat"):
+            return None
         if column.output in visible:
             required.add(column.output)
-    source = nodes[producer.input]
-    while isinstance(source, Filter) or _plain_projection(source):
-        source = nodes[source.input]
-    if not isinstance(source, Scan) or source.pushed_limit is not None or not required:
-        return {}
-    return {producer.id: frozenset(required)}
+    return ResultConcats(producer.id, frozenset(required), capacity) if required else None
 
 
 def blocking_filter(snapshot: Snapshot) -> Filter | None:

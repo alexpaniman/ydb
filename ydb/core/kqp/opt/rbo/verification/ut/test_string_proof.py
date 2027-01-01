@@ -590,7 +590,7 @@ class TextFunctionTest(unittest.TestCase):
         self.assertEqual(result.status, "COUNTEREXAMPLE")
         self.assertEqual(result.witness["T"][0]["x"], "ax")
 
-    def test_concat_replay_keeps_the_overflow_exclusion(self):
+    def test_concat_replay_checks_outer_failure_and_keeps_inner_exclusions(self):
         x, y = Expr("column", column="x"), Expr("column", column="y")
 
         def name(sep):
@@ -601,7 +601,13 @@ class TextFunctionTest(unittest.TestCase):
         result = self.compare(name(", "), name("! "), gate=gate)
         self.assertEqual((result.status, result.witness_method), ("COUNTEREXAMPLE", "function_independent"))
         self.assertEqual((result.witness["T"][0]["x"], result.witness["T"][0]["y"]), ("東京", "x"))
-        self.assertEqual(self.compare(name(", "), name(", ")).status, "UNKNOWN")
+        # A two-byte separator can overflow the final result. Both
+        # producers see the same inputs and fail on exactly the same rows.
+        self.assertEqual(self.compare(name(", "), name(", ")).status, "VERIFIED_BOUNDED")
+        # A failing argument is different. Reading the result alone
+        # cannot establish when an argument was needed.
+        nested = _text_call("Concat", name(", "), _literal(""), nullable=True)
+        self.assertEqual(self.compare(nested, nested).status, "UNKNOWN")
 
 
 @unittest.skipUnless(SOLVER, "requires Z3")
@@ -693,6 +699,45 @@ class ResultConcatTest(unittest.TestCase):
                 problem = self.problem(plan)
                 self.assertEqual([b.name for b in problem.soundness_exclusions], ["text_result_size"])
                 self.assertEqual(solve(problem, SOLVER, 1, 5000).status, "UNKNOWN")
+
+    def test_positive_pages_must_fit_every_possible_input_slot(self):
+        order = (SortOrder("mark", True, True),)
+        take = _literal(1, "Uint64")
+        for suffix, covers_one in (
+            ((Limit("l", "p", take, None, "undefined"),), True),
+            ((Sort("o", "p", order, take, "undefined"),), True),
+            ((Limit("l", "p", take, take, "undefined"),), False),
+            ((Sort("o", "p", order, take, "undefined"),
+              Limit("l", "o", _literal(3, "Uint64"), None, "undefined")), True),
+        ):
+            plan = self.snapshot(suffix=suffix)
+            for bound in (1, 2):
+                with self.subTest(suffix=suffix, bound=bound):
+                    problem = build_transformation_pair_problem(
+                        plan, plan, bound, 5000, observation_snapshot=plan, explicit_rows=True)
+                    required = covers_one and bound == 1
+                    self.assertEqual(problem.soundness_exclusion is None, required)
+                    self.assertEqual(solve(problem, SOLVER, bound, 5000).status,
+                                     "VERIFIED_BOUNDED" if required else "UNKNOWN")
+
+    def test_page_capacity_is_checked_after_the_join(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Join
+
+        base = self.snapshot()
+        scan, project = base.plan.nodes
+        other = replace(scan, id="r", columns=(ScanColumn("x", "y"),))
+        product = Join("j", scan.id, other.id, "cross", (), _literal(True, "Bool"))
+        for capacity in (3, 4):
+            page = Sort("o", project.id, (SortOrder("mark", True, True),), _literal(capacity, "Uint64"), "undefined")
+            nodes = (scan, other, product, replace(project, input=product.id), page)
+            plan = replace(base, plan=replace(base.plan, nodes=nodes, root=page.id))
+            problem = build_transformation_pair_problem(
+                plan, plan, 2, 5000, observation_snapshot=plan, explicit_rows=True)
+            self.assertEqual(problem.soundness_exclusion is None, capacity == 4)
+            if capacity == 4:
+                self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+            else:
+                self.assertEqual([b.name for b in problem.soundness_exclusions], ["text_result_size"])
 
     def test_endpoint_and_buffered_slots_keep_the_same_text_size_obligation(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds

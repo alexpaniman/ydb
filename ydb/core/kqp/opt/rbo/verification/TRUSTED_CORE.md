@@ -86,13 +86,15 @@ the difference between zero and one available element.
 ### Concatenation in a logical result
 
 The [logical demand check](rbo_verifier/logical_scalar.py) traces visible
-outputs through aliases and full sorts. On a single scan with optional
-filters and copies below the Project, every row reaching the Project must
-supply each visible `Concat` result. The arguments must be columns, literals
-or parameters. The check stops at a filter above the Project, a slice
-(including one removed for a terminal comparison), a subplan or a stage
-boundary. An unused sibling keeps its own size obligation, even when it
-shares the same expression.
+outputs through aliases and full sorts. Every row reaching the Project
+must supply each visible `Concat` result. For a positive Take or TopSort
+without an offset, the smallest capacity on this path must fit every
+potentially present row in every input alternative. This counts the
+slots after any join, including multiple matches per stored row.
+The check stops at a filter above the Project, an offset, a removed
+terminal page, a subplan or a stage boundary. An unused sibling or
+nested call keeps its own size obligation, even when it shares the
+same expression.
 
 For each demanded occurrence the [row evaluator](rbo_verifier/relation.py)
 records a query error exactly when the row is present, both arguments are
