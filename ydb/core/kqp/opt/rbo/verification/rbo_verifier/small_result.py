@@ -113,8 +113,16 @@ def _optional_row_mismatch(left: Outcome, right: Outcome, scalar: Encoder) -> tu
     )
 
 
-def sparse_bags(left: Outcome, right: Outcome, scalar: Encoder) -> ScheduleProof | None:
-    """A sufficient proof for the standalone multiplicity comparison.
+def _abstract_row(scalar: Encoder, branches: tuple[MismatchBranch, ...]) -> MismatchBranch | None:
+    """UNSAT suffices for agreement. A difference may depend on invented arithmetic."""
+    abstract = scalar.arithmetic_proof.abstract_mismatch(
+        scalar.script, smt.or_(*(b.predicate for b in branches)), Abstraction.INTEGER,
+    )
+    return None if abstract is None else MismatchBranch("single_row_abstract_arithmetic", abstract)
+
+
+def sparse_bags(left: Outcome, right: Outcome, scalar: Encoder) -> tuple[ScheduleProof, ...]:
+    """Sufficient proofs for the standalone multiplicity comparison.
 
     The caller has audited two unconditional, choice-free bags. The
     existential distinguishing tuple is private to the original check.
@@ -123,13 +131,14 @@ def sparse_bags(left: Outcome, right: Outcome, scalar: Encoder) -> ScheduleProof
     """
     a, b = left.relation, right.relation
     if not a.rows or not b.rows or max(len(a.rows), len(b.rows)) > _MAX_SLOTS:
-        return None
+        return ()
     if any(o.enabled != smt.TRUE or o.choices or o.decisions or o.relation.sequence for o in (left, right)):
-        return None
-    return ScheduleProof((
-        MismatchBranch("multiple_rows", smt.or_(_multiple_rows(a), _multiple_rows(b))),
-        *_optional_row_mismatch(left, right, scalar),
-    ))
+        return ()
+    many = MismatchBranch("multiple_rows", smt.or_(_multiple_rows(a), _multiple_rows(b)))
+    branches = _optional_row_mismatch(left, right, scalar)
+    exact = ScheduleProof((many, *branches))
+    abstract = _abstract_row(scalar, branches)
+    return (exact,) if abstract is None else (ScheduleProof((many, abstract)), exact)
 
 
 def empty_results(left: Outcome, right: Outcome, scalar: Encoder) -> ScheduleProof | None:
@@ -188,10 +197,4 @@ def single_row_comparison(left: Outcome, right: Outcome, scalar: Encoder) -> Sch
     )
 
     residual = _optional_row_mismatch(left, right, scalar)
-    abstract = scalar.arithmetic_proof.abstract_mismatch(
-        scalar.script, smt.or_(*(b.predicate for b in residual)), Abstraction.INTEGER,
-    )
-    return ScheduleProof(
-        checks, residual,
-        None if abstract is None else MismatchBranch("single_row_abstract_arithmetic", abstract),
-    )
+    return ScheduleProof(checks, residual, _abstract_row(scalar, residual))

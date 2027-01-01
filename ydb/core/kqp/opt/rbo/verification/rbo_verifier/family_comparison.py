@@ -263,7 +263,7 @@ def endpoint_bag_mismatch(
     predicate = smt.not_(smt.eq(multiplicity(lrel, lrows), multiplicity(rrel, rrows)))
     branch = MismatchBranch("endpoint_bag_multiplicity", predicate)
     sparse = small_result.sparse_bags(left.outcomes[0], right.outcomes[0], scalar)
-    return FamilyMismatch((branch,), preferred_branches=(branch,), sufficient_proofs=(sparse,) if sparse else ())
+    return FamilyMismatch((branch,), preferred_branches=(branch,), sufficient_proofs=sparse)
 
 
 def family_mismatch(

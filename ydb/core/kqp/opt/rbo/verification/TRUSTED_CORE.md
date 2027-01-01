@@ -1421,7 +1421,9 @@ the original comparison remains intact.
 * For two unconditional, choice-free bags, the verifier can first rule
   out multiple rows and then compare status, presence and payload. The
   bound counts slots before selecting a payload, so even two identical
-  rows prevent this reduction. The original multiplicity query keeps
+  rows prevent this reduction. The two comparisons with abstract and
+  exact arithmetic share the same row bound obligation. SAT on either
+  comparison cannot supply a witness. The original multiplicity query keeps
   its private tuple variables. No such variable occurs in the proof.
 * For one always-successful outcome per side, the verifier can ask if
   any slot can be present on either side under **any** choices, even

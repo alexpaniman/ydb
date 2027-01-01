@@ -35,8 +35,15 @@ def _schedule_residual(
     if probe is None:
         return None
 
+    # Two alternatives can share the very same premise, e.g. the upper
+    # bound on live slots. All branches stay alive in this problem.
+    answers: dict[int, bool] = {}
+
     def discharged(branch: MismatchBranch) -> bool:
-        return branch.predicate == smt.FALSE or smt_process.query_obligation(problem, solver, (), probe, branch).status == "unsat"
+        if id(branch) not in answers:
+            answers[id(branch)] = (branch.predicate == smt.FALSE or
+                                   smt_process.query_obligation(problem, solver, (), probe, branch).status == "unsat")
+        return answers[id(branch)]
 
     # A guessed execution or pairing can fail even on identical plans.
     # Only a complete proof succeeds. Never combine partial proofs.

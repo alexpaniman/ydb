@@ -879,6 +879,30 @@ class ScheduleProofTest(unittest.TestCase):
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class SingleRowScheduleProofTest(unittest.TestCase):
     @patch.object(family_comparison, "_MIN_ENDPOINT_BAG_COMPARISON_PAIRS", 0)
+    def test_sparse_bag_arithmetic_can_only_prove_and_reuses_the_row_bound(self):
+        for expected in (2, 3):
+            with self.subTest(expected=expected):
+                script = smt.Script()
+                x = script.fresh_constant("x", smt.INT)
+                script.assert_global(smt.eq(x, smt.ONE))
+                left, right = _family(smt.add(x, smt.ONE)), _family(smt.int_value(expected))
+                rel = left.outcomes[0].relation
+                dead = replace(rel.rows[0], present=smt.eq(x, smt.ZERO))
+                left = relation.single(replace(rel, rows=(*rel.rows, dead)))
+                mismatch = family_comparison.endpoint_bag_mismatch(left, right, Encoder(script))
+                item = assemble_problem(script, {}, mismatch, [], row_bound=1)
+                abstract, exact = item.sufficient_proofs
+                self.assertIs(abstract.checks[0], exact.checks[0])
+                with patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as calls:
+                    result = verdicts.query_solver(item, SOLVER, timeout_ms=5000)
+                names = [c.args[4].name for c in calls.call_args_list]
+                self.assertEqual(names.count("multiple_rows"), 1)
+                self.assertIn("single_row_abstract_arithmetic", names)
+                self.assertIn("single_row_payload", names)
+                self.assertEqual(result.status, "unsat" if expected == 2 else "sat")
+                self.assertEqual("endpoint_bag_multiplicity" in names, expected != 2)
+
+    @patch.object(family_comparison, "_MIN_ENDPOINT_BAG_COMPARISON_PAIRS", 0)
     def test_sparse_bag_proof_preserves_multiplicity_and_nulls(self):
         for change in ("same", "duplicate", "missing", "null", "value"):
             with self.subTest(change=change):
