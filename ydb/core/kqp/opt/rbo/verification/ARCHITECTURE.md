@@ -117,6 +117,9 @@ Two common child checks describe equality at a particular part of the plan.
   filters or inner joins exclude the relevant NULL-extended rows. The comparison uses
   the terms themselves, including output position, ordering and the slice.
   The reported counts alone could never establish equality.
+  The optional [filter checks](TRUSTED_CORE.md#repeated-having-tests-on-the-same-keys)
+  give a separate signature strategy for selection on UNION ALL inputs
+  and for repeated HAVING conditions on a deterministic grouped input.
 * `equal_consumer_signatures` compares the [operator sites](rbo_verifier/projection_congruence.py),
   streams, output values and observable join traversals after resolving
   projections. It also says whether the column layout changed and whether

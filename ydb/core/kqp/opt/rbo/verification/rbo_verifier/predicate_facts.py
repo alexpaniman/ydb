@@ -162,6 +162,11 @@ class PredicateFacts:
                 if a in self.equality_types and self.equality_types[a] == self.equality_types.get(b):
                     yield p, (a, b)
 
+    def representatives(self, predicates):
+        """Only positive, same-type equalities within this conjunction."""
+        leaders, _ = _components(pair for _, pair in self._typed_equalities(predicates))
+        return leaders
+
     def integer_representatives(self, predicates):
         """Identify equal present integers only on rows satisfying this conjunction."""
         leaders, _ = _components((a, b) for _, (a, b) in self._typed_equalities(predicates)

@@ -19,9 +19,11 @@ from .analysis import takes_one
 from .evidence import ObservationMatch, step
 from .ir import (
     Aggregate, Filter, Join, Limit, Project, ScalarSubplan, Scan, Sort, WINDOW_PARTITION_KINDS, _conjuncts, _total_probe_expression,
-    UnionAll, plan_node_inputs,
+    UnionAll, expression_columns, plan_node_inputs,
 )
-from .logical_algebra import RewriteRules, input_cardinality_bound, moment_summary, picked_scalar_signature, result_signature
+from .logical_algebra import (
+    RewriteRules, SelectionRule, input_cardinality_bound, moment_summary, picked_scalar_signature, result_signature,
+)
 from .logical_empty import total_empty_results
 from .logical_premises import InitialInputs, RecordedInputs
 from .logical_reductions import ScheduledReductions, scheduled_trait
@@ -82,9 +84,23 @@ def _agreement(signature: ResultSignature, strategy: str) -> ObservationMatch:
     ))
 
 
-def _filtered_union(plan):
-    unions = {n.id for n in plan.nodes if isinstance(n, UnionAll) and not n.ordered}
-    return any(isinstance(n, Filter) and n.input in unions for n in plan.nodes)
+def _selection_rules(plans):
+    unions, groups = False, 0
+    for plan in plans:
+        nodes = plan.node_map()
+        for node in plan.nodes:
+            if not isinstance(node, Filter):
+                continue
+            source = nodes[node.input]
+            if isinstance(source, UnionAll) and not source.ordered:
+                unions = True
+            elif (isinstance(source, Aggregate) and source.keys
+                  and not expression_columns(node.predicate).issubset(source.keys)):
+                groups += 1
+    if unions:
+        yield SelectionRule.UNION_INPUTS
+    if groups >= 2:
+        yield SelectionRule.GROUP_KEYS
 
 
 def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors):
@@ -393,15 +409,15 @@ def signature_match(
             before, after, schemas, row_bound, match_scalar_errors=match_scalar_errors)):
         return match
     if (before_evaluation and not conditional and before.semantic_mode is None
-            and all(s is not None for s in schemas) and not before.plan.subplans and not after.plan.subplans
-            and (_filtered_union(before.plan) or _filtered_union(after.plan))):
-        rules = RewriteRules(fold_distinct=True, distribute_selection=True, match_scalar_errors=match_scalar_errors)
-        try:
-            left, right = signatures(rules, (None, None), intern, intern)
-            if left == right:
-                return _agreement(left, "filter_union_inputs")
-        except OutsideAlgebra:
-            pass
+            and all(s is not None for s in schemas) and not before.plan.subplans and not after.plan.subplans):
+        for rule in _selection_rules((before.plan, after.plan)):
+            rules = RewriteRules(fold_distinct=True, selection=rule)
+            try:
+                left, right = signatures(rules, (None, None), intern, intern)
+                if left == right:
+                    return _agreement(left, rule.value)
+            except OutsideAlgebra:
+                continue
     if before_evaluation and all(s is not None for s in schemas):
         return _match_filtered_joins((before, after), schemas, intern, row_bound, match_scalar_errors)
     return None

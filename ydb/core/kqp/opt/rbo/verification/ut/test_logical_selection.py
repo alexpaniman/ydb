@@ -6,12 +6,12 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan,
-    ScanColumn, Snapshot, UnionAll, UnionInput, Table,
+    ScanColumn, Snapshot, SortOrder, Table, UnionAll, UnionInput,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import signature_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_empty import total_empty_results
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
-    build_logical_kernel_problem_for_tests, solve,
+    build_logical_kernel_problem_for_tests, replay_transformation_input, solve,
 )
 from .test_join import SOLVER
 
@@ -135,3 +135,87 @@ class GroupSelectionTest(unittest.TestCase):
                 self.assertIsNone(problem.proof_method)
                 self.assertEqual(solve(problem, SOLVER, 2, 5000).status,
                                  "VERIFIED_BOUNDED" if equivalent else "COUNTEREXAMPLE")
+
+
+def _repeated_having(*, remove, weak=False, other_input=False, other_field=False,
+                     partial=False, collapse=False, outer=False, swap=False, reverse=False, numbered=False):
+    """Two independent uses of a summary, each joined to a second bag."""
+    fields = tuple(Column(c, "Int32", True) for c in ("id", "part", "v", "alt"))
+    tables = tuple(Table(t, fields, ()) for t in ("measures", "other", "facts"))
+    nodes = []
+    for side in "ab":
+        source = "other" if other_input and side == "b" else "measures"
+        read = Scan(side, source, tuple(ScanColumn(c.name, side + c.name) for c in fields), None, None)
+        measure = "alt" if other_field and side == "b" else "v"
+        nodes.append(read)
+        keys = (side + "id", side + "part")
+        if numbered:
+            rank = Expr("window_row_number", result_type="Uint64", nullable=False,
+                        order_by=(SortOrder(side + "v", True, True),), partition_by=(),
+                        window_frame="rows_unbounded_preceding_current_row", window_name="ordinal",
+                        execution_order=0)
+            measure = "rn"
+            original = tuple(Projection(c.output, _col(c.output)) for c in read.columns)
+            outputs = original + (Projection(side + measure, rank),)
+            nodes.append(Project(side + "rank", read.id, outputs, False, logical_window=True))
+        dtype = "Uint64" if numbered else "Int32"
+        max_value = AggregateTrait(side + measure, "max", side + "mx", dtype, not numbered, False, False)
+        summary = Aggregate(side + "summary", nodes[-1].id, keys, (max_value,), "undefined", False)
+        threshold = replace(_literal(0 if weak and side == "b" else 1), result_type=dtype)
+        test = Expr("gt", (_col(side + "mx"), threshold))
+        keep = Filter(side + "keep", summary.id, _TRUE if remove and side == "a" else test)
+        columns = (ScanColumn("id", side + "x"), ScanColumn("part", side + "y"))
+        facts = Scan(side + "facts", "facts", columns, None, None)
+        links = tuple(JoinKey(c.output, k) for c, k in zip(columns, keys))
+        linked = Join(side + "matched", facts.id, keep.id, "inner", links, _TRUE)
+        # Match the group through aliases equated to its complete key.
+        retained = (side + "x",) if collapse else (side + "x", side + "y")
+        count = AggregateTrait(side + "x", "count", side + "n", "Uint64", False, False, False)
+        totals = Aggregate(side + "totals", linked.id, retained, (count,), "undefined", False)
+        nodes.extend((summary, keep, facts, linked, totals))
+    left, right = ("a", "b") if not reverse else ("b", "a")
+    fields = "x" if partial or collapse else "xy"
+    keys = tuple(JoinKey(left + l, right + r) for l, r in zip(fields, fields[::-1] if swap else fields))
+    nodes.append(Join("pairs", left + "totals", right + "totals", "left" if outer else "inner", keys, _TRUE))
+    return Snapshot(tables, Plan(tuple(nodes), "pairs", ("ax", "an", "bn"), ()))
+
+
+class SelectedGroupKeyTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_equal_keys_must_identify_the_same_independent_filtered_producer(self):
+        for expected, options in (
+            (True, {}),
+            (True, {"reverse": True}),
+            (False, {"weak": True}),
+            (False, {"other_input": True}),
+            (False, {"other_field": True}),
+            (False, {"partial": True}),
+            (False, {"swap": True}),
+            (False, {"collapse": True}),
+            (False, {"outer": True}),
+        ):
+            with self.subTest(**options):
+                left, right = (_repeated_having(remove=value, **options) for value in (False, True))
+                match = signature_match(left, right, before_evaluation=True, row_bound=10**18,
+                                        schemas=(ValidatedPlan(left).schemas, ValidatedPlan(right).schemas))
+                if expected:
+                    self.assertIsNotNone(match)
+                    self.assertEqual(dict(match.check.facts)["strategy"], "selected_group_keys")
+                else:
+                    self.assertIsNone(match)
+                problem = build_logical_kernel_problem_for_tests(left, right, 2, 10000)
+                self.assertIsNone(problem.proof_method)
+                self.assertEqual(solve(problem, SOLVER, 2, 10000).status,
+                                 "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_two_row_numbers_can_choose_different_keys(self):
+        # Tied peers can receive ordinal two in opposite orders. With
+        # both filters the join may be empty. With one it always has a row.
+        pair = tuple(_repeated_having(remove=value, numbered=True) for value in (False, True))
+        schemas = tuple(ValidatedPlan(s).schemas for s in pair)
+        self.assertIsNone(signature_match(*pair, before_evaluation=True, row_bound=10**18, schemas=schemas))
+        rows = [dict(id=i, part=1, v=0, alt=0) for i in (1, 2)]
+        inputs = {"facts": rows, "measures": rows, "other": []}
+        result = replay_transformation_input(*pair, 2, SOLVER, inputs, observation_snapshot=pair[0], timeout_ms=5000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")

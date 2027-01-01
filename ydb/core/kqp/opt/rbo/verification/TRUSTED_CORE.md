@@ -2123,6 +2123,36 @@ both cases, including NULL, a switched port and an unfiltered use of
 the same union. The proof compares complete signatures after moving
 the filters. It needs no assumption about the observed data.
 
+#### Repeated HAVING tests on the same keys
+
+A grouping emits at most one row per complete key, including a key
+with NULL fields. For an existing group row, its HAVING predicate is
+TRUE precisely when its key occurs in the filtered grouping. The
+[signature builder](rbo_verifier/logical_algebra.py) checks this producer
+again in isolation, using fresh scan occurrences. The producer receives
+the original bound and no facts about consumers. Each reduction must
+be stable independently. The set identity contains the full filtered
+input bag and ordered key expressions. The producer and its original
+multiplicity stay in the surrounding result.
+
+[SelectedGroups](rbo_verifier/selected_groups.py) records membership in
+that set. In a conjunction, positive equalities of matching exact types
+can identify arguments of two such tests. Those equalities stay present.
+The tests coincide only when both the selected sets and all argument
+positions agree. A further grouping can carry a test to its output only
+when the remaining input equalities determine every argument from the
+grouping columns. No argument can be lost when binding the output keys.
+This keeps or rejects a complete group. No filter moves through an outer
+join to its padded side.
+
+The rule excludes subplans, floating schedules, independent window
+choices and conditional producer bounds. The
+[row tests](ut/test_logical_selection.py) distinguish a changed source,
+measure or threshold, a missing or swapped key, a coarser grouping and
+an outer join. With two independent ROW_NUMBER calls over ties, applying
+the filter twice can leave no common key. Applying it once always keeps
+a match on the checked input.
+
 If ordinary comparison fails, the bag proof can check an outer join's
 matched rows alone for a specific consumer. A top-level strict comparison
 in a filter or inner join condition needs its direct column operands to

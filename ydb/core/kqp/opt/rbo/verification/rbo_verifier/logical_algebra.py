@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from enum import Enum
 from typing import Mapping, NamedTuple
 
 from . import decimal, window_lookup
@@ -36,6 +37,7 @@ from .logical_terms import (
     VOID_LITERAL,
 )
 from .row_cardinality import grouping_subset
+from .selected_groups import SelectedGroups
 from .types import (
     DOUBLE, FLOAT_TYPES, INTEGER_TYPES, REFLEXIVE_TYPES, STORED_TEXT_BYTES, STRING_TYPES,
     equality_comparison_compatible, integer_bounds, is_exact_group_type,
@@ -48,6 +50,11 @@ def _direct_membership(left, right):
             and not decimal.is_type(left) and not decimal.is_type(right))
 
 
+class SelectionRule(Enum):
+    UNION_INPUTS = "filter_union_inputs"
+    GROUP_KEYS = "selected_group_keys"
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RewriteRules:
     """Optional normalizations. Trying a rule never establishes equality by itself."""
@@ -56,7 +63,7 @@ class RewriteRules:
     fold_distinct: bool = False
     fold_deviation: bool = False
     fold_partition_joins: bool = False
-    distribute_selection: bool = False
+    selection: SelectionRule | None = None
     padding_consumers: Mapping[str, frozenset[str]] | None = None
     match_scalar_errors: bool = False
     pick_scalar: bool = False
@@ -270,6 +277,13 @@ class _Algebra:
                  premises=RecordedInputs(), joint_reductions=None, formal_bindings=None, inputs_only=False):
         if snapshot.stage_graph is not None:
             raise OutsideAlgebra
+        if rules.selection is SelectionRule.GROUP_KEYS and (
+                not before_evaluation or schemas is None or snapshot.plan.subplans or snapshot.semantic_mode is not None
+                or inputs_only or joint_reductions is not None or premises != RecordedInputs()
+                or any(isinstance(n, Project) and n.logical_window for n in snapshot.plan.nodes)):
+            # A separately evaluated HAVING must define a fixed set of
+            # keys, independent of all choices made by the consumer.
+            raise OutsideAlgebra
         if rules.fold_partition_joins:
             snapshot, schemas = window_lookup.share_full_scans(snapshot, schemas)
         self.snapshot = snapshot
@@ -322,6 +336,8 @@ class _Algebra:
         # distinguishes exactly 10**35 from larger absolute bounds.
         inputs = sum(len(plan_node_inputs(n)) for n in self.nodes.values())
         self.remaining_visits = max(128, 8 * max(len(self.nodes), 1 + inputs))
+        self.selected = (SelectedGroups(self.intern, self.conditions)
+                         if rules.selection is SelectionRule.GROUP_KEYS else None)
 
     def _signature(self, root: LogicalRows) -> ResultSignature:
         return ResultSignature(
@@ -475,7 +491,12 @@ class _Algebra:
         raise OutsideAlgebra
 
     def normalized(self, rows: LogicalRows) -> LogicalRows:
-        return self.terms.normalize_equalities(rows) if len(rows.predicates) >= 2 else rows
+        if len(rows.predicates) < 2:
+            return rows
+        rows = self.terms.normalize_equalities(rows)
+        if self.selected is not None:
+            rows = replace(rows, predicates=self.selected.normalize(rows.predicates))
+        return rows
 
     def record_factor(self, node, rows: LogicalRows, maximum: int) -> None:
         # Fixing a union, outer join or group row fixes each of its fields.
@@ -726,8 +747,28 @@ class _Algebra:
         rows = replace(source, columns={c.output: project(c.expression) for c in node.columns})
         return self.normalized(rows)
 
+    def _selected_keys(self, node: Filter, columns) -> int | None:
+        if self.selected is None:
+            return None
+        group = self.nodes[node.input]
+        if (not isinstance(group, Aggregate) or not group.keys or group.phase != "undefined" or group.distinct_all
+                or expression_columns(node.predicate).issubset(group.keys)
+                or not all(self.schemas[group.id][k].type in REFLEXIVE_TYPES for k in group.keys)
+                or not _total_probe_expression(node.predicate, decimal_arithmetic=True)):
+            return None
+        # A fresh numbering starts at this producer. Equal sets need
+        # independently stable reductions, with no facts about consumers.
+        producer = _Algebra(self.snapshot, self.intern, before_evaluation=True,
+                            row_bound=self.row_bound, schemas=self.schemas, inputs_only=True)
+        producer.remaining_visits = self.remaining_visits
+        selected = producer.visit(node.id)
+        self.remaining_visits = producer.remaining_visits
+        if producer.scalar_errors or producer.running_windows or producer.picked_row is not None:
+            raise OutsideAlgebra
+        return self.selected.membership(selected, columns, group.keys)
+
     def filter_rows(self, node: Filter) -> LogicalRows:
-        if (self.rules.distribute_selection and node.id not in self.bindings
+        if (self.rules.selection is SelectionRule.UNION_INPUTS and node.id not in self.bindings
                 and isinstance(source_node := self.nodes[node.input], UnionAll) and not source_node.ordered
                 and _total_probe_expression(node.predicate)):
             self._charge_visit()
@@ -735,8 +776,9 @@ class _Algebra:
         source = self.visit(node.input, required=self.rules.required_columns(node.id))
         source.bag()
         source, columns = self.bind_subplans(node, source)
-        rows = replace(source, predicates=source.predicates | self.terms.conjuncts(node.predicate, columns),
-                       exactly_one=False)
+        test = self._selected_keys(node, columns)
+        conditions = self.terms.conjuncts(node.predicate, columns) if test is None else frozenset((test,))
+        rows = replace(source, predicates=source.predicates | conditions, exactly_one=False)
         return self.normalized(rows)
 
     def union_rows(self, node: UnionAll, selection: Expr | None = None) -> LogicalRows:
@@ -1171,6 +1213,7 @@ class _Algebra:
             if not isinstance(kind, GroupKind):
                 raise OutsideAlgebra
         arguments = source.columns
+        selected = ()
         if schedule is not None:
             # All lanes see the same row at each visit. Keep the complete
             # unlifted input bag, with every field bound to the same
@@ -1196,8 +1239,10 @@ class _Algebra:
             # produces a row, so no input predicate moves across it.
             domain, moved = self.conditions.separate(
                 source.bag(), keys.intersection(self.conditions.equality_types),
-                choices=self.rules.distribute_selection,
+                choices=self.rules.selection is SelectionRule.UNION_INPUTS,
             )
+            if self.selected is not None:
+                domain, selected = self.selected.separate(domain, keys)
             # Only identify two uses of the relaxed aggregate when both
             # endpoint paths independently established that every group fails HAVING.
             group = self.intern((kind.value, domain, keys))
@@ -1271,6 +1316,8 @@ class _Algebra:
                 raise OutsideAlgebra
         lifted = (self.terms.projected_predicates(moved, {source.columns[name]: group_key(name) for name in node.keys})
                   if moved else frozenset())
+        if selected:
+            lifted |= self.selected.project(selected, {source.columns[name]: group_key(name) for name in node.keys})
         rows = LogicalRows(frozenset((group,)), lifted, columns, source.max_rows if keys else 1, exactly_one=not keys)
         if self.before_evaluation and keys:
             rows = replace(rows, max_rows=self.counts.group_bound(source.max_rows, keys, source.predicates))
