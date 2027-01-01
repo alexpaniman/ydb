@@ -216,6 +216,29 @@ class LogicalJoinSearchTest(unittest.TestCase):
         self.assertEqual({row["amount"] for row in result["witness"]["sales"]}, {100, 300})
         self.assertEqual(len(result["witness"]["days"]), 2)
 
+    def test_dropping_the_group_key_needs_two_different_teams(self):
+        from dataclasses import replace
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
+
+        before = self._group_comparison(True)
+        nodes = tuple(replace(n, kind="cross", keys=()) if n.id == "attach" else n for n in before.plan.nodes)
+        after = replace(before, plan=replace(before.plan, nodes=nodes))
+        pair = before, after
+        with mock.patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as calls:
+            result = self.check(bound=2, pair=pair)
+        self.assertIn("joined_group", [call.args[4].name for call in calls.call_args_list])
+        self.assertEqual(result["status"], "COUNTEREXAMPLE")
+        witness = result["witness"]
+        self.assertEqual({row["amount"] for row in witness["sales"]}, {100, 300})
+        self.assertEqual({row["id"] for row in witness["teams"]}, {1, 2})
+        self.assertEqual(len({row["team"] for row in witness["teams"]}), 2)
+
+        # The suggested integers cannot satisfy this domain. A failed
+        # search must leave the complete comparison available.
+        limited = self.check("--integer-range", "teams.id=8..9", bound=2, pair=pair)
+        self.assertEqual(limited["status"], "COUNTEREXAMPLE")
+        self.assertEqual({row["id"] for row in limited["witness"]["teams"]}, {8, 9})
+
     def test_incompatible_filters_on_lookup_aliases_keep_room_for_both_rows(self):
         from dataclasses import replace
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr

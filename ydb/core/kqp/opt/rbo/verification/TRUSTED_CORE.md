@@ -5601,6 +5601,9 @@ second reduction. Try two distinct Decimal
 amounts and a NULL integer grouping column on a singleton table.
 The [group comparison test](ut/test_cli_budget.py) distinguishes
 ordinary equality from NULL-safe equality when reattaching a mean.
+With more than two varying inputs, try distinct leading integer keys
+on each pair of rows. This can expose a dropped grouping key when two
+different groups have different means.
 The sample retains all predicates, hidden keys and input constraints.
 Its suggested NULLs and amounts occur only in a search for a mismatch.
 

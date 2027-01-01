@@ -428,22 +428,28 @@ def _can_sample_rows(problem: Problem) -> bool:
             and sum(map(len, problem.witness.values())) <= 256)
 
 
-def _paired_amounts(tables, visible) -> smt.Term | None:
+def _paired_amounts(tables, visible, *, separate_keys: bool) -> smt.Term | None:
     """Two distinct totals can differ from their shared mean.
 
     Try small positive amounts. Allow a NULL grouping column in a
     singleton table to expose a changed key when reattaching the mean.
-    Leave text, integer payloads and unused storage fields free.
+    For several varying inputs, try 1 and 2 as the first required
+    integer in each row. This can give the same join two distinct
+    groups. Leave other integer payloads and hidden storage keys free.
     """
     pins = []
     amounts = False
     for table in tables:
         for i, row in enumerate(table):
             pins.append(row.present)
+            first = separate_keys and len(table) == 2
             for cell in row.cells.values():
                 if cell.value not in visible:
                     continue
-                if cell.type in INTEGER_TYPES and cell.is_null != smt.FALSE:
+                if first and cell.type in INTEGER_TYPES and cell.is_null == smt.FALSE:
+                    first = False
+                    pins.append(smt.eq(cell.value, smt.int_value(i + 1)))
+                elif cell.type in INTEGER_TYPES and cell.is_null != smt.FALSE:
                     pins.append(cell.is_null if len(table) == 1 else smt.not_(cell.is_null))
                 elif len(table) == 2 and (dtype := decimal.parse_type(cell.type)) and dtype.integral_digits:
                     amounts = True
@@ -463,12 +469,12 @@ def joined_group(problem: Problem) -> smt.Term | None:
     if not _can_sample_rows(problem) or len(problem.witness) < 2:
         return None
     sizes = sorted(len(rows) for rows in problem.witness.values() if len(rows) > 1)
-    paired = sizes == [2, 2] and len(problem.witness) > 2
+    paired = len(problem.witness) > 2 and 2 <= len(sizes) <= MAX_PAGE_SAMPLE // 2 and sizes[-1] == 2
     if not paired and (not sizes or not 3 <= sizes[-1] <= MAX_PAGE_SAMPLE or sizes[:-1] not in ([], [2])):
         return None
     visible = _visible_inputs(problem)
     if paired:
-        return _paired_amounts(problem.witness.values(), visible)
+        return _paired_amounts(problem.witness.values(), visible, separate_keys=len(sizes) > 2)
     pins = [row.present for table in problem.witness.values() for row in table]
     for table in problem.witness.values():
         for i, row in enumerate(table):
