@@ -5677,18 +5677,24 @@ class ConstructionAuditBoundTest(unittest.TestCase):
             ).root()
 
     def test_grouped_distinct_computes_one_equality_per_input_pair(self):
-        cases = ((grouped_count_distinct_snapshot(), 3, 8, 3),
-                 (grouped_count_distinct_snapshot(), 4, 16, 6),
-                 (duplicated_grouped_aggregate_snapshot("count", distinct=True), 2, 11, 6))
-        for snapshot, row_count, cap, expected_pairs in cases:
+        cases = ((grouped_count_distinct_snapshot(), 3, 8, 1),
+                 (grouped_count_distinct_snapshot(), 4, 16, 1),
+                 (duplicated_grouped_aggregate_snapshot("count", distinct=True), 2, 11, 2))
+        for snapshot, row_count, cap, copies in cases:
             script = smt.Script()
-            evaluator = RelationEvaluator(snapshot, Database(snapshot, row_count, script), ScalarEncoder(script))
+            database = Database(snapshot, row_count, script)
+            evaluator = RelationEvaluator(snapshot, database, ScalarEncoder(script))
+            # The encoder also compares grouping keys. Count only the
+            # DISTINCT argument, including occurrences repeated by UNION ALL.
+            values = [row.values["x"] for row in database.relations["A"].rows] * copies
+            expected = Counter(frozenset((x, y)) for i, x in enumerate(values) for y in values[:i])
             with (
                 mock.patch.object(construction, "MAX_RELATION_ROW_PAIRS", cap),
                 mock.patch.object(evaluator.scalar, "aggregate_equal", wraps=evaluator.scalar.aggregate_equal) as equal,
             ):
                 evaluator.root()
-                self.assertEqual(equal.call_count, expected_pairs)
+                observed = Counter(frozenset((x, y)) for (x, y), _ in equal.call_args_list if x in values or y in values)
+                self.assertEqual(observed, expected)
 
 
 class AggregateConcreteDifferentialTest(unittest.TestCase):
