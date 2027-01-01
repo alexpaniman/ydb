@@ -146,6 +146,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/terminal_order.py
     rbo_verifier/text_bounds.py
     rbo_verifier/text_facts.py
+    rbo_verifier/text_predicates.py
     rbo_verifier/types.py
     rbo_verifier/unwrap_guard.py
     rbo_verifier/unwrap_timing.py

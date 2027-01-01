@@ -236,7 +236,7 @@ class Encoder:
         self._floating_equal = floating.equal_via_float if align_float_casts else floating.equal
         self._opaque: dict[tuple[object, ...], _OpaqueFunctions] = {}
         self.text_functions: dict[str, smt.Function] = {}
-        self.date_literals: set[int] = set()
+        self.text_literals = text_facts.Literals()
         self.text_size_exclusions = text_size_exclusions
         self._stable_pickle = stable_pickle.Kernel(script)
         self._checked_concat_failure: dict[tuple[object, ...], smt.Function] = {}
@@ -817,12 +817,17 @@ class Encoder:
             arg, = args
             count = text_facts.codepoints(self.script, self.text_functions, arg.value, arg.is_null)
             return Value("Uint64", arg.is_null, count)
-        if name == "Unicode.Substring":
+        if name in {"Substring", "Unicode.Substring"}:
             text, offset, length = args
+            limit = 2**64 - 1 if name == "Unicode.Substring" else 2**32 - 1
             start = smt.ite(offset.is_null, smt.ZERO, offset.value)
-            size = smt.ite(length.is_null, smt.int_value(2**64 - 1), length.value)
-            part = text_facts.unicode_slice(self.script, self.text_functions, text.value, start, size, text.is_null)
-            return Value("Utf8", text.is_null, part, max_text_bytes=text.max_text_bytes)
+            size = smt.ite(length.is_null, smt.int_value(limit), length.value)
+            part = text_facts.substring(self.script, self.text_functions, name, text.value, start, size, text.is_null)
+            self.text_literals.record_slice(name, text.value, start, size)
+            max_bytes = text.max_text_bytes
+            if name == "Substring" and size.operation == "int":
+                max_bytes = size.atom if max_bytes is None else min(size.atom, max_bytes)
+            return Value(expression.result_type, text.is_null, part, max_text_bytes=max_bytes)
         if name == "FormatInteger":
             text = text_facts.format_integer(self.script, self.text_functions, args[0].value, args[0].is_null)
             return Value(expression.result_type, args[0].is_null, text, max_text_bytes=MAX_FORMATTED_INTEGER_BYTES)
@@ -866,15 +871,9 @@ class Encoder:
                     raise smt.SmtError("Concat may exceed the MiniKQL ui32 result length")
                 self.text_size_exclusions[failure] = None
             return result
-        elif name == "Substring":
-            max_bytes = args[0].max_text_bytes
-            length = expression.args[2]
-            if length.kind == "literal":
-                max_bytes = length.value if max_bytes is None else min(length.value, max_bytes)
-            terms[1] = smt.ite(args[1].is_null, smt.ZERO, terms[1])
-            terms[2] = smt.ite(args[2].is_null, smt.int_value(2**32-1), terms[2])
-            missing = args[0].is_null
         elif name in {"ParseDate", "ParseTimestamp"}:
+            if name == "ParseDate":
+                self.text_literals.parsed_dates[terms[0]] = None
             valid = name + ":valid"
             if valid not in self.text_functions:
                 self.text_functions[valid] = self.script.fresh_function(valid, [smt.INT], smt.BOOL)
@@ -885,6 +884,8 @@ class Encoder:
             self.text_functions[name] = self.script.fresh_function(f"byte_text:{name}", [smt.INT] * len(terms),
                                                                    smt_sort(expression.result_type))
         result = self.text_functions[name](*terms)
+        if len(terms) == 2:
+            self.text_literals.predicates.record(name, terms[0], expression.args[1].value)
         if name in TOTAL_TEXT_PREDICATES:
             # RE2 predicates and the simple ILIKE kernels return false on NULL.
             return Value(BOOL, smt.FALSE, smt.and_(smt.not_(missing), result))
@@ -1131,11 +1132,11 @@ class Encoder:
             if self.binary64 is None or type(value) is not int or not 0 <= value < 1 << 32:
                 raise smt.SmtError("Float literal requires explicit binary64 mode and a 32-bit payload")
             return smt.int_value(value)
-        if scalar_type == "Date" and len(self.date_literals) < 6:
+        if scalar_type == "Date" and len(self.text_literals.days) < 6:
             # Seed concrete parser inputs only if this comparison also
             # contains a byte-to-Date conversion.
             assert type(value) is int
-            self.date_literals.add(value)
+            self.text_literals.days.add(value)
         if scalar_type in STRING_TYPES:
             assert isinstance(value, str)
             return self.script.string_atom(value)

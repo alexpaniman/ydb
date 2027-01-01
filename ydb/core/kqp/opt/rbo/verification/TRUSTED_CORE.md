@@ -376,6 +376,23 @@ byte length. Taking all code points returns the source. Otherwise the
 content can remain abstract, shared across calls with the same source
 and clipped bounds.
 
+The byte `Substring` [builtin](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_substring.cpp)
+uses Uint32 offsets and lengths with the same defaults. It clips against
+the number of [bytes](../../../../../../yql/essentials/minikql/mkql_string_util.cpp).
+Zero bytes identify the empty string. Each present, non-NULL stored
+input gives `Size` and both slicing operations a common upper bound on
+the byte count. No storage limit is imposed on the payload of an absent
+row or a NULL field.
+
+For four constant offset and length pairs the checker tries concrete
+sources and fixes the result on each representable pair. The example
+generator may prefix a literal with enough padding to reach an offset of
+up to 16. The checker slices the actual source and records its length
+and normalized bounds. A byte cut can leave an invalid UTF-8 sequence.
+Such a result retains its exact byte count and no literal content fact.
+The [tests](ut/test_string_proof.py) cover split characters, maximum
+unsigned indices, NULL defaults and equality with a complete slice.
+
 `Unicode::Strip` can only remove characters. `Unicode::ReplaceAll`
 uses [SubstGlobal](../../../../../../util/string/subst.cpp), which
 skips empty patterns and replaces non-overlapping occurrences.
@@ -633,7 +650,7 @@ a full match. With both anchors the accepted grammar forces a full match,
 so both calls can use the same predicate. The end anchor requires the
 actual end of input, including after a final newline.
 
-For known byte pairs the [literal constraints](rbo_verifier/text_facts.py)
+For known byte pairs the [literal constraints](rbo_verifier/text_predicates.py)
 use a forward scan over reachable input positions. The [YQL UDF](../../../../../../yql/essentials/udfs/common/re2/re2_udf.cpp)
 chooses the encoding from the pattern. An ASCII pattern consumes bytes
 even on Utf8 input. Other accepted patterns consume Unicode code points
@@ -655,7 +672,7 @@ single characters respectively, and requires a full match. On this domain
 there is no newline to distinguish dot modes. ASCII lowercasing of both
 arguments suffices for case-insensitive matches.
 
-The [literal facts](rbo_verifier/text_facts.py) have a separate budget
+The [literal facts](rbo_verifier/text_predicates.py) share the RE2 budget
 of one million input and pattern position pairs. Unchecked pairs keep
 the original deterministic functions. An example string and its
 case-swapped variant serve only as candidate inputs.
@@ -673,7 +690,7 @@ share this contract.
 The [scalar model](rbo_verifier/scalar.py) gives equality, prefix, suffix
 and containment separate deterministic functions. Each returns false on
 SQL NULL, so negation returns true. Only the needle is canonicalized.
-For literal pairs the [byte facts](rbo_verifier/text_facts.py) fold A–Z
+For literal pairs the [byte facts](rbo_verifier/text_predicates.py) fold A–Z
 on both sides. The [prefix, suffix and equality helpers](../../../../../../util/string/ascii.h)
 compare lengths and use `strnicmp`. This assumes the ASCII case mapping
 of the C locale. Excluding NUL from the needle makes a zero in the
@@ -784,8 +801,11 @@ a failing group unprobed, that candidate cannot establish a difference.
   and [byte facts](rbo_verifier/text_facts.py) below. Every actual execution on the decoded input
   admits such a ranking by the [string order argument](rbo_verifier/string_order.py).
   Other inputs can share this ranking, which can make confirmation harder.
-* For text calls, first try assigning one of the 16 shortest literals or NULL to
-  string fields and parameters. If needed, try unrestricted inputs, then
+* For text calls, first try up to 32 short literals or NULL. For dates
+  and slices use the input examples of the corresponding operation when
+  available. A conditional expression can pass these suggestions to
+  either value arm. Its condition gets no suggestions from the result.
+  If needed, try unrestricted inputs, then
   change a direct input comparison with a literal. The new value must be
   non-NULL and its row must be present. Otherwise the solver could change
   a hidden payload without changing the database. This last search skips
@@ -807,12 +827,15 @@ verdict stays `UNKNOWN`. SAT or a timeout continues the search with
 the original replay obligation and all schedules free. This preliminary
 query receives at most two seconds and a quarter of the remaining budget.
 
-The [byte facts](rbo_verifier/text_facts.py) use up to 16 literal atoms
-of at most 1,024 code points each. This bounds pairwise checks at 256 per
-function. Each atom has known UTF-8 bytes, even for a `String` constant.
-Use those bytes for length, validity, prefix, suffix and containment tests.
-Fix a concatenated result only when its bytes also appear in the selected
-set. Skipping literals admits extra interpretations. A representative
+The [concatenation facts](rbo_verifier/text_facts.py) use up to 16
+literal atoms of at most 1,024 code points each. Fix a concatenated
+result only when its bytes also appear in the selected set. The
+[predicate checker](rbo_verifier/text_predicates.py) collects up to 16
+actual predicate and needle pairs, plus up to 16 literal alternatives for
+each dynamic byte predicate. Examples can combine several fragments
+from the same operand, including a mix of LIKE and containment checks.
+Each checked truth value comes from evaluating the two concrete byte
+strings. Skipping a pair admits extra interpretations. A representative
 chosen to display a string rank supplies no such facts.
 
 For `ValidateUtf8`, every present, non-NULL `Utf8` cell and every

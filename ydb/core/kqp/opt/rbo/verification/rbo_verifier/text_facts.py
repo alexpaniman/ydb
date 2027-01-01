@@ -9,17 +9,14 @@ from datetime import date, datetime, timedelta
 from itertools import islice
 from typing import Mapping
 
-from . import floating, regexp, smt
-from .types import ASCII_CASE, MAX_DATE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT, is_ascii_needle
+from . import floating, smt, text_predicates
+from .types import ASCII_CASE, MAX_DATE, MAX_FORMATTED_INTEGER_BYTES, MAX_TIMESTAMP, MICROS_PER_UNIT
 
 
-# Binary tables cost at most 256 applications per function. Leaving out a
+# The Concat table costs at most 256 applications. Leaving out a
 # literal gives the solver more freedom and cannot manufacture a proof.
 _MAX_ATOMS = 16
 _MAX_CHARS = 1024
-_PREDICATES = {"StartsWith": bytes.startswith, "EndsWith": bytes.endswith, "StringContains": bytes.__contains__}
-_ASCII_PREDICATES = {"StartsWithIgnoreCase": bytes.startswith, "EndsWithIgnoreCase": bytes.endswith,
-                     "StringContainsIgnoreCase": bytes.__contains__, "EqualsIgnoreCase": bytes.__eq__}
 
 
 def integer_literal(data: bytes) -> int | None:
@@ -149,24 +146,121 @@ def codepoints(script: smt.Script, functions: dict[str, smt.Function], text: smt
     return count
 
 
-def unicode_slice(script: smt.Script, functions: dict[str, smt.Function], source: smt.Term, offset: smt.Term,
-                  length: smt.Term, missing: smt.Term) -> smt.Term:
-    """SubstrUTF8 skips twice. Adding offset and length in Uint64 would wrap."""
-    n = codepoints(script, functions, source, missing)
+def substring(script: smt.Script, functions: dict[str, smt.Function], name: str, source: smt.Term,
+              offset: smt.Term, length: smt.Term, missing: smt.Term) -> smt.Term:
+    """Clip the offset first. Adding an unsigned offset and length could wrap."""
+    size = length_function(script, functions)
+    unicode = name == "Unicode.Substring"
+    n = codepoints(script, functions, source, missing) if unicode else size(source)
     start = smt.ite(smt.lt(offset, n), offset, n)
     remaining = smt.sub(n, start)
     taken = smt.ite(smt.lt(length, remaining), length, remaining)
-    name = "Unicode.Substring"
     if name not in functions:
         functions[name] = script.fresh_function(name, [smt.INT] * 3, smt.INT)
     part = functions[name](source, start, taken)
     script.register_string_term(part)
-    size = length_function(script, functions)
-    valid = smt.and_(smt.eq(codepoints(script, functions, part, missing), taken),
-                     smt.not_(smt.lt(size(source), size(part))),
-                     smt.or_(smt.lt(taken, n), smt.eq(part, source)))
+    if unicode:
+        valid = smt.and_(smt.eq(codepoints(script, functions, part, missing), taken),
+                         smt.not_(smt.lt(size(source), size(part))))
+    else:
+        # The result can cut through a code point. Use byte counts only.
+        empty = script.string_atom("")
+        valid = smt.and_(smt.not_(smt.lt(n, smt.ZERO)), smt.lt(n, smt.int_value(2**32)),
+                         smt.eq(smt.eq(n, smt.ZERO), smt.eq(source, empty)),
+                         smt.eq(size(part), taken), smt.eq(smt.eq(taken, smt.ZERO), smt.eq(part, empty)))
     script.assert_choice_invariant(smt.or_(missing, valid))
+    script.assert_choice_invariant(smt.or_(missing, smt.lt(taken, n), smt.eq(part, source)))
     return part
+
+
+class Literals:
+    """Collect a bounded sample of actual call arguments before sealing the order."""
+
+    def __init__(self):
+        self.predicates = text_predicates.Predicates()
+        self.days: set[int] = set()
+        self.parsed_dates: dict[smt.Term, None] = {}
+        self._slices: dict[tuple[str, int, int], dict[smt.Term, None]] = {}
+        self.samples: dict[smt.Term, tuple[smt.Term, ...]] = {}
+        self._stored_widths: dict[smt.Term, int] = {}
+
+    def record_storage(self, cell):
+        """Keep the original payload. A later projection may be conditional."""
+        width = cell.max_text_bytes
+        if width is not None:
+            self._stored_widths[cell.value] = min(width, self._stored_widths.get(cell.value, width))
+
+    def record_slice(self, name, source, offset, count):
+        if offset.operation == count.operation == "int":
+            key = name, offset.atom, count.atom
+            if len(self._slices) < 4 or key in self._slices:
+                self._slices.setdefault(key, {})[source] = None
+
+    def _suggest(self, sources, inputs):
+        """Offer examples only to direct inputs. Never restrict a proof or a replay."""
+        choices = tuple(dict.fromkeys(inputs))
+        if not choices:
+            return
+        # A join can guard an input payload with a conditional. Follow
+        # only the alternatives, never columns in the join condition.
+        pending, seen = list(sources), set()
+        while pending and len(seen) < 1024:
+            source = pending.pop()
+            if source in seen:
+                continue
+            seen.add(source)
+            if source.operation == "ite":
+                pending.extend(source.arguments[1:])
+            elif source.operation == "symbol":
+                self.samples.setdefault(source, choices)
+
+    def _slice_facts(self, script, functions):
+        if not self._slices:
+            return
+        script.string_atom("ab")
+        samples = list(islice(script.literal_atoms(), _MAX_ATOMS))
+        for (name, offset, count), sources in self._slices.items():
+            inputs = []
+            for text, _ in samples:
+                if len(text) > _MAX_CHARS:
+                    continue
+                # A WHERE clause may compare the slice with this literal.
+                # Try placing it at the requested offset in an input.
+                examples = (text, "x" * offset + text) if 0 < offset <= 16 else (text,)
+                for example in examples:
+                    atom = self._slice_pair(script, functions, name, example, offset, count)
+                    if atom is not None:
+                        inputs.append(atom)
+            self._suggest(sources, inputs)
+
+    @staticmethod
+    def _slice_pair(script, functions, name, text, offset, count):
+        value = text if name == "Unicode.Substring" else text.encode("utf-8")
+        start = min(offset, len(value))
+        taken = min(count, len(value) - start)
+        result = value[start:start + taken]
+        if isinstance(result, bytes):
+            try:
+                result = result.decode("utf-8")
+            except UnicodeDecodeError:
+                # The order universe names UTF-8 literals only.
+                return
+        atom = script.string_atom(text)
+        # The symbolic call normalizes its indices against this length.
+        # Pin that length even if the atom fell outside the unary fact table.
+        length = functions["Unicode.GetLength" if name == "Unicode.Substring" else "byte_length"]
+        script.assert_global(smt.eq(length(atom), smt.int_value(len(value))))
+        call = functions[name](atom, smt.int_value(start), smt.int_value(taken))
+        script.assert_global(smt.eq(call, script.string_atom(result)))
+        return atom
+
+    def constrain(self, script, functions, tables, parameters):
+        _constrain_inputs(script, functions, tables, parameters, self._stored_widths)
+        if "ParseDate" in functions:
+            self._suggest(self.parsed_dates, _date_facts(script, functions, self.days))
+        self._slice_facts(script, functions)
+        self.predicates.constrain(script, functions)
+        constrain_literals(script, functions)
 
 
 def concat(script: smt.Script, functions: dict[str, smt.Function], left: smt.Term, right: smt.Term,
@@ -191,83 +285,22 @@ def concat(script: smt.Script, functions: dict[str, smt.Function], left: smt.Ter
     return result
 
 
-def _regexp_facts(script, functions):
-    """Constrain only known byte pairs and cap the total matching work."""
-    calls = [(functions[name], name == "Re2.Match") for name in regexp.OPERATIONS if name in functions]
-    if not calls:
-        return
-    patterns = []
-    for text, term in islice(script.literal_atoms(), _MAX_ATOMS):
-        if (pattern := regexp.parse(text)) is not None:
-            patterns.append((pattern, term))
-    for pattern, _ in patterns[:4]:
-        # A newline outside the match distinguishes Grep from Match
-        # even if a leading or trailing .* could absorb other bytes.
-        example = pattern.example()
-        script.string_atom(example)
-        script.string_atom(example + "\n")
-        script.string_atom("\n" + example)
-    remaining = 1_000_000
-    for text, left in islice(script.literal_atoms(), _MAX_ATOMS):
-        if len(text) > _MAX_CHARS:
-            continue
-        data = text.encode("utf-8")
-        for pattern, right in patterns:
-            remaining -= (1 + len(data)) * (1 + len(pattern.atoms)) * len(calls)
-            if remaining < 0:
-                return
-            for fn, full in calls:
-                result = pattern.matches(data, full=full)
-                script.assert_global(smt.eq(fn(left, right), smt.bool_value(result)))
-
-
-def _like_facts(script, functions):
-    """Constrain compiled LIKE and ILIKE only on known printable ASCII pairs."""
-    calls = [(functions[name], name == "ILike") for name in ("Like", "ILike") if name in functions]
-    if not calls:
-        return
-    patterns = []
-    for text, term in islice(script.literal_atoms(), _MAX_ATOMS):
-        pattern = regexp.parse_like(text)
-        if pattern is not None:
-            patterns.append((term, pattern, regexp.parse_like(text.lower())))
-    examples = [pattern.example() for _, pattern, _ in patterns[:4]]
-    for example in examples:
-        script.string_atom(example)
-        script.string_atom(example.swapcase())
-    # One row may have to satisfy two predicates in a conjunction. These
-    # are only literal candidates. Match each one against the actual regex.
-    for i, example in enumerate(examples):
-        for other in examples[:i]:
-            script.string_atom(example + other)
-    remaining = 1_000_000
-    for text, left in islice(script.literal_atoms(), _MAX_ATOMS):
-        if len(text) > _MAX_CHARS or not text.isascii() or not text.isprintable():
-            continue
-        data = text.encode("ascii")
-        for right, exact, folded in patterns:
-            remaining -= (1 + len(data)) * (1 + len(exact.atoms)) * len(calls)
-            if remaining < 0:
-                return
-            for fn, insensitive in calls:
-                result = folded.matches(data.lower(), full=True) if insensitive else exact.matches(data, full=True)
-                script.assert_global(smt.eq(fn(left, right), smt.bool_value(result)))
-
-
 def _date_facts(script, functions, days):
     """FromString<Date> parses canonical ISO days and rejects empty bytes.
 
     Do not infer the result for other spellings, timestamps or invalid
     calendar dates. Even a concrete noncanonical string stays abstract.
     """
-    if "ParseDate" not in functions:
-        return
     valid, value = functions["ParseDate:valid"], functions["ParseDate"]
     epoch = date(1970, 1, 1)
-    script.assert_global(smt.not_(valid(script.string_atom(""))))
+    empty = script.string_atom("")
+    script.assert_global(smt.not_(valid(empty)))
+    inputs = [empty]
+    atoms = dict(islice(script.literal_atoms(), _MAX_ATOMS))
     for day in sorted({0, MAX_DATE - 1, *days}):
-        script.string_atom((epoch + timedelta(days=day)).isoformat())
-    for text, term in islice(script.literal_atoms(), _MAX_ATOMS):
+        text = (epoch + timedelta(days=day)).isoformat()
+        atoms[text] = script.string_atom(text)
+    for text, term in atoms.items():
         if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
             continue
         try:
@@ -277,33 +310,40 @@ def _date_facts(script, functions, days):
         if 0 <= index < MAX_DATE:
             script.assert_global(valid(term))
             script.assert_global(smt.eq(value(term), smt.int_value(index)))
+            inputs.append(term)
+    return inputs
 
 
-def constrain_utf8_inputs(script: smt.Script, functions: Mapping[str, smt.Function], tables, parameters) -> None:
-    """A byte string equal to a present Utf8 input must pass validation.
+def _constrain_inputs(script, functions, tables, parameters, stored_widths):
+    """Only live storage cells establish facts about the shared byte functions.
 
-    An arbitrary rank can stand for invalid bytes, even though its printable
-    witness representative is valid UTF-8. Only constrain the typed sources.
+    A String equal to a present Utf8 value must pass validation. In contrast,
+    a printable witness representative does not establish UTF-8 validity.
+    Size, byte slicing and concatenation also share the same actual length.
     """
     valid = functions.get("ValidateUtf8")
-    if valid is None:
+    size = functions.get("byte_length")
+    if valid is None and size is None:
         return
     for rows in tables.values():
         for row in rows:
             for cell in row.cells.values():
-                if cell.type == "Utf8":
+                if valid is not None and cell.type == "Utf8":
                     script.assert_global(smt.or_(smt.not_(row.present), cell.is_null, valid(cell.value)))
-    for value in parameters.values():
-        if value.type == "Utf8":
-            script.assert_global(smt.or_(value.is_null, valid(value.value)))
+                width = stored_widths.get(cell.value, cell.max_text_bytes)
+                if width is not None and size is not None:
+                    n = size(cell.value)
+                    fits = smt.and_(smt.not_(smt.lt(n, smt.ZERO)), smt.lt(n, smt.int_value(width + 1)))
+                    script.assert_global(smt.or_(smt.not_(row.present), cell.is_null, fits))
+    if valid is not None:
+        for value in parameters.values():
+            if value.type == "Utf8":
+                script.assert_global(smt.or_(value.is_null, valid(value.value)))
 
 
-def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function], *, date_literals=()) -> None:
+def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]) -> None:
     """Constrain deterministic functions on a small set of exact byte arguments."""
     cases = [name for name in ASCII_CASE if name in functions]
-    _regexp_facts(script, functions)
-    _like_facts(script, functions)
-    _date_facts(script, functions, date_literals)
     # Provide concrete witness candidates even for plans without literals.
     # Other byte values remain in the model as order representatives.
     if "Integer:value" in functions:
@@ -313,15 +353,6 @@ def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]
     if cases:
         for example in ("aB", "ab", "AB", "Ab"):
             script.string_atom(example)
-    ascii_predicates = [(functions[name], test) for name, test in _ASCII_PREDICATES.items() if name in functions]
-    if len(ascii_predicates) > 1:
-        # All four operations agree on the needle itself. Extend either
-        # end to distinguish a changed anchor even for repeated letters.
-        needles = (s for s, _ in script.literal_atoms() if len(s) < _MAX_CHARS and is_ascii_needle(s))
-        for needle in list(islice(needles, 4)):
-            marker = next(c for c in "xyz" if c not in (needle[0] + needle[-1]).lower())
-            script.string_atom(marker + needle)
-            script.string_atom(needle + marker)
     atoms = {}
     for text, term in script.literal_atoms():
         if len(text) <= _MAX_CHARS:
@@ -329,7 +360,6 @@ def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]
             if len(atoms) == _MAX_ATOMS:
                 break
 
-    predicates = [(functions[name], test) for name, test in _PREDICATES.items() if name in functions]
     concat = functions.get("Concat")
     for data, left in atoms.items():
         if "Integer:value" in functions:
@@ -345,16 +375,10 @@ def constrain_literals(script: smt.Script, functions: Mapping[str, smt.Function]
         if "ValidateUtf8" in functions:
             # Every literal was validated by string_atom, even for String.
             script.assert_global(functions["ValidateUtf8"](left))
-        if not (predicates or ascii_predicates or concat):
+        if concat is None:
             continue
         for suffix, right in atoms.items():
-            for predicate, test in predicates:
-                script.assert_global(smt.eq(predicate(left, right), smt.bool_value(test(data, suffix))))
-            if ascii_predicates and is_ascii_needle(suffix):
-                # Fold ASCII bytes only, even when the input column is Utf8.
-                for predicate, test in ascii_predicates:
-                    script.assert_global(smt.eq(predicate(left, right), smt.bool_value(test(data.lower(), suffix.lower()))))
-            if concat is not None and (result := atoms.get(data + suffix)) is not None:
+            if (result := atoms.get(data + suffix)) is not None:
                 # All selected pairs fit in ui32. Never guess a rank for
                 # a result outside the literal set.
                 script.assert_global(smt.eq(concat(left, right), result))

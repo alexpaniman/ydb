@@ -7,12 +7,12 @@ these hints, even when they happen to select a useful input.
 
 from __future__ import annotations
 
-from heapq import nsmallest
 from typing import Iterator, Mapping
 
 from . import column_shard, decimal, dq_hash, floating, smt
 from .problem import Problem
 from .row_samples import MAX_PAGE_SAMPLE
+from .text_predicates import sample_atoms
 from .types import FLOAT_TYPES, INTEGER_TYPES, STRING_TYPES, TEMPORAL_LAYOUTS, integer_bounds
 
 
@@ -78,13 +78,15 @@ def literal_text(problem: Problem) -> smt.Term | None:
     """
     if not problem.model.abstract_text:
         return None
-    literals = nsmallest(16, problem.script.literal_atoms(), key=lambda pair: len(pair[0]))
+    literals = tuple(term for _, term in sample_atoms(problem.script))
+    per_input = dict(problem.model.text_samples)
     if not literals:
         return None
     pins = []
 
     def suggest(cell):
-        return smt.or_(cell.is_null, *(smt.eq(cell.value, term) for _, term in literals))
+        choices = per_input.get(cell.value, literals)
+        return smt.or_(cell.is_null, *(smt.eq(cell.value, term) for term in choices))
 
     for rows in problem.witness.values():
         for row in rows:

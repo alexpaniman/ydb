@@ -351,6 +351,74 @@ class TextFunctionTest(unittest.TestCase):
         length = _text_call("Unicode.GetLength", y, kind="Uint64", nullable=True)
         self.assertEqual(self.compare(Expr("exists", (length,)), Expr("exists", (y,))).status, "VERIFIED_BOUNDED")
 
+    def test_byte_substring_clips_without_wrapping_and_preserves_nulls(self):
+        x = Expr("column", column="x")
+        zero = _literal(0, "Uint32")
+        one = _literal(1, "Uint32")
+        end = _literal(2**32 - 1, "Uint32")
+        null = Expr("null", result_type="Uint32", nullable=True)
+        empty = _literal("", "String")
+        size = _text_call("Size", x, kind="Uint32")
+
+        def part(offset, length):
+            return _text_call("Substring", x, offset, length, kind="String")
+
+        for sliced, expected in ((part(null, null), x), (part(zero, size), x), (part(size, one), empty),
+                                 (part(end, end), empty), (part(one, zero), empty)):
+            with self.subTest(offset=sliced.args[1].value, length=sliced.args[2].value):
+                self.assertEqual(self.compare(sliced, expected, x_type="String").status, "VERIFIED_BOUNDED")
+        y = Expr("column", column="y")
+        data = Expr("utf8_bytes", (y,), result_type="String", nullable=True)
+        part_y = _text_call("Substring", data, null, null, kind="String", nullable=True)
+        self.assertEqual(self.compare(part_y, data).status, "VERIFIED_BOUNDED")
+
+    def test_byte_and_code_point_slices_ground_only_representable_values(self):
+        x = Expr("column", column="x")
+        source = Expr("utf8_bytes", (x,), result_type="String", nullable=False)
+        gate = Expr("eq", (x, _literal("é☀😀")))
+
+        def part(start, count):
+            return _text_call("Substring", source, _literal(start, "Uint32"), _literal(count, "Uint32"), kind="String")
+
+        for start, count, text in ((0, 2, "é"), (2, 3, "☀"), (5, 2**32 - 1, "😀")):
+            got = self.compare(part(start, count), _literal(text, "String"), gate=gate)
+            self.assertEqual(got.status, "VERIFIED_BOUNDED")
+        one = _literal(1, "Uint64")
+        char = _text_call("Unicode.Substring", x, one, one)
+        self.assertEqual(self.compare(char, _literal("☀"), gate=gate).status, "VERIFIED_BOUNDED")
+        cut = part(0, 1)
+        size = _text_call("Size", cut, kind="Uint32")
+        self.assertEqual(self.compare(size, _literal(1, "Uint32"), gate=gate).status, "VERIFIED_BOUNDED")
+        # No UTF-8 literal represents the first byte on its own. Do not
+        # substitute a replacement character or silently drop that byte.
+        self.assertEqual(self.compare(cut, _literal("a", "String"), gate=gate).status, "UNKNOWN")
+
+    def test_byte_slice_witness_places_the_target_at_the_requested_offset(self):
+        x = Expr("column", column="x")
+        part = _text_call("Substring", x, _literal(1, "Uint32"), _literal(5, "Uint32"), kind="String")
+        target = Expr("eq", (part, _literal("85669", "String")))
+        result = self.compare(target, _literal(False, "Bool"), x_type="String")
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(result.witness["T"][0]["x"].encode()[1:6], b"85669")
+
+    def test_pattern_search_uses_actual_operands_after_unrelated_literals(self):
+        x, y = Expr("column", column="x"), Expr("column", column="y")
+        gate = Expr("or", tuple(Expr("eq", (x, _literal(f"other-{i}"))) for i in range(18)))
+        data = Expr("utf8_bytes", (y,), result_type="String", nullable=True)
+        like = _text_call("Like", data, _literal("%(200%)%", "String"), kind="Bool")
+        contains = _text_call("StringContains", y, _literal("(USA)"), kind="Bool", nullable=True)
+        both = Expr("and", (like, contains))
+        result = self.compare(both, Expr("and", (like, _literal(False, "Bool"), contains)), gate=gate)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        sample, = result.witness["T"]
+        self.assertIn("(USA)", sample["y"])
+        self.assertIn("(200)", sample["y"])
+        parsed = _text_call("ParseDate", y, kind="Date", nullable=True)
+        match = Expr("eq", (parsed, _literal(11334, "Date")), null_safe=True)
+        dated = self.compare(match, _literal(False, "Bool"), gate=gate)
+        self.assertEqual(dated.status, "COUNTEREXAMPLE")
+        self.assertEqual(dated.witness["T"][0]["y"], "2001-01-12")
+
     def test_unicode_substring_skips_offset_then_length(self):
         x = Expr("column", column="x")
         n = _text_call("Unicode.GetLength", x, kind="Uint64")
@@ -456,13 +524,20 @@ class TextFunctionTest(unittest.TestCase):
         result = self.compare(_text_call("StartsWith", x, empty, kind="Bool"),
                               _text_call("StringContains", x, empty, kind="Bool"))
         self.assertNotEqual(result.status, "COUNTEREXAMPLE")
-        # An order representative can happen to contain "x". Its bytes
-        # do not describe the other strings at that rank.
+        # A one-byte input containing "x" also starts with it. An arbitrary
+        # function value at a nonliteral rank cannot refute this fact.
         a = _text_call("StartsWith", x, _literal("x"), kind="Bool")
         b = _text_call("StringContains", x, _literal("x"), kind="Bool")
-        result = self.compare(a, b)
+        size = _text_call("Size", x, kind="Uint32")
+        result = self.compare(a, b, gate=Expr("eq", (size, _literal(1, "Uint32"))))
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIsNone(result.witness)
+        # A generated literal is different. Its exact bytes are known.
+        result = self.compare(a, b)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        sample = result.witness["T"][0]["x"]
+        self.assertIn("x", sample)
+        self.assertFalse(sample.startswith("x"))
         # This literal occurs in a predicate, so the UF on this input
         # really is constrained. Replay must preserve that predicate.
         result = self.compare(a, b, gate=Expr("eq", (x, _literal("ax"))))
@@ -605,6 +680,30 @@ class ResultConcatTest(unittest.TestCase):
 
 
 class TextInputLimitTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_scanned_length_limit_only_applies_to_present_non_null_cells(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import text_facts
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.database import WitnessRow, stored_text_value
+
+        script = smt.Script()
+        present = script.fresh_constant("present", smt.BOOL)
+        missing = script.fresh_constant("missing", smt.BOOL)
+        cell = Value("String", missing, script.fresh_constant("payload", smt.INT))
+        functions = {}
+        n = text_facts.length_function(script, functions)(cell.value)
+        literals = text_facts.Literals()
+        literals.record_storage(stored_text_value(cell, "column"))
+        literals.constrain(script, functions, {"T": [WitnessRow(present, {"s": cell})]}, {})
+        script.assert_obligation(smt.FALSE)
+        for live, null, length, expected in (
+                (True, False, 2**31 - 1, "sat"), (True, False, 2**31, "unsat"),
+                (False, False, 2**31, "sat"), (True, True, 2**31, "sat")):
+            branch = smt.and_(smt.eq(present, smt.bool_value(live)), smt.eq(missing, smt.bool_value(null)),
+                              smt.eq(n, smt.int_value(length)))
+            result = subprocess.run([SOLVER, "-in"], input=script.render_branch(branch), text=True,
+                                    capture_output=True, check=True, timeout=10)
+            self.assertEqual(result.stdout.strip(), expected, (live, null, length))
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_limit_is_in_bytes_and_a_concrete_counterexample_must_fit(self):
         from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds

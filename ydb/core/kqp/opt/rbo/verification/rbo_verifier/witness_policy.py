@@ -58,6 +58,7 @@ class ModelSemantics:
     floating_to_integer: frozenset[tuple[str, str]] = frozenset()
     integer_promotions: frozenset[tuple[smt.Term, str, str]] = frozenset()
     membership_floats: frozenset[tuple[smt.Term, str]] = frozenset()
+    text_samples: tuple[tuple[smt.Term, tuple[smt.Term, ...]], ...] = ()
 
     def __post_init__(self):
         if self.semantic_mode not in (None, floating.SEMANTIC_MODE):
@@ -90,6 +91,7 @@ class ModelSemantics:
             floating_to_integer=scalar.binary64.integer_destinations if scalar.binary64 is not None else frozenset(),
             integer_promotions=scalar.arithmetic_proof.promotions,
             membership_floats=frozenset(scalar.membership_floats),
+            text_samples=tuple(scalar.text_literals.samples.items()),
         )
 
     def witness_check(self, *, overlap_test: bool, lists: bool) -> WitnessCheck:

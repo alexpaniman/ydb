@@ -289,6 +289,7 @@ class Evaluator:
                 value = row.values[mapping.source]
                 if node.storage is not None and value.type in {"String", "Utf8"}:
                     value = stored_text_value(value, node.storage)
+                    self.scalar.text_literals.record_storage(value)
                 values[mapping.output] = value
             return values
 
