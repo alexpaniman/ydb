@@ -3007,7 +3007,30 @@ sign restriction also suffices. The comparison excludes NaNs and both
 zeros, so every copy of the extreme has identical bits. The rule only
 follows direct column aliases and mandatory filter conjuncts.
 
-Equal sets of possible abstract payloads alone cannot justify a proof.
+There is a separate [operation trace check](rbo_verifier/double_reductions.py)
+for one complete logical reduction over a total scan. It accepts a direct
+DISTINCT and its expansion into a private key-only group followed by that
+same reduction. The private keys must be exactly the group keys and the
+argument. The outer keys must have one exact payload per class. The check
+compares the entire typed input and every consumer after reconstruction.
+It excludes shared groups, partial states and other traits that could
+observe the same visit.
+
+In the direct visit keep the first occurrence of each class in each group.
+Their payloads are valid choices for the private group. Delete the masked
+leaves from the ordered tree, replacing unary nodes by their only child.
+The same visit of the remaining rows works for every group together.
+Conversely put the chosen representatives first in their visit order,
+then append the duplicates and extend the tree with masked leaves. NULL
+preserves the group but never updates the accumulator. Both constructions
+preserve every active operand, its order and each merge. For Welford over
+integers, choose the representatives **before** conversion to Double.
+The [tests](ut/test_double_distinct.py) enumerate the resulting ordered
+trees with both zeros, different NaN payloads, NULLs and two groups.
+
+This proves `outcome_language_equality`. Two independently chosen visits
+can still yield different bits. Equal sets of possible abstract payloads
+alone cannot justify a proof.
 The [tests](ut/test_double_distinct.py) check the exclusions, exact
 group counts, composite representatives and cases that must produce
 counterexamples. The model covers logical new-RBO groups. Physical

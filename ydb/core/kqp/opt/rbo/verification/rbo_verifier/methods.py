@@ -105,6 +105,10 @@ class Method(_Entry):
         "logical_product_reduction", "product_reduction",
         "Match aggregate inputs and multiplicities across product rewrites.",
     )
+    DISTINCT_REDUCTION = (
+        "logical_distinct_reduction", "double_reductions",
+        "Match representatives, visits and arithmetic operations of a single private DISTINCT expansion.",
+    )
     SPLIT_AGGREGATE = (
         "logical_split_aggregate_congruence", "split_aggregate",
         "Match direct and split reductions, checking the state, grouping and allowed schedules.",

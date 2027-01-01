@@ -14,7 +14,7 @@ from .integral_variance import integral_deviation_input
 from .ir import Aggregate, AggregateTrait, Filter, PlanNode, Project, Scan, Snapshot, Table
 from .keys import scan_unique_key
 from .scan_filters import filtered_domain, stored_filter
-from .types import DOUBLE, INTEGER_TYPES, integer_bounds, is_exact_group_type
+from .types import DOUBLE, FLOAT_TYPES, INTEGER_TYPES, integer_bounds, is_exact_group_type
 
 
 def aggregate_groups(snapshot: Snapshot) -> list[dict]:
@@ -211,29 +211,32 @@ def direct_scan_group(group, snapshot, nodes, bound) -> ScanGroup | None:
     return ScanGroup(nodes[group.input], nodes, table, domain, fixed, aliases, rows_with_fixed_columns(domain, table, fixed))
 
 
-def double_distinct_input(node: Aggregate, context) -> Aggregate:
+def private_distinct_input(node: Aggregate, context) -> Aggregate:
     """Expose the input classes. Callers must justify all representative and order choices."""
     if (node.phase != "undefined" or node.distinct_all or len(node.aggregates) != 1
             or context.parents[node.input] != {node.id} or context.snapshot.plan.subplans):
         return node
     trait, = node.aggregates
     inner = context.nodes[node.input]
-    if (trait.distinct or trait.unwrap or trait.function not in {"count", "min", "max", "sum", "avg", "stddev_samp"}
+    if (trait.distinct or trait.unwrap or not (trait.uses_floating_schedule or trait.function == "count")
             or not isinstance(inner, Aggregate) or inner.phase != "undefined" or inner.distinct_all or inner.aggregates
             or set(inner.keys) != set(node.keys) | {trait.input}):
         return node
     schema = context.schemas[inner.id]
-    if schema[trait.input].type != DOUBLE or any(not is_exact_group_type(schema[k].type) for k in node.keys):
+    if (schema[trait.input].type not in FLOAT_TYPES and not integral_deviation_input(trait)
+            or any(not is_exact_group_type(schema[k].type) for k in node.keys)):
         return node
     return replace(node, input=inner.input, aggregates=(replace(trait, distinct=True),))
 
 
 def fold_double_deduplication(node: Aggregate, context) -> Aggregate:
     """Fold a private key-only group only when its chosen payload and order are immaterial."""
-    direct = double_distinct_input(node, context)
-    if direct is not node and _stable_double_reduction(
-            context.nodes[direct.input], direct.aggregates[0], context.nodes):
-        return direct
+    direct = private_distinct_input(node, context)
+    if direct is not node:
+        trait, = direct.aggregates
+        if trait.function == "count" or (context.schemas[direct.input][trait.input].type == DOUBLE
+                and _stable_double_reduction(context.nodes[direct.input], trait, context.nodes)):
+            return direct
     return node
 
 

@@ -54,6 +54,10 @@ class DistinctDeviationTest(unittest.TestCase):
             for left, right in ((direct, grouped_values), (grouped_values, direct)):
                 self.assertEqual(build_transformation_pair_problem(
                     left, right, 2, observation_snapshot=direct).proof_method, "logical_bag_congruence")
+                # Welford can round differently. The structural proof
+                # matches each order of the raw, deduplicated integers.
+                self.assertEqual(build_transformation_pair_problem(
+                    left, right, 10**18, observation_snapshot=direct).proof_method, "logical_distinct_reduction")
                 self.assertFalse(verify_logical_inputs(left, right, direct, 3, Condition.AVERAGE).proved)
                 for upper, stable in ((3, True), (4, False)):
                     bound = TableRowBounds(10**18, {}, integer_ranges={("T", "v"): (1, upper)})

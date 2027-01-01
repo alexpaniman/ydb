@@ -48,6 +48,10 @@ signs of zero. Each returned key is a tuple from its group. A direct
 DISTINCT reduction consumes one representative of each non-NULL class.
 Separate DISTINCT reductions may choose representatives and orders
 independently, even when they read the same argument.
+For one complete logical reduction the
+[private DISTINCT check](../TRUSTED_CORE.md#logical-double-grouping-and-distinct)
+matches the visits by inserting or removing masked duplicates. It preserves
+the operations for each allowed choice and makes no stability assumption.
 These assumptions do not extend to physical hash routing or legacy plans.
 
 Only the [conditional schedule check](../TRUSTED_CORE.md#matching-logical-reduction-schedules)

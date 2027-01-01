@@ -1,7 +1,7 @@
 """A Double group can have several observable payloads for a single key."""
 
 from dataclasses import replace
-from itertools import product
+from itertools import combinations_with_replacement, permutations, product
 import math
 import struct
 import subprocess
@@ -11,7 +11,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_evaluation import FloatingSchedule
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import logical_reductions
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.double_reductions import match_double_groups
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.double_reductions import match_double_groups, private_distinct_visits
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Expr, Filter, SnapshotError, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
@@ -76,6 +76,32 @@ def _filtered(plan, op, literal, *, reverse=False):
     return replace(plan, plan=replace(plan.plan, nodes=(scan, keep, replace(group, input=keep.id))))
 
 
+def _traces(rows, direct):
+    """Keep ordered operation trees as syntax, without evaluating any floating operations."""
+    groups = sorted({key for key, _ in rows})
+
+    def trees(leaves):
+        if len(leaves) < 2:
+            yield leaves[0] if leaves else (None,) * len(groups)
+        for split in range(1, len(leaves)):
+            for a, b in product(trees(leaves[:split]), trees(leaves[split:])):
+                yield tuple(x if y is None else y if x is None else (x, y) for x, y in zip(a, b))
+
+    classes = {}
+    for key, bits in rows:
+        classes.setdefault((key, _class(bits)), set()).add((key, bits))
+    inputs = [rows] if direct else product(*classes.values())
+    for bag in inputs:
+        for order in permutations(bag):
+            leaves, seen = [], set()
+            for key, bits in order:
+                token = key, _class(bits)
+                keep = not direct or token not in seen
+                leaves.append(tuple(bits if keep and key == group else None for group in groups))
+                seen.add(token)
+            yield from trees(leaves)
+
+
 class DoubleDistinctTest(unittest.TestCase):
     def test_single_distinct_schedule_tracks_the_selected_payload(self):
         for op in ("sum", "avg", "min", "max", "stddev_samp"):
@@ -87,10 +113,47 @@ class DoubleDistinctTest(unittest.TestCase):
                 trait, = site["double_group_traits"]
                 self.assertEqual((trait["function"], trait["distinct"]), (op, True))
                 self.assertEqual(check.prove_projection()["positions"], [0])
-                self.assertIsNone(build_transformation_pair_problem(
-                    a, b, 10**18, observation_snapshot=direct, structural_only=True))
+                proof = build_transformation_pair_problem(
+                    a, b, 10**18, observation_snapshot=direct, structural_only=True)
+                self.assertEqual(proof.proof_method, "logical_distinct_reduction")
+                self.assertIsNone(proof.equivalence_condition)
                 groups = match_double_groups(ValidatedPlan(a), ValidatedPlan(b), 1)
                 self.assertTrue(all(not side.unstable for side in groups))
+
+    def test_expanded_visit_preserves_joint_operation_trees(self):
+        # Compare every first-occurrence mask with independently chosen
+        # representatives. One visit and one merge tree serve both groups.
+        alphabet = tuple(product((0, 1), (None, 0, NEG_ZERO, NAN_A, NAN_B, 1)))
+        for size in range(4):
+            for rows in combinations_with_replacement(alphabet, size):
+                self.assertEqual(set(_traces(rows, True)), set(_traces(rows, False)), rows)
+        rows = ((0, 0), (0, NEG_ZERO), (1, NAN_A), (0, 1), (1, 0), (0, NAN_B))
+        self.assertEqual(set(_traces(rows, True)), set(_traces(rows, False)))
+
+    def test_private_expansion_requires_exact_classes_inputs_and_a_single_trait(self):
+        direct = _direct("sum")
+        expanded = _expand(direct)
+        scan, outer = direct.plan.nodes
+        second = replace(outer.aggregates[0], output="again")
+        pair = replace(outer, aggregates=(*outer.aggregates, second))
+        other = replace(direct, plan=replace(direct.plan, nodes=(scan, pair), output=("avg", "again")))
+        for a, b in ((direct, _expand(direct, ("k",))), (direct, _expand(_filtered(direct, "gt", 0.))),
+                     (_direct("max"), expanded), (other, expanded)):
+            for x, y in ((a, b), (b, a)):
+                self.assertIsNone(private_distinct_visits(ValidatedPlan(x), ValidatedPlan(y), 10**18))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_matching_operations_does_not_assert_independent_schedule_agreement(self):
+        direct = _direct("sum")
+        expanded = _expand(direct)
+        matched = build_transformation_pair_problem(direct, expanded, 2, observation_snapshot=direct)
+        verdict = solve(matched, SOLVER, 2, 5000).to_json()
+        self.assertEqual(verdict["status"], "VERIFIED_BOUNDED")
+        self.assertEqual(verdict["proof_obligation"], "outcome_language_equality")
+        explicit = build_transformation_pair_problem(direct, expanded, 2, observation_snapshot=direct,
+                                                     explicit_rows=True)
+        self.assertIsNone(explicit.proof_method)
+        self.assertEqual(solve(explicit, SOLVER, 2, 5000).status, "UNKNOWN")
 
     def test_no_presence_shortcut_with_unrepresentable_counts(self):
         for op in ("avg", "stddev_samp"):

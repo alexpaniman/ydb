@@ -270,6 +270,10 @@ class LogicalComparison:
             return self._input_proof(Method.LOOKUP_REDUCTION, "bag")
 
         if self.can_lift_bag_proof:
+            if has_schedule:
+                from .double_reductions import private_distinct_visits
+                if check := private_distinct_visits(*self.inputs, bound):
+                    return self._input_proof(Method.DISTINCT_REDUCTION, "bag", children=(check,))
             from .key_average import matching_key_averages
             if matching_key_averages(*self.inputs, bound):
                 return self._input_proof(Method.KEY_AVERAGE, "bag")
