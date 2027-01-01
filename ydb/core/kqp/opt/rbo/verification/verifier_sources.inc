@@ -36,6 +36,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/errors.py
     rbo_verifier/evaluation.py
     rbo_verifier/evidence.py
+    rbo_verifier/existence_join.py
     rbo_verifier/explanations.py
     rbo_verifier/expression_types.py
     rbo_verifier/family_comparison.py

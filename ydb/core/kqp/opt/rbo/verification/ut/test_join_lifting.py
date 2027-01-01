@@ -7,8 +7,9 @@ from itertools import product
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import floating, join, join_lifting
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.existence_join import matching_existence_bags
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, Column, Expr, Filter, Join, JoinKey, Limit, MarkJoin, Plan, Project, Projection,
+    Aggregate, Column, ExistsSubplan, Expr, Filter, Join, JoinKey, Limit, MarkJoin, Plan, Project, Projection,
     Scan, ScanColumn, Snapshot, Table,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.methods import Method
@@ -53,6 +54,18 @@ def domain(dtype, *, condition="eq", equal_nulls=True):
 
 def certify(a, b):
     return join_lifting.certify((ValidatedPlan(a), ValidatedPlan(b)))
+
+
+def exists_pair(dtype="Float", *, anti=False, safe=False):
+    after = domain(dtype)
+    a, copy, groups, b, pairs, node = after.plan.nodes
+    test = Expr("eq", (column("a"), column("b")), null_safe=safe)
+    keep = Filter("keep", a.id, Expr("not", (column("hit"),)) if anti else column("hit"))
+    call = ExistsSubplan("hit", b.id, test, ("a",), (keep.id,))
+    before = replace(after, plan=Plan((a, b, keep), keep.id, ("a",), (call,)))
+    pairs = replace(pairs, predicate=replace(pairs.predicate, null_safe=safe))
+    node = replace(node, kind="left_anti" if anti else "left_semi")
+    return before, changed(after, a, copy, groups, b, pairs, node)
 
 
 class JoinSupportTest(unittest.TestCase):
@@ -156,6 +169,52 @@ class JoinSupportTest(unittest.TestCase):
         ):
             with self.subTest(node=other.plan.root):
                 self.assertIsNone(certify(s, other))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_domain_proof_and_independent_rows_cover_both_polarities(self):
+        for dtype, anti in product(("Int64", "Float", "Double"), (False, True)):
+            before, after = exists_pair(dtype, anti=anti)
+            with self.subTest(dtype=dtype, anti=anti):
+                match = matching_existence_bags(ValidatedPlan(before), ValidatedPlan(after))
+                self.assertEqual(match.rule, "existence_join")
+                proof, result = self.compare(before, after, LARGE)
+                self.assertIs(proof.method, Method.BAG)
+                self.assertEqual(result.status, "VERIFIED_BOUNDED")
+                _, reference = self.compare(before, after, 2, explicit=True)
+                self.assertEqual(reference.status, result.status)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_every_domain_guard_matters(self):
+        before, after = exists_pair(safe=True)
+        a, copy, groups, b, pairs, node = after.plan.nodes
+        mutations = (
+            ("missing domain key", replace(copy, predicate=FALSE)),
+            ("wrong polarity", replace(node, kind="left_anti")),
+            ("NULL link", replace(node, predicate=replace(node.predicate, null_safe=False))),
+            ("wrong inner binding", replace(pairs, predicate=Expr("eq", (column("d"), column("d")), null_safe=True))),
+            ("changed match", replace(pairs, predicate=FALSE)),
+        )
+        for name, mutant in mutations:
+            with self.subTest(name=name):
+                other = changed(after, *(mutant if n.id == mutant.id else n for n in after.plan.nodes))
+                self.assertIsNone(matching_existence_bags(ValidatedPlan(before), ValidatedPlan(other)))
+                _, result = self.compare(before, other, 1, explicit=True)
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_peer_invariance_does_not_authorize_matching_nan(self):
+        before, after = exists_pair()
+        tables = tuple(replace(t, columns=(Column("x", "Float", False),)) for t in before.tables)
+        before = replace(before, tables=tables)
+        *inputs, pairs, node = after.plan.nodes
+        after = changed(replace(after, tables=tables), *inputs,
+                        replace(pairs, predicate=replace(pairs.predicate, null_safe=True)), node)
+        self.assertIsNone(matching_existence_bags(ValidatedPlan(before), ValidatedPlan(after)))
+        for bound, explicit in ((1, True), (LARGE, False)):
+            _, result = self.compare(before, after, bound, explicit=explicit)
+            self.assertEqual(result.status, "COUNTEREXAMPLE")
+            for table in ("L", "R"):
+                self.assertTrue(any((int(r["x"]["bits"], 16) & 0x7fffffff) > 0x7f800000 for r in result.witness[table]))
 
     def test_all_four_neighbor_patterns_are_fixed_by_subsets_of_size_two(self):
         # Independent finite oracle for one fixed probe occurrence and one

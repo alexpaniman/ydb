@@ -5905,6 +5905,28 @@ one row if it cannot use two and leaves the example out if neither fits.
 The [tests](native_adapter/tests/test_contracts.py) also check reversed
 calls, different paths, hidden predicates and a changed LIMIT.
 
+### EXISTS through a set of outer keys
+
+The [existence check](rbo_verifier/existence_join.py) turns a whole
+`WHERE EXISTS` or `WHERE NOT EXISTS` filter into a semi or anti join.
+Only one binding may be present. Both inputs must be total scan, filter
+and projection chains. The join keeps each probe occurrence according to
+whether any inner occurrence makes the original predicate true.
+
+A second shape computes matches on a distinct set of outer keys. The
+unfiltered domain must read the same stored columns of the same table.
+Each probe supplies its own key, even if a filter removes some other
+probes. The final NULL-safe link must compare every domain key to its
+source. For a floating key any representative of a peer class is valid
+only when every use tests equality or presence directly. A computation
+on the key bits, even in a predicate, blocks this step.
+
+The proof substitutes the probe fields into the complete match and
+validates the resulting plan. [Projection congruence](rbo_verifier/projection_congruence.py)
+must still match both bags, including every scan, predicate and output.
+The [negative cases](ut/test_join_lifting.py) lose a domain key, reverse
+polarity, change NULL or NaN matching and bind the wrong column.
+
 ### Two rows per table for logical joins
 
 [The support check](rbo_verifier/join_lifting.py) bounds the size of the
