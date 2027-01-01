@@ -125,7 +125,7 @@ def bounded_page(limit: Limit, top: Expr | None = None) -> bool:
                                  and type(top.value) is int and top.value > skip.value)))
 
 
-def has_only_blocking_limits(snapshot, *, filter_offset=None):
+def has_only_blocking_limits(snapshot, *, page_offset=None):
     """Check that each slice requires reading its underlying input to completion."""
     # A positive TopSort reads its input to completion. A streaming Take, or
     # a zero Take even after a sort, can avoid opening an input altogether.
@@ -146,10 +146,10 @@ def has_only_blocking_limits(snapshot, *, filter_offset=None):
             serial_limit = isinstance(source, Limit) and source.id in single and all(n in single for n in chain)
             if not (isinstance(source, Sort) or serial_limit):
                 return False
-            # Only the logical filter proof can name a Skip/Take which
-            # must open a full sort or a TopSort covering that offset.
+            # The caller must identify the exact Skip/Take and account
+            # for values which may never be read on skipped rows.
             if node.offset is not None:
-                if node.id != filter_offset or not isinstance(source, Sort) or not bounded_page(node, source.limit):
+                if node.id != page_offset or not isinstance(source, Sort) or not bounded_page(node, source.limit):
                     return False
             count = node.count
         elif isinstance(node, Sort) and node.limit is not None:

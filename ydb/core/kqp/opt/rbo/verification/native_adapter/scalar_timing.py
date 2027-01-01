@@ -21,18 +21,19 @@ from rbo_verifier.scalar_inputs import (
 from rbo_verifier.relation import Database, MismatchBranch, bag_equal
 from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import TASKS
-from rbo_verifier.terminal_order import logical_terminal
 
 from .scalar_demand import (
-    _bounded, _consumer_inputs, _evaluate, _example, _lookup_tables, _sites, _timing_input, guarded_columns,
+    RESULT_DEMAND, _bounded, _consumer_inputs, _evaluate, _example, _lookup_tables, _sites, guarded_columns, timing_inputs,
 )
 
 
 _ASSUMPTIONS = {
-    "producer": "Every checked COUNT/MIN projection checks cardinality at its producer, even without probe rows.",
+    "producer": "Every checked COUNT/MIN projection checks cardinality at its producer, even without probe rows. "
+                + RESULT_DEMAND,
     "consumer": "A checked COUNT/MIN projection checks cardinality only on input to a filter or inner join "
                 "testing the value, after any recognized leading two-valued membership test, or on direct output. "
-                "Grouped lookups check only groups matched at the comparison or output projection.",
+                "Grouped lookups check only groups matched at the comparison or output projection. "
+                + RESULT_DEMAND,
 }
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
 
@@ -199,8 +200,11 @@ def explain_timing(before, after, observation, domain, sizes, solver, timeout_ms
         try:
             proof = verify_timing(before, after, observation, bound, solver, timeout_ms,
                                   construction_ms, alternative, structural_only=True)
-        except (ValueError, ConstructionTimeout):
-            break  # Keep the example even if the secondary proof is unavailable.
+        except ValueError:
+            # A client Take may drain the full input only at smaller bounds.
+            continue
+        except ConstructionTimeout:
+            break
         if proof is not None and proof["status"] == "VERIFIED_BOUNDED_CONDITIONAL":
             return example, proof
     return example, None
@@ -217,8 +221,7 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
         if any(s.stage_graph is not None or s.semantic_mode is not None for s in (before, after, observation)):
             raise ValueError("scalar timing requires logical plans in the default scalar mode")
         left, right, anchor = validate_transformation(before, after, observation, bound)
-        left, right = (_timing_input(v, bound) for v in (left, right))
-        originals = left.snapshot, right.snapshot
+        inputs = timing_inputs(left, right, bound)
         ordered = analyze_validated(anchor).logical_result_ordered()
         report["observation_kind"] = "sequence" if ordered else "bag"
         checks = [(v, guarded_columns(v.snapshot.plan)) for v in (left, right)]
@@ -236,28 +239,27 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
                                        Method.KEYED_SCALAR, Method.GLOBAL_SCALAR}
                      or all(_bounded(v, columns, bound) for v, columns in checks))):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": strict.proof_method}
-        a, b = logical_terminal(left), logical_terminal(right)
-        limited = False
-        if a and b and a.order == b.order and a.limit == b.limit:
-            left, right = a.bag, b.bag
-            limited = a.limit is not None
-        elif ordered:
+        if ordered and not inputs.matching_order:
             raise ValueError("scalar timing requires a matching terminal order and limit")
+        # Under the stated hypothesis each pre-sort result expression
+        # is demanded. No ordinary proof may use these stripped roots.
+        left, right = inputs.bags
+        demand_roots = left.snapshot, right.snapshot
         plans = {"before": left, "after": right}
         if timing == "consumer":
             plans = {k: _consumer_inputs(v) for k, v in plans.items()}
         sites = {k: _sites(v) for k, v in plans.items()}
-        if keyed_scalar_equivalent(*plans.values(), bound, originals, timing=timing):
+        if keyed_scalar_equivalent(*plans.values(), bound, demand_roots, timing=timing):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.KEYED_DEMAND.code}
         if _structural(plans, sites, timing, bound):
             return {**report, "status": "VERIFIED_BOUNDED_CONDITIONAL", "proof_method": ReportMethod.SCALAR_DEMAND.code}
     if structural_only:
         return None
     # A small counterexample is valid at every larger cap. Compare successful
-    # results too, unless a terminal limit could hide their difference.
+    # results too, unless a terminal limit or projection could hide their difference.
     searches = [(bound, False)]
     if any(table_rows(bound, t) > 2 for t in before.tables if not t.derived_from):
-        searches.insert(0, (at_most_rows(bound, 2), limited))
+        searches.insert(0, (at_most_rows(bound, 2), inputs.proof_only))
     if timing == "producer" and not all(sites.values()):
         # A newly eager guard often differs on the lookup alone. Elide
         # unrelated probe tables before allocating their join products.
@@ -292,13 +294,14 @@ def verify_timing(before, after, observation, bound, solver, timeout_ms, constru
             errors = [s for s in plans if values[s, timing]]
             if len(errors) != int(branch.name == "different_errors"):
                 raise verify.SolverError("inconsistent scalar timing witness")
-            if not errors and limited:
-                return {**report, "status": "UNKNOWN", "reason": "the terminal limit might hide the bag difference"}
-            inputs = verify.decode_model_inputs(problem, query.values)
-            example = _example(sites, values, inputs)
+            if not errors and inputs.proof_only:
+                return {**report, "status": "UNKNOWN",
+                        "reason": "the terminal limit or projection might hide the bag difference"}
+            candidate = verify.decode_model_inputs(problem, query.values)
+            example = _example(sites, values, candidate)
             return {**report, "status": "COUNTEREXAMPLE_CONDITIONAL", "sample_bounds": bound_json(sample),
                     "witness_error_side": errors[0] if errors else None, "outcomes": example["outcomes"][timing],
-                    "guards": example["guards"], **inputs}
+                    "guards": example["guards"], **candidate}
         if sample == bound and not errors_only:
             if unknown:
                 return {**report, "status": "UNKNOWN", "reason": unknown}

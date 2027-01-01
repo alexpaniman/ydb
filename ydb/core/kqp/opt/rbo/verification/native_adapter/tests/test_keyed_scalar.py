@@ -12,7 +12,7 @@ from unittest import mock
 
 from native_adapter.cli import main
 from native_adapter.scalar_demand import _search, find_demand_input
-from native_adapter.scalar_timing import verify_timing
+from native_adapter.scalar_timing import explain_timing, verify_timing
 from rbo_verifier import decimal, guard_probe, smt, verify
 from rbo_verifier.analysis import ValidatedPlan
 from rbo_verifier.outcomes import GuardKind, ScalarGuard
@@ -1026,6 +1026,61 @@ class KeyedScalarTests(unittest.TestCase):
             for changed in (change(b, "take", count=replace(ONE, value=4)), change(b, "take", offset=ONE)):
                 with self.assertRaisesRegex(ValueError, "streaming"):
                     find_demand_input(a, changed, a, 2, SOLVER, 5000, 5000)
+            # Failure to drain at the largest requested bound says nothing
+            # about a proof under the smaller cap.
+            example, proof = explain_timing(a, b, a, 10**18, (2, 10**18), SOLVER, 5000, 5000)
+            self.assertEqual(example["conflict"], "producer")
+            self.assertEqual((proof["timing"], proof["row_bound"]), ("consumer", 2))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_streaming_timing_example_is_only_a_lookup_only_sample(self):
+        for output, skip in product((False, True), (None, 1)):
+            a, b = (take(s, 1, skip=skip) for s in pair(domain=False, output=output))
+            example, proof = explain_timing(a, b, a, 10**18, (2, 10**18), SOLVER, 5000, 5000)
+            self.assertIsNone(proof)
+            self.assertEqual(example["conflict"], "producer")
+            self.assertEqual(example["table_row_bounds"], {"P": 0})
+            probes = example["candidate"]["witness"]
+            self.assertEqual(probes["P"], [])
+            self.assertEqual(len(probes["T"]), 2)
+            # Preserve the restriction in a direct replay. At the original
+            # bound an early Take can still leave a failing probe unread.
+            from rbo_verifier.bounds import TableRowBounds
+            tiny = TableRowBounds(2, {"P": 0})
+            report = verify_timing(a, b, a, tiny, SOLVER, 5000, 5000, "producer")
+            self.assertEqual(report["status"], "COUNTEREXAMPLE_CONDITIONAL")
+            with self.assertRaisesRegex(ValueError, "streaming"):
+                find_demand_input(a, b, a, 2, SOLVER, 5000, 5000)
+            zero = change(b, "take", count=replace(ONE, value=0))
+            self.assertEqual(explain_timing(a, zero, a, 2, (2,), SOLVER, 5000, 5000), (None, None))
+
+    @unittest.skipUnless(SOLVER, "requires RBO_Z3")
+    def test_timing_below_a_sorted_page_keeps_hidden_keys_private(self):
+        a, b = (hidden_key_page(s, top=i == 1, unique=False) for i, s in enumerate(pair(domain=False)))
+        page = tuple(change(sorted_prefix(s, top=False), "take", offset=ONE) for s in pair(domain=False))
+        for left, right in ((a, b), page):
+            example, proof = explain_timing(left, right, left, 10**18, (2, 10**18), SOLVER, 5000, 5000)
+            self.assertEqual(example["conflict"], "producer")
+            self.assertEqual((proof["timing"], proof["row_bound"]), ("consumer", 10**18))
+            self.assertIn("skipped rows", proof["assumption"])
+            self.assertEqual(proof["observation_kind"], "sequence")
+        # A change in the private field alone cannot witness a visible
+        # difference. The associated producer error remains observable.
+        zero = Expr("literal", result_type="Int64", nullable=False, value=0)
+        keys = Project("keys", "use", (Projection("p", col("p")), Projection("z", zero)), False)
+        other = change(b, "order", input=keys.id)
+        other = replace(other, plan=replace(other.plan, nodes=(*other.plan.nodes, keys)))
+        result = verify_timing(a, other, a, 2, SOLVER, 5000, 5000, "consumer")
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertNotIn("witness", result)
+        result = verify_timing(a, other, a, 2, SOLVER, 5000, 5000, "producer")
+        self.assertEqual(result["witness_error_side"], "after")
+        # Different offsets or too small a top cannot be matched.
+        left, right = page
+        with self.assertRaisesRegex(ValueError, "matching terminal"):
+            verify_timing(left, change(right, "take", offset=None), left, 2, SOLVER, 5000, 5000, "consumer")
+        with self.assertRaisesRegex(ValueError, "streaming"):
+            verify_timing(left, change(right, "sorted", limit=ONE), left, 2, SOLVER, 5000, 5000, "consumer")
 
     @unittest.skipUnless(SOLVER, "requires RBO_Z3")
     def test_boolean_lookup_needs_a_read_in_each_failing_group(self):

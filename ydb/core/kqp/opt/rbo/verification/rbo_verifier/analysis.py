@@ -452,11 +452,13 @@ def _order_insensitive_limits(
     def covered(node: Limit) -> bool:
         if node.count.value == 0:
             return not require_end
-        if node.offset is not None and node.offset.value != 0:
-            return False
         maximum = input_bound(node)
         if maximum is None:
             return False
+        if node.offset is not None and node.offset.value != 0:
+            # A positive Skip/Take over an empty input must still ask for
+            # its first row. No successful row can be lost to the Skip.
+            return require_end and maximum == 0
         return maximum < node.count.value if require_end else maximum <= node.count.value
 
     return frozenset(n.id for n in nodes.values() if isinstance(n, Limit) and covered(n))

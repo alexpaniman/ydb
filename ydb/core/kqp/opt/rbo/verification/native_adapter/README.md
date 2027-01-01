@@ -1342,6 +1342,15 @@ reports `has_consumer_input` for any matched group and
 The [replay cases](../runtime_ut/README.md#correlated-lookup-for-a-discarded-key)
 include both empty and filtered probes.
 
+Both hypotheses evaluate result expressions before a blocking terminal
+sort and page, including skipped rows. The ordinary verifier leaves this
+timing open. A private ORDER BY key can help prove that the pages agree.
+Differences confined to such keys cannot establish a counterexample.
+If a streaming LIMIT might stop early, the automatic example search can
+still try empty probe tables. Look for zero caps in `table_row_bounds`.
+They apply only to the example. A full-domain conditional proof checks
+the requested caps again.
+
 Both hypotheses retain other modeled errors and the original scalar
 subplans. The diagnostic only considers error behavior. It makes no claim
 about the values or order of successful results.

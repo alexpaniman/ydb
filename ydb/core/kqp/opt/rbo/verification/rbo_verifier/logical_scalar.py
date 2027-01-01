@@ -161,7 +161,7 @@ def blocking_filter(snapshot: Snapshot) -> Filter | None:
                 return None
             ordered = True
         site = nodes[site.input]
-    if not ordered or not isinstance(site, Filter) or not has_only_blocking_limits(snapshot, filter_offset=offset):
+    if not ordered or not isinstance(site, Filter) or not has_only_blocking_limits(snapshot, page_offset=offset):
         return None
     return site
 

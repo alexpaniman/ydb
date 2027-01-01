@@ -13,7 +13,8 @@ from rbo_verifier.problem import diagnostic_problem
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
 from rbo_verifier.global_scalar import global_scalar_equivalent, global_use
 from rbo_verifier.ir import (
-    Aggregate, Expr, Filter, InSubplan, Join, PointLookup, Project, Scan, expression_columns, plan_node_inputs, query_parameters,
+    Aggregate, Expr, Filter, InSubplan, Join, Limit, PointLookup, Project, Scan, expression_columns,
+    plan_node_inputs, query_parameters,
 )
 from rbo_verifier.keyed_scalar import GroupedProbe, grouped_probe, keyed_scalar_equivalent
 from rbo_verifier.logical_congruence import input_cardinality_bound
@@ -23,17 +24,60 @@ from rbo_verifier.relation import Database, MismatchBranch
 from rbo_verifier.scalar import Encoder
 from rbo_verifier.stages import TASKS
 from rbo_verifier.subquery_rules import fresh_names
-from rbo_verifier.terminal_order import logical_terminal, unordered_page
+from rbo_verifier.terminal_order import logical_terminal, matching_lookup_orders, unordered_page
 
 
-def _timing_input(validated, bound):
-    """Keep the original plan unless a result cap provably drains its input."""
-    if has_only_blocking_limits(validated.snapshot):
+class _StreamingLimit(ValueError):
+    """A smaller legal input may still require the complete probe stream."""
+
+
+RESULT_DEMAND = "Result expressions are evaluated before a terminal sort and page, including skipped rows."
+
+
+def _timing_input(validated, terminal, bound):
+    """Require the probe stream to be drained under both timing hypotheses."""
+    offset = None
+    if terminal is not None:
+        # A positive page over a blocking sort still evaluates the filter.
+        # For projections the pre-sort read is an explicit timing hypothesis.
+        nodes = terminal.bag.snapshot.plan.node_map()
+        offset = next((n.id for n in validated.snapshot.plan.nodes
+                       if isinstance(n, Limit) and n.offset is not None
+                       and isinstance(nodes.get(n.id), Project)), None)
+    if has_only_blocking_limits(validated.snapshot, page_offset=offset):
         return validated
     page = unordered_page(validated, exhaust_at=bound)
     if page is not None and has_only_blocking_limits(page.bag.snapshot):
         return page.bag
-    raise ValueError("streaming limits can suppress scalar evaluation")
+    raise _StreamingLimit("streaming limits can suppress scalar evaluation")
+
+
+@dataclass(frozen=True)
+class TimingInputs:
+    """The actual demand sites and the successful bags sufficient for a proof."""
+    roots: tuple[ValidatedPlan, ValidatedPlan]
+    bags: tuple[ValidatedPlan, ValidatedPlan]
+    matching_order: bool
+    # A private key or discarded row may explain the entire bag difference.
+    # Only errors can witness a difference without reapplying the terminal.
+    proof_only: bool
+
+
+def timing_inputs(left, right, bound):
+    roots = (left, right)
+    a, b = (logical_terminal(v, allow_offset=True) for v in roots)
+    private = False
+    if (a is None or b is None) and (pages := matching_lookup_orders(roots)):
+        a, b = pages
+        private = True
+    checked = (_timing_input(left, a, bound), _timing_input(right, b, bound))
+    matching = (a is not None and b is not None
+                and (a.order, a.start, a.limit) == (b.order, b.start, b.limit))
+    # Error search is independent of order. Successful results may only be
+    # compared below a common terminal, even for an unordered observation.
+    if not matching:
+        return TimingInputs(checked, checked, False, False)
+    return TimingInputs(checked, (a.bag, b.bag), True, private or a.limit is not None)
 
 
 def guarded_columns(plan):
@@ -303,9 +347,7 @@ def _single_condition(symbols):
 
 
 def _search(left, right, bound, timeout_ms, *, paired=False, prefer_pair=False):
-    # A blocking terminal sort and positive prefix cannot suppress an
-    # input error. Keep all other operators, including the original guards.
-    plans = {side: _consumer_inputs(t.bag if (t := logical_terminal(v)) else v)
+    plans = {side: _consumer_inputs(v)
              for side, v in (("before", left), ("after", right))}
     sites = {s: _sites(v) for s, v in plans.items()}
     script = smt.Script(timeout_ms)
@@ -392,11 +434,11 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
             raise ValueError("scalar timing requires the default scalar mode")
         if all(_bounded(v, columns, bound) for v, columns in guards):
             return {**report, "status": "NO_CANDIDATE", "proof_method": ReportMethod.GUARD_CARDINALITY.code}
-        left, right = (_timing_input(v, bound) for v in (left, right))
+        checked = timing_inputs(left, right, bound)
         # If both plans must consume every failing group, neither timing
         # hypothesis can change their agreement, even on the paired search.
-        inputs = [term.bag if (term := logical_terminal(v)) else v for v in (left, right)]
-        originals = left.snapshot, right.snapshot
+        inputs = checked.bags
+        originals = tuple(v.snapshot for v in checked.roots)
         if keyed_scalar_equivalent(*inputs, bound, originals):
             return {**report, "status": "NO_CANDIDATE", "proof_method": Method.KEYED_SCALAR.code}
         if global_scalar_equivalent(*inputs, bound, originals):
@@ -408,7 +450,7 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
         try:
             with construction_deadline(construction_ms):
                 problem, sites, symbols, branches, shared = _search(
-                    left, right, search, timeout_ms, paired=paired, prefer_pair=prefer_pair)
+                    *inputs, search, timeout_ms, paired=paired, prefer_pair=prefer_pair)
         except (ConstructionTimeout, ValueError) as error:
             report["attempts"].append({**bound_json(search), "status": "UNKNOWN", "reason": str(error)})
             continue
@@ -444,13 +486,34 @@ def find_demand_input(before, after, observation, bound, solver, timeout_ms, con
 
 def timing_example(before, after, observation, bound, solver, timeout_ms, construction_ms):
     """Return conditional error evidence only. Never promote it to a pair verdict."""
-    result = find_demand_input(before, after, observation, bound, solver, timeout_ms, construction_ms,
-                               prefer_pair=True)
+    def search(sample):
+        return find_demand_input(before, after, observation, sample, solver, timeout_ms, construction_ms,
+                                 prefer_pair=True)
+
+    try:
+        result = search(bound)
+    except _StreamingLimit:
+        # A streaming page can hide a failure, even with one successful
+        # row. Try only the checked lookup tables. Revalidate that every
+        # cap drains on this smaller domain, including on self-reads.
+        with construction_deadline(construction_ms):
+            bound = as_table_bounds(bound)
+            left, right, _ = validate_transformation(before, after, observation, bound)
+            shared = _lookup_tables({"before": left, "after": right})
+            empty = {t.name: 0 for t in before.tables if not t.derived_from and t.name not in shared
+                     and table_rows(bound, t)}
+            if not empty:
+                return None
+        try:
+            result = search(replace(bound, caps={**bound.caps, **empty}))
+        except _StreamingLimit:
+            return None
     if result["status"] != "CANDIDATE":
         return None
     result.pop("attempts")
     result["timing_assumption"] = (
-        "Each checked projection consistently checks either at its producer or at its modeled consumer.")
+        "Each checked projection consistently checks either at its producer or at its modeled consumer. "
+        + RESULT_DEMAND)
     if "lookup_only" in result:
         result["conflict"] = "every_fixed_placement"
     else:

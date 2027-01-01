@@ -1889,6 +1889,23 @@ hypotheses. The diagnostic requires deterministic outcomes and isolated
 scalar exclusions. Its results cannot discharge an exclusion or establish
 which checks the engine evaluates.
 
+Both hypotheses evaluate the result expressions on the complete input
+to a blocking terminal sort, including rows later skipped by the page.
+This extra premise matters for a returned scalar. The ordinary proof
+still permits its value to go unread. For a common ORDER BY, offset and
+end position, equality of the complete bags with all sort keys implies
+equality after paging and projection. An unequal bag may differ only in
+a private key or a discarded row. In that case the diagnostic can report
+an error difference, never a successful-row witness from that bag.
+
+A positive streaming Take must have strict headroom before the search
+can inspect its whole input. A nonzero Skip also requires an empty input
+so that removing it preserves the rows. If these conditions fail, the
+automatic example search can try an input containing only the tables
+used by checked lookups. It checks every limit again on that domain.
+The reduced caps accompany the example. Neither absence of an example
+nor a proof about this restricted search establishes a full-domain result.
+
 After ordinary witness propagation, `--search-scalar-witness` can
 attach the same diagnostic to unresolved native comparisons. The
 [CLI](rbo_verifier/cli.py) checks all three archive digests, including
