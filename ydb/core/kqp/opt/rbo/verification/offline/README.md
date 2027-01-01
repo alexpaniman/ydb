@@ -562,6 +562,38 @@ by explicit SMT, a missed or unconfirmed witness, or a failed control makes
 the command fail. Inconclusive samples are counted separately. Findings here
 refer to deliberately changed plans and cannot establish a bug in YDB.
 
+### Replay typed join mutations
+
+The [join matrix](../tools/join_matrix.py) uses 35 ordered type pairs,
+ordinary and NULL-safe equality, and six shapes. It captures INNER,
+LEFT, RIGHT and FULL JOIN, EXISTS and NOT EXISTS. These are nullable
+keys separate from the primary key. Use a fresh directory outside the
+source tree. Only the second command runs the existing YDB exporter.
+Set `revision` to the full commit ID of the optimizer in that binary.
+
+```bash
+python3 -m tools.join_matrix generate "$work/inputs"
+python3 -m tools.capture_stage --capture "$capture" --source-revision "$revision" \
+  --input "$work/inputs" --output "$work/stage" --mode generic
+python3 -m tools.join_matrix check "$work/stage" --solver "$solver" \
+  --output "$work/join-report.json" --workers 3
+```
+
+The last command checks the SQL, schema, stage, attempt and plan
+identities. It compares each Initial to the last logical plan. It then
+uses the unchanged **optimized** plan as the control for two separate
+comparisons. One substitutes the optimized plan for the companion query
+with opposite NULL semantics. The other rejects matching pairs in the
+typed IR. This isolates both changes from any existing optimizer error.
+
+Each comparison runs at 10¹⁸ rows and again with two explicit slots per
+table. Both use the same scalar interpreter. Every detected difference
+must also reproduce on a fresh two-row problem with the large-bound
+witness fixed. The summary lists the original query differences
+separately. Exit 0 means every original proved and every fault was
+detected. Exit 1 means original differences were found. Exit 2 flags
+an incomplete check, a missed fault or an invalid input.
+
 ## Import once
 
 Choose a persistent corpus directory. An import copies the exact snapshot

@@ -5,80 +5,22 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from native_adapter.inventory import _events
-from offline.corpus import (OfflineError, atomic_json, digest, insert_case, load_corpus, read_json,
-                            relative_file, writable_manifest)
-from offline.rules import _attempt, import_rules
+from offline.corpus import OfflineError, atomic_json, insert_case, load_corpus, read_json, writable_manifest
+from offline.rules import import_rules
 from offline.runner import Limits
-from offline.stage import _pairs
 from offline.sweep import sweep
-from tools import capture_rules, capture_stage
-
-
-def _snapshot(folder, inputs):
-    record = read_json(folder / "campaign.json")
-    if any(record[key] != value for key, value in capture_stage.identities(inputs).items()):
-        raise OfflineError("SQL or schema differs from capture campaign")
-    return record
-
-
-def _roots(folder, campaign, name, trace=None):
-    path = relative_file(folder, f"captures/{name}/attempt.json")
-    record, sha = _attempt(path, name)
-    expected = campaign["files"][name]
-    if expected["attempt.json"] != sha or record["query_mode"] != campaign["query_mode"]:
-        raise OfflineError("attempt bytes or query mode differ from campaign")
-    pairs = _pairs(record, campaign["stage"])
-    roots = []
-    for i, (initial, final) in enumerate(pairs):
-        boundary = record["boundaries"][len(pairs) + i]
-        events = _events(path, boundary)
-        if events is None or _events(path, record["boundaries"][i]) != []:
-            raise OfflineError("missing stage history or unexpected Initial events")
-        for plan in (initial, final):
-            if digest(relative_file(path.parent, plan)) != expected[plan]:
-                raise OfflineError("native plan differs from campaign")
-        steps = None
-        if trace is not None:
-            steps = []
-            previous = expected[initial]
-            for event in events:
-                case = trace.get((name, i, event["ordinal"]))
-                if not case:
-                    steps.append(None)
-                    previous = None
-                    continue
-                info = case["provenance"]
-                hashes = {k: v["sha256"] for k, v in case["inputs"].items()}
-                if (info["event"] != event or info["result_ordinal"] != boundary["result_ordinal"]
-                        or hashes["observation"] != expected[initial]
-                        or (previous is not None and hashes["before"] != previous)):
-                    raise OfflineError("adjacent history differs from stage capture")
-                previous = hashes["after"]
-                steps.append(previous)
-            if previous is not None and previous != expected[final]:
-                raise OfflineError("stage endpoint differs from last adjacent rewrite")
-        identity = (expected[initial], boundary["result_count"], boundary["result_ordinal"],
-                    record["language_version"], record["benchmark_column_store"])
-        roots.append(dict(steps=steps, identity=identity,
-                          initial=path.parent / initial, final=path.parent / final, sha=expected[final],
-                          attempt=path, attempt_sha=sha, events=events))
-    return roots
-
-
-def _source(record):
-    return {k: record[k] for k in ("source_revision", "capture_binary_sha256", "schema_sha256", "stage", "query_mode")}
+from tools import capture_rules, capture_stage, stage_record
 
 
 def import_stages(inputs, candidate, base, output, *, traces=None):
     """Keep SQL, observation and both exporter identities with each comparison."""
-    current = _snapshot(candidate, inputs)
-    old = _snapshot(base, inputs) if base else None
-    origin = dict(_source(current), description="Logical optimizer stage comparisons", export_kind="native")
+    current = stage_record.snapshot(candidate, inputs)
+    old = stage_record.snapshot(base, inputs) if base else None
+    origin = dict(stage_record.source(current), description="Logical optimizer stage comparisons", export_kind="native")
     if old:
         if any(current[k] != old[k] for k in ("stage", "query_mode")):
             raise OfflineError("different stage or query mode")
-        origin["base"] = _source(old)
+        origin["base"] = stage_record.source(old)
     changes, gaps, unchanged = {}, {}, []
     queries = current["query_sha256"]
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -89,14 +31,14 @@ def import_stages(inputs, candidate, base, output, *, traces=None):
         with writable_manifest(root, origin) as manifest:
             for name in sorted(queries):
                 try:
-                    roots = _roots(candidate, current, name, traces["candidate"] if traces else None)
+                    roots = stage_record.roots(candidate, current, name, traces["candidate"] if traces else None)
                 except (OfflineError, ValueError, OSError, TypeError, KeyError) as error:
                     gaps[name] = f"candidate capture: {error}"
                     continue
                 previous = []
                 if old:
                     try:
-                        previous = _roots(base, old, name, traces["base"] if traces else None)
+                        previous = stage_record.roots(base, old, name, traces["base"] if traces else None)
                         if [r["identity"] for r in previous] != [r["identity"] for r in roots]:
                             gaps[name] = "different Initial, settings, or result mapping"
                             previous = []
@@ -154,7 +96,7 @@ def import_stages(inputs, candidate, base, output, *, traces=None):
 
 def trace_index(inputs, archive, events, corpus, role):
     """Audit the bytes of every prefix, including changes undone before the stage ends."""
-    snapshot = _snapshot(archive, inputs)
+    snapshot = stage_record.snapshot(archive, inputs)
     provenance = read_json(events / "provenance.json")
     if (any(provenance[k] != snapshot[k] for k in ("source_revision", "capture_binary_sha256"))
             or read_json(events / "campaign.json")["query_mode"] != snapshot["query_mode"]):
