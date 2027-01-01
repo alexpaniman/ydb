@@ -23,7 +23,7 @@ from rbo_verifier.verify import (
 from .test_adapter import Fixture, SOLVER, data_type, hx, row_type
 
 
-def pipeline(*, alias=False):
+def pipeline(*, alias=False, computed_order=False):
     f = Fixture(nullable=True)
     f.raw = f.drop_filter()
     f.expressions = f.raw["expressions"]
@@ -40,11 +40,16 @@ def pipeline(*, alias=False):
         expr = f.lambda_(lambda row: f.member(row, "1"), data_type("Int64", True))
         f.scope["4"] = f.scope["1"]
         f.wrap("Map", f.scope, {"need_to_push": False, "definitions": [{"output": "4", "expression": expr}]})
+    elif computed_order:
+        flag = data_type("Bool", True)
+        expr = f.lambda_(lambda row: f.call(">", [f.member(row, "1"), f.literal(0)], flag), flag)
+        f.scope["4"] = ("Bool", True)
+        f.wrap("Map", f.scope, {"need_to_push": False, "definitions": [{"output": "4", "expression": expr}]})
     f.scope.update({"2": ("Int64", True), "5": ("Int64", True)})
     key = {"column": "0", "ascending": True, "nulls_first": True}
     f.wrap("Window", f.scope, {
         "frame": {"type": "Rows", "begin": "Preceding", "begin_value": 2, "end": "Following", "end_value": 0},
-        "partition": ["3"], "order": [dict(key)],
+        "partition": ["3"], "order": [dict(key, column="4" if computed_order else "0")],
         "functions": [{"output": "2", "kind": "Aggregate", "function": "sum", "arguments": ["4" if alias else "1"]},
                       {"output": "5", "kind": "Aggregate", "function": "max", "arguments": ["1"]}],
     })
@@ -519,6 +524,32 @@ class AssignedWindowTest(unittest.TestCase):
 
 
 class ExplicitWindowTest(unittest.TestCase):
+    def test_computed_order_uses_general_frames_when_the_compact_program_declines(self):
+        raw = pipeline(computed_order=True)
+        self.assertIsNone(program(raw))
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "window.json"
+
+            def decode():
+                path.write_text(json.dumps(raw))
+                return load_for_verification(path, allow_native_context=True)[0]
+
+            left = decode()
+            self.assertEqual(left, self.lower(raw))
+            proof = build_transformation_pair_problem(left, left, 10**18, observation_snapshot=left)
+            self.assertEqual(proof.proof_method, "logical_bag_congruence")
+            fields = next(n["fields"] for n in raw["operators"] if n["kind"] == "Window")
+            fields["order"][0].update(ascending=False, nulls_first=False)
+            right = decode()
+            self.assertIsNone(build_transformation_pair_problem(
+                left, right, 10**18, observation_snapshot=left, structural_only=True))
+            if SOLVER:
+                problem = build_transformation_pair_problem(left, right, 2, observation_snapshot=left)
+                self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
+            fields["frame"]["begin_value"] = 1 << 64
+            with self.assertRaisesRegex(SnapshotError, "invalid window frame bound"):
+                decode()
+
     def test_native_endpoint_keeps_stages_and_checks_general_frames(self):
         raw = pipeline()
         scan = Lowerer(raw, explicit_rows=True).run()["plan"]["nodes"][0]

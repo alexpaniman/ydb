@@ -33,19 +33,20 @@ def load_for_verification(path, *, endpoint=False, observation=False, allow_nati
         try:
             return lowerer.run(parsed=True, allow_native_context=allow_native_context), digest
         except ValueError:
-            if endpoint and not explicit_rows and any(n["kind"] == "Window" for n in archive.operators.values()):
-                # Try the general frame evaluator when the compact running
-                # or whole-partition form does not fit. Keep the same native
-                # artifact, stage evidence, type checks and scalar handlers.
-                frames = Lowerer(archive, endpoint=True, assumed_udfs=assumed_udfs, explicit_windows=True)
+            if explicit_rows or not (allow_native_context or endpoint):
+                raise
+            if not endpoint and not assumed_udfs:
+                from .window_context import read_program
+                program = read_program(archive)
+                if program is not None:
+                    return program, digest
+            if any(n["kind"] == "Window" for n in archive.operators.values()):
+                # The general frame evaluator can also use computed keys
+                # outside the compact window program. Preserve the archive,
+                # stage evidence, type checks and scalar handlers.
+                frames = Lowerer(archive, endpoint=endpoint, assumed_udfs=assumed_udfs, explicit_windows=True)
                 return frames.run(parsed=True, allow_native_context=allow_native_context), digest
-            if explicit_rows or not allow_native_context or endpoint or assumed_udfs:
-                raise
-            from .window_context import read_program
-            program = read_program(archive)
-            if program is None:
-                raise
-            return program, digest
+            raise
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         raise SnapshotError(f"{path}: {error}") from error
 

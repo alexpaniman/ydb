@@ -2657,6 +2657,11 @@ of those rows. The two branches may copy the same equijoin tree over those
 reads. Each comparison retains its two input ports, key expressions, NULL
 and NaN policies and join kind. The proof follows grouping keys and arguments
 back to the corresponding fields of the surviving input, even in a self-join.
+On closed plans a deterministic, total map may compute those fields. Each
+expression keeps its operation, literal, type annotations, and the ordered
+identities of its inputs. This lets two reads compute the same comparison
+even when the optimizer has renamed its operands. The check excludes maps
+with error obligations, window choices or possible outer bindings.
 The [mutation tests](ut/test_logical_congruence.py) check these premises
 against explicit row evaluation. Filtered or limited reads need independent
 justification. Integer SUM adds modulo the output width, so every order

@@ -1,6 +1,6 @@
 """Compare a whole-partition window with an aggregate joined to its input.
 
-Only bag-preserving copies can supply partition and argument columns.
+Only deterministic row-local maps can supply partition and argument columns.
 Numeric and order obligations remain with the logical algebra.
 """
 
@@ -9,6 +9,7 @@ from dataclasses import replace
 
 from . import decimal
 from .dataflow import demanded_columns
+from .effects import row_local
 from .ir import Aggregate, AverageStateType, Expr, Join, Project, Projection, Scan, ScanColumn, _conjuncts
 from .logical_terms import TRUE, VOID_LITERAL
 from .types import FLOAT_TYPES, is_exact_group_type, partition_reduction_type
@@ -44,7 +45,7 @@ def share_full_scans(snapshot, schemas):
     return replace(snapshot, plan=replace(snapshot.plan, nodes=nodes)), schemas
 
 
-def repeatable_inputs(nodes, schemas, aliases):
+def repeatable_inputs(nodes, schemas, aliases, *, computed):
     """Identify copies of the same bag and their surviving fields.
 
     Full reads already have a shared source. A projection can drop fields,
@@ -55,6 +56,16 @@ def repeatable_inputs(nodes, schemas, aliases):
 
     def intern(key):
         return identities.setdefault(key, len(identities))
+
+    def expression(expr, fields):
+        if expr.kind == "column":
+            return fields[expr.column]
+        if expr.kind == "void":
+            return None
+        # Preserve every checked attribute and argument position. Refer to
+        # previously computed columns by token, without expanding a shared DAG.
+        args = tuple(expression(arg, fields) for arg in expr.args)
+        return intern(("expr", replace(expr, args=()), args))
 
     # Synthetic full scans can occur after their projections in schemas.
     layouts = {
@@ -70,6 +81,10 @@ def repeatable_inputs(nodes, schemas, aliases):
                 layouts[ident] = bag, {k: fields[v] if v is not None else None for k, v in names.items()}
             continue
         node = nodes[ident]
+        if computed and isinstance(node, Project) and node.input in layouts and row_local(node):
+            bag, fields = layouts[node.input]
+            layouts[ident] = bag, {c.output: expression(c.expression, fields) for c in node.columns}
+            continue
         if (not isinstance(node, Join) or node.predicate != TRUE
                 or node.left not in layouts or node.right not in layouts):
             continue
@@ -92,7 +107,8 @@ class PartitionLookups:
         self.nodes = nodes
         self.schemas = schemas
         self.aliases = aliases
-        self.layouts = repeatable_inputs(nodes, schemas, aliases)
+        # A subplan can supply different outer bindings to identical maps.
+        self.layouts = repeatable_inputs(nodes, schemas, aliases, computed=not plan.subplans)
         self.demand = demanded_columns(plan, nodes, schemas)
 
     def projections(self):

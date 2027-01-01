@@ -2749,6 +2749,37 @@ class LogicalCongruenceTest(unittest.TestCase):
                         self.assertIn("unwrap may receive NULL", verdict.reason)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_partition_lookup_matches_total_expressions_on_corresponding_fields(self):
+        table = Table("t", tuple(Column(k, "Int32", True) for k in ("x", "k")), ())
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+
+        def branch(alias, key="k", cutoff=0):
+            scan = Scan(alias, "t", tuple(ScanColumn(k, alias + k) for k in ("x", "k")), None, None)
+            flag = Expr("gt", (Expr("column", column=alias + key),
+                               Expr("literal", result_type="Int32", nullable=False, value=cutoff)))
+            columns = (Projection(alias + "key", flag), Projection(alias + "arg", Expr("column", column=alias + "x")))
+            return scan, Project(alias + "map", scan.id, columns, False)
+
+        detail = branch("a")
+        carried = tuple(Projection(c.output, Expr("column", column=c.output)) for c in detail[-1].columns)
+        maximum = Expr("window_max", result_type="Int32", nullable=True, window_input="aarg", partition_by=("akey",))
+        window = Project("window", "amap", (*carried, Projection("v", maximum)), False, True)
+        before = Snapshot((table,), Plan((*detail, window), "window", ("aarg", "v"), ()))
+        trait = AggregateTrait("barg", "max", "v", "Int32", True, False, False)
+        group = Aggregate("g", "bmap", ("bkey",), (trait,), "undefined", False)
+        for key, threshold, nulls in (("k", 0, True), ("k", 1, True), ("x", 0, True), ("k", 0, False)):
+            with self.subTest(key=key, threshold=threshold, nulls=nulls):
+                copy = branch("b", key, threshold)
+                join = Join("attach", "amap", "g", "inner", (JoinKey("akey", "bkey", nulls),), true)
+                after = Snapshot((table,), Plan((*detail, *copy, group, join), join.id, ("aarg", "v"), ()))
+                matched = key == "k" and threshold == 0 and nulls
+                proof = proven_observation(before, after, before_evaluation=True, row_bound=10**18,
+                                           schemas=(ValidatedPlan(before).schemas, ValidatedPlan(after).schemas))
+                self.assertEqual(proof, "bag" if matched else None)
+                raw = build_logical_kernel_problem_for_tests(before, after, 2, 5000)
+                self.assertEqual(solve(raw, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED" if matched else "COUNTEREXAMPLE")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
     def test_partition_max_over_copied_outer_join_checks_both_ports(self):
         table = Table("t", tuple(Column(k, "Int32", True) for k in ("k", "x", "unused")), ())
         true = Expr("literal", result_type="Bool", nullable=False, value=True)
