@@ -18,7 +18,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
     replay as replay_checks, smt_process, solver as verdicts, witness_search,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
-    family_comparison, floating, ordinal_proof, relation, small_result, smt, verify,
+    family_comparison, floating, floating_replay, ordinal_proof, relation, small_result, smt, verify,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Column, Expr, SortOrder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
@@ -171,7 +171,7 @@ class ScheduleProofTest(unittest.TestCase):
                 hint = smt.eq(bits, floating.exact_bits(value))
                 budget = smt_process.SolverBudget.start(5000)
                 with (patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as checks,
-                      patch.object(floating, "replay_facts", wraps=floating.replay_facts) as facts):
+                      patch.object(floating_replay, "replay_facts", wraps=floating_replay.replay_facts) as facts):
                     suggestion = replay_checks.Suggestion(replay_checks.SearchKind.FLOATING, hint)
                     result = replay_checks.confirm_witness(problem, SOLVER, (), budget, suggestion=suggestion)
                 names = [call.args[4].name for call in checks.call_args_list]
@@ -470,7 +470,7 @@ class ScheduleProofTest(unittest.TestCase):
                 expected_value = math.floor(x / factor + 0.5) * factor
                 check(kernel.round_decimal(floating.literal_bits(bits(x)), smt.int_value(precision)), expected_value)
         check(kernel.sqrt(kernel.div(floating.ZERO, floating.ZERO)), math.nan)
-        facts = floating.replay_facts(kernel.primitives)
+        facts = floating_replay.replay_facts(kernel.primitives)
         script.assert_obligation(smt.TRUE)
         for query, answer in ((facts, "sat"), (smt.and_(facts, smt.not_(smt.and_(*expected))), "unsat")):
             result = smt_process.run_solver(SOLVER, script.render_branch(query, timeout_ms=5000), 10)

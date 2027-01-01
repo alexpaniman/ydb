@@ -912,7 +912,7 @@ for the agreement test. Double inputs retain their 64 bits. Arithmetic
 functions, routing and visit orders can change from the candidate model.
 
 The `binary64_ground_replay` method checks the same condition with a
-[finite set of arithmetic facts](rbo_verifier/floating.py).
+[finite set of arithmetic facts](rbo_verifier/floating_replay.py).
 The functions come from the encoder that built the pair or result bundle.
 For example, the allowed interpretations of division and remainder must
 now satisfy `2.0 / 2.0 = 1.0` and `2.0 % 2.0 = +0.0`. That suffices to

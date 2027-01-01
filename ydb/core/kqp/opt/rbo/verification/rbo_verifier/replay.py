@@ -12,7 +12,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Iterator, Mapping
 
-from . import column_shard, dq_hash, floating, smt, smt_process, witness_search
+from . import column_shard, dq_hash, floating_replay, smt, smt_process, witness_search
 from .dq_hash import RoutingEvidence
 from .errors import SolverError, VerificationError
 from .methods import WitnessMethod
@@ -248,7 +248,7 @@ class _Search:
     def primitive_facts(self) -> smt.Term:
         if self.problem.witness_check is not WitnessCheck.DISJOINT:
             raise VerificationError("ground facts require binary64 replay")
-        return floating.replay_facts(self.problem.model.binary64_primitives)
+        return floating_replay.replay_facts(self.problem.model.binary64_primitives)
 
     def _trial(self, name: str, *hints: smt.Term, ground: bool = False) -> _Trial:
         facts = self.primitive_facts if ground else smt.TRUE

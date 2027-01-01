@@ -4,7 +4,7 @@ import unittest
 from datetime import date, timedelta
 from unittest import mock
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, floating, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal, floating, floating_replay, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import scalar as scalar_module
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.expression_types import infer_expression
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -2060,7 +2060,7 @@ class ScalarExtremaTest(unittest.TestCase):
                 self.assertEqual(a.is_null, smt.FALSE)
                 self.assertNotEqual(a.value.operation, "int")
                 self.assertNotEqual(a.value, b.value)
-            self.assertEqual(floating.replay_facts(encoder.binary64.primitives), smt.TRUE)
+            self.assertEqual(floating_replay.replay_facts(encoder.binary64.primitives), smt.TRUE)
 
 
 class Binary64ScalarTest(unittest.TestCase):

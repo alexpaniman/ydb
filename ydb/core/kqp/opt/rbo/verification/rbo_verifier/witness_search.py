@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Iterator, Mapping
 
-from . import column_shard, decimal, dq_hash, floating, smt
+from . import column_shard, decimal, dq_hash, floating, floating_replay, smt
 from .problem import Problem
 from .row_samples import MAX_PAGE_SAMPLE
 from .text_predicates import sample_atoms
@@ -155,12 +155,12 @@ def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
     """Search hint only. The replay query uses the decoded inputs instead."""
     # Avoid a spurious difference between two unspecified NaN payloads
     # when both operands are zero. Constants can still force zero.
-    sample = tuple(x for x in floating.REPLAY_INTEGERS if include_zero or x > 0)
+    sample = tuple(x for x in floating_replay.INTEGERS if include_zero or x > 0)
     numbers = tuple(map(smt.int_value, sample))
     bits = {t: tuple(floating.exact_bits(n, t) for n in sample) for t in FLOAT_TYPES}
     # Floor, ceil and truncation agree on every integral sample.
-    if any(name == "round" or name in floating.ROUNDING_RESULTS for name, _ in problem.model.binary64_primitives):
-        bits["Double"] += tuple(map(floating.exact_bits, floating.REPLAY_FRACTIONS))
+    if any(name == "round" or name in floating_replay.ROUNDING_RESULTS for name, _ in problem.model.binary64_primitives):
+        bits["Double"] += tuple(map(floating.exact_bits, floating_replay.FRACTIONS))
 
     def small(cell):
         domain = bits.get(cell.type, numbers if cell.type in INTEGER_TYPES else ())
@@ -298,10 +298,10 @@ def integer_precision(problem: Problem) -> smt.Term | None:
     if not types:
         return None
     base = floating.INTEGER_PRECISION_LIMIT
-    sample = (*floating.REPLAY_INTEGERS, base, base + 1)
+    sample = (*floating_replay.INTEGERS, base, base + 1)
     domains = {t: tuple(map(smt.int_value, sample + ((-base, -base - 1) if t == "Int64" else ())))
                for t in types}
-    domains["Double"] = tuple(map(floating.exact_bits, (*floating.REPLAY_INTEGERS, base, -base)))
+    domains["Double"] = tuple(map(floating.exact_bits, (*floating_replay.INTEGERS, base, -base)))
 
     def suggest(cell):
         return smt.or_(*(smt.eq(cell.value, value) for value in domains[cell.type]))
