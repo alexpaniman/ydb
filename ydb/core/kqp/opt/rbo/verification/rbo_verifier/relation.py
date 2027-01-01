@@ -413,7 +413,8 @@ class Evaluator:
     def _sort(self, node: Sort) -> RelationFamily:
         source = self._input(node.id, 0, node.input)
         # Two three-row sorts contribute 3! * 3! pairs to a union or
-        # Merge. Keep tiny error alternatives quantifier-free.
+        # Merge. Enumeration would also duplicate all upstream choices
+        # and prevent a single comparison of two complete schedules.
         first = source.outcomes[0]
         compact = len(source.outcomes) == 1 and len(first.relation.rows) >= 3 and first.error == smt.FALSE
         family = sort_family(
@@ -421,7 +422,7 @@ class Evaluator:
             node.order,
             self.scalar.script,
             f"{self.choice_scope}:sort:{node.id}",
-            nested=self._context.multiplies_sort_choices(node, compact=compact),
+            nested=(compact and bool(first.choices)) or self._context.multiplies_sort_choices(node, compact=compact),
             compact_prefix=(
                 node.limit is not None
                 and node.phase == "intermediate"

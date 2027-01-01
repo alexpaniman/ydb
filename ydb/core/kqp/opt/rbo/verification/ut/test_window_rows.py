@@ -1030,6 +1030,21 @@ class WindowRowsTest(unittest.TestCase):
         self.assertIsNone(windowed.order)
         self.assertIsNone(windowed.ordinals)
 
+    def test_window_candidate_is_legal_for_ties_partitions_and_visible_prefixes(self):
+        window = _window_expr("window_rows_sum")
+        for prefix in (True, False):
+            for count in (1, 2, 4):
+                slots = ((1, 1, 2), (1, 1, 3), (None, 2, 7), (0, None, 5))
+                _, _, enabled, choices = _concrete_values((window,), slots[:count], native_prefix=prefix)
+                guessed = {c.term.atom: _ground(c.candidate) for c in choices}
+                self.assertTrue(_ground(enabled, guessed))
+                if count >= 2:
+                    # The other order among these peers is still legal.
+                    a, b = (c.term.atom for c in choices[:2])
+                    self.assertLess(guessed[a], guessed[b])
+                    guessed[a], guessed[b] = guessed[b], guessed[a]
+                    self.assertTrue(_ground(enabled, guessed))
+
     def test_running_sum_peer_order_and_null_prefix_are_exact(self):
         window = _window_expr("window_rows_sum")
         _windowed, values, enabled, choices = _concrete_values(

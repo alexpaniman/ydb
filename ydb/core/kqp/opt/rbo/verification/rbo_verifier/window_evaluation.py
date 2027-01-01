@@ -131,7 +131,8 @@ class WindowEvaluator:
                 allowed, variables = smt.TRUE, ()
             else:
                 positions, variables = ordering.fresh_ordinals(
-                    self.scalar.script, f"{self.choice_scope}:row_number:{node.id}:{outcome_index}", source.rows)
+                    self.scalar.script, f"{self.choice_scope}:row_number:{node.id}:{outcome_index}",
+                    source.rows, candidate_order=order)
                 # Each per-partition tie permutation extends to a global order
                 # on the same keys. Ranking those positions removes gaps.
                 allowed = ordering.ordinal_constraints(source.rows, positions, order or None)
@@ -226,17 +227,21 @@ class WindowEvaluator:
             # One native Window applies every accumulator to the same sorted
             # partition. Transported physical definitions can own independent sorts.
             if ordinals is None or not node.logical_window:
+                # Sorting all rows by the window keys gives a legal order
+                # within each partition. A visible prefix must also order
+                # the partitions themselves, just as BuildSortKeys does.
+                order = window.order_by
+                if self.window_prefix:
+                    order = (SortOrder(partition, True, True), *(k for k in order if k.column != partition))
+                    ordering.require_order_columns(source.columns, order, "running Window prefix")
                 ordinals, window_choices = ordering.fresh_ordinals(
                     self.scalar.script,
                     f"{self.choice_scope}:window_rows:{node.id}:"
                     f"{outcome_index}:{window.execution_order}:ordinal",
                     source.rows,
+                    candidate_order=order,
                 )
                 if self.window_prefix:
-                    # TPhysicalWindowBuilder::BuildSortKeys sorts partition
-                    # columns ascending, then each remaining ORDER BY column.
-                    order = (SortOrder(partition, True, True), *(k for k in window.order_by if k.column != partition))
-                    ordering.require_order_columns(source.columns, order, "running Window prefix")
                     enabled.append(ordering.ordinal_constraints(source.rows, ordinals, order))
                     published = replace(source, sequence=True, order=order, ordinals=ordinals, present_prefix=False)
                 else:

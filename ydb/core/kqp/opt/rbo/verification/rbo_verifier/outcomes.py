@@ -342,7 +342,9 @@ def _candidate_failure(outcome: Outcome) -> MismatchBranch | None:
     candidates = {c.term: c.candidate for c in outcome.choices if c.candidate is not None}
     if not candidates or len(candidates) != len(outcome.choices):
         return None
-    feasible = smt.instantiate_choices(outcome.enabled, candidates)
+    # A later ordinal may depend on values computed under an earlier
+    # window order. Check one complete vector, including those dependencies.
+    feasible = smt.instantiate_choices(outcome.enabled, candidates, compose=True)
     if feasible is None:
         return None
     return MismatchBranch("candidate_schedule_disabled", smt.not_(feasible))

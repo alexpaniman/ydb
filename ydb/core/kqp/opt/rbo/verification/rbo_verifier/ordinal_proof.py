@@ -30,11 +30,11 @@ def sort_candidates(
 ) -> tuple[BoundedChoice, ...]:
     """Suggest one tie-breaking order while all sort keys are still in scope.
 
-    Count present predecessors, breaking ties by input slot. Keep tiny
-    binary domains on their existing exhaustive expansion. Even a bad
-    guess must pass the full enabled predicate before use.
+    Count present predecessors, breaking ties by input slot. A window
+    with only one or two positions may feed a much larger sort. Even a
+    bad guess must pass the full enabled predicate before use.
     """
-    if not 3 <= len(choices) <= _MAX_ORDINALS:
+    if not 1 <= len(choices) <= _MAX_ORDINALS:
         return choices
     live = tuple(i for i, row in enumerate(rows) if row.present != smt.FALSE)
     predecessors: dict[int, list[smt.Term]] = {i: [] for i in live}

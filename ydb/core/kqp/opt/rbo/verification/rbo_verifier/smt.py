@@ -424,13 +424,15 @@ def instantiate_choices(
     body: Term,
     replacements: Mapping[Term, Term],
     *,
+    compose: bool = False,
     max_nodes: int = _MAX_CHOICE_SUBSTITUTION_NODES,
 ) -> Term | None:
-    """Simultaneously substitute integer symbols in a quantifier-free predicate.
+    """Substitute integer symbols in a quantifier-free predicate.
 
-    Replacement terms are inserted as-is. Even a guess involving another
-    choice denotes a value in the original environment. Decline binders
-    to avoid capture and shadowing. Preserve sharing in the input DAG.
+    By default substitute simultaneously, as required for renaming. With
+    compose=True, a guess can read earlier choices. Visit the guesses in
+    dependency order and decline cycles. Never add equations to the query.
+    Decline binders to avoid capture. Preserve sharing in the input DAG.
     """
     _require(body, BOOL)
     for variable, value in replacements.items():
@@ -440,6 +442,7 @@ def instantiate_choices(
             raise SmtError("choice must be a named integer")
     pending = [body]
     instances: dict[int, Term] = {}
+    expanding: set[Term] = set()
     while pending:
         term = pending[-1]
         if id(term) in instances:
@@ -448,7 +451,17 @@ def instantiate_choices(
         if len(pending) + len(instances) > max_nodes or term.operation in {"exists", "forall"}:
             return None
         if term.operation == "symbol":
-            instances[id(term)] = replacements.get(term, term)
+            value = replacements.get(term)
+            if value is None or not compose:
+                instances[id(term)] = term if value is None else value
+            elif id(value) in instances:
+                expanding.discard(term)
+                instances[id(term)] = instances[id(value)]
+            elif term in expanding:
+                return None
+            else:
+                expanding.add(term)
+                pending.append(value)
             continue
         missing = [a for a in term.arguments if id(a) not in instances]
         if missing:

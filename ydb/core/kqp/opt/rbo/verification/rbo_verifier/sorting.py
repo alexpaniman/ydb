@@ -10,7 +10,7 @@ from itertools import permutations
 from math import factorial
 from typing import Iterator
 
-from . import construction, keys as key_facts, ordering, ordinal_proof, smt, sort_network_rows, sort_strategy
+from . import construction, keys as key_facts, ordering, smt, sort_network_rows, sort_strategy
 from .errors import RelationError
 from .ir import SortOrder
 from .observation import live_row_indices
@@ -120,9 +120,7 @@ def _ordinal_sort_family(
             script,
             f"{decision}:ordinal",
             relation.rows,
-        )
-        choices = ordinal_proof.sort_candidates(
-            relation.rows, choices, lambda a, b: ordering.row_less(a, b, order),
+            candidate_order=order,
         )
         outcomes.append(
             Outcome(

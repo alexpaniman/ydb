@@ -242,6 +242,17 @@ class ScheduleProofTest(unittest.TestCase):
         item = _problem(script, _choices(script, (0, 1)), _choices(script, (0, 1), error_on_one=True))
         self.compare_exact(item, "sat", proved=False)
 
+    def test_dependent_schedule_proves_existence_but_cannot_fix_the_output(self):
+        def language(script, broken=False):
+            early, late = (script.fresh_constant(name, smt.INT) for name in ("early", "late"))
+            choices = (relation.BoundedChoice(early, 2, smt.ZERO), relation.BoundedChoice(late, 2, early))
+            return _family(smt.ZERO if broken else late, enabled=smt.eq(early, late), choices=choices)
+
+        for broken in (False, True):
+            script = smt.Script()
+            item = _problem(script, language(script), language(script, broken))
+            self.compare_exact(item, "sat" if broken else "unsat", proved=not broken)
+
     def test_a_self_referencing_candidate_cannot_assume_away_an_empty_language(self):
         script = smt.Script()
         key = script.fresh_constant("choice", smt.INT)

@@ -1253,11 +1253,14 @@ ranks remain free in every comparison of two executions, so a different
 visitation can still change a rounded aggregate or a selected row.
 
 The [ordinal proof](rbo_verifier/ordinal_proof.py) suggests breaking sort
-ties by input slot. This gives one candidate vector of ordinals. Z3 must
-prove that substituting it into the original enabled predicate satisfies
-every guard and range for every legal input. Simultaneous substitution
-matters. Assuming equations such as `rank = rank + 1` could make the
-premises inconsistent and hide an empty language.
+and window ties by input slot. A sort can use values computed in a
+window. The [substitution](rbo_verifier/smt.py) composes those candidate
+positions in dependency order, preserving shared terms and declining
+cycles. Z3 must prove that substituting the resulting vector into the
+original enabled predicate satisfies every guard and range for every
+legal input. Assuming equations such as `rank = rank + 1` could make
+the premises inconsistent and hide an empty language. Renaming two
+schedules still uses simultaneous substitution.
 
 One possible ordering only proves existence. The remaining check must
 cover all choices, including ties that change a LIMIT result.

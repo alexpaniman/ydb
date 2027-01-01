@@ -2046,6 +2046,19 @@ class SmtTest(unittest.TestCase):
             with self.assertRaises(smt.SmtError):
                 smt.instantiate_choices(body, invalid)
 
+    def test_choice_composition_follows_acyclic_dependencies_only(self):
+        x, y, z, value = (smt.symbol(name, smt.INT) for name in ("x", "y", "z", "value"))
+        body = smt.lt(x, y)
+        guesses = {x: smt.add(y, z), y: smt.add(z, smt.ONE), z: value}
+        result = smt.instantiate_choices(body, guesses, compose=True)
+        self.assertEqual(result, smt.lt(smt.add(smt.add(value, smt.ONE), value), smt.add(value, smt.ONE)))
+        self.assertIs(result.arguments[0].arguments[0], result.arguments[1])
+        for invalid in ({x: y, y: x}, {x: smt.add(smt.symbol("x", smt.INT), smt.ONE)}):
+            self.assertIsNone(smt.instantiate_choices(body, invalid, compose=True))
+        self.assertIsNone(smt.instantiate_choices(body, guesses, compose=True, max_nodes=4))
+        bound = smt.ite(smt.exists((z,), smt.lt(z, x)), smt.ZERO, smt.ONE)
+        self.assertIsNone(smt.instantiate_choices(body, {x: bound}, compose=True))
+
     def test_binary_exists_expands_the_named_symbol_only_and_declines_shadowing(self):
         x, y = smt.symbol("x", smt.INT), smt.symbol("y", smt.INT)
         body = smt.eq(smt.symbol("x", smt.INT), y)

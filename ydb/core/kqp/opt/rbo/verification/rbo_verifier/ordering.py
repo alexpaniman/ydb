@@ -8,7 +8,7 @@ from __future__ import annotations
 from itertools import permutations
 from math import factorial
 
-from . import construction, decimal, floating, smt
+from . import construction, decimal, floating, ordinal_proof, smt
 from .errors import RelationError
 from .ir import Column, FLOAT_ORDER_TAGS, SortOrder
 from .observation import live_row_indices
@@ -53,6 +53,8 @@ def fresh_ordinals(
     script: smt.Script,
     hint: str,
     rows: tuple[Row, ...],
+    *,
+    candidate_order: tuple[SortOrder, ...] | None = None,
 ) -> tuple[tuple[smt.Term, ...], tuple[BoundedChoice, ...]]:
     live_indices = live_row_indices(rows)
     live_count = len(live_indices)
@@ -63,7 +65,12 @@ def fresh_ordinals(
         script.register_quantified_choice(ordinal, live_count)
         ordinals[index] = ordinal
         choices.append(BoundedChoice(ordinal, live_count))
-    return tuple(ordinals), tuple(choices)
+    variables = tuple(choices)
+    if candidate_order is not None:
+        variables = ordinal_proof.sort_candidates(
+            rows, variables, lambda a, b: row_less(a, b, candidate_order),
+        )
+    return tuple(ordinals), variables
 
 
 def ordinal_constraints(
