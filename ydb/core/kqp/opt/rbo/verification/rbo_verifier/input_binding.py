@@ -14,7 +14,7 @@ from typing import Any, Mapping, TypeAlias
 from . import smt
 from .database import Database, WitnessRow
 from .errors import VerificationError
-from .ir import BINARY64_SEMANTIC_MODE, SnapshotError
+from .ir import BINARY64_SEMANTIC_MODE, Scan, Snapshot, SnapshotError
 from .problem import Problem
 from .rows import Row
 from .scalar import Value
@@ -112,28 +112,33 @@ class TablePins:
                 normalized[table].append(dict(row))
         return cls(witness, tuple(assignments), normalized)
 
-    def specialize(self, database: Database) -> None:
+    def specialize(self, database: Database, snapshots: tuple[Snapshot, Snapshot]) -> None:
         """Substitute exactly the terms that bind() will assert on the inputs.
 
         Equal text reuses a single deferred literal. The script still
-        determines its order relative to every other text value.
+        determines its order relative to every other text value. Keep
+        unused text columns out of the interpreter's literal selection.
+        All columns, read or not, are constrained in bind().
         """
         if self.witness is not database.witness:
             raise VerificationError("fixed rows belong to a different database")
-        known = {key: _term(database.script, value) for key, value in self.assignments if key.operation == "symbol"}
+        reads = {(scan.table, c.source) for s in snapshots for scan in s.plan.nodes if isinstance(scan, Scan)
+                 for c in scan.columns + scan.predicate_columns}
+        known = {key: value for key, value in self.assignments if key.operation == "symbol"}
 
-        def specialize_row(row: Row) -> Row:
-            fields = {
-                name: replace(cell, is_null=known.get(cell.is_null, cell.is_null),
-                              value=known.get(cell.value, cell.value))
-                for name, cell in row.values.items()
-            }
+        def specialize_row(table: str, row: Row) -> Row:
+            fields = {}
+            for name, cell in row.values.items():
+                value = known.get(cell.value, cell.value)
+                if isinstance(value, str):
+                    value = _term(database.script, value) if (table, name) in reads else cell.value
+                fields[name] = replace(cell, is_null=known.get(cell.is_null, cell.is_null), value=value)
             return replace(row, present=known.get(row.present, row.present), values=MappingProxyType(fields))
 
         # Cover index views as well. They reuse the base symbols and do
         # not have their own user-supplied rows.
         for name, relation in database.relations.items():
-            database.relations[name] = replace(relation, rows=tuple(map(specialize_row, relation.rows)))
+            database.relations[name] = replace(relation, rows=tuple(specialize_row(name, r) for r in relation.rows))
 
     def bind(self, problem: Problem, parameters: Mapping[str, Any] | None) -> None:
         """Keep NULL payloads, choices, routes and function meanings free."""

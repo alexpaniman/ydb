@@ -228,7 +228,8 @@ def _lexicographic(comparisons: Iterable[tuple[smt.Term, smt.Term]]) -> smt.Term
 
 def ordered_value_equal(left: Value, right: Value, order: SortOrder) -> smt.Term:
     if order.comparison in FLOAT_ORDER_TAGS:
-        return ScalarEncoder.same_group(left, right)
+        peers = floating.aggregate_equal(floating.operand(left.type, left.value), floating.operand(right.type, right.value))
+        return ScalarEncoder.nullable_equal(left, right, peers)
     return ScalarEncoder.not_distinct(left, right)
 
 

@@ -163,9 +163,10 @@ class DoubleDistinctTest(unittest.TestCase):
             self.assertIsNone(match_double_groups(*sides, 1 << 64))
 
     def test_grouping_and_observed_bits_are_separate(self):
+        encoder = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
         for a, b in product(PAYLOADS, repeat=2):
             x, y = _value(a), _value(b)
-            self.assertEqual(Encoder.same_group(x, y), smt.bool_value(_class(a) == _class(b)))
+            self.assertEqual(encoder.same_group(x, y), smt.bool_value(_class(a) == _class(b)))
             self.assertEqual(Encoder.not_distinct(x, y), smt.bool_value(a == b))
         self.assertEqual(floating.equal(floating.literal_bits(NAN_A), floating.literal_bits(NAN_A)), smt.FALSE)
         self.assertEqual(floating.equal(floating.ZERO, floating.literal_bits(NEG_ZERO)), smt.TRUE)

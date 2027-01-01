@@ -15,7 +15,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     StageEdge, SnapshotError, Table, UniqueKey, _total_probe_expression, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Row
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.stages import Router
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests,
@@ -110,6 +110,21 @@ def _literal(value, kind="Utf8"):
 
 def _text_call(name, *args, kind="Utf8", nullable=False):
     return Expr("text_call", args, result_type=kind, nullable=nullable, fingerprint=name)
+
+
+class TextGroupTest(unittest.TestCase):
+    def test_group_only_known_atoms_before_ranks_are_assigned(self):
+        script = smt.Script()
+        encoder = Encoder(script)
+        first = Value("Utf8", smt.FALSE, script.string_atom("z"))
+        other = Value("Utf8", smt.FALSE, script.string_atom("a"))
+        unknown = Value("Utf8", smt.FALSE, script.fresh_constant("unknown", smt.INT))
+        self.assertEqual(encoder.same_group(first, first), smt.TRUE)
+        self.assertEqual(encoder.same_group(first, other), smt.FALSE)
+        self.assertEqual(encoder.same_group(first, unknown), smt.eq(first.value, unknown.value))
+        missing = replace(first, is_null=smt.TRUE)
+        self.assertEqual(encoder.same_group(first, missing), smt.FALSE)
+        self.assertEqual(encoder.same_group(missing, replace(other, is_null=smt.TRUE)), smt.TRUE)
 
 
 class RegexpTest(unittest.TestCase):
@@ -718,9 +733,13 @@ class TextFunctionTest(unittest.TestCase):
         # evaluations even if neither plan contains that literal.
         self.assertEqual(check("not-a-literal").status, "WITNESS_NOT_REPRODUCED")
         self.assertEqual(check("a-new-value").status, "COUNTEREXAMPLE")
+        # A supplied argument outranks shorter, unrelated literals.
+        with mock.patch.object(text_predicates, "_MAX_SAMPLES", 1):
+            self.assertEqual(check("not-a-literal").status, "WITNESS_NOT_REPRODUCED")
+            self.assertEqual(check("a-new-value").status, "COUNTEREXAMPLE")
         # Having a rank still gives no answer for calls outside the
         # sampled alphabet. A favorable interpretation cannot suffice.
-        with mock.patch.object(text_predicates, "_MAX_SAMPLES", 1):
+        with mock.patch.object(text_predicates, "_MAX_SAMPLES", 0):
             self.assertEqual(check("not-a-literal").status, "UNKNOWN")
             self.assertEqual(check("a-new-value").status, "UNKNOWN")
 

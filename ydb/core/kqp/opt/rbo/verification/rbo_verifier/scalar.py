@@ -1067,8 +1067,7 @@ class Encoder:
             return Value(BOOL, smt.or_(left.is_null, right.is_null), smt.eq(a, b))
         return self._comparison("eq", left, right, null_safe=null_safe)
 
-    @staticmethod
-    def aggregate_equal(left: Value, right: Value) -> smt.Term:
+    def aggregate_equal(self, left: Value, right: Value) -> smt.Term:
         """Return MiniKQL aggregate equality for two non-NULL values.
 
         Decimal NaN has a single code. Double has many NaN payloads and
@@ -1078,21 +1077,26 @@ class Encoder:
         assert left.type == right.type
         if left.type in FLOAT_TYPES:
             return floating.aggregate_equal(floating.operand(left.type, left.value), floating.operand(right.type, right.value))
+        if left.type in STRING_TYPES:
+            known = self.script.known_string_atom_equality(left.value, right.value)
+            if known is not None:
+                return known
         return smt.eq(left.value, right.value)
 
-    @classmethod
-    def same_group(cls, left: Value, right: Value) -> smt.Term:
-        return smt.or_(
-            smt.and_(left.is_null, right.is_null),
-            smt.and_(smt.not_(left.is_null), smt.not_(right.is_null), cls.aggregate_equal(left, right)),
-        )
+    def same_group(self, left: Value, right: Value) -> smt.Term:
+        return self.nullable_equal(left, right, self.aggregate_equal(left, right))
 
     @staticmethod
     def not_distinct(left: Value, right: Value) -> smt.Term:
+        return Encoder.nullable_equal(left, right, smt.eq(left.value, right.value))
+
+    @staticmethod
+    def nullable_equal(left: Value, right: Value, present_equal: smt.Term) -> smt.Term:
+        """Two NULLs are peers. Apply the caller's equality to present values only."""
         assert left.type == right.type
         return smt.or_(
             smt.and_(left.is_null, right.is_null),
-            smt.and_(smt.not_(left.is_null), smt.not_(right.is_null), smt.eq(left.value, right.value)),
+            smt.and_(smt.not_(left.is_null), smt.not_(right.is_null), present_equal),
         )
 
     def checked_concat_failure(

@@ -1008,8 +1008,13 @@ a difference.
 terms asserted on the original input symbols. A supplied text value
 uses the script's deferred literal for those bytes, so equal strings
 can share an expression before building joins. The script still assigns
-ranks after collecting all literals. A fixed value can participate in
-ordinary ground evaluations. Calls outside the checked alphabet still
+ranks after collecting all literals. While grouping or partitioning,
+it can already decide equality of two concrete atoms that it owns.
+Unread input columns stay out of the interpreter's literal selection.
+The final constraints pin every supplied column, including unread ones.
+The bounded set of predicate samples prefers actual arguments over
+shorter unrelated literals. A fixed value can participate in ordinary
+ground evaluations. Calls outside the checked alphabet still
 need independent confirmation. The [text tests](ut/test_string_proof.py)
 compare this substitution with pinning the input after evaluation,
 including NULL, embedded zero, and distinct Unicode spellings.

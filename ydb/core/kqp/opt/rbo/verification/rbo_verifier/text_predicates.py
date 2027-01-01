@@ -21,9 +21,10 @@ _MAX_CHARS = 1024
 _MAX_SAMPLES = 32
 
 
-def sample_atoms(script):
-    """Use the same bounded input alphabet for suggestions and ground facts."""
-    return nsmallest(_MAX_SAMPLES, script.literal_atoms(), key=lambda pair: len(pair[0]))
+def sample_atoms(script, *, arguments=()):
+    """Prefer actual predicate arguments over shorter, unrelated literals."""
+    return nsmallest(_MAX_SAMPLES, script.literal_atoms(),
+                     key=lambda pair: (pair[1] not in arguments, len(pair[0])))
 
 
 def _pattern(name, needle):
@@ -111,7 +112,7 @@ class Predicates:
             for sample in _examples(calls):
                 if len(sample) <= _MAX_CHARS and len(examples) < _MAX_SAMPLES:
                     examples[sample] = script.string_atom(sample)
-        atoms = {s: t for s, t in sample_atoms(script) if len(s) <= _MAX_CHARS}
+        atoms = {s: t for s, t in sample_atoms(script, arguments=self._groups) if len(s) <= _MAX_CHARS}
         pairs = self._calls.copy()
         for name in self._dynamic:
             for needle in islice(atoms, _MAX_CALLS):

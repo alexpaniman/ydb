@@ -538,7 +538,7 @@ def _encode_rows(request: _Request, inputs: _Inputs, scalar: ScalarEncoder,
         if request.strategy is not _Strategy.EXPLICIT or reduction is not None or inputs.terminals is not None:
             raise VerificationError("fixed inputs require the original explicit comparison")
         pins = TablePins.check(database.witness, fixed.tables, binary64=scalar.binary64 is not None)
-        pins.specialize(database)
+        pins.specialize(database, request.originals)
     state = evaluation.Evaluation(database, scalar)
     families = _evaluate_pair(request, inputs, reduction, state)
     ordered = families[0].sequence if request.transformation and inputs.ordered is None else inputs.ordered
