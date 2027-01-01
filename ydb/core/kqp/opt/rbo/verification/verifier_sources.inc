@@ -44,6 +44,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/full_join.py
     rbo_verifier/global_scalar.py
     rbo_verifier/group_cardinality.py
+    rbo_verifier/grouped_lookup.py
     rbo_verifier/grouped_join.py
     rbo_verifier/guard_probe.py
     rbo_verifier/input_options.py

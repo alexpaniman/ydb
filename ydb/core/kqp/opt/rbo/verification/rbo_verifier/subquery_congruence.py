@@ -5,9 +5,13 @@ from dataclasses import replace
 from itertools import chain, count
 
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
+from .grouped_lookup import (
+    bind_inner, carry_arguments, direct_group_result, filtered_parameter_rows, inner_group_key,
+    lookup_bindings, lookup_body, parameter_rows,
+)
 from .ir import (
     Aggregate, AggregateTrait, EmptySource, ExistsSubplan, Expr, Filter, InSubplan, Join, JoinKey, LateralApply, Limit, MarkJoin, OuterBind, Project, Projection,
-    ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts, _disjuncts,
+    ScalarSubplan, Scan, SnapshotError, Sort, SubplanOutput, UnionAll, _closed_probe_input, _conjuncts,
     _plan_descendants, _total_probe_expression, expression_columns, plan_node_inputs, query_parameters, snapshot_expressions,
 )
 from .scalar_inputs import closed_lookup, counted_scalar, has_only_blocking_limits
@@ -21,7 +25,7 @@ from .lateral_expansion import (
 )
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, empty_group_columns, fresh_names,
-    grouped_aggregate, is_key_only_group, is_scalar_group, null_on_empty_group, projection_chain, repeatable_lookup_group,
+    grouped_aggregate, is_key_only_group, is_scalar_group, projection_chain,
     subquery_form,
 )
 
@@ -166,34 +170,6 @@ def _inline_lateral_test(validated):
         return validated
 
 
-def _bind_inner(expr, keys):
-    if expr.kind == "column" and expr.column in keys:
-        return replace(expr, column=keys[expr.column])
-    return replace(expr, args=tuple(_bind_inner(a, keys) for a in expr.args)) if expr.args else expr
-
-
-def _inner_group_key(predicate, local, inner_schema, outer_type, *, allow_null_safe=False, integer_test_only=False):
-    """Every disjunct must match this parameter to the same inner key."""
-    common = None
-    for branch in _disjuncts(predicate):
-        terms = [t for t in _conjuncts(branch) if local in expression_columns(t)]
-        if len(terms) != 1:
-            return None
-        term, = terms
-        if (term.kind != "eq" or (term.null_safe and not allow_null_safe) or len(term.args) != 2 or
-                any(a.kind != "column" for a in term.args)):
-            return None
-        key = next((a.column for a in term.args if a.column != local), None)
-        if key not in inner_schema or common not in (None, key):
-            return None
-        if inner_schema[key].type != outer_type and not (
-                integer_test_only and not term.null_safe
-                and outer_type in INTEGER_TYPES and inner_schema[key].type in INTEGER_TYPES):
-            return None
-        common = key
-    return common
-
-
 def _presence_filter(selected, keys):
     """Expose the NULL test left by substituting a reflexive parameter key.
 
@@ -209,39 +185,6 @@ def _presence_filter(selected, keys):
         else:
             rest.append(term)
     return replace(selected, predicate=_and(rest + checks)) if checks else selected
-
-
-def _lookup_bindings(nodes, where, parameters):
-    """Recognize the direct capture chain used by the grouped lookup proof."""
-    inner = nodes[where.input]
-    captures = {}
-    while isinstance(inner, OuterBind):
-        if inner.dependency in captures:
-            return None
-        captures[inner.dependency] = inner.local_column
-        inner = nodes[inner.input]
-    if captures.keys() == set(parameters):
-        return inner, tuple(captures[k] for k in parameters)
-    return None
-
-
-def _filtered_parameter_rows(where, body, inner_schema, source, captures, keys, fresh):
-    selected = replace(where, input=source, predicate=_bind_inner(where.predicate, captures))
-    # Restore the filter's original names once. Keep the grouping fields
-    # distinct as subsequent maps can rename or redefine any bound field.
-    fields = tuple(copy_column(k, k) for k in inner_schema)
-    bound = tuple(copy_column(name, value) for name, value in captures.items())
-    keep = tuple(map(copy_column, keys, captures.values()))
-    steps = [selected, Project(fresh("bindings"), selected.id, fields + bound + keep, False)]
-    carry = tuple(copy_column(k, k) for k in keys)
-    for step in body:
-        if isinstance(step, Aggregate):
-            # Deduplicate within each invocation. Keeping the parameter tuple
-            # prevents equal values from different lookups from coalescing.
-            steps.append(replace(step, input=steps[-1].id, keys=keys + step.keys))
-        else:
-            steps.append(replace(step, input=steps[-1].id, columns=step.columns + carry))
-    return steps
 
 
 def _boolean_body(validated):
@@ -819,17 +762,6 @@ def folded_boolean_probes(before, after, row_bound):
             continue
 
 
-def _direct_group_result(grouped, projects, outputs, fresh):
-    """Carry the group keys through the scalar computation on matching rows."""
-    if not null_on_empty_group(grouped, projects, outputs):
-        return None
-    fields = tuple(copy_column(k, k) for k in grouped.keys)
-    steps = [grouped]
-    for node in projects:
-        steps.append(replace(node, id=fresh("value"), input=steps[-1].id, columns=node.columns + fields))
-    return steps
-
-
 def _direct_lateral_group(attach, apply, nodes, schemas, grouped, parameters, projects, fresh):
     """Fuse the domain and its consumer only if every probe has exactly one tuple."""
     domain = nodes[apply.left]
@@ -853,7 +785,7 @@ def _direct_lateral_group(attach, apply, nodes, schemas, grouped, parameters, pr
     # when the grouped input is empty. Preserve the domain key on a miss
     # by copying the original probe value instead of the padded NULL.
     payload = schemas[apply.id].keys() - parameters.keys()
-    steps = _direct_group_result(grouped, projects, payload, fresh)
+    steps = direct_group_result(grouped, projects, payload, fresh)
     if steps is None:
         return None
     match = tuple(replace(k, right=parameters[k.right]) for k in attach.keys)
@@ -895,7 +827,7 @@ def _grouped_lateral_lookup(apply, nodes, schemas, fresh, stable_group, attach=N
     compares = INTEGER_TYPES | STRING_TYPES | DATE_TIME_BOUNDS.keys() | {BOOL}
     if any(outer_schema[d].type not in compares or outer_schema[d].integral_avg_rank for d in params):
         return None
-    source_keys = tuple(_inner_group_key(where.predicate, name, inner_schema, outer_schema[d].type, allow_null_safe=True)
+    source_keys = tuple(inner_group_key(where.predicate, name, inner_schema, outer_schema[d].type, allow_null_safe=True)
                         for name, d in local.items())
     if None in source_keys:
         return None
@@ -903,7 +835,7 @@ def _grouped_lateral_lookup(apply, nodes, schemas, fresh, stable_group, attach=N
     # Retain the predicate. A NULL group survives exactly the disjuncts
     # that accept NULL, and the restoring join matches it to a NULL parameter.
     keys = tuple(fresh("inner_key") for _ in params)
-    steps = _filtered_parameter_rows(replace(where, id=fresh("matching")),
+    steps = filtered_parameter_rows(replace(where, id=fresh("matching")),
                                      (replace(p, id=fresh("values")) for p in inputs), inner_schema, inner.id,
                                      dict(zip(local, source_keys)), keys, fresh)
     grouped = grouped_aggregate(replace(group, id=fresh("by_key")), steps[-1].id, keys, schemas[group.input])
@@ -1027,13 +959,13 @@ def _distinct_lateral_probe(join, nodes, schemas, fresh):
         field = schemas[domain.id][d]
         if field.type not in INTEGER_TYPES | STRING_TYPES or field.integral_avg_rank:
             return ()
-        keys[name] = _inner_group_key(where.predicate, name, schemas[inner.id], field.type)
+        keys[name] = inner_group_key(where.predicate, name, schemas[inner.id], field.type)
         if keys[name] is None:
             return ()
     # Each successful invocation fixes every parameter to an inner key.
     # Keep the entire predicate, including k = k to reject NULL. Keys not
     # requested by the domain cannot match the left side of this join.
-    matches = Filter(fresh("matches"), inner.id, _bind_inner(where.predicate, keys))
+    matches = Filter(fresh("matches"), inner.id, bind_inner(where.predicate, keys))
     if isinstance(join, MarkJoin):
         matches = _presence_filter(matches, keys.values())
         lookup = {d: keys[k] for k, d in local.items()}
@@ -1301,10 +1233,10 @@ def _matching_parameters(validated, sub, outer, names, fresh, *, inner_keys):
         inner = validated.schemas[sub.root]
         if sub.predicate is None or not inner.keys().isdisjoint(names):
             return None
-        mapping = {d: _inner_group_key(sub.predicate, d, inner, outer[d].type) for d in names}
+        mapping = {d: inner_group_key(sub.predicate, d, inner, outer[d].type) for d in names}
         if None in mapping.values():
             return None
-        selected = Filter(fresh("matches"), sub.root, _bind_inner(sub.predicate, mapping))
+        selected = Filter(fresh("matches"), sub.root, bind_inner(sub.predicate, mapping))
         outputs = tuple(copy_column(k, mapping[d]) for d, k in names.items())
         fields = tuple(copy_column(k, k) for k in inner)
         return [selected, Project(fresh("parameters"), selected.id, fields + outputs, False)]
@@ -1314,7 +1246,7 @@ def _matching_parameters(validated, sub, outer, names, fresh, *, inner_keys):
     outputs = tuple(copy_column(k, d) for d, k in names.items())
     params = Project(fresh("parameters"), source, outputs, False)
     domain = Aggregate(fresh("domain"), params.id, tuple(names.values()), (), "undefined", False)
-    matched = Join(fresh("matches"), domain.id, sub.root, "inner", (), _bind_inner(sub.predicate or _TRUE, names))
+    matched = Join(fresh("matches"), domain.id, sub.root, "inner", (), bind_inner(sub.predicate or _TRUE, names))
     return [params, domain, matched]
 
 
@@ -1426,7 +1358,7 @@ def membership_values(validated, row_bound, sub=None, *, inner_keys=False, domai
             return
         eligible = steps[-1]
         member = fresh("element")
-        element = _bind_inner(sub.element, names) if sub.element is not None else col(sub.output.column)
+        element = bind_inner(sub.element, names) if sub.element is not None else col(sub.output.column)
         items = Project(fresh("elements"), eligible.id, (*(copy_column(k, k) for k in keys), Projection(member, element)), False)
         hits = Aggregate(fresh("hits"), items.id, (*keys, member), (), "undefined", False)
         match_keys = tuple(JoinKey(k, v, outer[k].nullable) for k, v in names.items()) + (JoinKey(needle, member),)
@@ -1588,11 +1520,11 @@ def _inner_key_filter(validated, nodes, apply, attach, selected, fresh):
     keys = tuple(local.values())
     if len(set(keys)) != len(keys) or set(keys) != {key for _, key in apply.bindings} or not set(keys) <= params.keys():
         return None
-    captures = {name: _inner_group_key(where.predicate, name, schema, params[key].type)
+    captures = {name: inner_group_key(where.predicate, name, schema, params[key].type)
                 for name, key in local.items()}
     if None in captures.values():
         return None
-    steps = _filtered_parameter_rows(where, (), schema, inner.id, captures, keys, fresh)
+    steps = filtered_parameter_rows(where, (), schema, inner.id, captures, keys, fresh)
     carry = tuple(copy_column(k, k) for k in keys)
     carry_lateral_fields(steps, body, carry, fresh)
     match = tuple(JoinKey(k.left, k.right) for k in attach.keys)
@@ -1753,13 +1685,13 @@ def _singleton_forms(validated, sub, row_bound, *, enclosing=None):
     if not isinstance(current, Filter) or not bag_consumer(current):
         return
     where = current
-    bindings = _lookup_bindings(nodes, where, parameters)
+    bindings = lookup_bindings(nodes, where, parameters)
     if bindings is None:
         return
     inner, local_columns = bindings
     if not _closed_probe_input(inner.id, nodes, {}):
         return
-    direct = tuple(_inner_group_key(where.predicate, local, schemas[inner.id], schemas[outer][k].type)
+    direct = tuple(inner_group_key(where.predicate, local, schemas[inner.id], schemas[outer][k].type)
                    for k, local in zip(parameters, local_columns))
     # The outer-domain form of an ordered slice was already tried above.
     for use_domain in ((False,) if selection is not None or enclosing else (False, True)):
@@ -1776,7 +1708,7 @@ def _singleton_forms(validated, sub, row_bound, *, enclosing=None):
             source, supplied = pairs.id, keys
         elif None in direct:
             continue
-        steps.extend(_filtered_parameter_rows(where, reversed(body), schemas[inner.id], source,
+        steps.extend(filtered_parameter_rows(where, reversed(body), schemas[inner.id], source,
                                               dict(zip(local_columns, supplied)), keys, fresh))
         if selection is not None:
             # Every surviving row supplies the entire lookup tuple via
@@ -1909,18 +1841,12 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
     if not isinstance(consumer, (Filter, Project)) or any(
             schemas[consumer.input][d].type not in INTEGER_TYPES | STRING_TYPES for d in sub.dependencies):
         return
-    output_projects, group = projection_chain(nodes, nodes[sub.root])
-    if not is_scalar_group(group):
+    body = lookup_body(sub, nodes)
+    if body is None:
         return
     if isinstance(consumer, Project) and not _repeatable_scalar_lookup(validated, sub, consumer, row_bound):
         return
-    input_projects, where = projection_chain(nodes, nodes[group.input])
-    if not isinstance(where, Filter):
-        return
-    bindings = _lookup_bindings(nodes, where, sub.dependencies)
-    if bindings is None:
-        return
-    inner, local_columns = bindings
+    inner, where, group, output_projects = body.inner, body.where, body.group, body.outputs
     if other_subplans:
         copied = _plan_descendants(nodes, consumer.input) | _plan_descendants(nodes, sub.root)
         sites = {c for s in plan.subplans for c in s.consumers}
@@ -1935,23 +1861,7 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
         if (isinstance(source, (Limit, Sort)) or isinstance(source, Scan) and source.pushed_limit is not None
                 or isinstance(source, UnionAll) and source.ordered):
             return
-    # Exact integer equality can identify a group across widths and signs.
-    # Only the filter may substitute the inner key for a differently typed
-    # argument. Follow aggregate inputs through aliases and treat every
-    # computation as a possible read, even when its output is unused.
-    # Extra groups outside the probe's range must also be total.
-    input_projects = tuple(input_projects)
-    test_only = set()
-    if isinstance(consumer, Project) and repeatable_lookup_group(group):
-        used = {t.input for t in group.aggregates}
-        for project in reversed(input_projects):
-            used = {k for c in project.columns if c.output in used or c.expression.kind != "column"
-                    for k in expression_columns(c.expression)}
-        test_only = set(local_columns) - used
-    inner_columns = tuple(_inner_group_key(where.predicate, local, schemas[inner.id],
-                                           schemas[consumer.input][d].type, integer_test_only=local in test_only)
-                          for d, local in zip(sub.dependencies, local_columns))
-
+    inner_columns = body.inner_keys(schemas, allow_mixed=isinstance(consumer, Project))
     fresh = fresh_names(validated)
 
     outer = nodes[consumer.input]
@@ -1959,38 +1869,21 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
     if isinstance(consumer, Filter):
         for expr in _conjuncts(consumer.predicate):
             (dependent if scalar_bindings.intersection(expression_columns(expr)) else outer_terms).append(expr)
-    use_parameters = None in inner_columns or len(set(inner_columns)) != len(inner_columns)
+    use_parameters = inner_columns is None
     # A returned scalar has already passed _repeatable_scalar_lookup.
     # Its parameter domain includes the original join's padded rows.
     if use_parameters and not (_total_probe_expression(where.predicate)
                                and _closed_probe_input(inner.id, nodes, {})
                                and (isinstance(consumer, Project) or _closed_probe_input(outer.id, nodes, {}))):
         return
-    domain_keys = tuple(fresh("domain_key") for _ in sub.dependencies)
-    inner_keys = tuple(fresh("inner_key") for _ in sub.dependencies)
+    rows = parameter_rows(body, outer.id, schemas[inner.id], inner_columns, fresh, _and(outer_terms))
+    domain, domain_keys, inner_keys = rows.domain, rows.domain.keys, rows.keys
     domain_fields = tuple(copy_column(k, k) for k in domain_keys)
-    # A general scalar predicate can be evaluated before the outer filter.
-    # Include every outer tuple that could demand the aggregate.
-    eligible = Filter(fresh("eligible"), outer.id, _TRUE if use_parameters else _and(outer_terms))
-    domain_columns = Project(fresh("domain_columns"), eligible.id, tuple(map(copy_column, domain_keys, sub.dependencies)), False)
-    domain = Aggregate(fresh("domain"), domain_columns.id, domain_keys, (), "undefined", False)
-
-    common = [eligible, domain_columns, domain]
-    source, carried = inner.id, inner_columns
-    if use_parameters:
-        # Evaluate the full predicate for each distinct tuple of outer parameters.
-        # A separate set of field names keeps the later null-safe lookup disjoint.
-        params = Project(fresh("parameters"), domain.id, tuple(map(copy_column, inner_keys, domain_keys)), False)
-        product = Join(fresh("parameter_rows"), params.id, inner.id, "cross", (), _TRUE)
-        common.extend((params, product))
-        source, carried = product.id, inner_keys
-    common.extend(_filtered_parameter_rows(where, input_projects, schemas[inner.id], source,
-                                           dict(zip(local_columns, carried)), inner_keys, fresh))
+    common = [*rows.steps, *carry_arguments(rows.source, body.arguments, inner_keys)]
     grouped = grouped_aggregate(group, common[-1].id, inner_keys, schemas[group.input])
-    output_projects = tuple(output_projects)
     direct = None
     if not use_parameters or isinstance(consumer, Project):
-        direct = _direct_group_result(grouped, output_projects, (sub.output.column,), fresh)
+        direct = direct_group_result(grouped, output_projects, (sub.output.column,), fresh)
     if direct:
         # An ordinary equality supplies its own non-NULL inner key.
         # Otherwise the exact outer tuple was carried through the full
