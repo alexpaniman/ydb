@@ -10,6 +10,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn,
     Snapshot, Table, UnionAll, UnionInput, UniqueKey,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import signature_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.predicate_facts import required_by_filter
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projection_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_logical_kernel_problem_for_tests, solve
@@ -59,6 +60,62 @@ def filtered(test, mode, *, grouped=False):
         key = "alias"
     join = Join("j", inputs[-1].id, "r", "inner", (JoinKey(key, "b", mode),), TRUE)
     return plan((*inputs, RIGHT, join), key)
+
+
+class GroupedPaddingTest(unittest.TestCase):
+    @staticmethod
+    def example(kind, *, left_side=True, swap_aliases=False, swap_arm=False, check=False,
+                test_amount=False, global_group=False, expose=False):
+        pairs = Join("pairs", "l", "r", kind, (JoinKey("a", "b"),), TRUE)
+        # Pass padding through the preserved input of a second join.
+        if left_side:
+            extra = Join("extra", pairs.id, "s", "left", (JoinKey("a", "c"),), TRUE)
+        else:
+            extra = Join("extra", "s", pairs.id, "right", (JoinKey("c", "a"),), TRUE)
+        copy = Project("copy", extra.id, (
+            Projection("keep", col("a")), Projection("padded", col("b")),
+            Projection("checked", col("b"), error_on_null=check, require_total=check),
+        ), False)
+        columns = ("keep", "padded")
+        ports = (UnionInput(copy.id, columns), UnionInput(copy.id, columns[::-1] if swap_arm else columns))
+        union = UnionAll("both", ports, ("x", "y"), False)
+        output = ("y", "x") if swap_aliases else ("x", "y")
+        traits = tuple(AggregateTrait(a, "distinct", b, "Int64", True, False, False)
+                       for a, b in zip(union.output, output))
+        unique = Aggregate("unique", union.id, union.output, traits, "undefined", True)
+        count = AggregateTrait("x", "count", "n", "Uint64", False, False, False)
+        group = Aggregate("g", unique.id, () if global_group else ("y",), (count,), "undefined", False)
+        passing = Filter("pass", group.id, TRUE)
+        predicate = exists("n" if test_amount or global_group else "y")
+        keep = Filter("keep", passing.id, predicate)
+        nodes = [LEFT, RIGHT, pairs, OTHER, extra, copy, union, unique, group, passing, keep]
+        if expose:
+            arms = tuple(UnionInput(n.id, ("n",)) for n in (group, keep))
+            nodes.append(UnionAll("also_unfiltered", arms, ("n",), False))
+        return plan(tuple(nodes), "n")
+
+    def compare(self, equivalent, **options):
+        left, right = (self.example(kind, **options) for kind in ("left", "inner"))
+        match = signature_match(left, right, before_evaluation=True, row_bound=10**18,
+                                schemas=(ValidatedPlan(left).schemas, ValidatedPlan(right).schemas))
+        if equivalent:
+            self.assertIsNotNone(match)
+            self.assertEqual(dict(match.check.facts)["strategy"], "reject_outer_join_padding")
+        else:
+            self.assertIsNone(match)
+        if SOLVER and not options.get("check"):
+            raw = build_logical_kernel_problem_for_tests(left, right, 1, 10000)
+            self.assertIsNone(raw.proof_method)
+            self.assertEqual(solve(raw, SOLVER, 1, 10000).status,
+                             "VERIFIED_BOUNDED" if equivalent else "COUNTEREXAMPLE")
+
+    def test_require_the_actual_group_key_on_each_private_path(self):
+        for options in ({}, {"left_side": False}):
+            with self.subTest(**options):
+                self.compare(True, **options)
+        for option in ("swap_aliases", "swap_arm", "check", "test_amount", "global_group", "expose"):
+            with self.subTest(option=option):
+                self.compare(False, **{option: True})
 
 
 class JoinPresenceTest(unittest.TestCase):

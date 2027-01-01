@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import replace
 
-from . import decimal
+from . import decimal, join_padding
 from .aggregate_inputs import fold_argument_deduplication
 from .analysis import takes_one
 from .evidence import ObservationMatch, step
@@ -35,30 +35,6 @@ __all__ = [
     "equivalent", "input_cardinality_bound", "joint_reduction_observation", "matching_decimal_scan_reductions",
     "moment_summary", "proven_observation", "required_filter_columns", "signature_match", "total_empty_results",
 ]
-
-
-def _padding_consumers(plan):
-    """Columns that must be non-NULL for a particular consumer to emit a row."""
-    if not any(isinstance(n, Join) and n.kind in {"left", "right", "full"} for n in plan.nodes):
-        return {}
-    # Evaluating a subquery can fail even on a discarded row.
-    calls = {c for s in plan.subplans for c in s.consumers}
-    joins = {n.id for n in plan.nodes if isinstance(n, Join)}
-    consumers = {}
-    for node in plan.nodes:
-        if node.id in calls:
-            continue
-        if isinstance(node, Filter) and node.input in joins:
-            required = required_filter_columns(node.predicate)
-        elif isinstance(node, Join) and node.kind == "inner" and (node.left in joins or node.right in joins):
-            # Matching NaNs does not make a key NULL-safe.
-            required = {name for k in node.keys if not k.equal_nulls for name in (k.left, k.right)}
-            required.update(required_filter_columns(node.predicate))
-        else:
-            continue
-        if required and _total_probe_expression(node.predicate):
-            consumers[node.id] = frozenset(required)
-    return consumers
 
 
 def required_filter_columns(predicate):
@@ -110,7 +86,7 @@ def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors
     lies immediately below it. Each reduction is valid on its own side.
     Try both together, then either alone. Never search subsets of sites.
     """
-    consumers = tuple(_padding_consumers(s.plan) for s in plans)
+    consumers = tuple(join_padding.consumers(s.plan) for s in plans)
     if not any(consumers):
         return None
 

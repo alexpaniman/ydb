@@ -2287,14 +2287,26 @@ the filter twice can leave no common key. Applying it once always keeps
 a match on the checked input.
 
 If ordinary comparison fails, the bag proof can check an outer join's
-matched rows alone for a specific consumer. A top-level strict comparison
-in a filter or inner join condition needs its direct column operands to
-be present. Each inner join key that rejects NULL requires both of its
+matched rows alone for a specific consumer. The [padding check](rbo_verifier/join_padding.py)
+follows direct column requirements of strict comparisons and presence
+tests. A disjunction retains only requirements common to every arm.
+Each inner join key that rejects NULL requires both of its
 columns, even when it matches two Decimal NaNs. A NULL-safe key supplies
 no such fact. A left join needs a required column from the right, a right
 join from the left and a full join from both. Intervening inner and cross
-joins pass the columns through. The proof stops at the outer join and
-never uses that join's own keys to reject its padding.
+joins pass the columns through. A requirement can also pass down the
+preserved port of a left or right join. Removing an opposite-side row
+could create new padding. Stop when reducing a join to its matches and
+never use that join's own keys to reject its padding.
+
+Total projections forward only direct column copies. An unordered
+UNION ALL maps requirements to each input by position. Through an
+ordinary keyed count or integer or Decimal sum, pass only requirements
+on the keys. Each rejected NULL key discards its *whole group*. No
+surviving group loses a single contribution. Through DISTINCT, trace
+the actual aliases. The [grouped tests](ut/test_join_presence.py)
+exercise exchanged names, a swapped input, a checked projection,
+a global aggregate and a second reader that needs the padding.
 
 The consumer and intervening predicates must be total and free of
 subquery bindings. A scalar binding could raise an error even on a

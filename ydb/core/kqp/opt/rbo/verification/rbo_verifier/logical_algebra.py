@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Mapping, NamedTuple
 
-from . import decimal, window_lookup
+from . import decimal, join_padding, window_lookup
 from .aggregate_inputs import fold_argument_deduplication
 from .aggregate_stability import common_rounded_integer, power_of_two_divisor, stable_decimal_sum
 from .aggregate_types import order_independent_reduction
@@ -462,7 +462,8 @@ class _Algebra:
             # A non-topological snapshot can leave another alias at the end of
             # the chain. Charge the ordinary visit in that case.
             if source not in self.alias_chains:
-                rows = self.visit(source)
+                forwarded = frozenset(names[c] for c in required if names.get(c) is not None)
+                rows = self.visit(source, required=forwarded)
                 return replace(rows, columns={name: rows.columns[k] if k is not None else self.terms.scalar(VOID_LITERAL, {})
                                               for name, k in names.items()})
         self._charge_visit()
@@ -475,15 +476,15 @@ class _Algebra:
         if isinstance(node, EmptySource):
             return LogicalRows(frozenset(), frozenset(), {}, 1, exactly_one=True)
         if isinstance(node, Project):
-            return self.project_rows(node, node_id in self.folded_windows)
+            return self.project_rows(node, node_id in self.folded_windows, required)
         if isinstance(node, Filter):
-            return self.filter_rows(node)
+            return self.filter_rows(node, required)
         if isinstance(node, UnionAll) and not node.ordered:
-            return self.union_rows(node)
+            return self.union_rows(node, required=required)
         if isinstance(node, (Join, MarkJoin)):
             return self.join_rows(node, required)
         if isinstance(node, Aggregate) and node.phase in {"undefined", "final"}:
-            return self.group_rows(node)
+            return self.group_rows(node, required)
         if isinstance(node, Sort) and node.phase == "undefined":
             return self.sort_rows(node)
         if isinstance(node, Limit) and node.phase == "undefined" and not node.ensure_at_most_one:
@@ -603,8 +604,10 @@ class _Algebra:
         rows = replace(rows, columns=rows.columns | {node.local_column: value})
         return self.normalized(rows)
 
-    def project_rows(self, node: Project, partition_join: bool) -> LogicalRows:
-        source = self.visit(node.input)
+    def project_rows(self, node: Project, partition_join: bool, required) -> LogicalRows:
+        if node.id in self.bindings or partition_join:
+            required = frozenset()
+        source = self.visit(node.input, required=join_padding.project_input(node, required))
         if partition_join and self.running_windows:
             # Reusing a row-number or ROWS result across the two input
             # ports requires a separate proof about their peer choices.
@@ -767,13 +770,15 @@ class _Algebra:
             raise OutsideAlgebra
         return self.selected.membership(selected, columns, group.keys)
 
-    def filter_rows(self, node: Filter) -> LogicalRows:
+    def filter_rows(self, node: Filter, required) -> LogicalRows:
         if (self.rules.selection is SelectionRule.UNION_INPUTS and node.id not in self.bindings
                 and isinstance(source_node := self.nodes[node.input], UnionAll) and not source_node.ordered
                 and _total_probe_expression(node.predicate)):
             self._charge_visit()
             return self.union_rows(source_node, node.predicate)
-        source = self.visit(node.input, required=self.rules.required_columns(node.id))
+        if required and (node.id in self.bindings or not _total_probe_expression(node.predicate)):
+            required = frozenset()
+        source = self.visit(node.input, required=required | self.rules.required_columns(node.id))
         source.bag()
         source, columns = self.bind_subplans(node, source)
         test = self._selected_keys(node, columns)
@@ -781,10 +786,13 @@ class _Algebra:
         rows = replace(source, predicates=source.predicates | conditions, exactly_one=False)
         return self.normalized(rows)
 
-    def union_rows(self, node: UnionAll, selection: Expr | None = None) -> LogicalRows:
+    def union_rows(self, node: UnionAll, selection: Expr | None = None, *, required=frozenset()) -> LogicalRows:
         sources = []
         for arm in node.inputs:
-            source = self.visit(arm.node)
+            needs = required
+            if required:
+                needs = frozenset(name for out, name in zip(node.output, arm.columns, strict=True) if out in required)
+            source = self.visit(arm.node, required=needs)
             if selection is not None:
                 # Keep every validated input port. Only the names change
                 # between this occurrence and the union's result.
@@ -876,22 +884,12 @@ class _Algebra:
         return replace(left, columns=left.columns | projected)
 
     def join_rows(self, node: Join | MarkJoin, required=frozenset()) -> LogicalRows:
-        child_required = frozenset()
         required = required | self.rules.required_columns(node.id)
-        if required and isinstance(node, Join) and node.id not in self.bindings:
-            # Inner joins and products only pair rows. A NULL-extended
-            # column still fails the strict test above them, provided
-            # the intervening predicates cannot fail on the way there.
-            if node.kind in {"inner", "cross"} and _total_probe_expression(node.predicate):
-                child_required = required
-            elif (node.kind in {"left", "right", "full"} and self.schemas is not None
-                  and (node.kind == "left" or not required.isdisjoint(self.schemas[node.left]))
-                  and (node.kind == "right" or not required.isdisjoint(self.schemas[node.right]))):
-                # Stop here. The other input may introduce its own padding.
-                # Other consumers keep the original outer join.
-                node = replace(node, kind="inner")
-        left = self.visit(node.left, required=child_required)
-        right = self.visit(node.right, required=child_required)
+        if node.id in self.bindings:
+            required = frozenset()
+        node, left_need, right_need = join_padding.join_inputs(node, required, self.schemas)
+        left = self.visit(node.left, required=left_need)
+        right = self.visit(node.right, required=right_need)
         lvars, lp = left.bag()
         rvars, rp = right.bag()
         if lvars & rvars:
@@ -1151,7 +1149,7 @@ class _Algebra:
                 columns[sub.binding] = self.terms.membership(inner, matches, pairs, nullable)
         return source, columns
 
-    def _prepare_group(self, node: Aggregate) -> _GroupInput | LogicalRows:
+    def _prepare_group(self, node: Aggregate, required=frozenset()) -> _GroupInput | LogicalRows:
         """Return the reduction input, or an already complete constant result."""
         if self.rules.fold_distinct and node.phase == "undefined":
             node = fold_argument_deduplication(node, self.nodes, catalog=self.catalog,
@@ -1167,7 +1165,9 @@ class _Algebra:
             # input. Erase only a total subtree, before numbering scans
             # so the remaining UNION ALL arms still match their peers.
             return LogicalRows(frozenset(), frozenset(), {}, 1, exactly_one=True)
-        source = self.visit(node.input)
+        if node.id in self.bindings or node is not self.nodes[node.id]:
+            required = frozenset()
+        source = self.visit(node.input, required=join_padding.group_input(node, required))
         if (self.rules.pick_scalar and not self.snapshot.plan.subplans
                 and not node.keys and node.phase == "undefined" and not node.distinct_all
                 and len(node.aggregates) == 2 and {t.function for t in node.aggregates} == {"count", "min"}):
@@ -1197,8 +1197,8 @@ class _Algebra:
         keys = frozenset(source.columns[key] for key in node.keys)
         return _GroupInput(node, source, keys)
 
-    def group_rows(self, node: Aggregate) -> LogicalRows:
-        group_input = self._prepare_group(node)
+    def group_rows(self, node: Aggregate, required) -> LogicalRows:
+        group_input = self._prepare_group(node, required)
         if isinstance(group_input, LogicalRows):
             return group_input
         node, source, keys = group_input
