@@ -15,7 +15,7 @@ from . import column_shard, dq_hash, floating, smt, smt_process, witness_search
 from .dq_hash import RoutingEvidence
 from .errors import SolverError, VerificationError
 from .methods import WitnessMethod
-from .outcomes import MismatchBranch, Side
+from .outcomes import MismatchBranch, Side, initial_schedule
 from .problem import Problem
 from .rows import BoundedChoice
 from .smt_process import QueryPhase, RequestedValues, SolverBudget, SolverQuery
@@ -297,10 +297,10 @@ class _Search:
 
     @cached_property
     def initial_schedule(self) -> tuple[smt.Term, ...]:
-        # Discovery only. Zero selects the unswapped visit, a single
-        # flush epoch, left folds and the first representative.
+        # Discovery only. Try the input order, a single flush epoch,
+        # left folds and the first representative.
         choices = self.problem.script.quantified_choice_dependencies((self.predicate,))
-        return tuple(smt.eq(c, smt.ZERO) for c in choices)
+        return tuple(smt.eq(c, v) for c, v in initial_schedule(choices, self.predicate).items())
 
     def trials(self, ground_hint: smt.Term | None) -> Iterator[_Trial]:
         if ground_hint is not None:

@@ -508,6 +508,34 @@ class ScheduleProofTest(unittest.TestCase):
             checks = verify.query_diagnostic_obligations(item, [empty, differs], SOLVER, 5000)
             self.assertEqual([x.status for x in checks], ["sat", "unsat"] if guarded else ["unsat", "sat"])
 
+    def test_nested_permutations_and_flush_epochs_require_a_joint_solution(self):
+        for case in ("legal", "cycle", "input", "overlap"):
+            with self.subTest(case=case):
+                script = smt.Script()
+                left, right, epoch = (tuple(script.fresh_constant("choice", smt.INT) for _ in range(n))
+                                      for n in (3, 5, 3))
+                choices = tuple(relation.BoundedChoice(c, len(xs)) for xs in (left, right, epoch) for c in xs)
+                guard = smt.and_(smt.distinct(*left), smt.distinct(*right),
+                                 *(smt.not_(smt.lt(b, a)) for a, b in zip(epoch, epoch[1:])))
+                if case == "cycle":
+                    guard = smt.and_(guard, smt.lt(epoch[-1], epoch[0]))
+                elif case == "input":
+                    guard = smt.and_(guard, smt.lt(script.fresh_constant("input", smt.INT), epoch[0]))
+                elif case == "overlap":
+                    # The epochs must be distinct too. A single flush
+                    # fails but 0,1,2 remains legal.
+                    guard = smt.and_(guard, smt.distinct(*epoch))
+                family = _family(left[0], enabled=guard, choices=choices)
+                item = _problem(script, family, _family(smt.ZERO), mode=floating.SEMANTIC_MODE)
+                empty, _, differs = item.mismatch_branches
+                if case in {"legal", "overlap"}:
+                    self.assertEqual(empty.predicate, smt.FALSE)
+                    self.assertNotIn("(exists ", item.formula())
+                answers = verify.query_diagnostic_obligations(item, [empty, differs], SOLVER, 5000)
+                expected = ("sat" if case in {"cycle", "input"} else "unsat",
+                            "unsat" if case == "cycle" else "sat")
+                self.assertEqual(tuple(a.status for a in answers), expected)
+
     def test_permutation_with_a_guard_or_small_domain_can_have_no_visits(self):
         for kind in ("guard", "range", "response"):
             with self.subTest(kind=kind):

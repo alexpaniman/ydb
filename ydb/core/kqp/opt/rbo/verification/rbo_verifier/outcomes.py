@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import KW_ONLY, dataclass, replace
 from enum import Enum
 from functools import cached_property
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Iterable, Literal
 
 from . import smt
 from .errors import RelationError
@@ -265,25 +265,55 @@ class FamilyMismatch:
         return replace(self, witness_errors=flags)
 
 
-def _unrestricted_permutation(outcome: Outcome) -> bool:
-    """Prove existence for a free permutation and independent bounded choices."""
+def initial_schedule(choices: Iterable[smt.Term], predicate: smt.Term) -> dict[smt.Term, smt.Term]:
+    """Propose one visit, giving tied ranks different values.
+
+    A hint can fail. The caller must check all bounds and actual guards.
+    """
+    values = dict.fromkeys(choices, smt.ZERO)
+    pending = [predicate]
+    seen = set()
+    while pending:
+        term = pending.pop()
+        if id(term) in seen:
+            continue
+        seen.add(id(term))
+        if term.operation in {"and", "or"}:
+            pending.extend(term.arguments)
+        elif term.operation == "distinct" and all(c in values for c in term.arguments):
+            for i, choice in enumerate(term.arguments):
+                values[choice] = smt.int_value(i)
+    return values
+
+
+def _constant_schedule(outcome: Outcome) -> bool:
+    """Check a concrete solution to a conjunction of choice constraints."""
     guard, choices = outcome.enabled, outcome.choices
-    if (len(choices) < 3 or guard.operation != "and" or len(guard.arguments) != 2 * len(choices) + 1
-            or guard.arguments[0].operation != "distinct"):
+    if len(choices) < 3 or guard.operation != "and":
         return False
-    n = len(guard.arguments[0].arguments)
-    if (not 3 <= n <= len(choices) or any(c.bound != n for c in choices[:n])
-            or len({c.term for c in choices}) != len(choices)):
+    values = initial_schedule((c.term for c in choices), guard)
+    if len(values) != len(choices) or any(not 0 <= values[c.term].atom < c.bound for c in choices):
         return False
-    ranks = tuple(c.term for c in choices[:n])
-    # Give rank i to slot i and zero to all remaining choices (e.g. AVG
-    # merge positions). Any other guard still needs the general check.
-    return guard == smt.and_(smt.distinct(*ranks), *(p for c in choices for p in c.range_constraints()))
+    for clause in guard.arguments:
+        negated = clause.operation == "not"
+        term = clause.arguments[0] if negated else clause
+        args = tuple(values.get(x, x) for x in term.arguments)
+        if any(arg.operation != "int" for arg in args):
+            return False
+        if term.operation == "distinct":
+            result = smt.distinct(*args)
+        elif term.operation == "<":
+            result = smt.lt(*args)
+        else:
+            return False
+        if result != smt.bool_value(not negated):
+            return False
+    return True
 
 
 def possible(outcome: Outcome, condition: smt.Term = smt.TRUE) -> smt.Term:
     """Existence of a legal execution satisfying a test on the complete observation."""
-    if condition == smt.TRUE and _unrestricted_permutation(outcome):
+    if condition == smt.TRUE and _constant_schedule(outcome):
         return smt.TRUE
     body = smt.and_(outcome.enabled, condition)
     if 1 <= len(outcome.choices) <= MAX_BINARY_RESPONSE_CHOICES and all(c.bound == 2 for c in outcome.choices):

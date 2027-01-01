@@ -1192,13 +1192,14 @@ missing slots. Use `--explicit-rows` to compare the original sort programs.
 One common [existence check](rbo_verifier/outcomes.py) needs no solver.
 For a free permutation of `n` input slots, the guard requires distinct
 integer ranks, each between zero and `n - 1`. Giving slot `i` rank `i`
-satisfies every rank clause. Other independent bounded choices, such as
-which adjacent partial sums to merge, admit zero. The checker verifies
-that all choice symbols are distinct and compares the complete enabled
-predicate to this formula, including the bounds from the choice audit.
-It uses this shortcut only for a plain existence question with at least
-three choices. A producer order, an input-dependent guard or a requirement
-to match a particular result goes through the general check. The original
+satisfies every rank clause. Try this assignment for each permutation
+and zero for other choices, including flush epochs and merge positions.
+For three or more choices, verify distinct symbols, every declared bound and
+the entire enabled predicate. Each conjunct must reduce to true as an
+integer comparison or distinctness check, possibly negated. This covers
+multiple visits and nondecreasing flush epochs. Any failed guess, an
+input-dependent guard or a requirement to match a particular result
+goes through the general check. The original
 ranks remain free in every comparison of two executions, so a different
 visitation can still change a rounded aggregate or a selected row.
 
