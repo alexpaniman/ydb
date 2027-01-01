@@ -48,6 +48,7 @@ def _choose_sort_encoding(
         enumerated=(len(source.outcomes) == 1 and ordering.use_enumerated_sequences(source)
                     and (not nested or requested == "enumerated")),
         trivial=trivial,
+        largest_input=max(live_counts),
         # The modeled StageGraph has two producer tasks. This is a cost hint,
         # not a Sort semantic assumption: a compact prefix reduces Merge work.
         merge_pairs=(
@@ -77,9 +78,9 @@ def sort_family(
 ) -> RelationFamily:
     """All tie-respecting sequences, with an independently selected exact encoding.
 
-    Enumerated permutations are the tiny-domain reference. Ordinal choices and
-    compare-exchange networks represent the same sequence language; a complete
-    unique-key certificate permits deterministic predecessor ranks instead.
+    Enumerated permutations are the tiny-domain reference. Bounded ordinals,
+    free tie priorities and compare-exchange networks represent the same
+    sequence language. A unique key permits deterministic predecessor ranks.
     """
 
     # Local TopSort permutations multiply across producers at Merge.
@@ -92,8 +93,8 @@ def sort_family(
             null_safe_unique_key=relation.null_safe_unique_key,
             task_partition_key=relation.task_partition_key,
         ))
-    if plan.encoding == "unique":
-        return _unique_order_family(source, order)
+    if plan.encoding in {"unique", "priorities"}:
+        return _ranked_family(source, order, script, decision, unique=plan.encoding == "unique")
     if plan.encoding == "enumerated":
         return _enumerated_sort_family(source, order, decision)
     if plan.encoding == "network":
@@ -145,20 +146,38 @@ def _ordinal_sort_family(
     return RelationFamily(tuple(outcomes))
 
 
-def _unique_order_family(
+def _ranked_family(
     source: RelationFamily,
     order: tuple[SortOrder, ...],
+    script: smt.Script,
+    decision: str,
+    *,
+    unique: bool,
 ) -> RelationFamily:
-    """Use exact predecessor counts for a certificate-backed total order."""
+    """Order by strict predecessor count, then by a free priority and slot.
+
+    Equal keys have identical predecessor sets. Distinct present keys
+    have strictly increasing counts. Every tie permutation has a priority
+    assignment and equal priorities fall back to input slot. Consumers
+    observe relative order and compress gaps when slicing the sequence.
+    A certified unique key needs no tie choices.
+    """
 
     outcomes: list[Outcome] = []
     for source_outcome in source.outcomes:
         relation = source_outcome.relation
-        if not key_facts.order_covers_unique_key(relation, order):
+        if unique and not key_facts.order_covers_unique_key(relation, order):
             raise RelationError("unique order does not cover its certified key")
         live_indices = live_row_indices(relation.rows)
+        choices = ()
+        enabled = source_outcome.enabled
+        if not unique:
+            priorities, slots = ordering.fresh_ordinals(script, f"{decision}:priority", relation.rows)
+            choices = tuple(replace(choice, candidate=smt.ZERO) for choice in slots)
+            enabled = smt.and_(enabled, *(clause for choice in choices for clause in choice.range_constraints()))
+            radix = smt.int_value(len(live_indices))
         ordinals = [smt.ZERO] * len(relation.rows)
-        for index in live_indices:
+        for slot, index in enumerate(live_indices):
             row = relation.rows[index]
             predecessor_count = smt.add(
                 *(
@@ -174,14 +193,14 @@ def _unique_order_family(
                     if other != index
                 )
             )
-            ordinals[index] = smt.ite(
-                row.present,
-                predecessor_count,
-                smt.ZERO,
-            )
+            if unique:
+                ordinals[index] = smt.ite(row.present, predecessor_count, smt.ZERO)
+            else:
+                rank = smt.add(smt.mul(predecessor_count, radix), priorities[index])
+                ordinals[index] = smt.add(smt.mul(rank, radix), smt.int_value(slot))
         outcomes.append(
             Outcome(
-                source_outcome.enabled,
+                enabled,
                 Relation(
                     relation.columns,
                     relation.rows,
@@ -193,7 +212,7 @@ def _unique_order_family(
                 ),
                 source_outcome.error,
                 source_outcome.decisions,
-                source_outcome.choices,
+                merge_choices(source_outcome.choices, choices),
             )
         )
     return RelationFamily(tuple(outcomes))
@@ -379,7 +398,7 @@ def merge_family(
 
     if unique_order:
         if unique_pair_count <= construction.MAX_RELATION_ROW_PAIRS:
-            return _unique_order_family(source, order)
+            return _ranked_family(source, order, script, decision, unique=True)
         if network_fits:
             return use_network()
         construction.require_row_pairs(

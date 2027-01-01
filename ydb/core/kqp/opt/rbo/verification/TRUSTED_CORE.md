@@ -1300,6 +1300,27 @@ one complete proof must return UNSAT. The original language comparison
 remains available under the remaining deadline. Only an exact check can
 supply a counterexample.
 
+#### Encoding free priorities inside each tie
+
+The [ranked sort](rbo_verifier/sorting.py) can use one integer priority
+per candidate row. Let `n` be the number of candidate slots, `c` the
+number of present rows with a strictly smaller sort key, `p` an
+independently chosen priority in `[0,n)`, and `i` the slot number.
+The row's ordering position is `(c * n + p) * n + i`. A later key has
+a larger predecessor count because it counts the entire earlier class.
+Peers share a count. Every permutation of a tie class can choose
+priorities in that order. Equal priorities fall back to slot order.
+The zero-priority vector always meets the new range constraints.
+The source still needs to admit an execution.
+
+Different slots have different residues modulo `n`. Equality of two
+integer expressions with the same literal multiplier and different
+residues can therefore simplify to false. The [arithmetic tests](ut/test_smt.py)
+also cover negative offsets, equal residues and different multipliers.
+Positions can contain gaps, so LIMIT and OFFSET still count present
+predecessors. [Sort tests](ut/test_sort.py) compare the complete
+sequence and page languages with direct permutation enumeration.
+
 ### When a sort can return at most one row
 
 The [single-row comparison](rbo_verifier/ordinal_proof.py) checks three

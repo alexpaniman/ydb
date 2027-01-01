@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
 
-Encoding: TypeAlias = Literal["auto", "enumerated", "ordinals", "unique", "network"]
+Encoding: TypeAlias = Literal["auto", "enumerated", "ordinals", "priorities", "unique", "network"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +21,7 @@ class Costs:
     enumerated: bool
     trivial: bool
     merge_pairs: int = 0
+    largest_input: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +52,7 @@ class Plan:
 def choose(costs: Costs, limits: Limits, requested: Encoding = "auto") -> Plan:
     """Automatic and forced choices obey the same certificate/budget gates."""
 
-    if requested not in {"auto", "enumerated", "ordinals", "unique", "network"}:
+    if requested not in {"auto", "enumerated", "ordinals", "priorities", "unique", "network"}:
         raise ValueError(f"unknown sort encoding {requested!r}")
     if requested == "auto" and costs.trivial:
         return Plan("trivial", costs.unique_order)
@@ -76,4 +77,8 @@ def choose(costs: Costs, limits: Limits, requested: Encoding = "auto") -> Plan:
     limits.require_pairs(costs)
     if costs.unique_order:
         return Plan("unique", True)
+    # On a medium sort, independent tie choices make a feasible schedule
+    # cheap to exhibit. Limit the size of the arithmetic on predecessor counts.
+    if 12 <= costs.largest_input <= 72:
+        return Plan("priorities", False)
     return Plan("enumerated" if costs.enumerated else "ordinals", False)

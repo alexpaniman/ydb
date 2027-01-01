@@ -29,6 +29,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     FLOAT_ORDER_COMPARISON,
     Column,
+    Expr,
     INTEGRAL_AVG_RANK_COMPARISON,
     SnapshotError,
     SortOrder,
@@ -635,6 +636,9 @@ def _ground_uncached(term, constants, script, cache):
             _ground(argument, constants, script, cache)
             for argument in term.arguments
         )
+    if term.operation == "*":
+        left, right = term.arguments
+        return _ground(left, constants, script, cache) * _ground(right, constants, script, cache)
     if term.operation == "-":
         left, right = term.arguments
         return _ground(left, constants, script, cache) - _ground(right, constants, script, cache)
@@ -2324,6 +2328,38 @@ class PreferredKeyedMismatchTest(unittest.TestCase):
 
 
 class SortConcreteDifferentialTest(unittest.TestCase):
+    def test_priority_sort_matches_every_tie_permutation_and_page(self):
+        parsed = parse_snapshot(snapshot([scan()], "scan"))
+        script = smt.Script()
+        db = Database(parsed, 3, script)
+        source = RelationEvaluator(parsed, db, ScalarEncoder(script)).root()
+        one = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        states = [(ABSENT,) + tuple((key, 0, i) for key in (None, -1, 1)) for i in range(3)]
+        for ascending, nulls_first in product((False, True), repeat=2):
+            order = (SortOrder("a.k1", ascending, nulls_first),)
+            family = relation.sort_family(source, order, script, "rank", encoding="priorities")
+            page = relation.limit_family(family, one, one, script, "page")
+            for rows in product(*states):
+                constants = _database_constants(db, rows)
+                expected = _reference_sequences(rows, [order_item("a.k1", ascending, nulls_first)])
+                self.assertEqual(_sequences(family, constants), expected, rows)
+                self.assertEqual(_sequences(page, constants), {seq[1:2] for seq in expected}, rows)
+
+    def test_priority_sort_bounds_the_choice_even_on_a_missing_row(self):
+        parsed = parse_snapshot(snapshot([scan()], "scan"))
+        script = smt.Script()
+        db = Database(parsed, 3, script)
+        source = RelationEvaluator(parsed, db, ScalarEncoder(script)).root()
+        order = (SortOrder("a.k1", False, False),)
+        outcome, = relation.sort_family(source, order, script, "rank", encoding="priorities").outcomes
+        rows = (ABSENT, (1, 0, 1), (1, 0, 2))
+        constants = _database_constants(db, rows)
+        constants.update({choice.term.atom: 0 for choice in outcome.choices})
+        self.assertTrue(_ground(outcome.enabled, constants))
+        for choice in outcome.choices:
+            for value in (-1, 3):
+                self.assertFalse(_ground(outcome.enabled, constants | {choice.term.atom: value}))
+
     @staticmethod
     def _alternative_source():
         parsed = parse_snapshot(snapshot([scan()], "scan"))

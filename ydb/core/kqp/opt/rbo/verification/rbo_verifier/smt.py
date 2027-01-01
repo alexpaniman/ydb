@@ -358,6 +358,18 @@ def unsigned_bits(kind: str, width: int, *args: Term) -> Term:
     return Term(INT, "ubv_to_int", (result,))
 
 
+def _literal_residue(term: Term) -> tuple[int, int] | None:
+    """The residue of x * n + i does not depend on x, for integer n > 1."""
+    if term.operation == "+" and len(term.arguments) == 2:
+        product, offset = term.arguments
+        if product.operation == "*" and len(product.arguments) == 2 and offset.operation == "int":
+            modulus = product.arguments[1]
+            if (modulus.operation == "int" and isinstance(modulus.atom, int)
+                    and modulus.atom > 1 and isinstance(offset.atom, int)):
+                return modulus.atom, offset.atom % modulus.atom
+    return None
+
+
 def eq(left: Term, right: Term) -> Term:
     if left.sort != right.sort:
         raise SmtError(f"equality sort mismatch: {left.sort} and {right.sort}")
@@ -368,6 +380,12 @@ def eq(left: Term, right: Term) -> Term:
     if left.operation == right.operation == "ubv_to_int" and left.arguments[0].sort == right.arguments[0].sort:
         # Conversion to an unsigned integer is injective at a fixed width.
         return eq(left.arguments[0], right.arguments[0])
+    if left.sort == INT and left.operation == right.operation == "+":
+        # Compare mixed-radix sort positions without expanding the key expressions.
+        a = _literal_residue(left)
+        b = _literal_residue(right)
+        if a and b and a[0] == b[0] and a[1] != b[1]:
+            return FALSE
     return Term(BOOL, "=", (left, right))
 
 

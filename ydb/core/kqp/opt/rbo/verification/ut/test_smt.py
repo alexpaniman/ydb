@@ -1328,6 +1328,21 @@ class SmtTest(unittest.TestCase):
         with self.assertRaises(smt.SmtError):
             smt.eq(smt.TRUE, value)
 
+    def test_integer_suffix_disjointness_requires_different_residues(self):
+        a = smt.symbol("a", smt.INT)
+        b = smt.symbol("b", smt.INT)
+
+        def suffix(n, x, i):
+            return smt.add(smt.mul(x, smt.int_value(n)), smt.int_value(i))
+
+        for step in (2, 3, 17):
+            for i in (-2, -1, 0, 1, step, step + 1):
+                for j in (-1, 0, 1, step, 2 * step + 1):
+                    same = smt.eq(suffix(step, a, i), suffix(step, b, j))
+                    self.assertEqual(same == smt.FALSE, i % step != j % step)
+        self.assertNotEqual(smt.eq(suffix(3, a, 1), suffix(2, b, 0)), smt.FALSE)
+        self.assertNotEqual(smt.eq(suffix(3, a, 1), smt.add(smt.mul(b, smt.int_value(3)), a)), smt.FALSE)
+
     def test_quantifiers_render_typed_shadowing_exactly(self):
         script = smt.Script()
         rank = script.fresh_constant("sort rank", smt.INT)

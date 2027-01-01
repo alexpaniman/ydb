@@ -688,6 +688,24 @@ class ScheduleProofTest(unittest.TestCase):
         result = verify.query_solver(item, SOLVER, timeout_ms=5000)
         self.assertEqual((result.status, result.phase), ("unsat", "all_schedules"))
 
+    def test_medium_sort_with_free_priorities_keeps_direction_observable(self):
+        rows = tuple(relation.Row(smt.TRUE, {
+            "k": Value("Int64", smt.FALSE, smt.int_value(i % 3)),
+            "v": Value("Int64", smt.FALSE, smt.int_value(i)),
+        }) for i in range(12))
+        source = relation.Relation((Column("k", "Int64", False), Column("v", "Int64", False)), rows)
+        family = relation.RelationFamily((relation.Outcome(smt.TRUE, source, smt.FALSE),))
+        for ascending in (True, False):
+            script = smt.Script()
+            pair = [relation.sort_family(family, (SortOrder("k", asc, False),), script, name)
+                    for asc, name in ((True, "left"), (ascending, "right"))]
+            for side in pair:
+                outcome, = side.outcomes
+                self.assertEqual(len(outcome.choices), len(rows))
+                self.assertTrue(all(choice.candidate == smt.ZERO for choice in outcome.choices))
+            result = verify.query_solver(_problem(script, *pair), SOLVER, timeout_ms=5000)
+            self.assertEqual(result.status, "unsat" if ascending else "sat")
+
     def test_limit_with_ties_against_independent_permutation_enumeration(self):
         def language(data, offset):
             # ORDER BY k ASC NULLS FIRST, with either order inside a tie.
@@ -700,7 +718,7 @@ class ScheduleProofTest(unittest.TestCase):
         def literal(n):
             return Expr("literal", result_type="Uint64", value=n, nullable=False)
 
-        def plan(script, name, data, offset):
+        def plan(script, name, data, offset, encoding):
             rows = tuple(relation.Row(smt.TRUE, {
                 "k": Value("Int64", smt.bool_value(k is None), smt.int_value(k or 0)),
                 "v": Value("Int64", smt.FALSE, smt.int_value(v)),
@@ -708,19 +726,20 @@ class ScheduleProofTest(unittest.TestCase):
             source = relation.Relation((Column("k", "Int64", True), Column("v", "Int64", False)), rows)
             family = relation.RelationFamily((relation.Outcome(smt.TRUE, source, smt.FALSE),))
             ordered = relation.sort_family(family, (SortOrder("k", True, True),), script, name,
-                                           encoding="ordinals")
+                                           encoding=encoding)
             return relation.limit_family(ordered, literal(2), literal(offset), script, name)
 
         left = ((None, 1), (0, 2), (0, 3))
-        for right, offset in product((
+        for right, offset, encoding in product((
             left,
             tuple(reversed(left)),
             ((None, 1), (0, 2), (0, 2)),  # Remove one possible tied result.
             ((None, 9), (0, 2), (0, 3)),  # Visible only before skipping the first row.
-        ), (0, 1, 2)):
-            with self.subTest(right=right, offset=offset):
+        ), (0, 1, 2), ("ordinals", "priorities")):
+            with self.subTest(right=right, offset=offset, encoding=encoding):
                 script = smt.Script()
-                item = _problem(script, plan(script, "left", left, offset), plan(script, "right", right, offset))
+                item = _problem(script, plan(script, "left", left, offset, encoding),
+                                plan(script, "right", right, offset, encoding))
                 equal = language(left, offset) == language(right, offset)
                 result = verify.query_solver(item, SOLVER, timeout_ms=5000)
                 self.assertEqual(result.status, "unsat" if equal else "sat")
