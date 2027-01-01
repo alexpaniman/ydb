@@ -1668,16 +1668,27 @@ class EndpointCongruenceTest(unittest.TestCase):
         stages = (stage("a", [a.id, partial.id], storage="column"), stage("g", [final.id], [partial.id]),
                   stage("b", [b.id], storage="column"), stage("root", [join.id], [final.id, b.id]))
         left, right = physical.stage_graph.edges
-        shuffle = replace(left, consumer="g", keys=keys)
         mapped = StageEdge("mapped", "g", "root", 0, 0, 0, "map")
-        for fields, version, expected in ((("R.k", "R.v"), "HashV1", True), (("R.v", "R.k"), "HashV1", False),
-                                          (("R.k", "R.v"), "HashV2", False)):
-            edges = (shuffle, mapped, replace(right, keys=fields, hash_function=version))
-            after = replace(before, plan=replace(before.plan, nodes=(a, partial, final, b, join)),
+        # Each receiver has just one shuffle. An optional HashV1 key may
+        # use row encoding at one receiver and tagged blocks at the other.
+        original, swapped = ("R.k", "R.v"), ("R.v", "R.k")
+        for fields, lhs, rhs, optional, expected in (
+            (original, "HashV1", "HashV1", False, True),
+            (swapped, "HashV1", "HashV1", False, False),
+            (original, "HashV1", "HashV1", True, False),
+            (original, "HashV2", "HashV2", True, True),
+            (swapped, "HashV2", "HashV2", True, False),
+            (original, "HashV1", "HashV2", False, False),
+        ):
+            schema = tuple(replace(t, columns=tuple(replace(c, nullable=optional) for c in t.columns)) for t in tables)
+            source = replace(before, tables=schema)
+            shuffle = replace(left, consumer="g", keys=keys, hash_function=lhs)
+            edges = (shuffle, mapped, replace(right, keys=fields, hash_function=rhs))
+            after = replace(source, plan=replace(source.plan, nodes=(a, partial, final, b, join)),
                             stage_graph=StageGraph("root", stages, edges))
-            with self.subTest(fields=fields, version=version):
-                self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 1000), expected)
-                problem = verify.build_problem(before, after, 1, 4000)
+            with self.subTest(fields=fields, lhs=lhs, rhs=rhs, optional=optional):
+                self.assertEqual(physical_congruence.proves_endpoint(ValidatedPlan(source), ValidatedPlan(after), 1000), expected)
+                problem = verify.build_problem(source, after, 1, 4000)
                 self.assertEqual(verify.solve(problem, SOLVER, 1, 4000).status, "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
 
     @unittest.skipUnless(SOLVER, "requires Z3")
