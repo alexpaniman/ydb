@@ -16,7 +16,7 @@ from .distinct_unwrap import stored_unwraps
 from .evidence import Step, step
 from .ir import (
     Aggregate, EmptySource, Expr, Filter, Join, Limit, Project, Projection, MarkJoin, Scan, Snapshot, Sort, UnionAll,
-    _plan_descendants, _total_probe_expression, column_shard_routes, plan_node_inputs, stage_input_slots,
+    _conjuncts, _plan_descendants, _total_probe_expression, column_shard_routes, plan_node_inputs, stage_input_slots,
     stage_task_counts,
 )
 from .join import Payload, shape
@@ -25,12 +25,37 @@ from .stage_validation import local_hash_routes, replicate_input
 from .types import INTEGER_TYPES, STRING_TYPES, shuffle_key_type
 
 
-def _combined_group(partial, final):
-    # Floating sums depend on the reduction tree. Extrema can preserve
-    # different bits inside a peer class. Leave both phases to the
-    # schedule-aware SMT evaluator, even for one surviving partial.
-    # Interval AggrAdd may overflow before the final conversion.
-    if any(t.floating_reduction or t.interval_sum for t in (*partial.aggregates, *final.aggregates)):
+def _necessary_equalities(node, lhs, rhs):
+    """Every successful match implies every top-level equality conjunct.
+
+    The adapter can keep e.g. floating comparisons in ON instead of the
+    key vector. Only consider unambiguous columns, with no cast between
+    the routed payload and the comparison. The caller still checks each
+    hash implementation, position and value representation.
+    """
+    pairs = {(k.left, k.right) for k in node.keys}
+    if isinstance(node, Join) and lhs.keys().isdisjoint(rhs):
+        for test in _conjuncts(node.predicate):
+            if test.kind == "eq" and all(arg.kind == "column" for arg in test.args):
+                a, b = (arg.column for arg in test.args)
+                if a in lhs and b in rhs:
+                    pairs.add((a, b))
+                elif b in lhs and a in rhs:
+                    pairs.add((b, a))
+    return pairs
+
+
+def _combined_group(partial, final, *, selection=False):
+    # Only the peer selection proof checks the full set of possible
+    # winning payloads. Keep each such lane private across the merge.
+    # Floating sums depend on the reduction tree. Interval AggrAdd may
+    # overflow before the final conversion.
+    for trait in (*partial.aggregates, *final.aggregates):
+        if trait.interval_sum:
+            return None
+        if trait.floating_reduction and (not selection or trait.function not in {"min", "max"}):
+            return None
+    if selection and len(partial.aggregates) != len(final.aggregates):
         return None
     # Every partial is consumed once. Grouped partials cover disjoint input
     # subbags. The final groups must merge precisely the same grouping keys.
@@ -338,7 +363,7 @@ class _Placement:
             return None
         # Matching rows hash to one task when the complete routing vectors
         # consist of join equalities on the same hash representation.
-        matches = {(k.left, k.right) for k in node.keys}
+        matches = _necessary_equalities(node, self.schemas[node.left], self.schemas[node.right])
         key_types = []
         for lkey, rkey in zip(left.keys, right.keys):
             ltype, rtype = self.schemas[node.left][lkey].type, self.schemas[node.right][rkey].type
@@ -478,8 +503,9 @@ class _Placement:
 class _Fold:
     """Build a candidate and its checks together. Discard both on any failure."""
 
-    def __init__(self, layout: _Placement, hubs, row_bound):
+    def __init__(self, layout: _Placement, hubs, row_bound, *, selection=False):
         self.layout = layout
+        self.selection = selection
         self.hubs = hubs
         self.row_bound = row_bound
         self.terminal = _terminal_stages(layout.graph, layout.tasks, layout.nodes)
@@ -512,7 +538,7 @@ class _Fold:
             return None
         if count > 1 and not self.layout.colocated_input(node, 0, set(node.keys)):
             return None
-        combined = _combined_group(partial, node)
+        combined = _combined_group(partial, node, selection=self.selection)
         if combined is None:
             return None
         self.checks.append(step(
@@ -653,14 +679,14 @@ class _Fold:
                                  edges=len(layout.graph.edges), replicated_producers=tuple(sorted(self.hubs))))
 
 
-def fold_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None) -> Fold | None:
+def fold_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None, selection=False) -> Fold | None:
     if snapshot.stage_graph is None or snapshot.plan.subplans:
         return None
     layout = _Placement(snapshot, schemas, row_bound)
     hubs = _safe_replication(snapshot, layout.nodes, schemas, layout.uses)
     if hubs is None or not layout.collect_routes():
         return None
-    return _Fold(layout, hubs, row_bound).run(group_cut)
+    return _Fold(layout, hubs, row_bound, selection=selection).run(group_cut)
 
 
 def logical_endpoint(snapshot, schemas=None, group_cut=None, *, row_bound=None):

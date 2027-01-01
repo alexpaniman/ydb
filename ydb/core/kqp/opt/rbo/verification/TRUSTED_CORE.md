@@ -2961,6 +2961,16 @@ block execution. Each width has its own hash identity. Mixed widths
 can compare equal without routing alike. Different classes can still
 collide. The payload passed to the consumer keeps the original bits.
 
+[Join placement](rbo_verifier/physical_folding.py) can use a required
+equality in `ON` when the join key list omits a floating comparison.
+Every top-level conjunct must be true for a matched pair. Only direct
+references to opposite inputs are eligible. A cast, an equality under
+`OR` or a different floating width cannot justify a shared hash.
+The [routing controls](ut/test_peer_selection.py) send the matched
+domain key, the equal inner key, and an unrelated field through the
+same shuffle. The first two preserve the result. The third loses a NULL
+match on a fixed database under the native two-task HashV2 function.
+
 The [row evaluator](rbo_verifier/aggregate_evaluation.py) emits one row per group.
 NULLs form one class. The first matching slot establishes group presence.
 A separate choice selects the returned key from any present member.
@@ -6299,6 +6309,25 @@ The Python adapter checks membership and edges against the native operator
 records and validates the resulting semantic IR. The source-stage translator
 and YQL interpreter share the reviewed StringContains and EndsWith operations
 on text columns and literal patterns.
+
+The [peer selection proof](rbo_verifier/peer_selection.py) compares
+sets of permitted payloads. Stage placement must first show that each
+partial reaches its final group exactly once. For a floating grouping
+key, a desired tuple can be chosen in its local group and again in the
+final group. The reverse direction follows because both choices select
+an input member. All fields of the tuple travel together. COUNT ignores
+the choice. A private key-only group followed by a global COUNT of its
+key counts the same non-NULL classes as COUNT(DISTINCT key).
+
+For one floating MIN or MAX, a global winner wins its local group and
+can survive both choices. A local winner that loses to a different
+peer class at the merge could never have been a global winner. An
+empty or all-NULL input supplies no winning payload. The proof checks
+one lane, the merge operation, and its sole producer. It requires the
+same consumers on both sides. A [three-row test](ut/test_peer_selection.py)
+enumerates both cuts of every triple of zeros, infinities, signed NaNs
+and NULL, including both signs of zero, for both widths and both extrema.
+SUM and AVG still need their own arithmetic proof.
 
 A grouped final aggregate over a NULL-padded UNION ALL may unwrap a lane when
 its contributing branch supplies a nonnullable partial for every key. The

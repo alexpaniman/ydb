@@ -447,14 +447,17 @@ class EndpointCongruenceTest(unittest.TestCase):
             ValidatedPlan(replace(after, plan=partial, stage_graph=alone))
 
     @unittest.skipUnless(SOLVER, "requires the pinned solver")
-    def test_phased_double_keeps_the_reduction_tree_and_key_payload(self):
+    def test_phased_double_couples_peer_selection_only_for_nonarithmetic_reductions(self):
         for function in ("sum", "min", "max", "avg", "keys"):
             with self.subTest(function=function):
                 before, after = phased_double(function)
-                self.assertFalse(physical_congruence.proves_endpoint(ValidatedPlan(before), ValidatedPlan(after), 2))
+                proof = physical_congruence.endpoint_proof(ValidatedPlan(before), ValidatedPlan(after), 2)
+                self.assertEqual(proof is not None, function in ("min", "max", "keys"))
+                if proof:
+                    self.assertEqual(proof.children[1].rule, "group_peer_selection")
                 # One physical value suffices to check a final reduction
                 # consuming its actual partial state or surviving key.
-                problem = verify.build_problem(before, after, 1, 5000, use_physical_congruence=True)
+                problem = verify.build_problem(before, after, 1, 5000, explicit_rows=True)
                 self.assertEqual(verify.solve(problem, SOLVER, 1, 5000).status, "VERIFIED_BOUNDED")
 
     @unittest.skipUnless(SOLVER, "requires the pinned solver")

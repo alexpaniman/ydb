@@ -85,6 +85,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/ordinal_proof.py
     rbo_verifier/outcomes.py
     rbo_verifier/output_contract.py
+    rbo_verifier/peer_selection.py
     rbo_verifier/physical_congruence.py
     rbo_verifier/physical_folding.py
     rbo_verifier/physical_scalar.py

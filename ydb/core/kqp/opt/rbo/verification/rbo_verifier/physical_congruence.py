@@ -1038,14 +1038,16 @@ def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_
     from .some_selection import staged_some
     if before.snapshot.has_scan_error or after.snapshot.has_scan_error:
         return None  # Evaluate failures on the shared input, including every buffered result.
-    # A regrouping can change both rounding and which signed zero or NaN
-    # payload survives. Keep both stages in the schedule-aware evaluator.
+    # Only the selection proof can couple the entire set of possible key
+    # or extremum payloads. Never erase floating arithmetic schedules.
     for node in after.snapshot.plan.nodes:
-        if isinstance(node, Aggregate) and (
-            any(t.floating_reduction or t.interval_sum for t in node.aggregates)
-            or node.has_floating_keys(after.schemas[node.input])
-        ):
+        if not isinstance(node, Aggregate):
+            continue
+        if any(t.interval_sum for t in node.aggregates):
             return None
+        if any(t.floating_reduction for t in node.aggregates) or node.has_floating_keys(after.schemas[node.input]):
+            from .peer_selection import selection_proof
+            return selection_proof(before, after, row_bound)
     if staged_some(after.snapshot):
         return step("staged_some") if equivalent(before.snapshot, after.snapshot, row_bound) else None
 
@@ -1070,7 +1072,14 @@ def endpoint_proof(before, after, row_bound, *, initial_group_limit=None, exact_
         return step("physical_endpoint", (placement, step(rule, children, observation=observation)))
 
     try:
-        schemas = after.schemas if candidate.plan == after.snapshot.plan else ValidatedPlan(candidate).schemas
+        if before.snapshot.plan.subplans:
+            from .existence_join import matching_existence_bags
+            validated = ValidatedPlan(candidate)
+            if check := matching_existence_bags(before, validated):
+                return matched("existence_join", "bag", (check,))
+            schemas = validated.schemas
+        else:
+            schemas = after.schemas if candidate.plan == after.snapshot.plan else ValidatedPlan(candidate).schemas
     except SnapshotError:
         return None
     match = signature_match(before.snapshot, candidate, before_evaluation=True, row_bound=row_bound,

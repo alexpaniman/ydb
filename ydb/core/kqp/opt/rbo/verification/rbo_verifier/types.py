@@ -365,6 +365,10 @@ def shuffle_payload_type(hash_function: str, scalar_type: str) -> str:
 
 def shuffle_key_type(hash_function: str, scalar_type: str) -> str | None:
     """When does key equality imply equal hash inputs before conversion?"""
+    if hash_function == "HashV2" and scalar_type in FLOAT_TYPES:
+        # GetFloatHash groups both zeros and all NaNs within one width.
+        # Widening a value for comparison can change its hash.
+        return scalar_type
     if hash_function == "HashV2" and (dtype := decimal.parse_type(scalar_type)):
         # 1 and 1.0 may compare equal but their stored codes are 1 and 10.
         return f"Decimal(scale={dtype.scale})"
