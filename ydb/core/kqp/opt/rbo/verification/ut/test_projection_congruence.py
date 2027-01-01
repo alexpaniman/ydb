@@ -11,7 +11,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import ve
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_ORDER_COMPARISON, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, Join, JoinKey, LateralApply, Limit,
-    EmptySource, OuterBind, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
+    EmptySource, MarkJoin, OuterBind, Plan, Project, Projection, ScalarSubplan, Scan, ScanColumn, Snapshot, Sort, SortOrder, SubplanOutput, Table,
     UnionAll, UnionInput, VarianceStateType, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import (
@@ -505,6 +505,89 @@ class ProjectionCongruenceTest(unittest.TestCase):
             early = compute(empty, ("rk", "rv"), value)
             check(form(empty, pairs, late), form(empty, early, replace(pairs, right=early.id)), False)
 
+    def test_required_join_key_matches_the_reference_pair_condition(self):
+        def plans(kind, a, b):
+            table = Table("r", (a, b), ())
+            left = Scan("l", "r", (ScanColumn("a", "a"),), None, None)
+            right = Scan("r", "r", (ScanColumn("b", "b"),), None, None)
+            output = ("b",) if kind in {"right_semi", "right_anti"} else ("a",)
+            for mode in (False, True):
+                join = Join("pairs", "l", "r", kind, (JoinKey("a", "b", mode),), literal("Bool", True))
+                yield Snapshot((table,), Plan((left, right, join), join.id, output, ()))
+
+        def check(kind, a, b, *, eligible, status="VERIFIED_BOUNDED"):
+            before, after = plans(kind, a, b)
+            for left, right in ((before, after), (after, before)):
+                match = projection_match(ValidatedPlan(left), ValidatedPlan(right), require_layout_change=False)
+                self.assertEqual(match is not None, eligible)
+                if eligible:
+                    self.assertEqual(proof(left, right), "bag")
+                    fact, = match.check.children
+                    self.assertEqual(fact.rule, "required_join_keys")
+                    required = "right.b" if a.nullable else "left.a"
+                    changed = "after" if left is before else "before"
+                    self.assertEqual(dict(fact.facts)[changed], (f"pairs[0] {required} ({a.type})",))
+            if SOLVER:
+                problem = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+                self.assertIsNone(problem.proof_method)
+                result = solve(problem, SOLVER, 2, 10000)
+                self.assertEqual(result.status, status, result.reason)
+
+        for kind in ("inner", "left", "right", "full", "exclusion", "left_semi", "left_anti", "right_semi", "right_anti"):
+            with self.subTest(kind=kind):
+                check(kind, Column("a", "Int64", False), Column("b", "Int64", True), eligible=True)
+        for slot in ("Bool", "Date", "Utf8", "String", "Uint64"):
+            with self.subTest(slot=slot):
+                check("inner", Column("a", slot, True), Column("b", slot, False), eligible=True)
+        check("inner", Column("a", "Int32", True), Column("b", "Int32", True),
+              eligible=False, status="COUNTEREXAMPLE")
+        check("inner", Column("a", "Int32", False), Column("b", "Int64", True), eligible=False)
+        check("inner", Column("a", "Decimal(12,2)", False), Column("b", "Decimal(12,2)", False),
+              eligible=False, status="COUNTEREXAMPLE")
+
+    def test_key_check_respects_padding_marks_and_partial_fields(self):
+        s = self.scan
+        left = project("left", s.id, ("a", "v"))
+        right = project("right", s.id, ("b", "v"))
+        true = literal("Bool", True)
+        full = Join("padded", left.id, right.id, "full", (JoinKey("a", "b"),), literal("Bool", False))
+        joins = []
+        marks = []
+        checked = []
+        guard = Project("g", s.id, (Projection("a", col("v"), require_at_most_one="n"),), False)
+        for mode in (False, True):
+            key = JoinKey("a", "b", mode)
+            pair = Join("pairs", left.id, right.id, "inner", (key,), true)
+            # Both inputs come from required base columns. Either key
+            # can now be NULL on a live, unmatched row.
+            a, b = project("l", full.id, ("a", "a")), project("r", full.id, ("b", "b"))
+            joins.append(self.plan((s, left, right, full, a, b, replace(pair, left="l", right="r")), ("a",)))
+            mark = MarkJoin("mark", left.id, right.id, (key,), (), "seen")
+            marks.append(self.plan((s, left, right, mark), ("seen",)))
+            checked.append(self.plan((s, guard, right, replace(pair, left="g")), ("a",)))
+        for before, after in (joins, marks, checked):
+            self.assertIsNone(projection_match(ValidatedPlan(before), ValidatedPlan(after), require_layout_change=False))
+        if SOLVER:
+            problem = build_logical_kernel_problem_for_tests(*joins, 1, 10000)
+            self.assertEqual(solve(problem, SOLVER, 1, 10000).status, "COUNTEREXAMPLE")
+
+    def test_repeated_key_modes_under_a_full_sort_form_a_multiset(self):
+        table = replace(self.table, columns=tuple(replace(c, nullable=True) for c in self.table.columns))
+        left = project("left", self.scan.id, ("a", "n"))
+        right = project("right", self.scan.id, ("b", "m"))
+        ordered = Sort("sorted", "j", (SortOrder("a", True, True),), None, "undefined")
+
+        def comparison(*modes):
+            keys = tuple(JoinKey("a", "b", mode) for mode in modes)
+            join = Join("j", left.id, right.id, "inner", keys, literal("Bool", True))
+            return replace(self.plan((self.scan, left, right, join, ordered), ("a",)), tables=(table,))
+
+        before = ValidatedPlan(comparison(True, False, False))
+        for modes, equal in (((False, True, False), True), ((True, True, False), False), ((True, True, True), False)):
+            after = ValidatedPlan(comparison(*modes))
+            result = projection_match(before, after, require_layout_change=False)
+            self.assertEqual(result is not None, equal)
+
     def test_composite_join_key_permutation_must_reach_a_full_sort_on_every_path(self):
         s = self.scan
         left = project("left", s.id, ("a", "n"), ("b", "m"), ("x", "v"))
@@ -530,8 +613,9 @@ class ProjectionCongruenceTest(unittest.TestCase):
                                                          explicit_rows=True)
             result = solve(explicit, SOLVER, 2, timeout_ms)
             self.assertEqual(result.status, "VERIFIED_BOUNDED", result.reason)
-        for wrong in ((JoinKey("a", "d"), JoinKey("b", "c")), (JoinKey("a", "c", True), JoinKey("b", "d")),
-                      (JoinKey("b", "d"), JoinKey("b", "d"))):
+        required = (JoinKey("a", "c", True), JoinKey("b", "d"))
+        self.assertEqual(proof(*pair((ordered,), replace(join, keys=required))), "sequence")
+        for wrong in ((JoinKey("a", "d"), JoinKey("b", "c")), (JoinKey("b", "d"), JoinKey("b", "d"))):
             self.assertIsNone(proof(*pair((ordered,), replace(join, keys=wrong))))
         fork = UnionAll("both", (UnionInput("sorted", ("x",)), UnionInput("take", ("x",))), ("x",), False)
         for tail in ((), (take,), (count, replace(ordered, input="counts")), (ordered, take, fork)):

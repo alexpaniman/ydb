@@ -37,6 +37,21 @@ occurrences can make different choices. Removing an alias still has to
 preserve the demand on every partial computation. Final checks cover
 subplan bindings and any observable changes to join traversal order.
 
+For an ordinary logical Join, a pair matches only when every key
+comparison is TRUE. On two identical `REFLEXIVE_TYPES` slots, SQL and
+NULL-safe equality agree on present values. With one NULL operand,
+UNKNOWN and FALSE both reject the pair. A required field on either
+immediate input rules out the remaining case of two NULLs. A
+`required_join_keys` step records that input and key index. The
+comparison uses the original input schemas after any earlier outer
+join padding. It keeps both keys' value terms, the residual, join
+kind, demand sites and observable traversal of the original joins.
+Partial operands, mixed slots, Decimal, floating values and MarkJoin
+keep their exact modes. Even where a full sort hides the visiting
+order, repeated keys retain their multiplicity and mode. The
+[projection tests](ut/test_projection_congruence.py) compare all
+keyed join kinds to the row evaluator.
+
 An unobserved, single-phase COUNT, integer SUM, exact extremum or
 integer AVG may disappear. The [demand analysis](rbo_verifier/dataflow.py)
 follows every direct copy through every consumer. A predicate, computed

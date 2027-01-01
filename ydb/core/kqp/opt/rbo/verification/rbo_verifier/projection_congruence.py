@@ -19,7 +19,7 @@ from .logical_congruence import input_cardinality_bound, proven_observation
 from .row_lifting import _pure_project
 from .split_aggregate_inputs import split_unwraps_total
 from .subquery_rules import bag_observed_nodes
-from .types import STRING_TYPES, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES
+from .types import REFLEXIVE_TYPES, STRING_TYPES, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES
 
 
 class _OutsideProjectionProof(Exception):
@@ -265,6 +265,14 @@ class _Consumer:
         return self.inputs | self.virtual if self.virtual else self.inputs
 
 
+@dataclass(frozen=True, slots=True)
+class _Layout:
+    """Original choices erased from the consumer signature."""
+
+    projections: tuple
+    required_keys: tuple[str, ...]
+
+
 class _Signature:
     """Compare operator occurrences in dependency order, preserving DAG sharing."""
 
@@ -279,6 +287,7 @@ class _Signature:
         self.preserve_traits = preserve_traits
         self.records = []
         self.layouts = []
+        self.required_keys = []
         self.seen = {}
         self.binding_ids = {}
         self.composite_joins = {}
@@ -463,6 +472,23 @@ class _Signature:
         columns = left | {node.output: self.terms.field(("mark", site), checked)}
         return spec, columns
 
+    def _join_key(self, node, index, key, left, right):
+        """Only the TRUE set matters for a Join. MarkJoin also observes UNKNOWN."""
+        a, b = left[key.left], right[key.right]
+        mode = replace(key, left="", right="")
+        if (not key.equal_nulls or key.equal_nan or self.abstract_inputs or self.abstract_body is not None
+                or self.terms.product_filters or a in self.terms.partial or b in self.terms.partial):
+            return a, b, mode
+        # Check the immediate inputs, including any earlier NULL padding.
+        # Use the original node for traversal, sharing and demand checks.
+        lhs = self.context.schemas[node.left][key.left]
+        rhs = self.context.schemas[node.right][key.right]
+        if lhs.type != rhs.type or lhs.type not in REFLEXIVE_TYPES or (lhs.nullable and rhs.nullable):
+            return a, b, mode
+        required = f"left.{key.left}" if not lhs.nullable else f"right.{key.right}"
+        self.required_keys.append(f"{node.id}[{index}] {required} ({lhs.type})")
+        return a, b, replace(mode, equal_nulls=False)
+
     def _join(self, node, children, site):
         key = node.id
         self.join_sites[key] = site
@@ -475,7 +501,7 @@ class _Signature:
              for name, value in source.items()}
             for side, source in enumerate((left, right))
         ]
-        keys = tuple((left[k.left], right[k.right], replace(k, left="", right="")) for k in node.keys)
+        keys = tuple(self._join_key(node, i, k, left, right) for i, k in enumerate(node.keys))
         combined = sides[0] | sides[1]
         spec = (node.kind, keys, self.terms.scalar(node.predicate, combined))
         if node.kind == "inner" and len(keys) > 1:
@@ -624,7 +650,11 @@ class _Signature:
                     op, ports, (kind, keys, predicate) = self.records[site]
                     # Hashing the same conjunction in another key order can change
                     # the visitation. Only forget it behind the checked full sort.
-                    self.records[site] = (op, ports, (kind, "unordered conjunction", tuple(sorted(keys)), predicate))
+                    # The same fields can be compared under different
+                    # NULL policies. Compare the multiset without imposing
+                    # an order on the comparison descriptors.
+                    modes = frozenset(Counter(keys).items())
+                    self.records[site] = (op, ports, (kind, "unordered conjunction", modes, predicate))
         # A pass-through map can hide a direct scan or change the projected
         # key used to compact a later join. Match the orientation at every
         # site where some consumer can observe it. Synthetic products have
@@ -647,7 +677,7 @@ class _Signature:
         self._bindings()
         outputs = tuple(columns[n] for n in plan.output)
         visits = self._join_order()
-        return (self.records, stream, outputs, visits), self.layouts
+        return (self.records, stream, outputs, visits), _Layout(tuple(self.layouts), tuple(self.required_keys))
 
 
 def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expand_top_sort=False,
@@ -728,7 +758,10 @@ def projection_match(before, after, *, require_layout_change=True, expand_top_so
                                           selector_payloads_total=expand_top_sort and _selector_payloads_total(after))
         if first == second and (not require_layout_change or left_layout != right_layout):
             records, _, outputs, visits = first
-            check = step("equal_consumer_signatures", operator_sites=len(records), output_terms=len(outputs),
+            children = ()
+            if left_layout.required_keys or right_layout.required_keys:
+                children = (step("required_join_keys", before=left_layout.required_keys, after=right_layout.required_keys),)
+            check = step("equal_consumer_signatures", children, operator_sites=len(records), output_terms=len(outputs),
                          join_traversals=len(visits), layout_changed=left_layout != right_layout,
                          expanded_top_sort=expand_top_sort)
             return ObservationMatch("sequence" if context.logical_result_ordered() else "bag", check)
