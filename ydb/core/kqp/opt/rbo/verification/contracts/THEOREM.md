@@ -194,6 +194,14 @@ requires separate justification for a particular runtime. To check
 independent schedules on a captured binary64 pair, use
 [`verify --explicit-rows`](../README.md#cross-check-a-structural-proof-with-z3).
 
+For a private logical aggregate split, ordinary `verify` can establish
+the [visit correspondence](../TRUSTED_CORE.md#independent-reduction-trees-across-a-logical-split)
+by composing the actual partial and final operations in both directions.
+It checks count headroom and the joint use of every result. An integer
+DISTINCT is applied before conversion. This proof may match possible
+rounded values even when the independent row check cannot establish a
+single order-independent value.
+
 For Decimal SUM and AVG over one unchanged logical scan, ordinary `verify` can
 establish the correspondence directly. The [scan proof](../TRUSTED_CORE.md#matching-one-scan)
 compares the complete input tuple at every visit. This yields equality of

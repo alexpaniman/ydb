@@ -6694,11 +6694,31 @@ filters, extra deduplication keys, incorrect state sources and empty groups.
 For a complete logical split there is also a
 [visit correspondence](rbo_verifier/split_aggregate.py). It requires a
 total scan, exact grouping keys, row-local consumers and the same complete
-list of typed reductions after reconstruction. Each DISTINCT has its own
-private visit. At most one ordinary Double SUM or AVG may observe an
-arithmetic tree. Splitting two ordinary sums could lose a correlation
-between their input orders. Any accompanying integer AVG must still pass
-its own stability check. This rule excludes Welford states and staged plans.
+list of typed reductions after reconstruction. A Double DISTINCT has a
+private visit. At most one other arithmetic result can observe its visit.
+Count each ordinary Double SUM or AVG and each potentially unstable
+integer AVG, including DISTINCT. A second integer AVG is harmless only
+if it is stable or if neither plan observes its payload. The
+[consumer check](rbo_verifier/reduction_projection.py) follows aliases
+and checks filters as well as result columns. Presence alone depends on
+the number of non-NULL inputs, which must stay below 2⁶⁴.
+
+The restriction protects correlations. For example, two integer
+DISTINCT sets could enumerate identical values in the order of the
+same underlying scan. Separate scans could round the two means
+differently. No such independence is assumed here. This rule excludes
+Welford states and staged plans.
+
+For integer AVG, [compile both plans](rbo_verifier/double_reductions.py)
+to the ordered sum and count operations without collapsing the split.
+Revalidate every node and require identical schemas. The private
+`integer_average_visits` state retains the original source type.
+The [row evaluator](rbo_verifier/aggregate_evaluation.py) applies
+DISTINCT to integers, then converts each contributing integer to
+Double before addition. Thus 2⁵³ and 2⁵³ + 1 contribute twice even
+though they round to the same value. An archive cannot supply this
+private state. The [tests](ut/test_double_split.py) check the conversion
+boundary and replay an altered split with explicit visit and flush choices.
 
 For each group, graft the partial addition trees into the final tree at
 the leaves carrying their states. Skip NULL padding. The reconstructed
@@ -6716,9 +6736,13 @@ per group. A winning payload can be selected in the partial and again at
 the final group. The private visits are independent, and the final padding
 cannot couple them. This proves equality of the modeled outcome languages.
 It gives no guarantee that two independent executions round alike.
+For a hidden integer sort key the checker can extend the observed bag
+with the complete order tuple before applying this argument. Both
+directions, NULL placement and the terminal slice must still agree.
 
-An integer AVG can occur with any of these reductions. Bound its count
-below 2⁶⁴ and check [both signs of each proper subtotal](rbo_verifier/aggregate_stability.py).
+The stronger order-independent check and the ordinary compact row
+encoding still require [both signs of each proper subtotal](rbo_verifier/aggregate_stability.py)
+to stay exact when more than two integers contribute.
 An ordinary argument can repeat up to the group bound. A DISTINCT argument
 can contribute only once per source integer. For example, AVG(DISTINCT Int16)
 has at most 65,536 inputs even at a table bound of 10¹⁸. If one result

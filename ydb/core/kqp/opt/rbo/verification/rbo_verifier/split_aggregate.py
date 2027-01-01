@@ -1,7 +1,6 @@
 """Compare bags after reconstructing the inputs of split aggregates."""
 
 from .aggregate_inputs import direct_scan_group
-from .effects import row_source, total_scan
 from .evidence import Step, step
 from .integral_average import integral_average_input
 from .ir import Aggregate
@@ -46,23 +45,37 @@ def _stable_split(original, collapsed, bound):
     return True
 
 
-def _independent_visits(side) -> bool:
-    """At most one ordinary arithmetic tree. Each DISTINCT has its own visit."""
-    plan = side.direct.snapshot.plan
-    group = side.group
-    nodes = plan.node_map()
-    if (not group.uses_floating_schedule or row_source(nodes, plan.root) is not group
-            or not total_scan(row_source(nodes, group.input))):
+def _observes_rounding(side, trait) -> bool:
+    """A stable or presence-only integer mean cannot distinguish visits."""
+    if trait.output not in side.unstable:
         return False
-    ordinary = 0
-    for trait in group.aggregates:
-        if trait.function == "stddev_samp" or trait.integral_average and trait.output in side.unstable:
+    from .reduction_projection import unaffected_outputs
+    outputs = side.direct.snapshot.plan.output
+    return not outputs or len(unaffected_outputs(side, frozenset({trait.output}))) != len(outputs)
+
+
+def _independent_visits(left, right) -> bool:
+    """Only transport choices independently when the model allows it."""
+    if not left.private_visits() or not right.private_visits():
+        return False
+    shared = 0
+    # The match checks every trait in order. If either side can observe
+    # its payload, keep the same arithmetic choices on both sides.
+    for a, b in zip(left.group.aggregates, right.group.aggregates, strict=True):
+        if a.function == "stddev_samp":
             return False
-        # Two ordinary sums can share a tree before the split but have
-        # independent trees afterwards. Preserve this joint restriction.
-        if trait.floating_reduction and trait.function in {"sum", "avg"} and not trait.distinct:
-            ordinary += 1
-    return ordinary <= 1
+        if a.integral_average:
+            if not (_observes_rounding(left, a) or _observes_rounding(right, b)):
+                continue
+            # Integer DISTINCT can enumerate in scan order. Two means
+            # on identical integer columns could round alike on one
+            # scan but differently on separate scans.
+            shared += 1
+        elif a.floating_reduction and a.function in {"sum", "avg"} and not a.distinct:
+            # Each Double DISTINCT has a private visit. Ordinary
+            # arithmetic can share a tree or a scan with another mean.
+            shared += 1
+    return shared <= 1
 
 
 def split_reduction_visits(before, after, row_bound) -> Step | None:
@@ -75,16 +88,23 @@ def split_reduction_visits(before, after, row_bound) -> Step | None:
     Exact counts, independent representative choices and private input
     visits are necessary for the construction to work for all lanes at once.
     """
-    from .double_reductions import match_double_groups
+    from .double_reductions import match_double_groups, scheduled_averages
     if not any(isinstance(n, Aggregate) and n.phase == "final"
                for s in (before, after) for n in s.snapshot.plan.nodes):
         return None
     groups = match_double_groups(before, after, row_bound)
-    if groups is None or not all(_independent_visits(s) for s in groups):
+    if groups is None or not _independent_visits(*groups):
         return None
     a, b = groups
+    # Validate the actual sum/count programs on the original DAGs.
+    # Integer conversion sits above the DISTINCT membership test. No
+    # injectivity or associativity of the converted values is needed.
+    conversions = tuple(t.state.source_type for t in a.group.aggregates if t.integral_average)
+    if conversions and any(scheduled_averages(s) is None for s in (before, after)):
+        return None
     return step("split_reduction_visits", before=a.group.id, after=b.group.id,
                 functions=tuple(t.function for t in a.group.aggregates),
+                integer_average_sources=conversions,
                 distinct=tuple(t.output for t in a.group.aggregates if t.distinct))
 
 

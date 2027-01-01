@@ -439,9 +439,14 @@ INTEGRAL_DOUBLE_AVERAGE_STATE = AverageStateType(
 )
 
 
-def binary64_average_state(nullable: bool) -> AverageStateType:
-    """A Double input has no integer range or two-value exactness guarantee."""
-    return AverageStateType(DOUBLE, "Uint64", nullable, "binary64_average_v1", DOUBLE)
+def binary64_average_state(nullable: bool, *, source_type: str = DOUBLE) -> AverageStateType:
+    """Visit actual binary64 updates, converting a raw integer after DISTINCT.
+
+    The wire descriptor continues to require Double. A private row
+    evaluation can compile an admitted integral AVG to this kernel.
+    """
+    kind = "binary64_average_v1" if source_type == DOUBLE else "integer_average_visits"
+    return AverageStateType(DOUBLE, "Uint64", nullable, kind, source_type)
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,7 +486,7 @@ class AggregateTrait:
     @property
     def binary64_average(self) -> bool:
         return (self.function == "avg" and isinstance(self.state, AverageStateType)
-                and self.state.kind == "binary64_average_v1")
+                and self.state.kind in {"binary64_average_v1", "integer_average_visits"})
 
     @property
     def floating_reduction(self) -> bool:

@@ -147,8 +147,8 @@ def _result_column(
     """Check one reduction's input, state and output contract."""
     logical_float = binary64_mode and not staged and node.phase == "undefined"
     integral_average = trait.integral_average
-    # MIN and MAX select an original payload at either width. Only
-    # Double has a SUM or AVG schedule (AggregateTrait.floating_reduction).
+    # MIN and MAX select an original payload at either width. The
+    # scheduled SUM and AVG accumulator stores a Double.
     if trait.floating_reduction and (not binary64_mode or (staged and node.phase not in {"intermediate", "final"})
                                      or trait.unwrap or node.distinct_all):
         _fail(trait_path, f"{trait.output_type} {trait.function} requires binary64 mode and a checked reduction phase")
@@ -265,8 +265,15 @@ def _result_column(
             _fail(trait_path, "count output must be non-nullable Uint64")
     elif trait.floating_reduction:
         dtype = trait.output_type
-        if input_column.type != dtype:
-            _fail(trait_path, f"{dtype} {trait.function} requires {dtype} input and output")
+        source = trait.state.source_type if trait.binary64_average else dtype
+        if trait.binary64_average and dtype != DOUBLE:
+            _fail(trait_path, "binary64 avg requires a Double result")
+        if (trait.binary64_average and source != DOUBLE
+                and (staged or not isinstance(source, str) or source not in INTEGER_TYPES)):
+            _fail(trait_path, "only an unstaged integer AVG can convert visits to Double")
+        expected = dtype if node.phase == "final" else source
+        if input_column.type != expected:
+            _fail(trait_path, f"{dtype} {trait.function} requires {expected} input and {dtype} output")
         if trait.output_nullable != (input_column.nullable or not node.keys and node.phase != "intermediate"):
             _fail(trait_path, f"{dtype} {trait.function} output must match its input and group nullability")
         if trait.binary64_average:
@@ -275,9 +282,9 @@ def _result_column(
             # still checks the exact state at its unique producer.
             padded = node.phase == "final" and input_column.nullable
             if (type(trait.state.nullable) is not bool
-                    or trait.state != binary64_average_state(trait.state.nullable)
+                    or trait.state != binary64_average_state(trait.state.nullable, source_type=source)
                     or not padded and trait.state.nullable != input_column.nullable):
-                _fail(trait_path, "Double avg state must match its Double input and nullability")
+                _fail(trait_path, f"Double avg state must match its {source} input and nullability")
         elif trait.state is not None:
             _fail(trait_path, f"Double {trait.function} cannot consume aggregate state")
     elif trait.function == "sum" and input_column.type == "Interval":
@@ -396,7 +403,8 @@ def _result_column(
     return Column(
         trait.output, trait.output_type,
         False if exact_scalar_uint64_unwrap else trait.output_nullable,
-        integral_avg_rank=integral_average and node.phase != "intermediate",
+        integral_avg_rank=(integral_average or trait.binary64_average and trait.state.source_type in INTEGER_TYPES)
+                          and node.phase != "intermediate",
     )
 
 

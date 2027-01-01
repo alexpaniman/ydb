@@ -22,7 +22,7 @@ from .rows import (
 )
 from .scalar import DecimalSumState, Encoder as ScalarEncoder, IntegralAverageState, Value
 from .sorting import visitation_family
-from .types import FLOAT_TYPES
+from .types import FLOAT_TYPES, INTEGER_TYPES
 from .value_transport import validated_decimal_sum_state as _validated_decimal_sum_state
 
 
@@ -533,6 +533,16 @@ class AggregateEvaluator:
             if trait.function == "stddev_samp":
                 return aggregate_kernel.variance_value(trait, node.phase, values, non_null, self.scalar.binary64)
             final_mean = node.phase == "final" and trait.binary64_average
+            if trait.binary64_average and not final_mean and trait.state.source_type in INTEGER_TYPES:
+                # Membership and DISTINCT have already inspected the
+                # original integers. Different integers can round to
+                # the same Double and must still contribute twice.
+                if any(v.type != trait.state.source_type or v.average_metadata is not None
+                       or v.binary64_state is not None for v in values):
+                    raise RelationError("scheduled integer AVG requires its original raw inputs")
+                promote = self.scalar.arithmetic_proof.promote_integer
+                values = tuple(Value("Double", v.is_null, promote(v.value, v.type, "Double"))
+                               for v in values)
             if schedule is None or any(v.type != trait.output_type or v.average_metadata is not None
                                        or (v.binary64_state is not None and not final_mean) for v in values):
                 raise RelationError("floating reduction requires scheduled inputs of the same type")

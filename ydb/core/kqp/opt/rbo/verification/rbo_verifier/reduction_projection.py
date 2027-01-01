@@ -242,23 +242,31 @@ def has_reduction(sides):
                for s in sides for n in s.snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)
 
 
+def unaffected_outputs(matched, payloads: frozenset[str]) -> frozenset[int]:
+    """Output positions independent of the named reduction payloads.
+
+    A change to a filter can affect the complete observation. Presence
+    is stable for these reductions since counts cannot wrap. For extrema
+    the winning class is stable too, including for signed zero and NaNs.
+    """
+    extrema = frozenset(t.output for t in matched.group.aggregates
+                        if t.function in {"min", "max"} and t.output in payloads)
+    private = _Private(markers=payloads, extrema=extrema)
+    for node in matched.consumers:
+        step = _forward(node, private)
+        if step is None:
+            return frozenset()
+        _, private = step
+    return frozenset(i for i, name in enumerate(matched.direct.snapshot.plan.output)
+                     if private.visible(name))
+
+
 def _double_projection(groups, order, require_all):
     """Unstable payloads may only affect positions excluded from the result."""
     outputs = groups[0].direct.snapshot.plan.output
     visible = set(range(len(outputs)))
     for matched in groups:
-        # The checked reductions all ignore NULLs and are NULL precisely
-        # when no non-NULL input exists, even after deduplication.
-        extrema = frozenset(t.output for t in matched.group.aggregates
-                            if t.function in {"min", "max"} and t.output in matched.unstable)
-        private = _Private(markers=matched.unstable, extrema=extrema)
-        for node in matched.consumers:
-            step = _forward(node, private)
-            if step is None:
-                return None
-            _, private = step
-        visible.intersection_update(i for i, name in enumerate(matched.direct.snapshot.plan.output)
-                                    if private.visible(name))
+        visible.intersection_update(unaffected_outputs(matched, matched.unstable))
     if not visible or any(i not in visible for i, _, _ in order):
         return None
     if require_all and len(visible) != len(outputs):

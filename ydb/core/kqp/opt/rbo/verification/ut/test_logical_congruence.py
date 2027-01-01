@@ -211,6 +211,16 @@ def split_distinct_pair(grouped, average=False, required_value=None, source_type
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    def _check_split_visits(self, a, b, bound):
+        # A trace correspondence can match the rounded results. Keep
+        # testing that the stronger order-independent proof fails.
+        self.assertIsNone(split_aggregate_observation(ValidatedPlan(a), ValidatedPlan(b), bound))
+        proof = build_transformation_pair_problem(
+            a, b, bound, observation_snapshot=a, structural_only=True)
+        self.assertEqual(proof.proof_method, "logical_split_reduction_visits")
+        verdict = solve(proof, "unused", bound, 1000).to_json()
+        self.assertEqual(verdict["proof_obligation"], "outcome_language_equality")
+
     @staticmethod
     def _copy_second_scan(split):
         nodes = split.plan.node_map()
@@ -289,9 +299,7 @@ class LogicalCongruenceTest(unittest.TestCase):
                         self.assertEqual(proof.proof_method, "logical_shared_subtree_congruence")
                         verdict = solve(proof, "unused", 10**18, 1000).to_json()
                         self.assertEqual(verdict["proof_obligation"], "outcome_language_equality")
-                    # The partial AVG still has to execute on both sides.
-                    self.assertIsNone(build_transformation_pair_problem(
-                        unsplit, copied, 10**18, observation_snapshot=unsplit, structural_only=True))
+                    self._check_split_visits(unsplit, copied, 10**18)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_shared_scan_against_explicit_split_rows(self):
@@ -533,7 +541,7 @@ class LogicalCongruenceTest(unittest.TestCase):
                 self.assertIsNotNone(report)
                 self.assertEqual(report["positions"], [0, 1])
                 self.assertEqual(report["observation_kind"], "sequence")
-                self.assertIsNone(proof(a, b))
+                self.assertEqual(proof(a, b).proof_method, "logical_split_reduction_visits")
                 self.assertEqual(proof(select(a), select(b)).proof_method, "logical_reduction_projection")
             self.assertIsNone(logical_reduction_projection(top(before), top(after, True), top(before), bound))
             left, right = top(before, by_mean=True), top(after, by_mean=True)
@@ -556,8 +564,7 @@ class LogicalCongruenceTest(unittest.TestCase):
         for a, b in (pair, pair[::-1]):
             report = logical_reduction_projection(a, b, a, 10**18)
             self.assertEqual(report["columns"], ["k", "n"])
-            self.assertIsNone(build_transformation_pair_problem(
-                a, b, 10**18, 5000, observation_snapshot=a, structural_only=True))
+            self._check_split_visits(a, b, 10**18)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_split_projection_hides_only_the_distinct_mean(self):
@@ -573,8 +580,7 @@ class LogicalCongruenceTest(unittest.TestCase):
                 result = logical_reduction_projection(a, b, before, bound)
                 self.assertIsNotNone(result)
                 self.assertEqual(result["columns"], expected)
-                self.assertIsNone(build_transformation_pair_problem(
-                    a, b, bound, 5000, observation_snapshot=a, structural_only=True))
+                self._check_split_visits(a, b, bound)
 
                 proof = build_transformation_pair_problem(
                     hide(a), hide(b), bound, 5000, observation_snapshot=hide(a), structural_only=True)
@@ -685,8 +691,7 @@ class LogicalCongruenceTest(unittest.TestCase):
                 magnitude = 2**(width - 1) if signed else 2**width - 1
                 rows = (2**53 // magnitude) + 2
                 with self.subTest(kind=kind):
-                    self.assertIsNone(build_transformation_pair_problem(
-                        before, after, rows, 1000, observation_snapshot=before, structural_only=True))
+                    self._check_split_visits(before, after, rows)
                     probe = average_probe.prepare(before, after, before, rows, 1000)
                     report = average_probe.check(probe, "unused", rows, 1000)
                     self.assertEqual(report["smaller_bound_proof"]["row_bound"], rows - 1)

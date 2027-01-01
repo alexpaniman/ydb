@@ -21,7 +21,7 @@ from .bounds import RowBound
 from .evidence import Step, step
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE
 from .methods import Method
-from .terminal_order import LogicalTerminal, logical_terminal, matching_lookup_orders
+from .terminal_order import LogicalTerminal, logical_terminal, matching_integer_orders, matching_lookup_orders
 
 if TYPE_CHECKING:
     from .logical_scalar import GuardReduction
@@ -319,8 +319,15 @@ class LogicalComparison:
         result = split_aggregate_observation(*self.inputs, bound)
         if proof := self._input_proof(Method.SPLIT_AGGREGATE, result):
             return proof
-        if has_schedule and (check := split_reduction_visits(*self.inputs, bound)):
+        if check := split_reduction_visits(*self.inputs, bound):
             return self._input_proof(Method.SPLIT_VISITS, "bag", children=(check,))
+        if (self.terminals is None and self.ordered and roots[0].snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
+                and any(isinstance(n, Aggregate) and n.phase == "final"
+                        for side in self.roots for n in side.snapshot.plan.nodes)
+                and (pages := matching_integer_orders(self.roots))):
+            if check := split_reduction_visits(pages[0].bag, pages[1].bag, bound):
+                matched = step("split_bag_with_order_keys", (check,), keys=len(pages[0].order))
+                return self._ordered_proof(Method.SPLIT_VISITS, matched, pages[0])
         # Defer the second orientation until the usual fast paths miss.
         return self._prove_directed_bags(reverse=True)
 

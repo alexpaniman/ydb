@@ -10,14 +10,16 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.average_limits import double_group_proof
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import KeyRowBound, TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import logical_reductions
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.double_reductions import scheduled_averages
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.errors import RelationError
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Expr, Filter, Project, Projection, SnapshotError, UniqueKey, parse_snapshot,
+    Expr, Filter, Project, Projection, SnapshotError, Sort, SortOrder, UniqueKey, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.reduction_projection import independent_projection
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_evaluation import AggregateEvaluator
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.aggregate_evaluation import AggregateEvaluator, FloatingSchedule
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Outcome, Relation, RelationFamily, Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Value
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.solver import replay_input
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.split_aggregate import split_aggregate_observation, split_reduction_visits
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
@@ -49,6 +51,113 @@ def _append(snapshot, node, output):
 
 
 class DoubleSplitTest(unittest.TestCase):
+    def test_integer_distinct_precedes_conversion_even_at_a_rounding_collision(self):
+        base = 1 << 53
+        for kind in ("Int64", "Uint64"):
+            direct, split = split_distinct_pair(False, distinct="avg", argument_type=kind)
+            for plan in (direct, split):
+                original = ValidatedPlan(plan)
+                compiled = scheduled_averages(original)
+                self.assertEqual(original.schemas, compiled.schemas)
+                for n in compiled.snapshot.plan.nodes:
+                    for t in getattr(n, "aggregates", ()):
+                        if t.function == "avg":
+                            self.assertTrue(t.binary64_average)
+                            self.assertEqual(t.state.source_type, kind)
+            plan = scheduled_averages(ValidatedPlan(direct)).snapshot
+            evaluator = _evaluator(plan)
+            group = plan.plan.node_map()["group"]
+            lane = group.aggregates[0]
+            kernel = evaluator.scalar.binary64
+            value = floating.Binary64(floating.exact_bits(base))
+            expected = kernel.div(kernel.add(value, value), kernel.from_integer(smt.int_value(2), "Uint64"))
+            # The two different integers have the same Double encoding.
+            # Count both, skip the repeated integer and the NULL.
+            for data in set(permutations((base, base + 1, None, base))):
+                rows = tuple(Row(smt.TRUE, {"x": Value(kind, smt.bool_value(x is None), smt.int_value(x or 0))})
+                             for x in data)
+                source = Relation((plan.tables[0].column_map()["x"],), rows)
+                schedule = FloatingSchedule((smt.ZERO, smt.ZERO), (), lambda: smt.ZERO)
+                result = evaluator.aggregates._aggregate_value(
+                    group, lane, source, (smt.TRUE,) * len(rows), schedule=schedule)
+                self.assertEqual(result.is_null, smt.FALSE)
+                self.assertEqual(result.value, expected.bits)
+
+    def test_integer_visit_state_is_private_and_retains_the_raw_type(self):
+        raw = double_average()
+        state = raw["plan"]["nodes"][-1]["aggregates"][0]["state"]
+        for kind in ("binary64_average_v1", "integer_average_visits"):
+            state.update(kind=kind, source_type="Int64")
+            with self.assertRaises(SnapshotError):
+                parse_snapshot(raw)
+        direct, split = split_distinct_pair(False, distinct="avg")
+        for source, name in ((direct, "group"), (split, "left"), (split, "merged")):
+            plan = scheduled_averages(ValidatedPlan(source)).snapshot
+            lane, *rest = plan.plan.node_map()[name].aggregates
+            self.assertEqual(lane.state.kind, "integer_average_visits")
+            for state in (replace(lane.state, source_type="Int32"), replace(lane.state, kind="binary64_average_v1")):
+                faulty = _change(plan, name, aggregates=(replace(lane, state=state), *rest))
+                with self.assertRaises(SnapshotError):
+                    ValidatedPlan(faulty)
+
+    def test_integer_visit_proof_checks_hidden_integer_order(self):
+        direct, split = split_distinct_pair(True, average=True)
+
+        def sort(side, ascending, *, rename=False):
+            root = Sort("sorted", side.plan.root, (SortOrder("k", ascending, ascending),), None, "undefined")
+            side = _append(side, root, ("n", "m"))
+            if rename:
+                outputs = tuple(Projection(name, Expr("column", column=name)) for name in ("n", "m"))
+                side = _append(side, Project("outputs", root.id, outputs, True), ("n", "m"))
+            return side
+
+        a = sort(direct, True)
+        for ascending in (False, True):
+            b = sort(split, ascending, rename=True)
+            proof = build_transformation_pair_problem(a, b, 10**18, observation_snapshot=a, structural_only=True)
+            if ascending:
+                self.assertEqual(proof.proof_method, "logical_split_reduction_visits")
+                self.assertEqual(proof.observation_kind, "sequence")
+            else:
+                self.assertIsNone(proof)
+
+    def test_integer_visit_proof_tracks_shared_payloads_through_consumers(self):
+        bound = 10**18
+        # A Double DISTINCT has an independent visit. An integer
+        # DISTINCT could depend on the input order of an ordinary sum.
+        for raw, distinct, allowed in (("Int64", "Double", True), ("Double", "Int64", False)):
+            views = split_distinct_pair(False, average=True, distinct="avg",
+                                        source_type=raw, argument_type=distinct)
+            self.assertEqual(split_reduction_visits(*map(ValidatedPlan, views), bound) is not None, allowed)
+        pair = split_distinct_pair(False, average=True, distinct="avg")
+        for sides in (pair, pair[::-1]):
+            self.assertIsNone(split_reduction_visits(*map(ValidatedPlan, sides), bound))
+            aliases = (Projection("mean", Expr("column", column="n")),
+                       Projection("copy", Expr("column", column="m")))
+            copied = tuple(_append(p, Project("aliases", p.plan.root, aliases, True), ("mean", "copy"))
+                           for p in sides)
+            self.assertIsNone(split_reduction_visits(*map(ValidatedPlan, copied), bound))
+            field = Expr("column", column="copy")
+            for predicate, expected in ((Expr("exists", (field,)), True), (Expr("gt", (field, field)), False)):
+                filtered = tuple(_append(p, Filter("test", p.plan.root, predicate), ("mean",)) for p in copied)
+                self.assertEqual(split_reduction_visits(*map(ValidatedPlan, filtered), bound) is not None, expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_compiled_integer_visits_replay_the_same_missing_distinct(self):
+        original, split = (scheduled_averages(ValidatedPlan(s)).snapshot
+                           for s in split_distinct_pair(False, distinct="avg"))
+        first, other = original.plan.node_map()["group"].aggregates
+        wrong = _change(original, "group", aggregates=(replace(first, distinct=False), other))
+        problem = build_transformation_pair_problem(
+            wrong, split, 3, 20000, observation_snapshot=original, explicit_rows=True)
+        # This second encoding compares the actual visit and flush
+        # choices, with no restriction on the proper subtotals.
+        self.assertFalse(problem.soundness_exclusions)
+        rows = [{"k": None, "v": None, "x": i} for i in (1, 1, 4)]
+        result = replay_input(problem, SOLVER, {"t": rows}, timeout_ms=20000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+        self.assertEqual(result.witness_method, "binary64_ground_replay")
+
     def test_filtered_integer_average_separates_group_size_and_value_multiplicity(self):
         pair = split_distinct_pair(True, average=True, required_value=False,
                                    source_type="Int64", argument_type="Double", distinct="avg")
@@ -125,14 +234,17 @@ class DoubleSplitTest(unittest.TestCase):
             sides = tuple(map(ValidatedPlan, (a, b)))
             self.assertEqual(split_aggregate_observation(*sides, exact), "bag")
             for rows in (exact + 1, 10**18):
-                self.assertIsNone(build_transformation_pair_problem(
-                    a, b, rows, observation_snapshot=pair[0], structural_only=True))
+                self.assertIsNone(split_aggregate_observation(*sides, rows))
+                problem = build_transformation_pair_problem(
+                    a, b, rows, observation_snapshot=pair[0], structural_only=True)
+                self.assertEqual(problem.proof_method, "logical_split_reduction_visits")
                 check = logical_reductions(a, b, pair[0], rows)
                 self.assertEqual(check.prove_projection()["positions"], [0, 1])
                 site, = check.schedule_proof()["matched_reductions"]
                 self.assertEqual([(t["function"], t["distinct"]) for t in site["double_group_traits"]],
                                  [("count", True), ("avg", False)])
             self.assertIsNone(logical_reductions(a, b, pair[0], 1 << 64).schedule_proof())
+            self.assertIsNone(split_reduction_visits(*sides, 1 << 64))
 
     def test_mixed_averages_require_stable_inputs_on_both_arms(self):
         for grouped in (False, True):

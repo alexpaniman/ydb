@@ -199,7 +199,9 @@ class LoweredPlanDiagnosticsTest(unittest.TestCase):
     def test_rounding_example_for_saved_pair_respects_bound_and_formula_request(self):
         from .test_logical_congruence import split_distinct_pair
 
-        before, after = split_distinct_pair(False, distinct="avg")
+        # Two rounded integer results can depend on the same scan.
+        # A single such result now has a visit correspondence.
+        before, after = split_distinct_pair(False, distinct="avg", average=True)
         with tempfile.TemporaryDirectory() as work:
             observation = Path(work) / "observation.json"
             observation.write_text("{}")

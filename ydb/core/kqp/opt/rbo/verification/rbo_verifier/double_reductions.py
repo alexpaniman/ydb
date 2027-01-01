@@ -13,7 +13,7 @@ from .bounds import RowBound
 from .effects import row_source, total_scan
 from .evidence import Step, step
 from .integral_average import integral_average_input
-from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Project, SnapshotError
+from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Project, SnapshotError, binary64_average_state
 from .projection_congruence import _selector_payloads_total, projected_observation, projection_match
 from .split_aggregate_inputs import collapse_for_bag_proof
 from .types import DOUBLE, INTEGER_TYPES, is_exact_group_type
@@ -26,6 +26,44 @@ class DoubleGroup:
     inputs: ScanGroup
     consumers: tuple[Project | Filter, ...]
     unstable: frozenset[str]
+
+    def private_visits(self) -> bool:
+        """A single complete group, no observer of intermediate state or order."""
+        plan = self.direct.snapshot.plan
+        nodes = plan.node_map()
+        return (row_source(nodes, plan.root) is self.group
+                and total_scan(row_source(nodes, self.group.input)))
+
+
+def scheduled_averages(original: ValidatedPlan) -> ValidatedPlan | None:
+    """Compile each integral AVG to its binary64 operations on the original DAG.
+
+    Preserve the integer input including its width and NULL policy. In
+    particular a DISTINCT set still compares integers. Convert only on
+    entry to the accumulator. The wire format always names the original
+    state. This second encoding must validate every producer and consumer
+    with identical visible schemas, including any NULL-padded union arms.
+    """
+    snapshot = original.snapshot
+    if (snapshot.stage_graph is not None or snapshot.plan.subplans
+            or snapshot.semantic_mode != BINARY64_SEMANTIC_MODE):
+        return None
+
+    def schedule(t):
+        if not t.integral_average:
+            return t
+        state = binary64_average_state(t.state.nullable, source_type=t.state.source_type)
+        return replace(t, state=state)
+
+    nodes = tuple(replace(n, aggregates=tuple(map(schedule, n.aggregates))) if isinstance(n, Aggregate) else n
+                  for n in snapshot.plan.nodes)
+    if nodes == snapshot.plan.nodes:
+        return original
+    try:
+        compiled = ValidatedPlan(replace(snapshot, plan=replace(snapshot.plan, nodes=nodes)))
+    except (AnalysisError, SnapshotError):
+        return None
+    return compiled if compiled.schemas == original.schemas else None
 
 
 def _replace_private_group(side, group, direct):

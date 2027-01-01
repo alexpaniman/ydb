@@ -325,7 +325,7 @@ def _include_order_keys(validated: ValidatedPlan) -> LogicalTerminal | None:
     from .subquery_rules import copy_column, fresh_names
 
     snapshot = validated.snapshot
-    if snapshot.stage_graph is not None or snapshot.semantic_mode is not None:
+    if snapshot.stage_graph is not None:
         return None
     plan = snapshot.plan
     nodes = plan.node_map()
@@ -342,6 +342,9 @@ def _include_order_keys(validated: ValidatedPlan) -> LogicalTerminal | None:
         return None
     fresh = fresh_names(validated)
     keys = tuple(k.column for k in current.order)
+    # Allocate the output positions before walking through aliases. The
+    # two sides can have different numbers of projections above the sort.
+    output = (*plan.output, *(fresh("key") for _ in keys))
     updates = {}
     for node in reversed(projects):
         names = tuple(fresh("order") for _ in keys)
@@ -349,7 +352,6 @@ def _include_order_keys(validated: ValidatedPlan) -> LogicalTerminal | None:
         keys = names
     # A Sort can itself be the root. Use fresh output positions even for
     # a repeated key or one also present in the original result.
-    output = (*plan.output, *(fresh("key") for _ in keys))
     expose = Project(fresh("observe"), plan.root, tuple(map(copy_column, output, (*plan.output, *keys))), True)
     revised = replace(plan, nodes=(*(updates.get(n.id, n) for n in plan.nodes), expose), root=expose.id, output=output)
     try:
@@ -361,7 +363,14 @@ def _include_order_keys(validated: ValidatedPlan) -> LogicalTerminal | None:
 
 
 def matching_lookup_orders(roots: tuple[ValidatedPlan, ValidatedPlan]):
-    """A sufficient proof target for scalar lookups, never a row observation.
+    """Keep scalar demand checks within their supported arithmetic mode."""
+    if any(v.snapshot.semantic_mode is not None for v in roots):
+        return None
+    return matching_integer_orders(roots)
+
+
+def matching_integer_orders(roots: tuple[ValidatedPlan, ValidatedPlan]):
+    """A sufficient proof target with hidden sort keys, never a row observation.
 
     Equal bags of (output, order keys) give the same possible ordered
     pages after dropping the extra fields. Inequality need not survive
