@@ -117,12 +117,18 @@ def literal_text(problem: Problem, *, require_present: bool = True) -> Iterator[
         yield "literal_input", smt.and_(*pins, *parameters)
 
 
+def _visible_inputs(problem: Problem):
+    fields = (c.value for rows in problem.witness.values() for r in rows for c in r.cells.values())
+    return smt.referenced_symbols((problem.semantic_mismatch.predicate,), fields)
+
+
 def short_text_join(problem: Problem) -> smt.Term | None:
-    """Try two parsed values and one matching row per other input.
+    """Try two parsed values and either one or two matching records.
 
     Give the parsed rows different leading integer keys. Let each other
-    table refer to either key. Two dates can feed different totals, or
-    have different NULL flags on an optional secondary key. These are
+    table refer to either key. A row with several required integers can
+    hold multiple references. Try repeating it for the first two literal
+    dates so the two groups can both have a nonzero total. These are
     guesses about the data, never inferred schema constraints.
     """
     samples = dict(problem.model.text_samples)
@@ -135,29 +141,44 @@ def short_text_join(problem: Problem) -> smt.Term | None:
     if not literals:
         return None
     shortest = literals[0][1]
-    pins = []
+    visible = _visible_inputs(problem)
+    tables = []
+    paired = False
     for rows in problem.witness.values():
-        lookup = any(c.value in samples for r in rows for c in r.cells.values())
+        if not rows:
+            continue
+        fields = [c for c in rows[0].cells.values() if c.value in visible]
+        lookup = any(c.value in samples for c in fields)
+        repeat = len(rows) >= 2 and sum(c.type in INTEGER_TYPES and c.is_null == smt.FALSE for c in fields) > 1
+        paired |= repeat and not lookup
+        tables.append((rows, lookup, repeat))
+    pins = []
+    for rows, lookup, repeat in tables:
         for i, row in enumerate(rows, 1):
-            if i > (2 if lookup else 1):
+            if i > (2 if lookup or repeat else 1):
                 pins.append(smt.not_(row.present))
                 continue
             pins.append(row.present)
             first = True
             for cell in row.cells.values():
+                if cell.value not in visible:
+                    continue
                 secondary = lookup and not first and cell.type in INTEGER_TYPES
                 if not secondary:
                     pins.append(smt.not_(cell.is_null))
                 if cell.type in INTEGER_TYPES:
                     key = smt.eq(cell.value, smt.int_value(i) if first else smt.ONE)
-                    if secondary or (first and not lookup):
+                    if secondary or (first and not lookup and i == 1):
                         key = smt.or_(key, smt.eq(cell.value, smt.int_value(2)))
                     pins.append(key)
                     first = False
-                elif decimal.is_type(cell.type):
-                    pins.append(smt.eq(cell.value, smt.ONE))
+                elif dtype := decimal.parse_type(cell.type):
+                    unit = 10**dtype.scale if dtype.integral_digits else 1
+                    pins.append(smt.eq(cell.value, smt.int_value(unit)))
                 elif cell.type in STRING_TYPES:
                     choices = samples.get(cell.value, (shortest,))
+                    if paired and len(choices) >= 2:
+                        choices = (choices[i - 1],)
                     pins.append(smt.or_(*(smt.eq(cell.value, value) for value in choices)))
     return smt.and_(*pins)
 
@@ -445,13 +466,10 @@ def joined_group(problem: Problem) -> smt.Term | None:
     paired = sizes == [2, 2] and len(problem.witness) > 2
     if not paired and (not sizes or not 3 <= sizes[-1] <= MAX_PAGE_SAMPLE or sizes[:-1] not in ([], [2])):
         return None
-    rows = tuple(row for table in problem.witness.values() for row in table)
-    visible = smt.referenced_symbols(
-        (problem.semantic_mismatch.predicate,), (cell.value for row in rows for cell in row.cells.values()),
-    )
+    visible = _visible_inputs(problem)
     if paired:
         return _paired_amounts(problem.witness.values(), visible)
-    pins = [row.present for row in rows]
+    pins = [row.present for table in problem.witness.values() for row in table]
     for table in problem.witness.values():
         for i, row in enumerate(table):
             first = True

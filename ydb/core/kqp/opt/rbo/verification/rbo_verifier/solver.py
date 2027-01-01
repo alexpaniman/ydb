@@ -231,14 +231,14 @@ class _ComparisonSolver:
             specific = (witness_search.nan_membership(problem), *witness_search.precision_collisions(problem))
             if (found := self._floating_inputs(specific)) is not None:
                 return found
-        if (found := self.try_sampled_input()) is not None:
-            return found
         if (problem.witness_check in (WitnessCheck.FUNCTIONS, WitnessCheck.DISJOINT)
                 and (hint := witness_search.short_text_join(problem)) is not None
                 and (budget := self.budget.share(3, 4000)) is not None):
             suggestion = replay.Suggestion(replay.SearchKind.TEXT_JOIN, hint)
             if (found := replay.confirm_witness(problem, self.solver, self.requested, budget, suggestion=suggestion)):
                 return found
+        if (found := self.try_sampled_input()) is not None:
+            return found
         if problem.witness_check is WitnessCheck.DISJOINT:
             hints = [witness_search.separated_numeric_rows(problem)]
             if {"div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys():

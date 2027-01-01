@@ -971,6 +971,11 @@ a failing group unprobed, that candidate cannot establish a difference.
   and slices use the input examples of the corresponding operation when
   available. A conditional expression can pass these suggestions to
   either value arm. Its condition gets no suggestions from the result.
+  For a join using parsed dates, try dates from predicates before the
+  endpoints of the date range. A table with several required integer
+  columns can supply two matching rows, one per date. A decimal price
+  of one uses the scale of its input column. The [date join test](ut/test_string_proof.py)
+  also needs a different price that forces this search to fall back.
   If needed, try unrestricted inputs, then
   change a direct input comparison with a literal. The new value must be
   non-NULL and its row must be present. Otherwise the solver could change

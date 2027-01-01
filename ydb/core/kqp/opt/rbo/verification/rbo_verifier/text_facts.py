@@ -347,7 +347,7 @@ def _date_facts(script, functions, days):
     epoch = date(1970, 1, 1)
     empty = script.string_atom("")
     script.assert_global(smt.not_(valid(empty)))
-    inputs = [empty]
+    literals, extra = [], [empty]
     atoms = dict(islice(script.literal_atoms(), _MAX_ATOMS))
     for day in sorted({0, MAX_DATE - 1, *days}):
         text = (epoch + timedelta(days=day)).isoformat()
@@ -362,8 +362,9 @@ def _date_facts(script, functions, days):
         if 0 <= index < MAX_DATE:
             script.assert_global(valid(term))
             script.assert_global(smt.eq(value(term), smt.int_value(index)))
-            inputs.append(term)
-    return inputs
+            # Try dates from the predicates before synthetic endpoints.
+            (literals if index in days else extra).append(term)
+    return literals + extra
 
 
 def _constrain_inputs(script, functions, tables, parameters, stored_widths):

@@ -265,6 +265,45 @@ class TextFunctionTest(unittest.TestCase):
             dates = {row["d"] for row in verdict.witness["B"] if row["day"] == "2001-01-12"}
             self.assertTrue(any(row["id"] in dates and row["v"] == value for row in verdict.witness["A"]))
 
+    def test_date_join_hint_can_feed_two_days_at_a_decimal_price(self):
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal
+        from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import AggregateTrait
+
+        dtype = "Decimal(7,2)"
+        sales = Table("A", (Column("ref", "Int32", False), Column("site", "Int32", False),
+                            Column("price", dtype, False)), (UniqueKey(("ref", "site"), False),))
+        days = Table("B", (Column("id", "Int32", False), Column("day", "Utf8", False)),
+                     (UniqueKey(("id",), False),))
+        a = Scan("a", "A", tuple(ScanColumn(k, k) for k in ("ref", "site", "price")), None, None)
+        b = Scan("b", "B", (ScanColumn("id", "id"), ScanColumn("day", "day")), None, None)
+        join = Join("j", "a", "b", "inner", (JoinKey("ref", "id"),), _literal(True, "Bool"))
+        date = _text_call("ParseDate", Expr("column", column="day"), kind="Date", nullable=True)
+        match = Expr("or", tuple(Expr("eq", (date, _literal(d, "Date")), null_safe=True) for d in (11334, 11335)))
+        count = AggregateTrait("ref", "count", "n", "Uint64", False, True, False)
+        group = Aggregate("g", "f", ("site",), (count,), "undefined", False)
+        both = Expr("eq", (Expr("column", column="n"), _literal(2, "Uint64")))
+
+        def plan(price, keep):
+            cost = _literal(decimal.Literal(decimal.FINITE, price), dtype)
+            gate = Expr("eq", (Expr("column", column="price"), cost))
+            scan = Filter("f", "j", Expr("and", (match, gate)))
+            nodes = a, b, join, scan, group, Filter("having", "g", both if keep else _literal(False, "Bool"))
+            return Snapshot((sales, days), Plan(nodes, "having", ("site",), ()))
+
+        for price in (100, 125):
+            left, right = plan(price, True), plan(price, False)
+            p = build_transformation_pair_problem(left, right, 2, 5000, observation_snapshot=left, explicit_rows=True)
+            hint = witness_search.short_text_join(p)
+            self.assertIsNotNone(hint)
+            suggestion = replay.Suggestion(replay.SearchKind.TEXT_JOIN, hint)
+            sample = replay.confirm_witness(p, SOLVER, p.witness_values(), smt_process.SolverBudget.start(5000),
+                                            suggestion=suggestion)
+            self.assertEqual(sample is not None, price == 100)
+            verdict = solve(p, SOLVER, 2, 5000)
+            self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+            self.assertEqual([row["price"] for row in verdict.witness["A"]], [price, price])
+            self.assertEqual({row["day"] for row in verdict.witness["B"]}, {"2001-01-12", "2001-01-13"})
+
     def test_one_repeated_date_table_can_supply_a_missing_secondary_key(self):
         sales = Table("A", (Column("ref", "Int32", False),), ())
         days = Table("B", (Column("id", "Int32", False), Column("week", "Int32", True),
