@@ -1,0 +1,121 @@
+"""Cross-branch witnesses must pass the complete pair and all row caps."""
+
+from dataclasses import replace
+import unittest
+
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn,
+    Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_difference, lookup_samples
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import replay_transformation_input
+from .test_join import SOLVER
+
+
+_TRUE = Expr("literal", result_type="Bool", value=True, nullable=False)
+
+
+def _eq(name, value):
+    literal = Expr("literal", result_type="Int32", value=value, nullable=False)
+    return Expr("eq", (Expr("column", column=name), literal))
+
+
+def _table(name, key, *columns):
+    fields = tuple(Column(k, "Int32", False) for k in (*key, *columns))
+    return Table(name, fields, (UniqueKey(key, False),), primary_key=key)
+
+
+def _pair(change):
+    facts = tuple(_table(n, ("site", "ticket"), "slot", "units", "bill") for n in ("A", "B"))
+    periods = _table("periods", ("id",), "period")
+    sites = _table("sites", ("code",), "enabled")
+    sites = replace(sites, columns=(*sites.columns, Column("region", "Int32", True)))
+    adjustments = _table("adjustments", ("ref", "number"), "discount")
+    tables = (*facts, periods, sites, adjustments)
+    nodes, arms = [], []
+    for fact in facts:
+        tag = fact.name
+
+        def scan(table):
+            columns = tuple(ScanColumn(c.name, tag + c.name) for c in table.columns)
+            return Scan(tag + table.name, table.name, columns, None, None)
+
+        sales, period, site, detail = map(scan, (fact, periods, sites, adjustments))
+        enabled = Filter(tag + "active", site.id, _eq(tag + "enabled", 7))
+        linked = Join(tag + "linked", sales.id, enabled.id, "inner", (JoinKey(tag + "site", tag + "code"),), _TRUE)
+        dated = Join(tag + "dated", linked.id, period.id, "inner", (JoinKey(tag + "slot", tag + "id"),), _TRUE)
+        keys = JoinKey(tag + "site", tag + "ref"), JoinKey(tag + "ticket", tag + "number")
+        attached = Join(tag + "adjusted", dated.id, detail.id, "left", keys, _TRUE)
+        nodes.extend((sales, period, site, detail, enabled, linked, dated, attached))
+        ports = tuple(tag + c for c in ("period", "region", "bill", "units", "discount"))
+        arms.append(UnionInput(attached.id, ports))
+
+    combined = UnionAll("both", tuple(arms), ("p", "r", "b", "u", "d"), False)
+    aliases = tuple(AggregateTrait(c, "distinct", c.upper(), "Int32", c in {"r", "d"}, False, False)
+                    for c in reversed(combined.output))
+    unique = Aggregate("unique", combined.id, combined.output, aliases, "undefined", True)
+    selected = Filter("selected", unique.id, Expr("or", (_eq("P", 40), _eq("P", 20))))
+    totals = (AggregateTrait("U", "sum", "items", "Int64", False, False, False),
+              AggregateTrait("D", "sum", "discount", "Int64", True, False, False))
+    rollup = Aggregate("rollup", selected.id, ("R",), totals, "undefined", False)
+    result = Sort("ranked", rollup.id, (SortOrder("items", True, True),), None, "undefined")
+    nodes.extend((combined, unique, selected, rollup, result))
+    plan = Plan(tuple(nodes), result.id, ("R", "items", "discount"), ())
+    before = Snapshot(tables, plan)
+    edits = {
+        "Bactive": lambda n: replace(n, predicate=_TRUE),
+        "Blinked": lambda n: replace(n, keys=()),
+        "Badjusted": lambda n: replace(n, keys=n.keys[:1]),
+        "selected": lambda n: replace(n, predicate=_TRUE),
+        "ranked": lambda n: replace(n, order=(replace(n.order[0], ascending=False),)),
+        "rollup": lambda n: replace(n, aggregates=(replace(totals[0], distinct=True), totals[1])),
+    }
+    altered = tuple(edits[change](n) if n.id == change else n for n in nodes)
+    return before, replace(before, plan=replace(plan, nodes=altered))
+
+
+class UnionSamplesTest(unittest.TestCase):
+    def test_literal_constraints_above_distinct_and_table_caps(self):
+        pair = _pair("Badjusted")
+        sample = next(lookup_samples(pair, 2))
+        self.assertEqual(sample.tables["A"], [])
+        self.assertEqual([r["period"] for r in sample.tables["periods"]], [40, 20])
+        self.assertEqual([r["slot"] for r in sample.tables["B"]], [1, 2])
+        for table in ("periods", "B"):
+            self.assertFalse(list(lookup_samples(pair, TableRowBounds(2, {table: 1}))))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_null_group_changes_only_the_null_safe_join(self):
+        source, _ = _pair("rollup")
+        peer = Scan("peer", "sites", (ScanColumn("region", "s"),), None, None)
+
+        def reattach(nulls):
+            join = Join("attach", "rollup", peer.id, "inner", (JoinKey("R", "s", equal_nulls=nulls),), _TRUE)
+            plan = replace(source.plan, nodes=(*source.plan.nodes[:-1], peer, join), root=join.id)
+            return replace(source, plan=plan)
+
+        a, b = reattach(False), reattach(True)
+        sample = next(lookup_samples((a, b), 2))
+        self.assertIsNone(sample.tables["sites"][0]["region"])
+        hit = lookup_difference((a, b), 2, SOLVER, a, 5000)
+        self.assertEqual(hit.status, "COUNTEREXAMPLE")
+        self.assertEqual(hit.witness, sample.tables)
+        required = TableRowBounds(2, {}, not_null_columns=frozenset({("sites", "region")}))
+        self.assertIsNone(lookup_difference((a, b), required, SOLVER, a, 5000))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_local_and_cross_branch_differences(self):
+        for change in ("Bactive", "Blinked", "Badjusted", "ranked", "rollup", "selected"):
+            with self.subTest(change=change):
+                a, b = _pair(change)
+                hit = lookup_difference((a, b), 10**18, SOLVER, a, 5000)
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit.status, "COUNTEREXAMPLE")
+                self.assertEqual(len(hit.witness["A"]), 0 if change.startswith("B") else 2)
+                self.assertEqual(len(hit.witness["B"]), 0 if change == "selected" else 2)
+                check = replay_transformation_input(b, a, 2, SOLVER, hit.witness, observation_snapshot=a)
+                self.assertEqual(check.status, "COUNTEREXAMPLE")
+                capped = TableRowBounds(2, {"A" if change == "selected" else "B": 1})
+                self.assertIsNone(lookup_difference((a, b), capped, SOLVER, a, 5000))
+        self.assertIsNone(lookup_difference((a, a), 2, SOLVER, a, 5000))

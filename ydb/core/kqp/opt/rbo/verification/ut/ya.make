@@ -83,6 +83,7 @@ TEST_SRCS(
     test_string_proof.py
     test_subplans.py
     test_union_all_variadic.py
+    test_union_samples.py
     test_unwrap_guard.py
     test_schedule_proofs.py
     test_smt.py

@@ -5714,6 +5714,16 @@ the ISO spelling of a day compared to `ParseDate`. The [input hints](rbo_verifie
 are separate from the evaluator that checks the actual filters. Inferred
 source names, key relationships and payloads are search hints only.
 
+For [lookups shared across union branches](rbo_verifier/union_samples.py),
+try the two groups named by the filters. An edit within one branch can
+matter even when every other branch is empty. Try a partial match on a
+composite key or a reference to a filtered-out row. Above the union,
+try a NULL grouping key or two branches with different groups or amounts.
+Column aliases, node identity and the apparent location of an edit only
+guide the search. The [union tests](ut/test_union_samples.py) check those
+probes against the row evaluator, including changed NULL policies and
+restrictions that exclude a suggested input.
+
 Each proposed database goes through the [fixed input checker](rbo_verifier/input_binding.py)
 on both complete logical plans, retaining all caller restrictions and
 the original observation. A candidate outside the requested bounds,

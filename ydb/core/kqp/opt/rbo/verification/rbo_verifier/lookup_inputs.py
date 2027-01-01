@@ -12,7 +12,7 @@ from datetime import date, timedelta
 from . import decimal
 from .bounds import RowBound, at_most_rows, cap_table_rows, table_rows
 from .input_binding import TableData
-from .ir import Aggregate, Expr, Filter, Join, Project, Scan, Snapshot, Table, _conjuncts, _disjuncts
+from .ir import Aggregate, Expr, Filter, Join, Project, Scan, Snapshot, Table, UnionAll, _conjuncts, _disjuncts
 from .types import BOOL, MAX_DATE, STRING_TYPES, valid_numeric_payload
 
 
@@ -136,6 +136,14 @@ def collect(snapshot: Snapshot) -> Inputs:
                 if a and b and a[0] != b[0]:
                     links[a].add(b)
                     links[b].add(a)
+        elif isinstance(node, UnionAll):
+            # A field carried through all arms can be filtered above the union.
+            for output, *columns in zip(node.output, *(arm.columns for arm in node.inputs)):
+                fields = {sources.get(column) for column in columns}
+                if len(fields) == 1 and None not in fields:
+                    sources[output] = fields.pop()
+        elif isinstance(node, Aggregate) and node.distinct_all:
+            sources.update({t.output: sources[t.input] for t in node.aggregates if t.input in sources})
         elif isinstance(node, Aggregate):
             for trait in node.aggregates:
                 if trait.input not in sources:

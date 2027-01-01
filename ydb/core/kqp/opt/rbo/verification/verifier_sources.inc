@@ -78,8 +78,8 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/logical_reductions.py
     rbo_verifier/logical_scalar.py
     rbo_verifier/logical_terms.py
-    rbo_verifier/lookup_reduction.py
     rbo_verifier/lookup_inputs.py
+    rbo_verifier/lookup_reduction.py
     rbo_verifier/lookup_samples.py
     rbo_verifier/method_examples.py
     rbo_verifier/membership_support.py
@@ -161,6 +161,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/text_facts.py
     rbo_verifier/text_predicates.py
     rbo_verifier/types.py
+    rbo_verifier/union_samples.py
     rbo_verifier/unwrap_guard.py
     rbo_verifier/unwrap_timing.py
     rbo_verifier/value_transport.py

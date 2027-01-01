@@ -15,6 +15,7 @@ from .ir import Aggregate, Join, Scan, Snapshot
 from .lookup_inputs import Field, Inputs, collect
 from .problem import Result
 from .types import INTEGER_TYPES, STRING_TYPES
+from .union_samples import union_inputs
 
 
 _MAX_ROWS = 6
@@ -177,7 +178,7 @@ def has_duplicate_probe(snapshot, bound: RowBound) -> bool:
                     for n in snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates))
 
 
-def _suggest(snapshot, bound, changed_keys):
+def _suggest(snapshot, other, bound, changed_keys):
     reads = [s.table for s in snapshot.plan.nodes if isinstance(s, Scan)]
     if not has_duplicate_probe(snapshot, bound) and not 2 <= len(set(reads)) < len(reads):
         return
@@ -189,6 +190,9 @@ def _suggest(snapshot, bound, changed_keys):
         for data in _duplicate_inputs(inputs, metric, mean=function == "avg"):
             if sample := inputs.sample(bound, data):
                 yield sample
+    for data in union_inputs(snapshot, other, inputs, changed):
+        if sample := inputs.sample(bound, data):
+            yield sample
     for name in sorted(inputs.tests):
         table = inputs.tables[name]
         if inputs.reads[name] < 2 or not table.primary_key or len(table.primary_key) != 1:
@@ -223,12 +227,12 @@ def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
         return
 
     def keys(side):
-        return {(k.left, k.right) for node in side.plan.nodes if isinstance(node, Join) for k in node.keys}
+        return {k for node in side.plan.nodes if isinstance(node, Join) for k in node.keys}
 
-    changed = {c for edge in keys(pair[0]) ^ keys(pair[1]) for c in edge}
+    changed = {c for edge in keys(pair[0]) ^ keys(pair[1]) for c in (edge.left, edge.right)}
     seen = []
-    for side in pair:
-        for candidate in _suggest(side, bound, changed):
+    for side, other in (pair, pair[::-1]):
+        for candidate in _suggest(side, other, bound, changed):
             if candidate not in seen:
                 yield candidate
                 seen.append(candidate)
