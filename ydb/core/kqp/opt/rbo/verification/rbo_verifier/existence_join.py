@@ -12,9 +12,10 @@ to prove every predicate, binding, projected field and polarity.
 from dataclasses import dataclass, replace
 
 from .analysis import ValidatedPlan
+from .effects import row_source, total_scan
 from .evidence import ObservationMatch, step
 from .ir import (
-    Aggregate, ExistsSubplan, Expr, Filter, Join, Limit, Project, Scan, SnapshotError, Sort, _total_probe_expression,
+    Aggregate, ExistsSubplan, Expr, Filter, Join, Limit, Project, SnapshotError, Sort, _total_probe_expression,
 )
 from .projection_congruence import projection_match
 from .scan_matching import rename_predicate
@@ -23,21 +24,6 @@ from .types import FLOAT_TYPES, is_exact_group_type
 
 
 _TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
-
-
-def row_source(nodes, root, *, consumer=None):
-    """Peel only total row-local operations, including the single Boolean use."""
-    node = nodes[root]
-    while isinstance(node, (Project, Filter)) and bag_consumer(node):
-        if node.id == consumer:
-            consumer = None
-        node = nodes[node.input]
-    return node if consumer is None else None
-
-
-def total_scan(node):
-    return (isinstance(node, Scan) and node.can_summarize_as_bag
-            and (node.predicate is None or _total_probe_expression(node.predicate)))
 
 
 def _peer_invariant(term, keys):

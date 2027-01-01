@@ -27,8 +27,9 @@ from dataclasses import dataclass
 
 from . import smt
 from .analysis import ValidatedPlan
+from .effects import row_source, total_scan
 from .evidence import Step, step
-from .existence_join import domain_lookup, row_source, total_scan
+from .existence_join import domain_lookup
 from .full_join import restore_full_join
 from .ir import Aggregate, ExistsSubplan, Join, MarkJoin, _total_probe_expression
 from .join import SHAPES

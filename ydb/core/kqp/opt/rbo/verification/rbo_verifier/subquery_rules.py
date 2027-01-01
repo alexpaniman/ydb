@@ -9,6 +9,7 @@ from dataclasses import replace
 from itertools import count
 
 from .analysis import project_effects
+from .effects import row_local
 from .ir import (
     Aggregate, AggregateTrait, Expr, Filter, Join, LateralApply, Limit, MarkJoin, Project, Projection, Sort, UnionAll,
     _total_probe_expression, plan_node_inputs,
@@ -194,12 +195,9 @@ def fresh_names(validated):
 
 
 def bag_consumer(node, *, checked_counts=False, total=_total_probe_expression):
-    if isinstance(node, Project):
-        return not node.logical_window and all(
-            total(c.expression) and not c.error_on_null
-            and not c.require_total and (checked_counts or c.require_at_most_one is None) for c in node.columns
-        )
-    if isinstance(node, (Join, Filter)):
+    if isinstance(node, (Project, Filter)):
+        return row_local(node, checked_counts=checked_counts, total=total)
+    if isinstance(node, Join):
         return total(node.predicate)
     if isinstance(node, MarkJoin):
         # A mark is a disjunction over the matching group. Permuting

@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_inputs
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditions import Condition, slot_status
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.effects import closed_probe_input
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.effects import closed_probe_input, row_source, total_scan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, Expr, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Stage, StageEdge, StageGraph, StageOutput, Table,
 )
@@ -40,9 +40,26 @@ def names(read, staged=False):
 
 
 class ScanEffectsTest(unittest.TestCase):
+    def test_row_local_path_stops_before_a_window_or_check(self):
+        copy = Projection("name", Expr("column", column="last"))
+        mapped = Project("p", "s", (copy,), False)
+        nodes = {"s": SCAN, "p": mapped}
+        self.assertIs(row_source(nodes, "p", consumer="p"), SCAN)
+        self.assertIsNone(row_source(nodes, "p", consumer="unrelated"))
+        for node in (replace(mapped, logical_window=True),
+                     replace(mapped, columns=(replace(copy, require_total=True),)),
+                     replace(mapped, columns=(replace(copy, error_on_null=True),)),
+                     replace(mapped, columns=(replace(copy, require_at_most_one="n"),))):
+            nodes["p"] = node
+            self.assertIs(row_source(nodes, "p"), node)
+            self.assertIsNone(row_source(nodes, "p", consumer="p"))
+            self.assertFalse(closed_probe_input("p", nodes, {}))
+
     def test_closed_probe_input_rejects_both_kinds_of_fallible_read(self):
+        self.assertTrue(total_scan(SCAN))
         self.assertTrue(closed_probe_input("s", {"s": SCAN}, {}))
         for read in READS:
+            self.assertFalse(total_scan(read))
             self.assertFalse(closed_probe_input("s", {"s": read}, {}))
 
     def test_a_scalar_lookup_requires_total_reads_on_both_sides(self):

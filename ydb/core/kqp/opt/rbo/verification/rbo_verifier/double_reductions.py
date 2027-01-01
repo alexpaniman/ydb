@@ -10,8 +10,8 @@ from dataclasses import dataclass, replace
 from .aggregate_inputs import ScanGroup, direct_scan_group, private_distinct_input
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated
 from .bounds import RowBound
+from .effects import row_source, total_scan
 from .evidence import Step, step
-from .existence_join import row_source, total_scan
 from .integral_average import integral_average_input
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Project, SnapshotError
 from .projection_congruence import _selector_payloads_total, projected_observation, projection_match

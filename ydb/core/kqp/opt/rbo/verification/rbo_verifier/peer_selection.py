@@ -15,8 +15,9 @@ from dataclasses import replace
 
 from .aggregate_inputs import fold_argument_deduplication
 from .analysis import ValidatedPlan
+from .effects import row_source, total_scan
 from .evidence import Step, step
-from .existence_join import existence_match, row_source, total_scan
+from .existence_join import existence_match
 from .ir import Aggregate, Filter, Join, Project, Scan, SnapshotError
 from .physical_folding import fold_endpoint
 from .projection_congruence import projection_match

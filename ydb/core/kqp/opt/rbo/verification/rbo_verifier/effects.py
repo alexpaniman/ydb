@@ -211,6 +211,32 @@ def total_probe_expression(expression: Expr, *, decimal_arithmetic=False, native
     return True
 
 
+def total_scan(node) -> bool:
+    """A full read with a total row predicate and no possible scan failure."""
+    return (isinstance(node, Scan) and node.can_summarize_as_bag
+            and (node.predicate is None or total_probe_expression(node.predicate)))
+
+
+def row_local(node, *, checked_counts=False, total=total_probe_expression) -> bool:
+    """A filter or map that needs only the current row and its bound inputs."""
+    if isinstance(node, Filter):
+        return total(node.predicate)
+    return isinstance(node, Project) and not node.logical_window and all(
+        total(c.expression) and not c.error_on_null and not c.require_total
+        and (checked_counts or c.require_at_most_one is None) for c in node.columns
+    )
+
+
+def row_source(nodes, root, *, consumer=None):
+    """Peel total row-local operations, optionally requiring one use along the path."""
+    node = nodes[root]
+    while row_local(node):
+        if node.id == consumer:
+            consumer = None
+        node = nodes[node.input]
+    return node if consumer is None else None
+
+
 def closed_probe_input(root, nodes, virtual_columns, *, allow_full_sort=False, allow_outer_joins=False):
     """Every invocation produces the same bag for the same database.
 
@@ -230,14 +256,9 @@ def closed_probe_input(root, nodes, virtual_columns, *, allow_full_sort=False, a
             return False
         source = nodes[key]
         if isinstance(source, Scan):
-            if not source.can_summarize_as_bag or (source.predicate and not total_probe_expression(source.predicate)):
+            if not total_scan(source):
                 return False
-        elif isinstance(source, Project) and all(
-            total_probe_expression(c.expression) and not c.error_on_null and not c.require_total
-            and c.require_at_most_one is None for c in source.columns
-        ):
-            pending.append(source.input)
-        elif isinstance(source, Filter) and total_probe_expression(source.predicate):
+        elif row_local(source):
             pending.append(source.input)
         elif allow_full_sort and isinstance(source, Sort) and source.phase == "undefined" and source.limit is None:
             pending.append(source.input)
