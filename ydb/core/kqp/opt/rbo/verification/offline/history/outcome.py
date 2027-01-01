@@ -5,8 +5,17 @@ from dataclasses import replace
 from rbo_verifier import bundle, verify
 from rbo_verifier.bounds import TableRowBounds, bound_json, default_rows
 from rbo_verifier.deadline import ConstructionTimeout, construction_deadline
+from rbo_verifier.dq_hash import RoutingEvidence
 
 from ..mutations import _outcome, check
+
+
+# These faults depend on a DQ split. Source placement alone or an
+# arbitrary interpretation of the hash cannot reproduce the regression.
+HASH_SPLITS = frozenset({
+    "full-null-group", "exclusion-null-group", "reversed-shuffle", "different-scales",
+    "late-key-cast", "late-explicit-cast", "wrong-inherited-key", "split-window",
+})
 
 
 def _larger_bounds(rows):
@@ -75,6 +84,11 @@ def comparison_outcome(result, error_side):
         return "UNCONFIRMED"
     if error_side and any(r.get("witness_error_side") != error_side for r in (primary, raw, fixed)):
         return "WRONG_ERROR_SIDE"
+    if result.get("kind") in HASH_SPLITS and (
+        result.get("replay_routing") != RoutingEvidence.HASH_V2.value
+        or any(r.get("witness_routing") != RoutingEvidence.HASH_V2.value for r in (primary, raw, fixed))
+    ):
+        return "UNCONFIRMED"
     return "DETECTED"
 
 

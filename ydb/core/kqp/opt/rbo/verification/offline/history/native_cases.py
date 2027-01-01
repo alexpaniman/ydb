@@ -106,7 +106,7 @@ DATABASES = {
     "distinct-group-expression": {"A": [{"id": 1, "b": 1, "c": 0}, {"id": 2, "b": 2, "c": -1}],
                                   "B": [{"id": 1, "b": 1}, {"id": 2, "b": 2}]},
     "existence": {"A": [{"id": 1, "c": 1}], "B": []},
-    "full-null-group": {"A": [], "B": [{"id": 1, "c": 1}, {"id": 2, "c": 2}]},
+    "full-null-group": {"A": [], "B": [{"id": 1, "c": 1}, {"id": 2, "c": 3}]},
     "reversed-shuffle": _PAIR,
     "lookup-hash": _LOOKUP,
     "lookup-chain": {**_LOOKUP, "MoreRows": [{"a": 2}, {"a": 3}]},

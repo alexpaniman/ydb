@@ -1,8 +1,8 @@
 """Independently chosen inputs for each semantic fault.
 
 A Decimal cell is a scaled coefficient. Binary64 cells carry their exact
-bits. Replay fixes table contents. Task placement and hashing remain symbolic.
-Physical cases exhibit a difference in the two-task model.
+bits. The shuffle tests use keys that separate on two DQ HashV2 outputs.
+Source placement remains symbolic.
 """
 
 from rbo_verifier.decimal import NAN
@@ -15,7 +15,8 @@ EMPTY_GROUP = {"t": [], "u": [{"k": 1}]}
 DUPLICATES = {"a": [A], "b": [B, B]}
 ITEMS = {"items": [{"id": 1, "s": None}, {"id": 4, "s": None}]}
 INNER = [{"v": 1}, {"v": 2}]
-NULL_GROUP = {"a": [], "b": [{"r": 1, "y": 0}, {"r": 2, "y": 0}]}
+# HashV2 sends 1 and 2 together. 1 and 3 split.
+NULL_GROUP = {"a": [], "b": [{"r": 1, "y": 0}, {"r": 3, "y": 0}]}
 
 
 INPUTS = {
@@ -51,7 +52,7 @@ INPUTS = {
     "late-key-cast": {"ints": [{"id": 1}], "decimals": [{"k": 100}]},
     "column-limit-width": {"items": [{"id": 0}, {"id": 1}]},
     "map-join-inheritance": {"a": [{"ak": 1, "other": 2}], "b": [{"bk": 1}], "c": [{"ck": 1}]},
-    "wrong-inherited-key": {"a": [{"ak": 1, "other": 2}], "b": [{"bk": 1}], "c": [{"ck": 2}]},
+    "wrong-inherited-key": {"a": [{"ak": 1, "other": 3}], "b": [{"bk": 1}], "c": [{"ck": 3}]},
     "split-window": {"sales": [{"item": 1, "class": None, "amount": 1}, {"item": 2, "class": None, "amount": 2}]},
     "local-rank": {"scores": [{"id": 1, "score": 1}, {"id": 2, "score": 2}]},
     "exclusive-point": {"t": [{"k": 1}]},

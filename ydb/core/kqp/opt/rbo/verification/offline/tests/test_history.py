@@ -87,6 +87,19 @@ class HistoricalMutationsTest(unittest.TestCase):
             self.assertEqual(classify(target, dict(pair, **{field: bad})), "WRONG_ERROR_SIDE")
         self.assertEqual(classify(target, dict(pair, replay_source="explicit")), "UNCONFIRMED")
 
+    def test_hash_split_requires_actual_dq_evidence_in_both_runs_and_both_replays(self):
+        target = next(c for c in cases() if c.name == "full-null-group")
+        route = "dq_hash_v2_two_tasks"
+        result = {"status": "COUNTEREXAMPLE", "row_bound": 2, "witness_routing": route}
+        checks = [{"row_bound": n, "status": "DECLINED"} for n in (3, 10**18)]
+        pair = {"kind": target.name, "verdict": result, "explicit": result, "replay_source": "verdict",
+                "replay": "COUNTEREXAMPLE", "replay_routing": route, "fixed_replay": result, "structural_checks": checks}
+        self.assertEqual(classify(target, pair), "DETECTED")
+        for field in ("explicit", "verdict", "fixed_replay"):
+            changed = dict(pair, **{field: dict(result, witness_routing="symbolic_tasks")})
+            self.assertEqual(classify(target, changed), "UNCONFIRMED")
+        self.assertEqual(classify(target, dict(pair, replay_routing=None)), "UNCONFIRMED")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_historical_ledger_and_fixed_inputs(self):
         with tempfile.TemporaryDirectory() as work:

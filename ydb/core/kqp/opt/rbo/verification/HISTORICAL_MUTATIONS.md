@@ -60,11 +60,15 @@ Eighteen use a corrected plan, the other 38 compare the original to itself.
 A timeout, missing decoded witness, unconfirmed difference, disagreement
 or unexpected rejection fails the run. The two evaluation modes share IR
 validation and scalar encoding. Explicit rows bypass structural proofs.
-The two-task model uses deterministic symbolic routing. Replay fixes the
-tables and allows a routing consistent with the model. For an actual hash
-implementation one also needs routing evidence. For example, the
-[Decimal routing test](routing_ut/decimal_shuffle_ut.cpp) checks that the
-coefficients of `1` and `1.0` reach different tasks with two outputs.
+The [HashV2 split cases](offline/history/outcome.py) require
+`dq_hash_v2_two_tasks` on both counterexamples, on the fresh replay of
+the first witness and on the independently chosen input. This covers
+seven typed changes and five edits of native archives. The
+[Decimal routing test](routing_ut/decimal_shuffle_ut.cpp) checks that
+the coefficients of `1` and `1.0` reach different tasks. For FULL JOIN,
+integer keys `1` and `3` split, while `1` and `2` reach the same task.
+Cases that rely on the placement of a source scan or a private shard
+mapping can still report [`symbolic_tasks`](TRUSTED_CORE.md#comparing-shuffle-keys).
 
 Two [optimizer team cases](OPTIMIZER_AUDIT.md) also have typed controls.
 

@@ -153,6 +153,8 @@ def check(before, mutant, observation, rows, solver, timeout_ms, *, endpoint=Fal
         response["replay_source"] = source
         replay = evaluate(True, candidate)
         response["replay"] = replay["status"]
+        if "witness_routing" in replay:
+            response["replay_routing"] = replay["witness_routing"]
         break
     if fixed_input is not None:
         response["fixed_replay"] = evaluate(True, {"witness": fixed_input})
