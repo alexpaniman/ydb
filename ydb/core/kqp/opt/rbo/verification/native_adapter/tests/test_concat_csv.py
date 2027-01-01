@@ -98,7 +98,9 @@ class LogicalConcatTest(unittest.TestCase):
         self.assertTrue(report["witness"]["customer"])
 
     def test_failed_byte_recheck_keeps_only_the_conditional_proof(self):
-        with patch("rbo_verifier.restricted_proof.prove_restricted_pair", side_effect=ValueError("ineligible")):
+        # Patch only this diagnostic. Other modules can be imported for
+        # the first time during the call and must retain the real checker.
+        with patch("rbo_verifier.explanations.prove_restricted_pair", side_effect=ValueError("ineligible")):
             report = self.run_pair("--solver", "unused", status="UNKNOWN", ordinary=True)
         self.assertIn("conditional_proof", report)
         self.assertNotIn("restricted_proofs", report)

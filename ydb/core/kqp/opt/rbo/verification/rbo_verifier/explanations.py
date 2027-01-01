@@ -13,6 +13,7 @@ from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_dea
 from .errors import DecimalAccumulatorLimit, RowConstructionLimit
 from .ir import Limit, Scan, Snapshot, Sort
 from .methods import ReportMethod
+from .restricted_proof import prove_restricted_pair, restricted_report
 from .stages import TASKS
 from .verify import SolverError, build_transformation_pair_problem, solve
 
@@ -83,7 +84,6 @@ def pair_limit_diagnostic(error, inputs, observation, bound, timeout_ms, solver,
     from . import average_limits, decimal_probe
     from .conditional_proofs import concat_limit_diagnostic, concat_limits
     from .ir import BINARY64_SEMANTIC_MODE
-    from .restricted_proof import prove_restricted_pair, restricted_report
 
     if not isinstance(error.__cause__, (RowConstructionLimit, DecimalAccumulatorLimit)):
         return None
