@@ -60,6 +60,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/join.py
     rbo_verifier/join_extrema.py
     rbo_verifier/join_lifting.py
+    rbo_verifier/join_presence.py
     rbo_verifier/join_traversal.py
     rbo_verifier/json_input.py
     rbo_verifier/key_average.py

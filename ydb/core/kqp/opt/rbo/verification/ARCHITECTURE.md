@@ -126,6 +126,9 @@ Two common child checks describe equality at a particular part of the plan.
   the matcher expanded a TopSort into separate ordering and selection.
   A `required_join_keys` child identifies each NULL-safe key reduced to
   SQL equality and the input field that excludes a pair of NULLs.
+  A `rejected_null_pairs` child names the strict parent comparison that
+  discards all the extra pairs of a private inner join. The original
+  operator graphs still have to match under these local facts.
 
 A child proving bag equality can feed a `common_order_and_slice` step.
 Its sort keys use zero-based result positions. The interval starts at

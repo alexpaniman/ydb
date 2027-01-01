@@ -9,9 +9,9 @@ from dataclasses import replace
 
 from .dependent_domain import domain_keys
 from .ir import (
-    Aggregate, EmptySource, Expr, Filter, Join, Project, Scan, Snapshot, _closed_probe_input, _conjuncts,
+    Aggregate, EmptySource, Filter, Join, Project, Scan, Snapshot, _closed_probe_input, _conjuncts,
 )
-from .predicate_facts import integer_comparison_interval
+from .predicate_facts import integer_comparison_interval, required_by_filter
 from .scalar_decision import ReadConditions, ScalarDecision
 from .scalar_inputs import deduplicates, lookup_survives_probe
 from .subquery_rules import copy_origins, is_key_only_group, is_scalar_group
@@ -83,15 +83,6 @@ def lookup_forces_probe(lookup: Snapshot, probe_input: Snapshot, schemas, bound)
         isinstance(probe, Scan) and lookup_survives_probe(lookup, probe, (), schemas, bound))
 
 
-def _present_columns(predicate: Expr):
-    """Direct operands that must be present for a filter to accept a row."""
-    for term in _conjuncts(predicate):
-        if term.kind == "not" and term.args[0].kind == "not":
-            term = term.args[0].args[0]
-        if term.kind in {"exists", "eq", "lt", "lte", "gt", "gte"} and not term.null_safe:
-            yield from (arg.column for arg in term.args if arg.kind == "column")
-
-
 def _scan_keys(join, lookup, nodes, schemas):
     """Every contributor is itself a probe when the probe scans the full table."""
     root, aliases = copy_origins(nodes[join.left], nodes, schemas)
@@ -153,7 +144,7 @@ def all_groups_probed(validated, join: Join, conditions: ReadConditions):
         elif isinstance(step, Aggregate):
             origins = {k: origins[k] for k in step.keys if k in origins}
         else:
-            present.update(origins[k] for k in _present_columns(step.predicate) if k in origins)
+            present.update(origins[k] for k in required_by_filter(step.predicate) if k in origins)
     for key in join.keys:
         field = schemas[join.left][key.left]
         origin = probe[key.left]

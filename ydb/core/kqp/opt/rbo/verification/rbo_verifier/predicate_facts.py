@@ -12,6 +12,21 @@ from .ir import Expr
 from .types import INTEGER_TYPES, integer_bounds
 
 
+def required_by_filter(predicate: Expr) -> frozenset[str]:
+    """Direct operands present on every row on which the predicate is TRUE."""
+    if predicate.kind == "and":
+        return frozenset().union(*(required_by_filter(arg) for arg in predicate.args))
+    if predicate.kind == "or" and predicate.args:
+        # A different arm can accept each row, even when all other
+        # arms are UNKNOWN. Keep only facts common to every arm.
+        return frozenset.intersection(*(required_by_filter(arg) for arg in predicate.args))
+    if predicate.kind == "not" and predicate.args[0].kind == "not":
+        return required_by_filter(predicate.args[0].args[0])
+    if predicate.kind in {"exists", "eq", "lt", "lte", "gt", "gte"} and not predicate.null_safe:
+        return frozenset(arg.column for arg in predicate.args if arg.kind == "column")
+    return frozenset()
+
+
 def integer_comparison_interval(dtype, op, literal, *, reverse=False):
     """Half-open range of a present integer passing a literal comparison."""
     low, high = integer_bounds(dtype)

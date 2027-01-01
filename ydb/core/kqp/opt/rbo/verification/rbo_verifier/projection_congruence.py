@@ -14,7 +14,8 @@ from .ir import (
     _total_probe_expression, plan_node_inputs, snapshot_expressions,
 )
 from .join import Payload, shape
-from .join_traversal import traversal_changes
+from .join_presence import rejecting_parent, required_operand
+from .join_traversal import VisitChange, traversal_changes
 from .logical_congruence import input_cardinality_bound, proven_observation
 from .row_lifting import _pure_project
 from .split_aggregate_inputs import split_unwraps_total
@@ -271,13 +272,33 @@ class _Layout:
 
     projections: tuple
     required_keys: tuple[str, ...]
+    rejected_keys: tuple[str, ...]
+
+    def key_checks(self, other):
+        if self.required_keys or other.required_keys:
+            yield step("required_join_keys", before=self.required_keys, after=other.required_keys)
+        if self.rejected_keys or other.rejected_keys:
+            yield step("rejected_null_pairs", before=self.rejected_keys, after=other.rejected_keys)
+
+
+@dataclass(frozen=True, slots=True)
+class _Graph:
+    operators: tuple
+    root: int
+    outputs: tuple[int, ...]
+    visits: frozenset[tuple[int, VisitChange]]
+
+    def keys_may_explain(self, other):
+        """A different key mode can affect only the operator records."""
+        return (self.root == other.root and self.outputs == other.outputs and self.visits == other.visits
+                and len(self.operators) == len(other.operators) and self.operators != other.operators)
 
 
 class _Signature:
     """Compare operator occurrences in dependency order, preserving DAG sharing."""
 
     def __init__(self, context, intern, *, abstract_body, abstract_inputs, expand_top_sort,
-                 selector_payloads_total, preserve_traits, product_filters):
+                 selector_payloads_total, preserve_traits, product_filters, normalize_keys):
         self.context = context
         self.terms = _FieldTerms(intern, product_filters)
         self.abstract_body = abstract_body
@@ -287,7 +308,9 @@ class _Signature:
         self.preserve_traits = preserve_traits
         self.records = []
         self.layouts = []
+        self.normalize_keys = normalize_keys
         self.required_keys = []
+        self.rejected_keys = []
         self.seen = {}
         self.binding_ids = {}
         self.composite_joins = {}
@@ -476,17 +499,21 @@ class _Signature:
         """Only the TRUE set matters for a Join. MarkJoin also observes UNKNOWN."""
         a, b = left[key.left], right[key.right]
         mode = replace(key, left="", right="")
-        if (not key.equal_nulls or key.equal_nan or self.abstract_inputs or self.abstract_body is not None
-                or self.terms.product_filters or a in self.terms.partial or b in self.terms.partial):
+        if (not self.normalize_keys or not key.equal_nulls or key.equal_nan
+                or a in self.terms.partial or b in self.terms.partial):
             return a, b, mode
         # Check the immediate inputs, including any earlier NULL padding.
         # Use the original node for traversal, sharing and demand checks.
         lhs = self.context.schemas[node.left][key.left]
         rhs = self.context.schemas[node.right][key.right]
-        if lhs.type != rhs.type or lhs.type not in REFLEXIVE_TYPES or (lhs.nullable and rhs.nullable):
+        if lhs.type != rhs.type or lhs.type not in REFLEXIVE_TYPES:
             return a, b, mode
-        required = f"left.{key.left}" if not lhs.nullable else f"right.{key.right}"
-        self.required_keys.append(f"{node.id}[{index}] {required} ({lhs.type})")
+        if required := required_operand(self.context, node, key):
+            self.required_keys.append(f"{node.id}[{index}] {required} ({lhs.type})")
+        elif parent := rejecting_parent(self.context, node, key):
+            self.rejected_keys.append(f"{node.id}[{index}] rejected by {parent}")
+        else:
+            return a, b, mode
         return a, b, replace(mode, equal_nulls=False)
 
     def _join(self, node, children, site):
@@ -677,11 +704,12 @@ class _Signature:
         self._bindings()
         outputs = tuple(columns[n] for n in plan.output)
         visits = self._join_order()
-        return (self.records, stream, outputs, visits), _Layout(tuple(self.layouts), tuple(self.required_keys))
+        layout = _Layout(tuple(self.layouts), tuple(self.required_keys), tuple(self.rejected_keys))
+        return _Graph(tuple(self.records), stream, outputs, frozenset(visits.items())), layout
 
 
 def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expand_top_sort=False,
-               selector_payloads_total=False, preserve_traits=False, product_filters=False):
+               selector_payloads_total=False, preserve_traits=False, product_filters=False, normalize_keys=False):
     """Match operator occurrences by input port, resolving column names at each use.
 
     A shared producer has one site. Two equal-looking producers have two distinct
@@ -690,7 +718,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
     return _Signature(
         context, intern, abstract_body=abstract_body, abstract_inputs=abstract_inputs,
         expand_top_sort=expand_top_sort, selector_payloads_total=selector_payloads_total,
-        preserve_traits=preserve_traits, product_filters=product_filters,
+        preserve_traits=preserve_traits, product_filters=product_filters, normalize_keys=normalize_keys,
     ).build()
 
 
@@ -750,19 +778,26 @@ def projection_match(before, after, *, require_layout_change=True, expand_top_so
 
     try:
         context = analyze_validated(before)
-        first, left_layout = _signature(context, intern, expand_top_sort=expand_top_sort,
-                                        preserve_traits=preserve_traits, product_filters=product_filters,
-                                        selector_payloads_total=expand_top_sort and _selector_payloads_total(before))
-        second, right_layout = _signature(analyze_validated(after), intern, expand_top_sort=expand_top_sort,
-                                          preserve_traits=preserve_traits, product_filters=product_filters,
-                                          selector_payloads_total=expand_top_sort and _selector_payloads_total(after))
+        other = analyze_validated(after)
+
+        def signature(plan, validated, *, normalize=False):
+            return _signature(plan, intern, expand_top_sort=expand_top_sort, normalize_keys=normalize,
+                              preserve_traits=preserve_traits, product_filters=product_filters,
+                              selector_payloads_total=expand_top_sort and _selector_payloads_total(validated))
+
+        first, left_layout = signature(context, before)
+        second, right_layout = signature(other, after)
+        # Facts can be easier to derive on one side of an otherwise
+        # identical projection. Preserve an exact match first.
+        if (not product_filters and first.keys_may_explain(second)
+                and any(isinstance(n, Join) and any(k.equal_nulls for k in n.keys)
+                        for plan in (left.plan, right.plan) for n in plan.nodes)):
+            first, left_layout = signature(context, before, normalize=True)
+            second, right_layout = signature(other, after, normalize=True)
         if first == second and (not require_layout_change or left_layout != right_layout):
-            records, _, outputs, visits = first
-            children = ()
-            if left_layout.required_keys or right_layout.required_keys:
-                children = (step("required_join_keys", before=left_layout.required_keys, after=right_layout.required_keys),)
-            check = step("equal_consumer_signatures", children, operator_sites=len(records), output_terms=len(outputs),
-                         join_traversals=len(visits), layout_changed=left_layout != right_layout,
+            check = step("equal_consumer_signatures", tuple(left_layout.key_checks(right_layout)),
+                         operator_sites=len(first.operators), output_terms=len(first.outputs),
+                         join_traversals=len(first.visits), layout_changed=left_layout != right_layout,
                          expanded_top_sort=expand_top_sort)
             return ObservationMatch("sequence" if context.logical_result_ordered() else "bag", check)
     except (_OutsideProjectionProof, AnalysisError, KeyError, RecursionError):

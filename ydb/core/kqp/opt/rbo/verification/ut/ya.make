@@ -28,6 +28,7 @@ TEST_SRCS(
     test_analysis.py
     test_join.py
     test_join_lifting.py
+    test_join_presence.py
     test_mark_join.py
     test_membership_support.py
     test_key_average.py

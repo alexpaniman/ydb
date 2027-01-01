@@ -16,7 +16,7 @@ from types import MappingProxyType
 from . import decimal
 from .model import (
     DECIMAL_KEY_ORDERS, DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS,
-    EmptySource, Expr, Filter, Join, Project, Scan, Sort, UnionAll,
+    Aggregate, EmptySource, Expr, Filter, Join, Project, Scan, Sort, UnionAll,
 )
 from .operations import ARITHMETIC, COMPARISONS, OPERATIONS, TEXT_ARITIES
 from .types import (
@@ -249,6 +249,29 @@ def closed_probe_input(root, nodes, virtual_columns, *, allow_full_sort=False, a
     Only callers preserving the actual padded rows may admit outer joins.
     In particular, a nullable lookup parameter can originate in padding.
     """
+    return _closed_input(root, nodes, virtual_columns, allow_full_sort=allow_full_sort,
+                         allow_outer_joins=allow_outer_joins)
+
+
+def total_paired_input(root, nodes, virtual_columns):
+    """Total under matching executions, without claiming repeatable values.
+
+    The caller must pair the original group inputs, visits and states.
+    Decimal SUM can overflow to an in-band value in one order but not
+    another. It cannot fail the query or introduce an error on demand.
+    """
+    return _closed_input(root, nodes, virtual_columns, paired_groups=True)
+
+
+def _paired_group(node):
+    return (isinstance(node, Aggregate) and node.phase == "undefined" and bool(node.keys) and not node.distinct_all
+            and all(not t.distinct and not t.unwrap and t.state is None
+                    and (t.function == "count" or t.function == "sum"
+                         and (t.output_type in INTEGER_TYPES or decimal.is_type(t.output_type)))
+                    for t in node.aggregates))
+
+
+def _closed_input(root, nodes, virtual_columns, *, allow_full_sort=False, allow_outer_joins=False, paired_groups=False):
     joins = {"inner", "cross"}
     if allow_outer_joins:
         joins.update(("left", "right", "full"))
@@ -265,6 +288,8 @@ def closed_probe_input(root, nodes, virtual_columns, *, allow_full_sort=False, a
             if not total_scan(source):
                 return False
         elif row_local(source):
+            pending.append(source.input)
+        elif paired_groups and _paired_group(source):
             pending.append(source.input)
         elif allow_full_sort and isinstance(source, Sort) and source.phase == "undefined" and source.limit is None:
             pending.append(source.input)

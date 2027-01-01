@@ -1,0 +1,173 @@
+"""Cross-check NULL elimination at ordinary Join sites against fresh explicit rows."""
+
+import unittest
+from dataclasses import replace
+from itertools import product
+
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.effects import closed_probe_input, total_paired_input
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn,
+    Snapshot, Table, UnionAll, UnionInput,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.predicate_facts import required_by_filter
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projection_match
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_logical_kernel_problem_for_tests, solve
+from .test_join import SOLVER
+
+
+TRUE = Expr("literal", result_type="Bool", nullable=False, value=True)
+FALSE = replace(TRUE, value=False)
+ONE = Expr("literal", result_type="Int64", nullable=False, value=1)
+TABLES = tuple(Table(t, (Column("x", "Int64", True), Column("z", "Int64", True)), ()) for t in "LRS")
+LEFT = Scan("l", "L", (ScanColumn("x", "a"), ScanColumn("z", "d")), None, None)
+RIGHT = Scan("r", "R", (ScanColumn("x", "b"),), None, None)
+OTHER = Scan("s", "S", (ScanColumn("x", "c"),), None, None)
+
+
+def col(name):
+    return Expr("column", column=name)
+
+
+def exists(name):
+    return Expr("exists", (col(name),))
+
+
+def plan(nodes, field="a"):
+    return Snapshot(TABLES, Plan(nodes, nodes[-1].id, (field,), ()))
+
+
+def chain(first=False, second=False, *, field="b", swapped=False, shared=False, kind="inner", residual=TRUE):
+    pairs = Join("pairs", "l", "r", "inner", (JoinKey("a", "b", first),), TRUE)
+    if swapped:
+        joined = Join("j", "s", "pairs", kind, (JoinKey("c", field, second),), residual)
+    else:
+        joined = Join("j", "pairs", "s", kind, (JoinKey(field, "c", second),), residual)
+    nodes = (LEFT, RIGHT, pairs, OTHER, joined)
+    if shared:
+        inputs = (UnionInput("pairs", ("a",)), UnionInput("j", ("a",)))
+        nodes += (UnionAll("both", inputs, ("a",), False),)
+    return plan(nodes)
+
+
+def filtered(test, mode, *, grouped=False):
+    selected = Filter("selected", "l", test)
+    inputs, key = (LEFT, selected), "a"
+    if grouped:
+        copy = Project("aliases", "selected", (Projection("alias", col("a")),), False)
+        inputs += (copy, Aggregate("g", "aliases", ("alias",), (), "undefined", False))
+        key = "alias"
+    join = Join("j", inputs[-1].id, "r", "inner", (JoinKey(key, "b", mode),), TRUE)
+    return plan((*inputs, RIGHT, join), key)
+
+
+class JoinPresenceTest(unittest.TestCase):
+    def compare(self, before, after, *, rule=None, status="VERIFIED_BOUNDED"):
+        for first, second in ((before, after), (after, before)):
+            match = projection_match(ValidatedPlan(first), ValidatedPlan(second), require_layout_change=False)
+            if rule is None:
+                self.assertIsNone(match)
+            else:
+                self.assertEqual(match.observation, "bag")
+                self.assertIn(rule, [s.rule for s in match.check.children])
+        if SOLVER:
+            raw = build_logical_kernel_problem_for_tests(before, after, 2, 10000)
+            self.assertIsNone(raw.proof_method)
+            result = solve(raw, SOLVER, 2, 10000)
+            self.assertEqual(result.status, status, result.reason)
+
+    def test_only_shared_requirements_escape_a_disjunction(self):
+        positive = Expr("gt", (col("a"), ONE))
+        negative = Expr("lt", (col("a"), ONE))
+        # The second branch never reads d.
+        test = Expr("or", (Expr("and", (positive, exists("d"))), negative))
+        self.assertEqual(required_by_filter(test), {"a"})
+        twice = Expr("not", (Expr("not", (test,)),))
+        for predicate, group in product((exists("a"), test, twice), (False, True)):
+            self.compare(filtered(predicate, False, grouped=group), filtered(predicate, True, grouped=group),
+                         rule="required_join_keys")
+
+        null = Expr("null", result_type="Int64", nullable=True)
+        for predicate in (Expr("or", (positive, exists("d"))), Expr("not", (exists("a"),)),
+                          Expr("eq", (col("a"), null), null_safe=True)):
+            self.assertNotIn("a", required_by_filter(predicate))
+            self.compare(filtered(predicate, False), filtered(predicate, True), status="COUNTEREXAMPLE")
+
+    def test_strict_neighbor_before_or_after_the_changed_site(self):
+        for swapped, field in product((False, True), ("a", "b")):
+            def make(first=False, second=False):
+                return chain(first, second, swapped=swapped, field=field)
+
+            self.compare(make(), make(second=True), rule="required_join_keys")
+            self.compare(make(), make(first=True), rule="rejected_null_pairs")
+            # Neither change can use the other as an assumed strict comparison.
+            self.compare(make(), make(True, True), status="COUNTEREXAMPLE")
+
+    def test_exact_key_match_survives_asymmetric_presence_facts(self):
+        # Both plans compare the same values. Only one filter names the
+        # exact column read by the key, so independent normalizations
+        # would compare a strict key to a NULL-safe key.
+        aliases = Project("p", "l", (Projection("a", col("a")), Projection("copy", col("a"))), False)
+        join = Join("j", "selected", "r", "inner", (JoinKey("a", "b", True),), TRUE)
+
+        def make(field):
+            return plan((LEFT, aliases, Filter("selected", "p", exists(field)), RIGHT, join))
+
+        a, b = map(ValidatedPlan, (make("a"), make("copy")))
+        match = projection_match(a, b, require_layout_change=False)
+        self.assertEqual(match.observation, "bag")
+        self.assertFalse(match.check.children)
+
+    def test_strict_arithmetic_sibling_after_a_matched_sum(self):
+        stored = Column("v", "Decimal(12,2)", True)
+        table = replace(TABLES[0], columns=(*TABLES[0].columns, stored))
+        scan = replace(LEFT, columns=(*LEFT.columns, ScanColumn("v", "v")))
+        trait = AggregateTrait("v", "sum", "sum", "Decimal(35,2)", True, False, False)
+        group = Aggregate("g", scan.id, ("a", "d"), (trait,), "undefined", False)
+
+        def make(mode, arg):
+            adjusted = Expr("sub", (col(arg), ONE), result_type="Int64", nullable=True)
+            output = (Projection("id", col("a")), Projection("adjusted", adjusted), Projection("sum", col("sum")))
+            project = Project("p", group.id, output, False)
+            first = Join("pairs", "p", "r", "inner", (JoinKey("id", "b", mode),), TRUE)
+            second = Join("joined", "pairs", "s", "inner", (JoinKey("adjusted", "c"),), TRUE)
+            result = plan((scan, group, project, RIGHT, first, OTHER, second), "sum")
+            return replace(result, tables=(table, *TABLES[1:]))
+
+        # A matched Decimal SUM is total on the same visits. The proof
+        # still cannot use the result as an independently repeated bag.
+        original = make(False, "a")
+        nodes = original.plan.node_map()
+        self.assertTrue(total_paired_input("joined", nodes, {}))
+        self.assertFalse(closed_probe_input("joined", nodes, {}))
+        self.compare(original, make(True, "a"), rule="rejected_null_pairs")
+        self.compare(make(False, "d"), make(True, "d"), status="COUNTEREXAMPLE")
+
+    def test_private_rejection_cannot_cross_another_use_or_outer_padding(self):
+        for options in ({"shared": True}, {"kind": "left"}, {"kind": "right", "swapped": True}, {"field": "d"}):
+            self.compare(chain(**options), chain(first=True, **options), status="COUNTEREXAMPLE")
+        self.compare(chain(residual=FALSE), chain(first=True, residual=FALSE))
+
+        def guarded(first):
+            source = chain(first=first)
+            extra = Column("count", "Uint64", False)
+            table = replace(TABLES[-1], columns=(*TABLES[-1].columns, extra))
+            scan = replace(OTHER, columns=(*OTHER.columns, ScanColumn("count", "n")))
+            guard = Project("g", scan.id, (Projection("c", col("c"), require_at_most_one="n"),), False)
+            nodes = source.plan.nodes
+            result = plan((*nodes[:-2], scan, guard, replace(nodes[-1], right=guard.id)))
+            return replace(result, tables=(*TABLES[:-1], table))
+
+        # A new child pair could demand a checked operand on the other
+        # port, even though no such pair would pass the parent comparison.
+        self.assertIsNone(projection_match(ValidatedPlan(guarded(False)), ValidatedPlan(guarded(True)),
+                                           require_layout_change=False))
+
+        # A filter on the right operand cannot survive later NULL extension.
+        def padded(mode):
+            selected = Filter("selected", "r", exists("b"))
+            outer = Join("outer", "l", "selected", "left", (JoinKey("a", "b"),), TRUE)
+            probe = Join("probe", "outer", "s", "inner", (JoinKey("b", "c", mode),), TRUE)
+            return plan((LEFT, RIGHT, selected, outer, OTHER, probe))
+
+        self.compare(padded(False), padded(True), status="COUNTEREXAMPLE")

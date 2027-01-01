@@ -52,6 +52,30 @@ order, repeated keys retain their multiplicity and mode. The
 [projection tests](ut/test_projection_congruence.py) compare all
 keyed join kinds to the row evaluator.
 
+The checker first tries the exact comparison modes. If the operators
+differ but the streams, outputs and visits agree, it can also use
+[facts about NULL pairs](rbo_verifier/join_presence.py). For a required
+operand it may trace direct copies, a grouping key, a filter or a
+strict match. With OR, every accepting arm must require that field.
+Facts stop at the input of an operator that can add NULLs to that
+port, including a previous outer join.
+
+A separate `rejected_null_pairs` step covers two adjacent inner joins
+with constant TRUE residuals. Changing a NULL-safe key to ordinary
+equality discards only pairs whose compared values are both NULL.
+The child has one reader. A strict key of the parent tests one of
+those fields or an integer expression that must also be NULL on that
+pair. Hence no removed pair could have survived, and every retained
+pair has the same multiplicity. Both checks use original keys, so a
+chain of NULL-safe joins cannot assume a strict neighbor. This argument
+requires [closed, total inputs](rbo_verifier/effects.py) to the two
+joins. A checked value on the other port could otherwise see a change
+of demand. With grouped Decimal SUM this proves totality only, since
+overflow is in-band. The signature must still match the grouping
+inputs, accumulator state and observed visits. The separate repeatable
+probe check continues to exclude such groups. The [tests](ut/test_join_presence.py)
+exercise shared producers, guard demand, wrong fields and outer padding.
+
 An unobserved, single-phase COUNT, integer SUM, exact extremum or
 integer AVG may disappear. The [demand analysis](rbo_verifier/dataflow.py)
 follows every direct copy through every consumer. A predicate, computed
