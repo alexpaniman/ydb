@@ -28,6 +28,7 @@ TEST_SRCS(
     test_mark_join.py
     test_key_average.py
     test_logical_congruence.py
+    test_outer_parameters.py
     test_lookup_reduction.py
     test_row_cardinality.py
     test_row_lifting.py

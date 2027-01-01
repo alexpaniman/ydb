@@ -1811,7 +1811,7 @@ def _repeatable_scalar_lookup(validated, sub, consumer, row_bound):
     if (len(validated.snapshot.plan.subplans) != 1 or not bag_consumer(consumer)
             or not (bag_observed_nodes(validated, nodes).get(consumer.id)
                     or _terminal_lookup_slice(validated.snapshot, nodes, consumer))
-            or not _closed_probe_input(consumer.input, nodes, {})
+            or not _closed_probe_input(consumer.input, nodes, {}, allow_outer_joins=True)
             or any(isinstance(nodes[i], UnionAll) and nodes[i].ordered
                    for i in _plan_descendants(nodes, consumer.input))):
         return False
@@ -1941,8 +1941,11 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
         for expr in _conjuncts(consumer.predicate):
             (dependent if scalar_bindings.intersection(expression_columns(expr)) else outer_terms).append(expr)
     use_parameters = None in inner_columns or len(set(inner_columns)) != len(inner_columns)
+    # A returned scalar has already passed _repeatable_scalar_lookup.
+    # Its parameter domain includes the original join's padded rows.
     if use_parameters and not (_total_probe_expression(where.predicate)
-                               and _closed_probe_input(outer.id, nodes, {}) and _closed_probe_input(inner.id, nodes, {})):
+                               and _closed_probe_input(inner.id, nodes, {})
+                               and (isinstance(consumer, Project) or _closed_probe_input(outer.id, nodes, {}))):
         return
     domain_keys = tuple(fresh("domain_key") for _ in sub.dependencies)
     inner_keys = tuple(fresh("inner_key") for _ in sub.dependencies)
@@ -1966,11 +1969,14 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
                                            dict(zip(local_columns, carried)), inner_keys, fresh))
     grouped = grouped_aggregate(group, common[-1].id, inner_keys, schemas[group.input])
     output_projects = tuple(output_projects)
-    direct = None if use_parameters else _direct_group_result(grouped, output_projects, (sub.output.column,), fresh)
+    direct = None
+    if not use_parameters or isinstance(consumer, Project):
+        direct = _direct_group_result(grouped, output_projects, (sub.output.column,), fresh)
     if direct:
-        # The parameter is an ordinary equality key in every disjunct.
-        # The rewritten predicate requires key = key, so no NULL key
-        # reaches this group. A miss already supplies the exact result.
+        # An ordinary equality supplies its own non-NULL inner key.
+        # Otherwise the exact outer tuple was carried through the full
+        # predicate. In both cases each nonempty invocation yields one
+        # group. The projection returns NULL on every empty invocation.
         fields = tuple(copy_column(k, k) for k in inner_keys)
         summary = Project(fresh("summary"), direct[-1].id, fields + (copy_column(sub.binding, sub.output.column),), False)
         match = tuple(JoinKey(d, k, schemas[outer.id][d].nullable) for d, k in zip(sub.dependencies, inner_keys))

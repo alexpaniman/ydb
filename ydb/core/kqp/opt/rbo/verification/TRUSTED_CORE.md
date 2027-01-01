@@ -5236,6 +5236,21 @@ produce a required aggregate field, which becomes optional at the left
 join. A nullable parameter matches its own domain tuple even when the
 correlation predicate inside the group uses ordinary SQL comparison.
 
+The parameter tuple can come from the NULL-extended side of an outer
+join. Build its domain from the **whole** repeatable outer bag, including
+padded rows. Evaluate the original predicate against each distinct tuple
+and reattach by every parameter, using NULL-safe equality on nullable
+fields. A missing row on one join input can still supply an invocation
+whose NULL parameter matches many inner rows. The [outer parameter
+tests](ut/test_outer_parameters.py) exercise this with two identical
+probes and a matching NULL key.
+
+For a returned scalar, a single left join to those nonempty groups
+suffices if the final scalar expression always yields NULL on an empty
+invocation. The join supplies that NULL directly. COUNT and a non-NULL
+default still require the empty-case calculation. Every original probe
+keeps its own occurrence, even if several probes share the same summary.
+
 A projection that returns a correlated aggregate can attach that summary
 once per distinct lookup key. The outer input must yield the same bag on
 each use, the aggregate must be total and independent of visitation order

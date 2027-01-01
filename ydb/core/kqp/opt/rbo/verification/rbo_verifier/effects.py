@@ -211,8 +211,15 @@ def total_probe_expression(expression: Expr, *, decimal_arithmetic=False, native
     return True
 
 
-def closed_probe_input(root, nodes, virtual_columns, *, allow_full_sort=False):
-    """Every invocation of these operators produces the same bag for the same database."""
+def closed_probe_input(root, nodes, virtual_columns, *, allow_full_sort=False, allow_outer_joins=False):
+    """Every invocation produces the same bag for the same database.
+
+    Only callers preserving the actual padded rows may admit outer joins.
+    In particular, a nullable lookup parameter can originate in padding.
+    """
+    joins = {"inner", "cross"}
+    if allow_outer_joins:
+        joins.update(("left", "right", "full"))
     pending, seen = [root], set()
     while pending:
         key = pending.pop()
@@ -234,7 +241,7 @@ def closed_probe_input(root, nodes, virtual_columns, *, allow_full_sort=False):
             pending.append(source.input)
         elif allow_full_sort and isinstance(source, Sort) and source.phase == "undefined" and source.limit is None:
             pending.append(source.input)
-        elif isinstance(source, Join) and source.kind in {"inner", "cross"} and total_probe_expression(source.predicate):
+        elif isinstance(source, Join) and source.kind in joins and total_probe_expression(source.predicate):
             pending.extend((source.left, source.right))
         elif isinstance(source, UnionAll):
             pending.extend(item.node for item in source.inputs)
