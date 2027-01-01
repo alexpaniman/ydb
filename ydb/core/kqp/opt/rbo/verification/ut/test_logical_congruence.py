@@ -867,6 +867,55 @@ class LogicalCongruenceTest(unittest.TestCase):
             schemas=(ValidatedPlan(original).schemas, ValidatedPlan(mapped).schemas),
         ), "bag")
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_inner_join_eliminates_only_padding_that_cannot_match(self):
+        tables = tuple(Table(t, (Column("k", "Int64", True), Column("v", "Int64", True)), ()) for t in "abcd")
+        scans = tuple(Scan(t, t, tuple(ScanColumn(c, t + c) for c in "kv"), None, None) for t in "abcd")
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        output = ("av", "bv")
+
+        def plan(kind, sources, *, safe=False, reverse=False, shared=False, residual=true):
+            pairs = Join("pairs", "a", "b", kind, (JoinKey("ak", "bk"),), true)
+            crossed = Join("crossed", pairs.id, "d", "cross", (), true)
+            keys = tuple(JoinKey(x, "ck", safe) for x in sources)
+            consumer = Join("use", crossed.id, "c", "inner", keys, residual)
+            if reverse:
+                consumer = replace(consumer, left="c", right=crossed.id,
+                                   keys=tuple(JoinKey(k.right, k.left, safe) for k in keys))
+            nodes = [*scans, pairs, crossed, consumer]
+            if shared:
+                arms = tuple(UnionInput(n.id, output) for n in (consumer, pairs))
+                nodes.append(UnionAll("also_padded", arms, output, False))
+            return Snapshot(tables, Plan(tuple(nodes), nodes[-1].id, output, ()))
+
+        def check(kind, sources, equivalent, **options):
+            left = plan(kind, sources, **options)
+            right = plan("inner", sources, **options)
+            with self.subTest(kind=kind, sources=sources, **options):
+                match = signature_match(left, right, before_evaluation=True, row_bound=10**18,
+                                        schemas=(ValidatedPlan(left).schemas, ValidatedPlan(right).schemas))
+                if equivalent:
+                    self.assertEqual(dict(match.check.facts)["strategy"], "reject_outer_join_padding")
+                else:
+                    self.assertIsNone(match)
+                # The reference evaluator builds the padded rows and checks
+                # actual key comparisons on them, including NULL = NULL.
+                problem = build_logical_kernel_problem_for_tests(left, right, 2, 10000)
+                self.assertIsNone(problem.proof_method)
+                self.assertEqual(solve(problem, SOLVER, 2, 10000).status,
+                                 "VERIFIED_BOUNDED" if equivalent else "COUNTEREXAMPLE")
+
+        for kind in ("left", "right", "full"):
+            check(kind, ("ak",), kind == "right")
+            check(kind, ("bk",), kind == "left", reverse=True)
+            check(kind, ("ak", "bk"), True)
+            check(kind, ("ak", "bk"), False, safe=True)
+        check("left", ("bk",), False, shared=True)
+        positive = Expr("gt", (Expr("column", column="bv"),
+                               Expr("literal", result_type="Int64", nullable=False, value=0)))
+        check("full", ("ak",), True, residual=positive)
+        check("full", ("ak",), False, residual=Expr("or", (positive, true)))
+
     def test_correlated_decimal_avg_requires_exact_proper_subtotals_on_each_invocation(self):
         raw = _correlated_scalar_snapshot("avg")
         raw["schema"]["tables"][1]["columns"][1]["type"] = "Decimal(34,2)"

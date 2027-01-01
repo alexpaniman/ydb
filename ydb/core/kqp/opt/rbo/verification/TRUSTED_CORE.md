@@ -2079,14 +2079,22 @@ right outer join. A comparison on integer or string grouping keys can follow
 the entire group. Keyless aggregates keep their empty-input result.
 
 If ordinary comparison fails, the bag proof can check an outer join's
-matched rows alone for a filter directly above that join. A strict
-comparison in a top-level conjunct must use a column from each side
-that can be filled with NULLs. A left join needs such a column from
-the right, a right join from the left and a full join from both. The
-complete filter must be total and free of subquery bindings at this
-site. A scalar binding could raise an error even on a discarded row.
-The proof keeps all predicates, multiplicities and any other use of
-the same outer join, then compares the full result again.
+matched rows alone for a specific consumer. A top-level strict comparison
+in a filter or inner join condition needs its direct column operands to
+be present. Each inner join key that rejects NULL requires both of its
+columns, even when it matches two Decimal NaNs. A NULL-safe key supplies
+no such fact. A left join needs a required column from the right, a right
+join from the left and a full join from both. Intervening inner and cross
+joins pass the columns through. The proof stops at the outer join and
+never uses that join's own keys to reject its padding.
+
+The consumer and intervening predicates must be total and free of
+subquery bindings. A scalar binding could raise an error even on a
+discarded row. Each surviving combination uses the original predicates
+and multiplicity. Any other use of the same outer join keeps its original
+semantics. The [tests](ut/test_logical_congruence.py) compare the complete
+results with the row evaluator in both orientations, including a shared
+consumer and a NULL-safe counterexample.
 Moving a filter one level through nested joins can put it over a
 different join on the other side. The verifier tries the reduction
 on both sides together and on each side alone. It never needs to
@@ -3013,13 +3021,26 @@ step yields exactly the presence of the projected tuple. The order of
 elimination affects cost only. A construction limit falls back to the
 ordinary join evaluator.
 
+For each possible unmatched side of an outer join, the evaluator must
+find a key in a strict ancestor whose actual comparison with a typed
+NULL is literally false on every opposite slot. It also checks against a
+NULL on the opposite side, since another join might have padded that
+slot. To see why this suffices, take a result row with a highest unmatched
+join in its derivation. All joins above it matched. The comparison just
+checked would have to be true for one of the tested slots, which is
+impossible. The checked product therefore contains exactly the matched
+combinations needed by the aggregate. A missing test or a symbolic answer
+restores ordinary evaluation. This check uses the row comparator directly
+and does not consult the logical congruence proof.
+
 This relation is private to the aggregate. Other consumers and node
 observers keep the complete bag. The projection preserves input errors and
-choices and excludes residual join predicates, outer joins, stage graphs,
-subplans, floating reductions, DISTINCT, grouping keys and all other
-aggregate functions. [Tests](ut/test_join.py) compare arbitrary Boolean
-match tables to full enumeration, compare results against uncompressed
-joins and require a difference for a lost key or changed NULL comparison.
+choices and excludes residual join predicates, unaccounted padding,
+stage graphs, subplans, floating reductions, DISTINCT, grouping keys and all
+other aggregate functions. [Tests](ut/test_join.py) compare arbitrary
+Boolean match tables to full enumeration, compare results against
+uncompressed joins and require a difference for a lost key or changed
+NULL comparison.
 
 #### Narrowing integer keys
 

@@ -34,16 +34,28 @@ __all__ = [
 ]
 
 
-def _padding_filters(plan):
-    """Required columns at filters over joins, scoped to this consumer."""
+def _padding_consumers(plan):
+    """Columns that must be non-NULL for a particular consumer to emit a row."""
     if not any(isinstance(n, Join) and n.kind in {"left", "right", "full"} for n in plan.nodes):
         return {}
-    # Evaluating a subquery at the filter can fail on the padded row.
+    # Evaluating a subquery can fail even on a discarded row.
     calls = {c for s in plan.subplans for c in s.consumers}
     joins = {n.id for n in plan.nodes if isinstance(n, Join)}
-    return {f.id: frozenset(columns) for f in plan.nodes
-            if isinstance(f, Filter) and f.input in joins and f.id not in calls
-            and (columns := required_filter_columns(f.predicate)) and _total_probe_expression(f.predicate)}
+    consumers = {}
+    for node in plan.nodes:
+        if node.id in calls:
+            continue
+        if isinstance(node, Filter) and node.input in joins:
+            required = required_filter_columns(node.predicate)
+        elif isinstance(node, Join) and node.kind == "inner" and (node.left in joins or node.right in joins):
+            # Matching NaNs does not make a key NULL-safe.
+            required = {name for k in node.keys if not k.equal_nulls for name in (k.left, k.right)}
+            required.update(required_filter_columns(node.predicate))
+        else:
+            continue
+        if required and _total_probe_expression(node.predicate):
+            consumers[node.id] = frozenset(required)
+    return consumers
 
 
 def required_filter_columns(predicate):
@@ -119,22 +131,22 @@ def _match_filtered_joins(plans, schemas, intern, row_bound, match_scalar_errors
     lies immediately below it. Each reduction is valid on its own side.
     Try both together, then either alone. Never search subsets of sites.
     """
-    filters = tuple(_padding_filters(s.plan) for s in plans)
-    if not any(filters):
+    consumers = tuple(_padding_consumers(s.plan) for s in plans)
+    if not any(consumers):
         return None
 
     def signature(side, sites):
         try:
-            rules = RewriteRules(fold_distinct=True, padding_filters=sites, match_scalar_errors=match_scalar_errors)
+            rules = RewriteRules(fold_distinct=True, padding_consumers=sites, match_scalar_errors=match_scalar_errors)
             return result_signature(plans[side], intern, before_evaluation=True, row_bound=row_bound,
                                     schemas=schemas[side], rules=rules)
         except OutsideAlgebra:
             return None
 
-    reduced = tuple(signature(i, sites) for i, sites in enumerate(filters))
+    reduced = tuple(signature(i, sites) for i, sites in enumerate(consumers))
     if reduced[0] is not None and reduced[0] == reduced[1]:
         return _agreement(reduced[0], "reject_outer_join_padding")
-    if all(filters):
+    if all(consumers):
         for i, result in enumerate(reduced):
             if result is not None and result == signature(1 - i, None):
                 return _agreement(result, "reject_outer_join_padding_before" if i == 0 else

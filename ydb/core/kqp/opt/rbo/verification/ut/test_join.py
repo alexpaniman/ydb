@@ -295,6 +295,37 @@ class JoinExtremaTest(unittest.TestCase):
                     script.assert_term(smt.not_(bag_equal(expected, actual, scalar)))
                     self.assert_smt(script, "sat" if different else "unsat")
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_padded_support_must_fail_actual_ancestor_key_tests(self):
+        for kind, nulls, dropped, reverse, reducible in (
+            ("left", False, False, False, True),
+            ("right", False, True, True, True),
+            ("full", False, False, True, True),
+            ("full", False, True, False, False),
+            ("left", False, True, False, False),
+            ("left", True, False, True, False),
+        ):
+            with self.subTest(kind=kind, nulls=nulls, dropped=dropped, reverse=reverse):
+                snapshot = self.plan(nulls=nulls, drop_key=dropped)
+                *scans, pairs, use, agg = snapshot.plan.nodes
+                pairs = replace(pairs, kind=kind, keys=(JoinKey("ak", "bk"),))
+                if reverse:
+                    use = replace(use, left=use.right, right=use.left,
+                                  keys=tuple(JoinKey(k.right, k.left, nulls) for k in use.keys))
+                nodes = (*scans, pairs, use, agg)
+                snapshot = replace(snapshot, plan=replace(snapshot.plan, nodes=nodes))
+                script = smt.Script()
+                db, scalar = Database(snapshot, 2, script), Encoder(script)
+                full = Evaluator(snapshot, db, scalar, node_observer=lambda *_: None)
+                candidate = Evaluator(snapshot, db, scalar)
+                with patch.object(join_extrema, "_MIN_PRODUCT", 1):
+                    expected = full.root().certain()
+                    actual = candidate.root().certain()
+                self.assertIn("product", full.cache)
+                self.assertEqual("product" not in candidate.cache, reducible)
+                script.assert_term(smt.not_(bag_equal(expected, actual, scalar)))
+                self.assert_smt(script, "unsat")
+
     def test_repeated_ports_do_not_materialize_the_product(self):
         # A plain pairwise expansion would create 2**17 candidate slots.
         _, _, evaluator, _ = _evaluator(self.plan(extra=14))

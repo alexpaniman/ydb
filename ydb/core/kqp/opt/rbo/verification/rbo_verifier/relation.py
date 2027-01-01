@@ -270,7 +270,7 @@ class Evaluator:
             if (self.snapshot.stage_graph is None and not self.snapshot.plan.subplans
                     and self.node_observer is None and self.project_input_observer is None
                     and not self.edge_inputs and not self.node_overrides and node.input not in self.cache):
-                source = extrema_input(node, self._context, self.node, self._key_matches)
+                source = extrema_input(node, self._context, self.node, self._key_matches, self.scalar.null)
             if source is None:
                 source = self._input(node.id, 0, node.input)
             return self.aggregates.evaluate(node, source)

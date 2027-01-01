@@ -1,22 +1,24 @@
-"""Evaluate the supports of global extrema over inner joins.
+"""Evaluate the supports of global extrema over matched join rows.
 
 The reduction sees only a set of argument tuples. A tuple is present iff
 some assignment to the remaining *row slots* satisfies every input guard
 and join key. Eliminate those finite indices by Boolean distributivity.
-No join equality or dependency is inferred and no scan bound changes.
+The row kernel must reject every possible padding path before a product
+can represent an outer join. No scan bound changes.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import product
 from math import prod
 
 from . import construction, join, smt
 from .analysis import AnalyzedPlan
-from .ir import Aggregate, Expr, Filter, Join, JoinKey, PlanNode, Project, Scan
+from .ir import Aggregate, Expr, Filter, Join, JoinKey, Project, Scan
 from .rows import Relation, RelationFamily, Row, combine_families
+from .scalar import Value
 from .types import is_exact_group_type
 
 
@@ -82,17 +84,33 @@ def _project(
     return table
 
 
-def _leaves(root: str, nodes: Mapping[str, PlanNode]) -> tuple[list[str], list[JoinKey]] | None:
-    pending, leaves, keys, joins = [root], [], [], set()
+@dataclass(frozen=True, slots=True)
+class _Padding:
+    source: str
+    ancestors: tuple[JoinKey, ...]
+
+
+def _leaves(root: str, context: AnalyzedPlan) -> tuple[list[str], list[JoinKey], list[_Padding]] | None:
+    nodes = context.nodes
+    pending = [(root, ())]
+    leaves, keys, joins, padding = [], [], set(), []
     while pending:
-        node = nodes[pending.pop()]
+        name, ancestors = pending.pop()
+        node = nodes[name]
         if isinstance(node, Join):
-            if (node.kind not in {"inner", "cross"} or node.predicate != _TRUE
+            layout = join.shape(node.kind)
+            if (not layout.pairs or node.predicate != _TRUE
                     or node.id in joins or len(joins) >= _MAX_PORTS - 1):
                 return None
+            for source, payload in zip((node.left, node.right), layout.payloads):
+                if payload is join.Payload.NULL_EXTENDED:
+                    if not ancestors:
+                        return None
+                    padding.append(_Padding(source, ancestors))
             joins.add(node.id)
             keys.extend(node.keys)
-            pending.extend((node.right, node.left))
+            tests = ancestors + node.keys
+            pending.extend(((node.right, tests), (node.left, tests)))
         else:
             leaves.append(node.id)
             while isinstance(node, (Project, Filter)):
@@ -101,7 +119,41 @@ def _leaves(root: str, nodes: Mapping[str, PlanNode]) -> tuple[list[str], list[J
                 node = nodes[node.input]
             if not isinstance(node, Scan) or not node.can_summarize_as_bag:
                 return None
-    return leaves, keys
+    return leaves, keys, padding
+
+
+def _rejects_padding(padding, schemas, sources, origins, matches, null) -> bool:
+    """Try the actual key comparator against every possible opposite slot.
+
+    On a root row with padding, take the highest unmatched join. Its
+    ancestors all matched. It suffices to find one ancestor key test that
+    cannot admit such padding. Include NULL on the opposite side
+    even when the stored column is required, as another join may pad it.
+    """
+    budget = construction.MAX_RELATION_ROW_PAIRS
+    types = {c.name: c.type for source in sources for c in source.columns}
+
+    def missing(name):
+        return Row(smt.TRUE, {name: null(types[name])})
+
+    for site in padding:
+        padded = schemas[site.source]
+        for key in site.ancestors:
+            left = key.left in padded
+            if left == (key.right in padded):
+                continue
+            name, other = (key.left, key.right) if left else (key.right, key.left)
+            rows = sources[origins[other]].rows
+            budget -= len(rows) + 1
+            if budget < 0:
+                return False
+            absent = missing(name)
+            if all((matches(key, absent, row) if left else matches(key, row, absent)) == smt.FALSE
+                   for row in (missing(other), *rows)):
+                break
+        else:
+            return False
+    return True
 
 
 def extrema_input(
@@ -109,6 +161,7 @@ def extrema_input(
     context: AnalyzedPlan,
     evaluate: Callable[[str], RelationFamily],
     matches: Callable[[JoinKey, Row, Row], smt.Term],
+    null: Callable[[str], Value],
 ) -> RelationFamily | None:
     """Private reduction input. Only exact extrema can consume this projection."""
     if (node.keys or node.phase != "undefined" or not node.aggregates or node.distinct_all
@@ -116,10 +169,10 @@ def extrema_input(
                    or not is_exact_group_type(t.output_type) for t in node.aggregates)
             or not isinstance(context.nodes[node.input], Join)):
         return None
-    inputs = _leaves(node.input, context.nodes)
+    inputs = _leaves(node.input, context)
     if inputs is None:
         return None
-    leaves, keys = inputs
+    leaves, keys, padding = inputs
     families = tuple(evaluate(n) for n in leaves)
     if any(len(f.outcomes) != 1 for f in families):
         return None
@@ -129,6 +182,8 @@ def extrema_input(
         return None
     origins = {c.name: i for i, source in enumerate(sources) for c in source.columns}
     if len(origins) != sum(len(source.columns) for source in sources):
+        return None
+    if padding and not _rejects_padding(padding, context.schemas, sources, origins, matches, null):
         return None
     arguments = tuple(dict.fromkeys(t.input for t in node.aggregates))
     ports = tuple(sorted({origins[k] for k in arguments}))

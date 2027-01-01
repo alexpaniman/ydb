@@ -114,7 +114,7 @@ Two common child checks describe equality at a particular part of the plan.
   under one symbol table. It reports the strategy that succeeded and the
   number of row factors, predicates, output terms and scalar errors at
   that level. For example, `reject_outer_join_padding` means the checked
-  filters exclude the relevant NULL-extended rows. The comparison uses
+  filters or inner joins exclude the relevant NULL-extended rows. The comparison uses
   the terms themselves, including output position, ordering and the slice.
   The reported counts alone could never establish equality.
 * `equal_consumer_signatures` compares the [operator sites](rbo_verifier/projection_congruence.py),

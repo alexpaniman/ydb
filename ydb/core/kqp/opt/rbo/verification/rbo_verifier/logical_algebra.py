@@ -56,9 +56,14 @@ class RewriteRules:
     fold_distinct: bool = False
     fold_deviation: bool = False
     fold_partition_joins: bool = False
-    padding_filters: Mapping[str, frozenset[str]] | None = None
+    padding_consumers: Mapping[str, frozenset[str]] | None = None
     match_scalar_errors: bool = False
     pick_scalar: bool = False
+
+    def required_columns(self, node_id: str) -> frozenset[str]:
+        if self.padding_consumers is None:
+            return frozenset()
+        return self.padding_consumers.get(node_id, frozenset())
 
 
 class _GroupInput(NamedTuple):
@@ -721,9 +726,7 @@ class _Algebra:
         return self.normalized(rows)
 
     def filter_rows(self, node: Filter) -> LogicalRows:
-        filters = self.rules.padding_filters
-        required = filters.get(node.id, frozenset()) if filters else frozenset()
-        source = self.visit(node.input, required=required)
+        source = self.visit(node.input, required=self.rules.required_columns(node.id))
         source.bag()
         source, columns = self.bind_subplans(node, source)
         rows = replace(source, predicates=source.predicates | self.terms.conjuncts(node.predicate, columns),
@@ -819,9 +822,10 @@ class _Algebra:
 
     def join_rows(self, node: Join | MarkJoin, required=frozenset()) -> LogicalRows:
         child_required = frozenset()
+        required = required | self.rules.required_columns(node.id)
         if required and isinstance(node, Join) and node.id not in self.bindings:
             # Inner joins and products only pair rows. A NULL-extended
-            # column still fails the strict filter above them, provided
+            # column still fails the strict test above them, provided
             # the intervening predicates cannot fail on the way there.
             if node.kind in {"inner", "cross"} and _total_probe_expression(node.predicate):
                 child_required = required
