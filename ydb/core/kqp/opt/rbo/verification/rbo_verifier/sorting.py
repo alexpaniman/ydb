@@ -67,10 +67,11 @@ def _choose_sort_encoding(
         raise RelationError(str(error)) from error
 
 
-def prefer_nested_ordinals(source: RelationFamily) -> bool:
+def prefer_nested_ordinals(source: RelationFamily, *, union_input: bool = False) -> bool:
     """Avoid multiplying permutations of a complete, successful input."""
     item = source.outcomes[0]
-    return len(source.outcomes) == 1 and len(item.relation.rows) >= 3 and item.error == smt.FALSE
+    minimum = 2 if union_input else 3
+    return len(source.outcomes) == 1 and len(item.relation.rows) >= minimum and item.error == smt.FALSE
 
 
 def preserves_union_slots(source: RelationFamily, sort: Sort) -> bool:
@@ -81,7 +82,7 @@ def preserves_union_slots(source: RelationFamily, sort: Sort) -> bool:
     can add only positions that the unordered union never reads. Keep
     encodings that physically permute the slots on the reference path.
     """
-    if sort.phase != "undefined" or not prefer_nested_ordinals(source):
+    if sort.phase != "undefined" or not prefer_nested_ordinals(source, union_input=True):
         return False
     slots = len(source.outcomes[0].relation.rows)
     if sort.limit is not None and not covers_all_slots(sort.limit, slots):

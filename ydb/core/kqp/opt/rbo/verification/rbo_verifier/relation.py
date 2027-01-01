@@ -436,11 +436,15 @@ class Evaluator:
 
     def _sort(self, node: Sort) -> RelationFamily:
         source = self._input(node.id, 0, node.input)
-        # Two three-row sorts contribute 3! * 3! pairs to a union or
-        # Merge. Enumeration would also duplicate all upstream choices
-        # and prevent a single comparison of two complete schedules.
+        # Even two-row sorts on N union inputs can generate 2**N
+        # combinations. Enumeration would also duplicate all upstream
+        # choices and prevent a single comparison of complete schedules.
         first = source.outcomes[0]
-        compact = prefer_nested_ordinals(source)
+        logical_union = self.snapshot.stage_graph is None and any(
+            isinstance(parent := self.nodes[key], UnionAll) and not parent.ordered
+            for key in self._context.parents[node.id]
+        )
+        compact = prefer_nested_ordinals(source, union_input=logical_union)
         family = sort_family(
             source,
             node.order,

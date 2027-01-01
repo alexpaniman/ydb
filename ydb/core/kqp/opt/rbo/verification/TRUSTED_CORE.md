@@ -5685,7 +5685,7 @@ cases with missing rows, ties and a one-row limit.
 For a private logical sort feeding unordered `UNION ALL`, the
 [row evaluator](rbo_verifier/relation.py) can use the original slots
 when the entire input fits. The [sort check](rbo_verifier/sorting.py)
-requires one successful family, at least three slots and an encoding
+requires one successful family, at least two slots and an encoding
 that keeps every row in place. Every input admits a tie-respecting
 order. Any cap must fit even the absent slots. The union reads row
 presence, payload and occurrence from the same slots, discards the

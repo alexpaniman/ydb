@@ -103,7 +103,7 @@ class VariadicUnionValidationTest(unittest.TestCase):
 @unittest.skipUnless(SOLVER, 'requires the pinned solver')
 class VariadicUnionProofTest(unittest.TestCase):
     def test_omitting_unobserved_positions_matches_the_observed_sort(self):
-        for size in (3, 5, 12):
+        for size in (2, 3, 5, 12):
             seed = _sorted_union(size)
             script = smt.Script()
             database = relation.Database(seed, size, script)
@@ -124,11 +124,12 @@ class VariadicUnionProofTest(unittest.TestCase):
             self.assertEqual(query_solver(problem, SOLVER, timeout_ms=5000).status, "unsat")
 
     def test_one_missing_slot_makes_order_observable(self):
-        for take, verdict in ((4, "VERIFIED_BOUNDED"), (3, "COUNTEREXAMPLE")):
-            left = _sorted_union(take)
-            right = _sorted_union(take, ascending=False)
-            problem = verify.build_logical_kernel_problem_for_tests(left, right, 4, 5000)
-            self.assertEqual(verify.solve(problem, SOLVER).status, verdict)
+        for size in (2, 4):
+            for take, verdict in ((size, "VERIFIED_BOUNDED"), (size - 1, "COUNTEREXAMPLE")):
+                left = _sorted_union(take)
+                right = _sorted_union(take, ascending=False)
+                problem = verify.build_logical_kernel_problem_for_tests(left, right, size, 5000)
+                self.assertEqual(verify.solve(problem, SOLVER).status, verdict)
 
     def test_three_and_four_inputs_match_nested_binary_unions(self):
         for count in (3, 4):
