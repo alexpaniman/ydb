@@ -5283,6 +5283,17 @@ Each distinct sort has its own positions. Two uses of one sort share
 its positions. A [differential test](ut/test_sort.py) enumerates both
 cases with missing rows, ties and a one-row limit.
 
+For a single ordered outcome on each side with several free choices,
+the [solver](rbo_verifier/solver.py) can first ask whether the candidate
+row counts differ. This diagnostic can ignore ordering, enabledness,
+errors and exclusions. A SAT answer supplies only input values. The
+next query requires the actual in-domain mismatch with those inputs.
+Abstract operations still require a fresh refutation of agreement.
+Neither failure nor agreement on the sample can supply a proof. The
+[schedule tests](ut/test_schedule_proofs.py) include differing counts
+with identical result sets and a floating comparison with an overlapping
+empty result.
+
 [Input suggestions](rbo_verifier/witness_search.py) can give successive
 rows distinct numeric keys, leaving each integer column's starting
 value free. All filters, input constraints and ordering choices still

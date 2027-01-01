@@ -54,6 +54,54 @@ def _problem(script, left, right, *, mode=None, excluded=False):
 
 @unittest.skipUnless(SOLVER, "requires the pinned solver")
 class ScheduleProofTest(unittest.TestCase):
+    @staticmethod
+    def _variable_sizes(*, mode=None, overlap=False):
+        script = smt.Script()
+        present = script.fresh_constant("present", smt.BOOL)
+
+        def side(variable):
+            choices = tuple(relation.BoundedChoice(script.fresh_constant("p", smt.INT), 2, smt.ZERO)
+                            for _ in range(3))
+            keep = smt.and_(present, smt.eq(choices[0].term, smt.ONE)) if variable else smt.FALSE
+            row = relation.Row(keep, {"x": Value("Int64", smt.FALSE, smt.ZERO)})
+            result = relation.Relation((Column("x", "Int64", False),), (row,), sequence=True)
+            return relation.RelationFamily((relation.Outcome(smt.TRUE, result, smt.FALSE, choices=choices),))
+
+        comparison = relation.family_mismatch(side(True), side(overlap), Encoder(script, semantic_mode=mode))
+        return assemble_problem(script, {"t": (relation.WitnessRow(present, {}),)}, comparison, [], row_bound=1,
+                                model=ModelSemantics(semantic_mode=mode))
+
+    def test_count_search_pins_only_the_input_and_checks_the_actual_languages(self):
+        for overlap in (True, False):
+            problem = self._variable_sizes(overlap=overlap)
+            self.assertIsNotNone(problem.comparison.count_hint)
+            with patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as checks:
+                verdict = verify.solve(problem, SOLVER, 1, 5000)
+            names = [c.args[4].name for c in checks.call_args_list if c.args[4] is not None]
+            self.assertEqual(names[:2], ["sample_counts", "sampled_input"])
+            if overlap:
+                self.assertEqual(verdict.status, "VERIFIED_BOUNDED")
+            else:
+                self.assertEqual(verdict.status, "COUNTEREXAMPLE")
+                self.assertEqual(verdict.witness, {"t": [{}]})
+                self.assertEqual(verify.replay_input(self._variable_sizes(), SOLVER, verdict.witness).status,
+                                 "COUNTEREXAMPLE")
+
+    def test_count_search_rechecks_overlap_under_binary64(self):
+        # A one-row observation is possible on only one side, but both
+        # sides can always choose an empty result. Disjointness must fail.
+        problem = self._variable_sizes(mode=floating.SEMANTIC_MODE)
+        with patch.object(smt_process, "query_obligation", wraps=smt_process.query_obligation) as checks:
+            verdict = verify.solve(problem, SOLVER, 1, 5000)
+        self.assertEqual(verdict.status, "UNKNOWN")
+        names = [c.args[4].name for c in checks.call_args_list if c.args[4] is not None]
+        self.assertEqual(names[:3], ["sample_counts", "sampled_input", "agreement_on_candidate"])
+
+    def test_count_search_timeout_cannot_lose_a_counterexample(self):
+        with patch.object(replay_checks, "sample_input", return_value=None):
+            result = verify.solve(self._variable_sizes(), SOLVER, 1, 5000)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+
     def test_early_mean_candidate_cannot_hide_overlap_or_a_domain_exclusion(self):
         for overlap in (False, True):
             script = smt.Script()

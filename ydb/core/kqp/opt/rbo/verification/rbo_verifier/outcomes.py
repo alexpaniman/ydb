@@ -217,8 +217,11 @@ class FamilyMismatch:
     # canonical-first scheduling remains in force.
     preferred_branches: tuple[MismatchBranch, ...] | None = None
     sufficient_proofs: tuple[ScheduleProof, ...] = ()
-    # Optional model projections. Neither participates in the proof.
+    # Optional error flags for witness reporting. They do not participate in the proof.
     witness_errors: tuple[smt.Term, smt.Term] | None = None
+    # Discovery only. A difference in two candidate row counts does not
+    # establish any discrepancy between the full execution languages.
+    count_hint: smt.Term | None = None
     # For an all-schedules comparison, a fixed input distinguishes the
     # plans only if both languages exist and no observation is shared.
     disjointness_blocker: smt.Term | None = None
@@ -243,6 +246,8 @@ class FamilyMismatch:
             object.__setattr__(self, "witness_errors", tuple(self.witness_errors))
             if len(self.witness_errors) != 2 or any(flag.sort != smt.BOOL for flag in self.witness_errors):
                 raise ValueError("a witness needs one Boolean error flag per side")
+        if self.count_hint is not None and self.count_hint.sort != smt.BOOL:
+            raise ValueError("the candidate count difference must be Boolean")
         if self.disjointness_blocker is not None and self.disjointness_blocker.sort != smt.BOOL:
             raise ValueError("the outcome overlap check must be Boolean")
 

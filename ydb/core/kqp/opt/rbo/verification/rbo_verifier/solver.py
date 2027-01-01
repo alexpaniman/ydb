@@ -163,11 +163,33 @@ class _ComparisonSolver:
             reason += " (" + reasons.pop() + ")"
         return SolverQuery("unknown", {}, reason, QueryPhase.DOMAIN, in_domain=method)
 
+    def try_count_input(self) -> SolverQuery | None:
+        """Find a promising input cheaply and check the full in-domain mismatch."""
+        problem = self.problem
+        comparison = problem.comparison
+        if (comparison is None or comparison.count_hint is None or problem.semantic_proof
+                or callable(self.requested) or problem.list_parameters
+                or problem.witness_check is WitnessCheck.UNAVAILABLE):
+            return None
+        if not (budget := self.budget.share(3, 5000)):
+            return None
+        pins = replay.sample_input(problem, self.solver, budget, comparison.count_hint)
+        if pins is None or budget.remaining_ms() == 0:
+            return None
+        if problem.requires_replay:
+            return replay.confirm_witness(problem, self.solver, self.requested, budget, input_hint=pins)
+        answer = self._probe_mismatch("sampled_input", pins, budget)
+        if answer and answer.status == "sat" and answer.values:
+            return self._classify(answer)
+        return None
+
     def try_witnesses(self) -> SolverQuery | None:
         """Try cheap candidates. Never use UNSAT here to prove equality."""
         if not self.requested:
             return None
         problem = self.problem
+        if (found := self.try_count_input()) is not None:
+            return found
         if problem.witness_check is WitnessCheck.DISJOINT:
             hints = [witness_search.nan_membership(problem), *witness_search.precision_collisions(problem),
                      witness_search.separated_numeric_rows(problem)]

@@ -48,6 +48,18 @@ def compare_normalized(
     """Bind the proof and the diagnostic matrix to the same executions."""
     equal = outcome_equal_matrix(left, right, scalar, ordered)
     mismatch = _family_mismatch(left, right, scalar, ordered, equal)
+    if ordered and len(left.outcomes) == len(right.outcomes) == 1:
+        a, b = left.outcomes[0], right.outcomes[0]
+        if max(len(a.choices), len(b.choices)) >= 3:
+            # Finding a different number of rows often avoids a search over
+            # all the tie orders of a join. Even the counts may depend on
+            # choices or belong to a failing execution. This is only a hint.
+            def size(o: Outcome) -> smt.Term:
+                return smt.add(*(smt.ite(row.present, smt.ONE, smt.ZERO) for row in o.relation.rows))
+
+            hint = smt.not_(smt.eq(size(a), size(b)))
+            if hint != smt.FALSE:
+                mismatch = replace(mismatch, count_hint=hint)
     return FamilyComparison(left, right, ordered, equal, mismatch)
 
 

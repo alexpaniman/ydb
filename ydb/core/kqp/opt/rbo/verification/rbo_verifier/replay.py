@@ -56,6 +56,24 @@ def input_constraints(problem: Problem, values: Mapping[str, bool | int | str]) 
     return smt.and_(*pins)
 
 
+def sample_input(problem: Problem, solver: str | Path, budget: SolverBudget, hint: smt.Term) -> smt.Term | None:
+    """Suggest input pins from a diagnostic. Its SAT answer is never evidence.
+
+    Only the input cells cross into the actual comparison. Recheck all
+    guards, choices and function interpretations under the usual contract.
+    """
+    probe = MismatchBranch("sample_counts", hint)
+    answer = smt_process.query_obligation(problem.probe(probe), solver, problem.witness_values(), budget, probe)
+    if answer.status != "sat" or not answer.values:
+        return None
+    try:
+        if text_witness_error(problem, answer.values):
+            return None
+        return input_constraints(problem, answer.values)
+    except SolverError:
+        return None
+
+
 def _disjoint_replay_impossible(problem: Problem, solver: str | Path, budget: SolverBudget) -> bool:
     """Test a necessary condition for a disjoint witness.
 
@@ -379,7 +397,7 @@ class _Search:
 
 def confirm_witness(
     problem: Problem, solver: str | Path, requested: RequestedValues, budget: SolverBudget,
-    *, ground_hint: smt.Term | None = None, first_visit: bool = False,
+    *, ground_hint: smt.Term | None = None, first_visit: bool = False, input_hint: smt.Term | None = None,
 ) -> SolverQuery | None:
     """Prove that a concrete input distinguishes the plans for every interpretation.
 
@@ -399,6 +417,8 @@ def confirm_witness(
     # decides which values can cross into the second query.
     observations = tuple(dict.fromkeys((*problem.witness_values(), *requested)))
     search = _Search(problem, solver, budget, predicate, observations)
+    if input_hint is not None:
+        return search.confirm(search._trial("sampled_input", input_hint))
     first = None
     for trial in search.trials(ground_hint, first_visit=first_visit):
         if witness := search.confirm(trial):
