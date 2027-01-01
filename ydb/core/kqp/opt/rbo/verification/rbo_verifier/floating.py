@@ -346,6 +346,7 @@ class Kernel:
         self.script = script
         self._functions: dict[str, smt.Function] = {}
         self._bounded: set[smt.Term] = set()
+        self.integer_destinations: set[tuple[str, str]] = set()
 
     @property
     def primitives(self) -> Primitives:
@@ -381,6 +382,32 @@ class Kernel:
         if integer_bounds(scalar_type) is None:
             raise smt.SmtError("binary64 conversion requires an admitted integer type")
         return self._apply(f"from_{scalar_type}", value)
+
+    def narrow_integer(self, value: Operand, target: str) -> tuple[smt.Term, smt.Term]:
+        """TFloatToIntegralImpl classifies at the *source* width before truncation."""
+        self.integer_destinations.add((FLOAT if isinstance(value, Binary32) else DOUBLE, target))
+        if isinstance(value, Binary64):
+            return to_integer(value, target)
+        valid, whole = to_integer(_widen_for_comparison(value), target)
+        low, end = integer_bounds(target)
+        if low == 0:
+            # A negative Float subnormal becomes a normal Double. The
+            # original classification returns zero even for an unsigned slot.
+            magnitude = smt.mod(value.bits, value.sign)
+            valid = smt.or_(valid, smt.lt(magnitude, smt.int_value(1 << 23)))
+        if end > 1 << 24:
+            # MiniKQL tests against Float(max), rounded UP to the first
+            # out-of-range integer for wide targets. No portable integer
+            # result exists there. Preserve every nullable typed result,
+            # so discovery cannot supply a convenient overflow convention.
+            boundary = smt.eq(value.bits, exact_bits(end, FLOAT))
+            if boundary != smt.FALSE:
+                ok = self._apply(f"float_edge_ok_{target}", value.bits).bits
+                bits = self._apply(f"float_edge_value_{target}", value.bits).bits
+                any_value = smt.add(smt.int_value(low), smt.mod(bits, end - low))
+                valid = smt.ite(boundary, smt.eq(ok, smt.ZERO), valid)
+                whole = smt.ite(boundary, any_value, whole)
+        return valid, whole
 
     def convert_width(self, value: Operand) -> Operand:
         """Convert stored bits, leaving only the new NaN payload unspecified."""

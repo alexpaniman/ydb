@@ -149,11 +149,14 @@ class _ComparisonSolver:
         if not self.requested:
             return None
         problem = self.problem
-        if (problem.witness_check is WitnessCheck.DISJOINT
-                and {"div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys()):
-            # One contributing row can expose a changed AVG argument.
-            hint = witness_search.single_double(problem)
-            if hint is not None and (budget := self.budget.share(3, 2000)):
+        if problem.witness_check is WitnessCheck.DISJOINT:
+            hints = [witness_search.narrowing_collision(problem)]
+            if {"div", "from_Uint64"} <= dict(problem.model.binary64_primitives).keys():
+                # One contributing row can expose a changed AVG argument.
+                hints.append(witness_search.single_double(problem))
+            for hint in hints:
+                if hint is None or not (budget := self.budget.share(3, 2000)):
+                    continue
                 witness = replay.confirm_witness(problem, self.solver, self.requested, budget, ground_hint=hint)
                 if witness is not None:
                     return witness

@@ -728,9 +728,11 @@ class Encoder:
             argument.type, argument.is_null, argument.value))
 
     def _encode_binary64(self, expression: Expr, row: RowValues, bindings: _Bindings) -> Value:
-        if expression.kind == "double_to_int":
+        if self.binary64 is None:
+            raise smt.SmtError("floating scalar requires explicit binary64 semantic mode")
+        if expression.kind in {"double_to_int", "float_to_int"}:
             argument = self._evaluate(expression.args[0], row, bindings)
-            valid, whole = floating.to_integer(self._binary64_value(argument), expression.result_type)
+            valid, whole = self.binary64.narrow_integer(self._floating_operand(argument), expression.result_type)
             return Value(expression.result_type, smt.or_(argument.is_null, smt.not_(valid)), whole)
 
         if expression.kind == "round_double":
@@ -739,8 +741,6 @@ class Encoder:
             shift = smt.ite(precision.is_null, smt.ZERO, precision.value)
             return Value(DOUBLE, number.is_null, self.binary64.round_decimal(value, shift).bits)
 
-        if self.binary64 is None:
-            raise smt.SmtError("floating scalar requires explicit binary64 semantic mode")
         argument = self._evaluate(expression.args[0], row, bindings)
         if expression.kind in {"cast_double", "cast_float"}:
             target = DOUBLE if expression.kind == "cast_double" else FLOAT

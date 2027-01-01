@@ -392,10 +392,11 @@ class _Scope(NamedTuple):
         return ValueType("String", False)
 
     def _check_binary64(self, expr: Expr, path: str) -> ValueType:
-        if expr.kind == "double_to_int":
+        if expr.kind in {"double_to_int", "float_to_int"}:
             argument = self.infer(expr.args[0], f"{path}.arg")
-            if not self.binary64_mode or argument.name != DOUBLE or expr.result_type not in INTEGER_TYPES or not expr.nullable:
-                _fail(path, "double_to_int requires binary64 mode, a Double input and a nullable integer result")
+            source = FLOAT if expr.kind == "float_to_int" else DOUBLE
+            if not self.binary64_mode or argument.name != source or expr.result_type not in INTEGER_TYPES or not expr.nullable:
+                _fail(path, f"{expr.kind} requires binary64 mode, a {source} input and a nullable integer result")
             return ValueType(expr.result_type, True)
 
         if expr.kind == "round_double":

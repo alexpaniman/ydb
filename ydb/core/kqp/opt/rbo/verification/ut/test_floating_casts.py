@@ -41,6 +41,25 @@ class FloatingCastTest(unittest.TestCase):
                         with self.assertRaises(SnapshotError):
                             infer_expression(bad, schema, "cast", binary64_mode=True)
 
+    def test_float_to_integer_uses_original_subnormal_and_endpoint_classes(self):
+        for target in INTEGER_TYPES:
+            low, end = integer_bounds(target)
+            for number in (-2.**-149, 0., -0., 2.**-126, -0.5, 1.5, -127.75, 127.5, low, end,
+                           math.inf, -math.inf, math.nan):
+                with self.subTest(number=number, target=target):
+                    bits = floating.exact_bits(number, "Float")
+                    kernel = floating.Kernel(smt.Script())
+                    valid, whole = kernel.narrow_integer(floating.Binary32(bits), target)
+                    if number == end and end > 2**24:
+                        self.assertNotIn(valid, (smt.FALSE, smt.TRUE))
+                        self.assertEqual(len(kernel.primitives), 2)
+                    else:
+                        ok = abs(number) < 2.**-126 or low <= number <= end - 1
+                        self.assertEqual(valid, smt.bool_value(ok))
+                        if ok:
+                            self.assertEqual(whole.atom, int(number))
+                        self.assertFalse(kernel.primitives)
+
     def test_integer_rounds_directly_at_all_precisions(self):
         for source in INTEGER_TYPES:
             low, limit = integer_bounds(source)

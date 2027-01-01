@@ -529,8 +529,8 @@ def _strict_cast(source, target):
     if name in FLOAT_TYPES and source.type in FLOAT_TYPES:
         value = numeric_cast("SafeCast", source, target)
         return _strict_result(source, value, target, may_lose=source.type == "Double" and name == "Float")
-    if source.type == "Double" and name in INTEGER_TYPES:
-        require(nullable, "Double to integer StrictCast requires an optional result")
+    if source.type in FLOAT_TYPES and name in INTEGER_TYPES:
+        require(nullable, "floating to integer StrictCast requires an optional result")
         return _strict_result(source, numeric_cast("SafeCast", source, target), target, may_lose=True)
     if source.type in STRING_TYPES and name in STRING_TYPES:
         # String -> Utf8 can fail validation. It never replaces bytes.
@@ -687,8 +687,9 @@ def numeric_cast(callable_name, source, target):
                        "type": name, "nullable": True}, name, True)
     if callable_name == "SafeCast" and is_decimal_type(source.type) and name in INTEGER_TYPES and nullable:
         return Scalar({"kind": "decimal_to_int", "arg": source.expression, "type": name, "nullable": True}, *target)
-    if callable_name == "SafeCast" and source.type == "Double" and name in INTEGER_TYPES and nullable:
-        return Scalar({"kind": "double_to_int", "arg": source.expression, "type": name, "nullable": True}, *target)
+    if callable_name == "SafeCast" and source.type in FLOAT_TYPES and name in INTEGER_TYPES and nullable:
+        return Scalar({"kind": source.type.lower() + "_to_int", "arg": source.expression,
+                       "type": name, "nullable": True}, *target)
     if is_decimal_type(name):
         require(callable_name == "SafeCast" and (source.type in INTEGER_TYPES or is_decimal_type(source.type))
                 and source.nullable == nullable, "unsupported conversion to Decimal")

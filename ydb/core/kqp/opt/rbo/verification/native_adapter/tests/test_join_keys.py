@@ -225,6 +225,10 @@ class JoinKeyTest(unittest.TestCase):
             ("Float", "Float", 0x7FC00001, 0x7FC00002, True),
             ("Float", "Double", 0x7FC00001, 0x7FF8000000000032, False),
             ("Float", "Double", 1 << 31, 0, True),
+            ("Double", "Int64", 0x4340000000000000, 2**53 + 1, True),
+            ("Int64", "Double", 2**53 + 1, 0x4340000000000000, True),
+            ("Int32", "Float", 2**24 + 1, 0x4B800000, True),
+            ("Decimal(9,3)", "Decimal(10,2)", 1000, 100, True),
             (p, p, decimal.NAN, decimal.NAN, True),
             (p, q, decimal.NAN, decimal.NAN, False),
             (p, q, decimal.INF, decimal.INF, True),
@@ -362,10 +366,16 @@ class JoinKeyTest(unittest.TestCase):
                 reader.join(node, left, right)
         fields["use_block_hash_join"] = True
         reader.join(node, left, right)
-        for kind in ("Left", "LeftSemi", "LeftOnly", "Cross"):
+        for kind in ("Left", "LeftSemi", "LeftOnly"):
             fields["join_kind"] = kind
-            with self.assertRaises(AdapterError):
+            fields["use_block_hash_join"] = False
+            with self.assertRaisesRegex(AdapterError, "captured BlockHashJoin"):
                 reader.join(node, left, right)
+            fields["use_block_hash_join"] = True
+            reader.join(node, left, right)
+        fields["join_kind"] = "Cross"
+        with self.assertRaises(AdapterError):
+            reader.join(node, left, right)
         fields["join_kind"] = "Inner"
         for change in ({"equal_nulls": True}, {"equal_nulls": 0}, {"left": "3"}, {"right": "1"}, {"extra": 0}):
             bad = copy.deepcopy(node)
@@ -374,6 +384,47 @@ class JoinKeyTest(unittest.TestCase):
                 reader.join(bad, left, right)
         with self.assertRaisesRegex(AdapterError, "Double comparison operands"):
             reader.join(node, {**left, "1": ("String", True)}, right)
+
+    def test_selected_block_join_uses_the_retained_slot_even_without_a_shuffle_map(self):
+        enc = Encoder(smt.Script(), semantic_mode=floating.SEMANTIC_MODE)
+        for integer, floating_slot, limit in (("Int32", "Float", 2**24), ("Int64", "Double", 2**53)):
+            for side in ("Left", "Right"):
+                types = (integer, floating_slot) if side == "Left" else (floating_slot, integer)
+                raw, node, left, right = join_plan(*types)
+                reader = Lowerer(raw)
+                key = node["fields"]["keys"][1]
+                node["fields"]["keys"] = [key]
+                for suffix in ("", "Semi", "Only"):
+                    node["fields"]["join_kind"] = side + suffix
+                    for selected in (False, True):
+                        reader.execution = {} if selected else None
+                        if selected:
+                            node["fields"]["use_block_hash_join"] = True
+                        else:
+                            node["fields"].pop("use_block_hash_join", None)
+                        join = reader.join(node, left, right)
+                        self.assertEqual(join["keys"], [])
+                        expr = parse_expression(join["predicate"], "key")
+                        for k in (limit, limit + 1):
+                            with self.subTest(types=types, join=side+suffix, selected=selected, k=k):
+                                pair = {name: Value(slot, smt.FALSE, smt.int_value(k) if slot == integer
+                                                    else floating.exact_bits(limit, floating_slot))
+                                        for name, slot in zip(("1", "3"), types, strict=True)}
+                                self.assertEqual(enc.is_true(enc.evaluate(expr, pair)),
+                                                 smt.bool_value(not selected or k == limit))
+
+    @unittest.skipUnless(os.environ.get("RBO_Z3"), "set RBO_Z3 to run the bounded check")
+    def test_explicit_narrowing_can_lose_an_ordinary_match_at_integer_precision(self):
+        for src, dst in (("Float", "Int32"), ("Double", "Int64")):
+            with self.subTest(src=src, dst=dst):
+                plans = [captured_key_join(dst, src, False, materialized=b) for b in (False, True)]
+                result = solve_pair(*plans, timeout_ms=10000)
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                self.assertEqual(result.witness_method, "disjoint_outcomes")
+                row, = result.witness["L"]
+                match, = result.witness["R"]
+                rounded = int(match["v"]["bits"], 16)
+                self.assertEqual(floating.exact_bits(row["v"], src).atom, rounded)
 
     def test_strict_cast_for_materialized_shuffle_preserves_optional_input(self):
         for t in ("Int64", "Uint64"):

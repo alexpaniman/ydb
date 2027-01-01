@@ -25,7 +25,7 @@ from .types import (
 
 COMPARISONS = frozenset({"eq", "lt", "lte", "gt", "gte"})
 ARITHMETIC = frozenset({"add", "sub", "mul", "div", "rem"})
-FLOATING_CONVERSIONS = frozenset({"cast_double", "cast_float", "double_to_int"})
+FLOATING_CONVERSIONS = frozenset({"cast_double", "cast_float", "double_to_int", "float_to_int"})
 CONVERSIONS = FLOATING_CONVERSIONS | frozenset({
     "cast_integral", "widen_integral", "wrap_integral", "cast_decimal",
     "decimal_to_int", "utf8_bytes",

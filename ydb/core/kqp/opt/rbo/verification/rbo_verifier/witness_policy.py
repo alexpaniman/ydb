@@ -50,17 +50,20 @@ class ModelSemantics:
     # A common failure in a dropped result can hide a difference in a sibling slot.
     omitted_text_error: bool = False
     binary64_primitives: floating.Primitives = ()
+    # Discovery only. A cast can reverse the promotion used by a comparison.
+    floating_to_integer: frozenset[tuple[str, str]] = frozenset()
 
     def __post_init__(self):
         if self.semantic_mode not in (None, floating.SEMANTIC_MODE):
             raise VerificationError("unknown scalar model semantics")
-        if self.binary64_primitives and self.semantic_mode is None:
+        if (self.binary64_primitives or self.floating_to_integer) and self.semantic_mode is None:
             raise VerificationError("binary64 replay facts require binary64 semantics")
         if any(type(flag) is not bool for flag in (
             self.abstract_udf, self.abstract_text, self.abstract_integral_average, self.omitted_text_error,
         )):
             raise VerificationError("model abstraction flags must be Boolean")
         object.__setattr__(self, "binary64_primitives", tuple(self.binary64_primitives))
+        object.__setattr__(self, "floating_to_integer", frozenset(self.floating_to_integer))
 
     @classmethod
     def encoded(cls, database: Database, scalar: Encoder, *, omitted_text_error: bool = False) -> ModelSemantics:
@@ -71,6 +74,7 @@ class ModelSemantics:
             abstract_integral_average=scalar.uses_abstract_integral_average,
             omitted_text_error=omitted_text_error,
             binary64_primitives=scalar.binary64.primitives if scalar.binary64 is not None else (),
+            floating_to_integer=scalar.binary64.integer_destinations if scalar.binary64 is not None else frozenset(),
         )
 
     def witness_check(self, *, overlap_test: bool, lists: bool) -> WitnessCheck:

@@ -61,6 +61,36 @@ def small_numeric(problem: Problem, *, include_zero: bool) -> smt.Term:
                     *(small(c) for c in problem.parameters.values()))
 
 
+def narrowing_collision(problem: Problem) -> smt.Term | None:
+    """Try the first integer that rounds to its neighbor in the other slot.
+
+    An integer promoted for SQL equality and a floating key converted to
+    the integer side of a join can disagree here. Restrict only discovery.
+    Neither the width nor the chosen row count constrains the proof.
+    """
+    pairs = problem.model.floating_to_integer
+    if not pairs:
+        return None
+    first = [rows[0] for rows in problem.witness.values() if rows]
+    cells = [c for row in first for c in row.cells.values()]
+    cells.extend(problem.parameters.values())
+    slots = {c.type for c in cells}
+    alternatives = []
+    for floating_type, integer in sorted(pairs):
+        if not {floating_type, integer} <= slots:
+            continue
+        base = 1 << (24 if floating_type == "Float" else 53)
+        if integer_bounds(integer)[1] <= base + 1:
+            continue
+        sample = {integer: smt.int_value(base + 1), floating_type: floating.exact_bits(base, floating_type)}
+        alternatives.append(smt.and_(*(smt.and_(smt.not_(cell.is_null), smt.eq(cell.value, sample[cell.type]))
+                                      for cell in cells if cell.type in sample)))
+    if not alternatives:
+        return None
+    return smt.and_(smt.or_(*alternatives), *(row.present for row in first),
+                    *(smt.not_(row.present) for rows in problem.witness.values() for row in rows[1:]))
+
+
 def integer_precision(problem: Problem) -> smt.Term | None:
     """Try a one-row collision where binary64 stops representing every integer."""
     operations = dict(problem.model.binary64_primitives)

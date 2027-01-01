@@ -180,7 +180,7 @@ Type identity matters even when two payloads have the same SMT sort.
 
 ## Canonical expression kinds
 
-120 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/operations.py](../rbo_verifier/operations.py).
+121 kinds. Arity counts expression children. Window inputs are named columns. The type checker verifies operand overloads, scopes and nullability. See [rbo_verifier/operations.py](../rbo_verifier/operations.py).
 
 | Group | Rule | Arity | Result | Kinds |
 | --- | --- | --- | --- | --- |
@@ -201,7 +201,7 @@ Type identity matters even when two payloads have the same SMT sort.
 | `Conversions` | conversion | 1 | declared | cast_decimal, cast_integral, decimal_to_int, utf8_bytes, widen_integral, wrap_integral |
 | `Stable serialization` | pickle | 1 | declared | stable_pickle |
 | `Product constructor` | product | 1..32 | declared | product |
-| `Floating conversions` | binary64 | 1 | declared | cast_double, cast_float, double_to_int |
+| `Floating conversions` | binary64 | 1 | declared | cast_double, cast_float, double_to_int, float_to_int |
 | `Double operations` | binary64 | 1 | declared | abs_double, ceil_double, floor_double, is_finite_double, is_inf_double, is_nan_double, negate_double, sqrt_double, trunc_double |
 | `Double rounding` | binary64 | 2 | declared | round_double |
 | `Time operations` | temporal | 1 | declared | int_to_utc, interval_from_days, interval_from_hours, interval_from_microseconds, interval_from_milliseconds, interval_from_minutes, interval_from_seconds, temporal_to_int, timestamp_from_microseconds, timestamp_from_milliseconds, timestamp_from_seconds, to_date, to_date32, to_datetime, to_datetime64, to_days, to_hours, to_interval, to_interval64, to_microseconds, to_milliseconds, to_minutes, to_seconds, to_timestamp, to_timestamp64, utc_day, utc_hour, utc_iso_week, utc_microsecond, utc_millisecond, utc_minute, utc_month, utc_ordinal, utc_second, utc_start_day, utc_start_month, utc_start_quarter, utc_start_week, utc_start_year, utc_week, utc_weekday, utc_year |
@@ -267,12 +267,11 @@ Read each row after type checking. Effects describe a single operation. Reusing 
 | `selected branch` | branch result | no local error | same inputs | admit | yes | if_present |
 | `row expression` | type-specific | no local error | same inputs | integer or enabled Decimal | yes | add, div, mul, rem, sub |
 | `row expression` | propagate | no local error | same inputs | integer result | yes | widen_integral, wrap_integral |
-| `row expression` | may return NULL | no local error | same inputs | integer result | yes | cast_integral, decimal_to_int, temporal_to_int |
+| `row expression` | may return NULL | no local error | same inputs | integer result | yes | cast_integral, decimal_to_int, double_to_int, float_to_int, temporal_to_int |
 | `row expression` | may return NULL | no local error | same inputs | UTC result | yes | int_to_utc |
 | `row expression` | type-specific | no local error | same inputs | admit | yes | to_date, to_date32, to_datetime, to_datetime64, to_interval, to_interval64, to_timestamp, to_timestamp64 |
 | `row expression` | type-specific | no local error | same inputs | decline | yes | bit_and, bit_not, bit_or, bit_xor, greatest, interval_from_days, interval_from_hours, interval_from_microseconds, interval_from_milliseconds, interval_from_minutes, interval_from_seconds, least, rotate_left, rotate_right, round_double, shift_left, shift_right, timestamp_from_microseconds, timestamp_from_milliseconds, timestamp_from_seconds, to_days, to_hours, to_microseconds, to_milliseconds, to_minutes, to_seconds, utc_day, utc_hour, utc_iso_week, utc_microsecond, utc_millisecond, utc_minute, utc_month, utc_ordinal, utc_second, utc_start_day, utc_start_month, utc_start_quarter, utc_start_week, utc_start_year, utc_week, utc_weekday, utc_year |
 | `row expression` | propagate | no local error | same inputs | decline | yes | abs_double, ceil_double, decimal_abs, floor_double, integer_abs, is_finite_double, is_inf_double, is_nan_double, negate_double, sqrt_double, trunc_double |
-| `row expression` | may return NULL | no local error | same inputs | decline | yes | double_to_int |
 | `row expression` | required | byte bound | same inputs | decline | yes | stable_pickle |
 | `typed call` | call signature | see named call | same inputs | see named call | no | text_call |
 | `partition and order` | type-specific | window checks | same partition and schedule | decline | no | window_avg, window_count, window_dense_rank, window_frame_avg, window_frame_count, window_frame_max, window_frame_min, window_frame_sum, window_max, window_min, window_rank, window_row_number, window_rows_max, window_rows_sum, window_sum |

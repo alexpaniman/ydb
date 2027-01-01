@@ -1644,7 +1644,7 @@ class AdapterTest(unittest.TestCase):
         from native_adapter.scalars import Scalar
 
         for name in ("IsDistinctFrom", "IsNotDistinctFrom"):
-            for types in (("Double", "Int64"), ("Int64", "Double"), ("Decimal(9,3)", "Decimal(10,2)")):
+            for types in (("Double", "Date"), ("Int64", "Utf8"), ("Decimal(9,3)", "Double"), ("Float", "Bool")):
                 args = [Scalar({"kind": "column", "column": str(i)}, t, True) for i, t in enumerate(types)]
                 with self.assertRaises(AdapterError):
                     DEFAULT_SCALAR_HANDLERS[name](name, args)

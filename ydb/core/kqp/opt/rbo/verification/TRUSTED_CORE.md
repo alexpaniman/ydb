@@ -675,6 +675,17 @@ For example, 127.5 fails an Int8 cast. The largest allowed Double for a
 lie above either finite bound. Both zeros and all subnormals convert to
 zero, including negative subnormals cast to unsigned integers.
 
+For `Float` the [conversion](rbo_verifier/floating.py) classifies
+subnormals before widening. The upper endpoint has a separate rule.
+[TFloatToIntegralImpl](../../../../../../yql/essentials/minikql/invoke_builtins/mkql_builtins_convert.cpp)
+compares against the largest target integer converted to `Float`.
+For 32-bit and 64-bit targets that limit rounds up to the first
+out-of-range integer. At that one input the model admits every nullable
+result of the target type through a shared function. This is a typed
+model assumption. It gives no guarantee of portable C++ behavior at an
+out-of-range conversion. The [tests](ut/test_floating_casts.py) require
+this case to stay abstract.
+
 For a normal magnitude at least one, shift the 53-bit significand left
 by eleven. The resulting integer has its leading bit at position 63.
 For an in-range exponent E before bias removal the remaining shift is
@@ -5358,11 +5369,22 @@ comparisons to substitute one original integer for the other.
 * [GetJoinKeyTypes](../kqp_rbo_utils.cpp) selects the common type for
   symmetric joins and the retained type for sided joins. A logical key
   uses the promoted comparison. Once an implementation has been selected,
-  a partial conversion must be visible. A materialized strict integer to
-  floating cast has the same value as the promoted operand.
+  the adapter checks a materialized conversion or, for ordinary keys on
+  a captured `BlockHashJoin`, the conversion in
+  [PrepareJoinKeys](../physical_conversion/kqp_rbo_physical_join_builder.cpp).
+  In the latter case the conversion affects only the match predicate.
+  Original payloads and exchange columns stay unchanged. A `StrictCast`
+  from an integer to a floating slot gives the promoted operand.
   [ExpandOptionalDataCast](../physical_conversion/kqp_rbo_physical_strict_cast.cpp)
   tests the original integer against its converted value by promoting it
   again. This succeeds even when the conversion rounded the integer.
+  The reverse conversion can lose a match. For example, `2²⁴+1`
+  compares equal to the Float `2²⁴` after rounding. Narrowing the Float
+  to Int32 and comparing integers instead loses this match. The
+  [search](rbo_verifier/witness_search.py) tries this first rounding
+  collision in either width. It discards the hint before checking the
+  two result sets on the fixed input. See the
+  [engine reproducer](runtime_ut/rounded-join-keys.md).
 * [YQL join keys](../../../../../../yql/essentials/docs/en/syntax/join.md)
   group NaNs together. [BlockHashJoin](../../../../../library/yql/dq/comp_nodes/hash_join_utils/tuple.h)
   also canonicalizes both zeros and keeps the original payload for output.

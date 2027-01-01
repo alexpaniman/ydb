@@ -4,11 +4,39 @@ from rbo_verifier.ir import BINARY64_ORDER_COMPARISON, WINDOW_PARTITION_KINDS, W
 from rbo_verifier.types import FLOAT_TYPES, INTEGER_TYPES, is_decimal_type, partition_reduction_type, sum_result_type, temporal_peers
 
 from .archive import MAX_REFERENCES, array, boolean, keys, require, string, uint
-from .scalars import Scalar, _comparison, _exists, _just, floating_operands
+from .scalars import Scalar, _comparison, _exists, _just, floating_operands, numeric_cast
 
 
 def column(output, source):
     return {"output": output, "expression": {"kind": "column", "column": source}}
+
+
+def _floating_join_predicates(fields, args, null_safe, logical):
+    """Keep the original payloads and any exchange keys outside the comparison."""
+    lhs, rhs = (arg.type for arg in args)
+    promoted = floating_operands(args)
+    if not logical and lhs != rhs:
+        require(not null_safe, "mixed null-equal join keys require an explicit conversion")
+        # PrepareJoinKeys applies StrictCast at a BlockHashJoin even when
+        # there is no separate map before a broadcast. A sided join uses
+        # the retained slot. Do not apply this rule to logical key equality.
+        kind = fields["join_kind"]
+        retained = 0 if kind.startswith("Left") else 1 if kind.startswith("Right") else None
+        common = "Double" if "Double" in (lhs, rhs) else "Float"
+        if retained is not None and args[retained].type != common:
+            require(fields.get("use_block_hash_join") is True,
+                    "implicit narrowing requires captured BlockHashJoin selection")
+            key = args[retained]
+            other = numeric_cast("StrictCast", args[1 - retained], (key.type, True))
+            # A strict conversion to an integer or from Double to Float
+            # cannot return NaN. Ordinary equality rejects every failed cast.
+            return [_comparison("==", [key, other]).expression]
+    # BlockHashJoin groups NaN peers after promotion. A mixed scalar
+    # IsNotDistinctFrom instead compares present values with SQL =.
+    result = [{"kind": "eq", "left": promoted[0].expression, "right": promoted[1].expression, "null_safe": True}]
+    if not null_safe and all(arg.nullable for arg in promoted):
+        result.append(_exists("Exists", promoted[:1]).expression)
+    return result
 
 
 def split_join_keys(node, left, right, *, logical):
@@ -22,7 +50,6 @@ def split_join_keys(node, left, right, *, logical):
     exact, comparisons = [], []
     floating = False
     fields = node["fields"]
-    kind = fields["join_kind"]
     for key in fields["keys"]:
         lkey, rkey = string(key["left"]), string(key["right"])
         require(lkey in left and rkey in right, "join key missing from its input")
@@ -42,25 +69,7 @@ def split_join_keys(node, left, right, *, logical):
             comparisons.append(_comparison("IsNotDistinctFrom" if null_safe else "==", args).expression)
             continue
         floating = True
-        # A logical key compares promoted values. After implementation
-        # selection a sided join can instead narrow to the preserved
-        # slot. Require the actual map for any such partial conversion.
-        if not logical and lhs != rhs:
-            require(not null_safe, "mixed null-equal join keys require an explicit conversion")
-            promoted = "Double" if "Double" in (lhs, rhs) else "Float"
-            require((not kind.startswith("Left") or lhs == promoted)
-                    and (not kind.startswith("Right") or rhs == promoted),
-                    f"join would narrow a {promoted} to the preserved key")
-        args = floating_operands(args)
-        # YQL JOIN groups NaNs together. BlockHashJoin canonicalizes NaNs
-        # and both zeros while returning the original payload bits. Use
-        # group equality and exclude the two-NULL case for ordinary keys.
-        # The join compares keys *after* promotion. A mixed scalar
-        # IsNotDistinctFrom instead compares present values with SQL =.
-        comparisons.append({"kind": "eq", "left": args[0].expression, "right": args[1].expression,
-                            "null_safe": True})
-        if not null_safe and all(arg.nullable for arg in args):
-            comparisons.append(_exists("Exists", args[:1]).expression)
+        comparisons.extend(_floating_join_predicates(fields, args, null_safe, logical))
     return exact, comparisons, floating
 
 

@@ -132,7 +132,7 @@ EFFECTS = _registry(OPERATIONS, (
     (TEMPORAL_UNARY - {"int_to_utc", "temporal_to_int", *TEMPORAL_CASTS}, Effects(Nulls.OVERLOAD)),
     ({"utf8_bytes", "cast_double", "cast_float"}, Effects(Nulls.PROPAGATE, probe=Probe.ALWAYS)),
     ({"integer_abs", "decimal_abs", *DOUBLE_UNARY}, Effects(Nulls.PROPAGATE)),
-    ({"double_to_int"}, Effects(Nulls.PARTIAL)),
+    ({"double_to_int", "float_to_int"}, Effects(Nulls.PARTIAL, probe=Probe.INTEGER)),
     ({"round_double", *SCALAR_EXTREMA, *BIT_OPERATIONS}, Effects(Nulls.OVERLOAD)),
     ({"stable_pickle"}, Effects(Nulls.NEVER, failure=Failure.SIZE)),
     ({"text_call"}, Effects(Nulls.CONTRACT, Evaluation.CALL, Failure.NAMED, probe=Probe.NAMED, structural=False)),
