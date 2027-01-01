@@ -2881,6 +2881,32 @@ symbols against the unsimplified formula, compare the compact output to
 the pairwise product and require a counterexample after dropping a
 necessary key.
 
+#### Projecting the support of joined extrema
+
+The [explicit evaluator](rbo_verifier/join_extrema.py) can compute a global
+MIN or MAX from the set of argument tuples in a logical inner or cross
+join. Removing a duplicate preserves each exact extremum, including on an
+empty input or one with only NULLs. A row is eligible only when its input
+is present and each original join key evaluates to SQL TRUE.
+
+Assign one finite slot index per input occurrence. Two reads of the same
+table choose indices independently on the same symbolic database. The
+presence of an assignment is the conjunction of all single-input
+presences and all pairwise matches. For each tuple of indices that supplies
+aggregate arguments, OR over all other indices. A term independent of the
+eliminated index can stay outside the OR by distributivity. Repeating this
+step yields exactly the presence of the projected tuple. The order of
+elimination affects cost only. A construction limit falls back to the
+ordinary join evaluator.
+
+This relation is private to the aggregate. Other consumers and node
+observers keep the complete bag. The projection preserves input errors and
+choices and excludes residual join predicates, outer joins, stage graphs,
+subplans, floating reductions, DISTINCT, grouping keys and all other
+aggregate functions. [Tests](ut/test_join.py) compare arbitrary Boolean
+match tables to full enumeration, compare results against uncompressed
+joins and require a difference for a lost key or changed NULL comparison.
+
 #### Narrowing integer keys
 
 The [integer domain](rbo_verifier/integer.py) decides whether all present

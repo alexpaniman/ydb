@@ -56,6 +56,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/integral_variance.py
     rbo_verifier/ir.py
     rbo_verifier/join.py
+    rbo_verifier/join_extrema.py
     rbo_verifier/join_lifting.py
     rbo_verifier/join_traversal.py
     rbo_verifier/json_input.py

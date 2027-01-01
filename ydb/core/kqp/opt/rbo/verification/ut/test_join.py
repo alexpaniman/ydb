@@ -13,9 +13,9 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import join, smt, stages
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import join, join_extrema, smt, stages
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Column, Expr, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UniqueKey,
+    Aggregate, AggregateTrait, Column, Expr, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import (
     Database, Evaluator, PartitionFact, Relation, RelationError, Row, bag_equal,
@@ -217,6 +217,101 @@ class MatchPresenceTest(unittest.TestCase):
             answer = subprocess.run([SOLVER, "-in"], input=script.render(), text=True,
                                     capture_output=True, timeout=10, check=True)
             self.assertEqual(answer.stdout.strip(), expected)
+
+
+class JoinExtremaTest(unittest.TestCase):
+    def assert_smt(self, script, expected):
+        answer = subprocess.run([SOLVER, "-in"], input=script.render(), text=True, capture_output=True,
+                                timeout=10, check=True)
+        self.assertEqual(answer.stdout.strip(), expected)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_projected_guards_match_all_assignments_of_independent_predicates(self):
+        # Deliberately model arbitrary binary tests. No equality, uniqueness,
+        # symmetry or transitivity is available for this comparison.
+        script = smt.Script()
+        counts = (2, 3, 2, 2, 1)
+        axes = tuple((i,) for i in range(len(counts))) + ((1, 0), (0, 1), (2, 1), (0, 2), (3, 0))
+        factors = [join_extrema._Factor(axis, {
+            indices: script.fresh_constant("test", smt.BOOL)
+            for indices in product(*(range(counts[i]) for i in axis))
+        }) for axis in axes]
+        cases = {}
+        for indices in product(*map(range, counts)):
+            cases[indices] = smt.and_(*(f.tests[tuple(indices[i] for i in f.ports)] for f in factors))
+        bad = []
+        for ports in ((0,), (1, 2), (3, 4), (0, 2, 3), (0, 1, 2, 3, 4)):
+            actual = join_extrema._project(factors, ports, counts)
+            self.assertEqual(len(actual), len(set(tuple(row[i] for i in ports) for row in cases)))
+            for key, guard in actual.items():
+                reference = smt.or_(*(value for row, value in cases.items() if tuple(row[i] for i in ports) == key))
+                bad.append(smt.not_(smt.eq(guard, reference)))
+        script.assert_term(smt.or_(*bad))
+        self.assert_smt(script, "unsat")
+
+    @staticmethod
+    def plan(*, nulls=False, drop_key=False, kind="inner", count=False, extra=0, residual=True):
+        tables = tuple(Table(t, (Column("k", "Int64", True), Column("v", "Int64", True)), ()) for t in "abc")
+        nodes = [Scan(t, t, tuple(ScanColumn(c, t + c) for c in "kv"), None, None) for t in "abc"]
+        true = Expr("literal", result_type="Bool", nullable=False, value=True)
+        # Each read of b has separate row slots even though they share a table.
+        nodes.append(Join("product", "a", "b", "cross", (), true))
+        for i in range(extra):
+            name = "alias" + str(i)
+            link = Join("branch" + str(i), nodes[-1].id, name, "inner", (JoinKey("ak", name, nulls),), true)
+            nodes.extend((Scan(name, "b", (ScanColumn("k", name),), None, None), link))
+        keys = (JoinKey("ak", "ck", nulls), JoinKey("bk", "ck", nulls))
+        nodes.append(Join("join", nodes[-1].id, "c", kind, keys[:1] if drop_key else keys,
+                          replace(true, value=residual)))
+        traits = (AggregateTrait("av", "min", "low", "Int64", True, False, False),
+                  AggregateTrait("cv", "max", "high", "Int64", True, False, False))
+        if count:
+            traits += (AggregateTrait("bv", "count", "n", "Uint64", False, False, False),)
+        nodes.append(Aggregate("result", "join", (), traits, "undefined", False))
+        return Snapshot(tables, Plan(tuple(nodes), "result", tuple(t.output for t in traits), ()))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_extrema_match_full_bag_and_distinguish_bad_keys(self):
+        for nulls in (False, True):
+            # With another alias matching ak, a b row with bk = ck
+            # necessarily exists. Removing that key then changes at most
+            # multiplicity. Without the alias the missing key matters.
+            for extra, edit, different in ((1, {}, False), (1, {"drop_key": True}, False),
+                                            (0, {"drop_key": True}, True), (1, {"nulls": not nulls}, True)):
+                with self.subTest(nulls=nulls, extra=extra, edit=edit):
+                    snapshot = self.plan(nulls=nulls, extra=extra)
+                    script = smt.Script()
+                    db, scalar = Database(snapshot, 2, script), Encoder(script)
+                    observed = []
+                    full = Evaluator(snapshot, db, scalar, node_observer=lambda _, n, family: observed.append(n))
+                    candidate = self.plan(**({"nulls": nulls, "extra": extra} | edit))
+                    reduced = Evaluator(candidate, db, scalar)
+                    with patch.object(join_extrema, "_MIN_PRODUCT", 1):
+                        expected = full.root().certain()
+                        actual = reduced.root().certain()
+                    self.assertIn("join", observed)
+                    self.assertNotIn("join", reduced.cache)
+                    self.assertEqual(len(reduced.node("join").certain().rows), 8 << extra)
+                    script.assert_term(smt.not_(bag_equal(expected, actual, scalar)))
+                    self.assert_smt(script, "sat" if different else "unsat")
+
+    def test_repeated_ports_do_not_materialize_the_product(self):
+        # A plain pairwise expansion would create 2**17 candidate slots.
+        _, _, evaluator, _ = _evaluator(self.plan(extra=14))
+        self.assertEqual(len(evaluator.root().certain().rows), 1)
+        self.assertNotIn("join", evaluator.cache)
+
+    def test_multiplicity_padding_residual_and_budget_use_full_input(self):
+        for change in ({"count": True}, {"kind": "left"}, {"residual": False}, {}):
+            with self.subTest(change=change):
+                _, _, evaluator, _ = _evaluator(self.plan(**change))
+                with patch.object(join_extrema, "_MIN_PRODUCT", 1):
+                    if change:
+                        evaluator.root()
+                    else:
+                        with patch.object(join_extrema, "_project", return_value=None):
+                            evaluator.root()
+                self.assertIn("join", evaluator.cache)
 
 
 class JoinEncodingTest(unittest.TestCase):

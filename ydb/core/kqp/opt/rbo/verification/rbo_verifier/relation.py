@@ -30,6 +30,7 @@ from .ir import (
     OuterBind, PlanNode, PointLookup, Project, ScalarSubplan, Scan, Snapshot, Sort, SortOrder, Subplan, UnionAll,
     expression_columns, has_bound_body, plan_node_inputs,
 )
+from .join_extrema import extrema_input
 from .limit import limit_family, ordered_slice_bag, slice_can_avoid
 from .observation import bag_equal, compressed_rank, live_row_indices, relations_equal, sequence_equal
 from .outcomes import FamilyMismatch, MismatchBranch
@@ -263,7 +264,16 @@ class Evaluator:
         if isinstance(node, Sort):
             return self._sort(node)
         if isinstance(node, Aggregate):
-            return self.aggregates.evaluate(node, self._input(node.id, 0, node.input))
+            source = None
+            # A support projection belongs only to this reduction. An observer
+            # or a different consumer must still see the complete join bag.
+            if (self.snapshot.stage_graph is None and not self.snapshot.plan.subplans
+                    and self.node_observer is None and self.project_input_observer is None
+                    and not self.edge_inputs and not self.node_overrides and node.input not in self.cache):
+                source = extrema_input(node, self._context, self.node, self._key_matches)
+            if source is None:
+                source = self._input(node.id, 0, node.input)
+            return self.aggregates.evaluate(node, source)
         if isinstance(node, LateralApply):
             return self._lateral_apply(node)
         if isinstance(node, MarkJoin):
