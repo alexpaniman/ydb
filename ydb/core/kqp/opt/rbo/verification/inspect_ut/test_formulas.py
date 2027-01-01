@@ -58,6 +58,12 @@ def _rebuild(nodes):
 
 
 class FormulaExportTest(unittest.TestCase):
+    def test_dense_string_export_keeps_its_rank_budget(self):
+        sources = tuple(source.replace(b'"Int64"', b'"String"') for source in _sources())
+        with mock.patch.object(formulas, "MAX_REPRESENTATIVES", 1):
+            with self.assertRaisesRegex(InspectionError, "dense formula export"):
+                formulas.prepare_formulas(*sources, 2)
+
     def test_exact_ast_keeps_sharing_quantifier_scope_and_declarations(self):
         script = smt.Script()
         record = script.fresh_product_sort("row", (smt.INT, smt.BOOL))

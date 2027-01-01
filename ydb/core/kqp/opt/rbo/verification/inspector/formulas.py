@@ -18,6 +18,7 @@ from ..rbo_verifier.scalar import (
     DecimalAverageState, IntegralAverageCertificate, IntegralAverageState, Value,
 )
 from ..rbo_verifier.stages import TASKS
+from ..rbo_verifier.string_order import MAX_REPRESENTATIVES
 from ..rbo_verifier.verify import Problem, build_problem
 from .plan import InspectionError
 from .trace import Observation, _edge_json, _node_kind, _order_json, _scope_json
@@ -223,6 +224,8 @@ def prepare_formulas(before_source: bytes, after_source: bytes, row_bound: int) 
         problem.script.seal_string_order()
     except smt.SmtError as error:
         raise InspectionError(str(error)) from error
+    if len(problem.script.string_literals) > MAX_REPRESENTATIVES:
+        raise InspectionError("dense formula export exceeds the String rank budget")
     dag = TermDag(problem.script.declarations)
     declarations = [dag.declaration(item) for item in problem.script.declarations]
     assertions = [dag.ref(term) for term in problem.script.assertions]

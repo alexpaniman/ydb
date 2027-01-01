@@ -184,6 +184,33 @@ class StringOrderUniverseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             universe.rank("not present")
 
+    def test_virtual_ranks_exceed_the_dense_export_budget(self):
+        # A long literal IN list and a wide input schema, as in TPC-DS Q8.
+        literals = ["", *(f"{i:05}" for i in range(462))]
+        universe = StringOrderUniverse(literals, 168)
+        self.assertEqual(len(universe), 78_247)
+        for index, value in enumerate(literals):
+            rank = index * 169
+            for gap in (0, 1, 84, 168):
+                expected = value + "\0" * gap
+                self.assertEqual(universe[rank + gap], expected)
+                self.assertEqual(universe.rank(expected), rank + gap)
+            with self.assertRaises(ValueError):
+                universe.rank(value + "\0" * 169)
+        with self.assertRaisesRegex(ValueError, "ranks"):
+            _ = universe.representatives
+        for rank in (-1, len(universe), True, 1.0):
+            with self.assertRaises(KeyError):
+                _ = universe[rank]
+
+    def test_reject_values_past_a_gap_or_before_the_first_run(self):
+        universe = StringOrderUniverse(["\0a", "foo", "foo\0\0\0\0", "é"], 2)
+        for text in ("", "\0", "\0a\0\0\0", "fo", "foo\0\0\0", "é\0x"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                universe.rank(text)
+        for rank, text in universe.items():
+            self.assertEqual(universe.rank(text), rank)
+
     def test_invalid_counts_and_inputs_fail_closed(self):
         for count in (-1, True, 1.0, "1"):
             with self.subTest(count=count):

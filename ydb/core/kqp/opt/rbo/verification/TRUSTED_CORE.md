@@ -815,6 +815,12 @@ a failing group unprobed, that candidate cannot establish a difference.
   and [byte facts](rbo_verifier/text_facts.py) below. Every actual execution on the decoded input
   admits such a ranking by the [string order argument](rbo_verifier/string_order.py).
   Other inputs can share this ranking, which can make confirmation harder.
+  The rank table stores a starting rank and prefix for each run of NUL
+  extensions. Decoding the nth entry appends n NULs, counting from zero.
+  The verifier budgets all nonliteral terms, including unused inputs.
+  It checks the byte cost of the full expansion and the longest value
+  before use. A dense formula export separately limits the number of
+  strings it materializes.
 * For text calls, first try up to 32 short literals or NULL. For dates
   and slices use the input examples of the corresponding operation when
   available. A conditional expression can pass these suggestions to

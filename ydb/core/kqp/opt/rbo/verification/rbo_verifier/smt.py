@@ -1387,10 +1387,10 @@ class Script:
         return total
 
     @property
-    def string_literals(self) -> dict[int, str]:
+    def string_literals(self) -> Mapping[int, str]:
         if self._string_universe is None:
             raise SmtError("string order universe is not sealed")
-        return dict(enumerate(self._string_universe.representatives))
+        return self._string_universe
 
     def preserve_input_order(self, inputs: Iterable[tuple[Term, int]]) -> Term:
         """Preserve comparisons among supplied strings and actual literals.
