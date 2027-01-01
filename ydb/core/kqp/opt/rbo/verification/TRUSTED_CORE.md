@@ -5374,11 +5374,16 @@ whose NULL parameter matches many inner rows. The [outer parameter
 tests](ut/test_outer_parameters.py) exercise this with two identical
 probes and a matching NULL key.
 
-For a returned scalar, a single left join to those nonempty groups
+For a returned scalar or a filter on a repeatable reduction, a single
+left join to those nonempty groups
 suffices if the final scalar expression always yields NULL on an empty
 invocation. The join supplies that NULL directly. COUNT and a non-NULL
 default still require the empty-case calculation. Every original probe
 keeps its own occurrence, even if several probes share the same summary.
+A required comparison can reject a missing group, allowing an inner join.
+An `IS NULL` filter can instead select just those rows. The
+[filter tests](ut/test_outer_parameters.py) independently change the
+join kind and the equality used to reattach a nullable parameter.
 
 An ordinary integer equality can also supply the inner grouping key
 when the widths or signs differ. Logical equality compares mathematical

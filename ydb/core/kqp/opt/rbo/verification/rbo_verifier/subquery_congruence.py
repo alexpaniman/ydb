@@ -26,7 +26,7 @@ from .lateral_expansion import (
 )
 from .subquery_rules import (
     bag_consumer, bag_observed_nodes, copy_column, copy_origins, fresh_names,
-    grouped_aggregate, is_key_only_group, is_scalar_group, projection_chain,
+    grouped_aggregate, is_key_only_group, is_scalar_group, projection_chain, repeatable_lookup_group,
     subquery_form,
 )
 
@@ -1883,13 +1883,16 @@ def _grouped_scalar_lookups(validated, sub, row_bound, scalar_bindings):
     common = [*rows.steps, *carry_arguments(rows.source, body.arguments, inner_keys)]
     grouped = grouped_aggregate(group, common[-1].id, inner_keys, schemas[group.input])
     direct = None
-    if not use_parameters or isinstance(consumer, Project):
+    if (not use_parameters or isinstance(consumer, Project)
+            or bag_consumer(consumer) and repeatable_lookup_group(group)):
         direct = direct_group_result(grouped, output_projects, (sub.output.column,), fresh)
     if direct:
         # An ordinary equality supplies its own non-NULL inner key.
         # Otherwise the exact outer tuple was carried through the full
         # predicate. In both cases each nonempty invocation yields one
         # group. The projection returns NULL on every empty invocation.
+        # A filter may observe that NULL. Keep the left join unless a
+        # required comparison proves that the missing row is rejected.
         summary = scalar_summary(sub, direct[-1].id, inner_keys, fresh)
         match = tuple(JoinKey(d, k, schemas[outer.id][d].nullable) for d, k in zip(sub.dependencies, inner_keys))
         attach = Join(fresh("attach"), outer.id, summary.id, "left", match, _TRUE)

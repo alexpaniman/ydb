@@ -60,6 +60,24 @@ def forms(snapshot):
     return list(grouped_scalar_lookups(ValidatedPlan(snapshot), 10**18))
 
 
+def filtered_lookup(*, missing=False, count=False):
+    source = lookup(count=count)
+    _, outer, inner = source.tables
+    outer = replace(outer, columns=(replace(outer.columns[0], nullable=True),))
+    absent = Expr("not", (Expr("exists", (field("arg"),)),))
+    body = Expr("or", (absent, Expr("lte", (field("k"), field("arg")))))
+    source = edit(source, "where", predicate=body)
+    if missing:
+        predicate = Expr("not", (Expr("exists", (field("s"),)),))
+    elif count:
+        predicate = Expr("eq", (field("s"), replace(ONE, value=0)))
+    else:
+        predicate = Expr("gt", (field("s"), replace(ONE, result_type="Int32", value=0)))
+    selected = Filter("use", "b", predicate)
+    nodes = tuple(selected if n.id == "use" else n for n in source.plan.nodes if n.id not in {"a", "padded"})
+    return replace(source, tables=(outer, inner), plan=replace(source.plan, nodes=nodes, output=("y",)))
+
+
 def packed(name, key):
     value = Expr("stable_pickle", (field(name),), result_type="String", nullable=False, source_type="Int32")
     return Projection(key, value)
@@ -143,6 +161,47 @@ class OuterParameterTest(unittest.TestCase):
         wrong = edit(after, "where", predicate=previous.args[0])
         self.assertIsNone(prove(before, wrong))
         self.assertEqual(self.explicit(before, wrong), "COUNTEREXAMPLE")
+
+    def test_filtered_non_equality_uses_the_entire_nullable_parameter(self):
+        before = filtered_lookup()
+        left, inner, *_ = forms(before)
+        for expected, after in (("left", left), ("inner", inner)):
+            nodes = after.plan.node_map()
+            attach = nodes[nodes["use"].input]
+            self.assertEqual(attach.kind, expected)
+            self.assertIsNotNone(prove(before, after))
+            self.assertEqual(self.explicit(before, after), "VERIFIED_BOUNDED")
+            key, = attach.keys
+            wrong = edit(after, attach.id, keys=(replace(key, equal_nulls=False),))
+            self.assertIsNone(prove(before, wrong))
+            rows = {"B": [{"k": None}], "C": [{"k": 3, "v": 1}]}
+            self.assertEqual(self.explicit(before, wrong, rows), "COUNTEREXAMPLE")
+
+    def test_filter_can_observe_a_missing_group(self):
+        before = filtered_lookup(missing=True)
+        left = forms(before)[0]
+        nodes = left.plan.node_map()
+        attach = nodes[nodes["use"].input]
+        self.assertEqual(attach.kind, "left")
+        self.assertEqual(self.explicit(before, left), "VERIFIED_BOUNDED")
+        wrong = edit(left, attach.id, kind="inner")
+        self.assertIsNone(prove(before, wrong))
+        self.assertEqual(self.explicit(before, wrong, {"B": [{"k": 1}], "C": []}), "COUNTEREXAMPLE")
+
+    def test_count_filter_needs_the_empty_default(self):
+        before = filtered_lookup(count=True)
+        candidates = forms(before)
+        self.assertTrue(candidates)
+        for after in candidates:
+            defaults, = (n for n in after.plan.nodes if n.id.startswith("$subquery.defaults."))
+            key, value = defaults.columns
+            coalesce = value.expression
+            self.assertEqual(coalesce.args[-1].value, 0)
+            self.assertEqual(self.explicit(before, after), "VERIFIED_BOUNDED")
+            incorrect = replace(coalesce, args=(*coalesce.args[:-1], ONE))
+            wrong = edit(after, defaults.id, columns=(key, replace(value, expression=incorrect)))
+            self.assertIsNone(prove(before, wrong))
+            self.assertEqual(self.explicit(before, wrong, {"B": [{"k": 1}], "C": []}), "COUNTEREXAMPLE")
 
     def test_domain_can_include_unrequested_keys_but_the_consumer_must_still_filter(self):
         source = lookup(safe=False)
