@@ -27,12 +27,14 @@ class Case:
     def __post_init__(self):
         if self.before == self.after or self.before.stage_graph is not None:
             raise ValueError(f"{self.name} needs a logical baseline and a changed plan")
-        if self.expected not in {"DETECTED", "EQUIVALENT", "REJECTED", "SCHEMA_MISMATCH", "OUTSIDE"}:
+        if self.expected not in {"DETECTED", "EQUIVALENT", "REJECTED", "SCHEMA_MISMATCH", "OUTSIDE", "TIMING_HAZARD"}:
             raise ValueError(f"unrecognized historical result {self.expected!r}")
         if (self.expected in {"REJECTED", "OUTSIDE"}) != bool(self.rejection):
             raise ValueError(f"{self.name} must declare a reason exactly for an expected refusal")
         if self.error_side not in (None, "before", "after"):
             raise ValueError(f"unexpected error side {self.error_side!r}")
+        if self.expected == "TIMING_HAZARD" and self.error_side is None:
+            raise ValueError("specify which side acquires the early error")
 
 
 def table(name, *columns):

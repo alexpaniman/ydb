@@ -144,6 +144,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/text_facts.py
     rbo_verifier/types.py
     rbo_verifier/unwrap_guard.py
+    rbo_verifier/unwrap_timing.py
     rbo_verifier/value_transport.py
     rbo_verifier/verify.py
     rbo_verifier/window.py

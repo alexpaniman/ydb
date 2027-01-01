@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 
+from .bounds import as_table_bounds
 from .ir import Aggregate, Expr, Filter, Limit, Project, Scan, Snapshot, Sort, _total_probe_expression
 
 
@@ -36,6 +37,15 @@ def stored_unwraps(snapshot: Snapshot):
                     table = catalog[node.table]
                     result[project.id, checked.output] = (table.derived_from or table.name, source)
     return result
+
+
+def present_columns(snapshots, bound):
+    """Propose a restriction. The caller must recheck the complete comparison."""
+    columns = {field for snapshot in snapshots for field in stored_unwraps(snapshot).values()}
+    limits = as_table_bounds(bound)
+    if columns - limits.not_null_columns:
+        return replace(limits, not_null_columns=limits.not_null_columns | columns)
+    return None
 
 
 @dataclass(frozen=True)

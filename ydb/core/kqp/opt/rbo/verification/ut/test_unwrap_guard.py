@@ -12,6 +12,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_proofs import LogicalComparison
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import MismatchBranch, ScalarGuard, UnwrapGuard
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.unwrap_guard import guard_reduction
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.unwrap_timing import timing_example
 from .test_join import SOLVER
 
 
@@ -117,3 +118,48 @@ class UnwrapGuardTests(unittest.TestCase):
         p = problem(a, b, 2)
         self.assertIsNone(p.solver_row_bound)
         self.assertEqual(verify.solve(p, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
+
+
+@unittest.skipUnless(SOLVER, "requires Z3")
+class UnwrapTimingTests(unittest.TestCase):
+    def test_only_the_early_map_checks_the_discarded_null(self):
+        early = selected(top=True)
+        late = selected(top=True, checked_first=False)
+        for a, b, expected in ((late, early, ["after"]), (early, late, ["before"]),
+                               (early, selected(top=False), ["before", "after"])):
+            example = timing_example(a, b, LARGE, SOLVER, 5000)
+            self.assertEqual(example["eager_failure_sides"], expected)
+            self.assertEqual(example["returned_failure_sides"], [])
+            good, bad = sorted(example["witness"]["T"], key=lambda r: r["id"])
+            self.assertIsNotNone(good["s"])
+            self.assertIsNone(bad["s"])
+            self.assertEqual(example["sample_bounds"]["row_bound"], 2)
+
+    def test_no_hazard_without_a_discarded_null(self):
+        early = selected(top=True)
+        late = selected(top=True, checked_first=False)
+        checked = TableRowBounds(LARGE, {}, not_null_columns=frozenset({("T", "s")}))
+        for bound in (0, 1, checked):
+            self.assertIsNone(timing_example(late, early, bound, SOLVER, 5000))
+        self.assertIsNone(timing_example(late, late, 2, SOLVER, 5000))
+        # With two opposite unique orders one of the returned rows must
+        # contain the NULL. Early evaluation cannot be the only cause.
+        self.assertIsNone(timing_example(early, selected(top=True, ascending=False), 2, SOLVER, 5000))
+
+    def test_a_favorable_tie_choice_does_not_establish_a_timing_hazard(self):
+        early = selected(top=True)
+        # Sort by a constant carried out of the scan instead of the primary key.
+        table, = early.tables
+        tied = replace(early, tables=(replace(table, unique_keys=()),))
+        limits = TableRowBounds(2, {}, integer_ranges={("T", "id"): (0, 0)})
+        self.assertIsNone(timing_example(tied, tied, limits, SOLVER, 5000))
+
+    def test_checked_order_keys_and_hidden_consumers_cannot_be_delayed(self):
+        early = selected(top=True)
+        altered = tuple(replace(n, order=(SortOrder("s!", True, True),)) if isinstance(n, Sort) else n
+                        for n in early.plan.nodes)
+        key = replace(early, plan=replace(early.plan, nodes=altered))
+        self.assertIsNone(timing_example(early, key, 2, SOLVER, 5000))
+        two = selected(top=True, pairs=True)
+        hidden = replace(two, plan=replace(two.plan, output=("s!",)))
+        self.assertIsNone(timing_example(two, hidden, 2, SOLVER, 5000))

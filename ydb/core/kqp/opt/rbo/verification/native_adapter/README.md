@@ -776,6 +776,15 @@ lookup fails the entire result. When a producer might check an unused
 group, look for `guard_example.failed_guards`. The [generated examples](../BENCHMARK_COVERAGE.md#several-scalar-lookups-in-a-select-list)
 include cases where decorrelation changes which groups are computed.
 
+For an `UNKNOWN` involving `UNWRAP`, check `unwrap_timing_example`.
+Its `witness` contains a NULL discarded by a filter or page. The listed
+`eager_failure_sides` fail when checking every row at the indicated Map.
+Both plans succeed when checking only returned rows. If both sides
+are listed, timing matters even though the eager failures agree.
+This is conditional evidence. See `restricted_proofs.not_null_columns`
+for an independently checked proof and replay command arguments when
+you know the relevant stored values are always present.
+
 For logical pairs at two rows or more, `guard_example` can show an input on
 which a scalar cardinality check can fail. The search first tries at most
 two rows across all tables together. If those do not suffice, the

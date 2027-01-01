@@ -37,7 +37,14 @@ def classify(case: Case, result: dict) -> str:
             # An anticipated admission refusal is useful only for an invalid
             # plan. A valid plan outside the semantics remains a coverage gap.
             return "REJECTED" if case.expected == "REJECTED" else "OUTSIDE"
-    return comparison_outcome(result, case.error_side)
+    outcome = comparison_outcome(result, case.error_side)
+    if outcome == "DOMAIN_EXCLUSION" and case.expected == "TIMING_HAZARD":
+        example = result.get("unwrap_timing_example") or {}
+        if (example.get("scope") == "logical_unwrap_timing" and example.get("witness")
+                and example.get("eager_failure_sides") == [case.error_side]
+                and example.get("returned_failure_sides") == []):
+            return "TIMING_HAZARD"
+    return outcome
 
 
 def run_case(case: Case, solver: Path, timeout_ms: int):
@@ -49,6 +56,9 @@ def run_case(case: Case, solver: Path, timeout_ms: int):
     # the unmodified snapshot with itself, including explicit evaluation.
     control = compare(case.control or case.before, "control")
     result = compare(case.after, case.change, INPUTS.get(case.name))
+    if case.expected == "TIMING_HAZARD":
+        from rbo_verifier.unwrap_timing import timing_example
+        result["unwrap_timing_example"] = timing_example(case.before, case.after, case.rows, solver, timeout_ms)
     outcome = with_control(classify(case, result), control)
     ok = outcome == case.expected
     return dict(result, source=case.source, endpoint=case.after.stage_graph is not None,

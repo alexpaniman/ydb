@@ -174,6 +174,16 @@ def explain_inconclusive(verdict, problem, inputs, observation, bound, solver_ms
     from . import guard_probe, logical_scalar
 
     explain_reductions(verdict, inputs, observation, bound)
+    if any(site.unwrap_guard for site in problem.soundness_exclusions):
+        from .distinct_unwrap import present_columns
+        from .unwrap_timing import timing_example
+
+        if candidate := present_columns(inputs, bound):
+            proof = prove_restricted_pair(*inputs, observation, candidate, solver_ms, solver, boundaries=())
+            if proof is not None:
+                verdict.setdefault("restricted_proofs", {})["not_null_columns"] = proof
+        if example := timing_example(*inputs, bound, solver, solver_ms):
+            verdict["unwrap_timing_example"] = example
     if (guard_probe.applicable(*inputs) and any(logical_scalar.returned_page(s) for s in inputs)
             and any(site.scalar_guard for site in problem.soundness_exclusions)):
         proof = guard_probe.restricted_proof(*inputs, observation, bound, solver_ms, solver, ())

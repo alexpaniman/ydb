@@ -54,7 +54,8 @@ Eighteen use a corrected plan, the other 38 compare the original to itself.
 | `DETECTED` | 43 | Normal and explicit evaluation both found a difference. A fresh explicit model confirmed the normal witness. Another confirmed a separately chosen input. |
 | `SCHEMA_MISMATCH` | 2 | The public result type changed. |
 | `REJECTED` | 5 | A missing field, unresolved binding or duplicate name failed the expected admission check. |
-| `OUTSIDE` | 3 | The IR cannot express the necessary evaluation guarantee or storage placement. |
+| `TIMING_HAZARD` | 2 | Both modes report the same Unwrap exclusion. A fixed input distinguishes early evaluation from checking returned rows. |
+| `OUTSIDE` | 1 | The required storage placement is unavailable. |
 | `EQUIVALENT` | 3 | Surplus work or changed estimates preserve the modeled outcomes. |
 
 A timeout, missing decoded witness, unconfirmed difference, disagreement
@@ -312,11 +313,11 @@ plan symptoms. This preserves preparation failures and legacy-only examples
 in the multi-bug report. The issue author is the **reporter**. Commit
 authors and people who introduced a line are not used to infer discovery.
 
-| Reporter | Units | Replayed change matching the reported semantics | Original captures only | Related mutation only | Schema difference | Invalid-plan example | Outside or no plan |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| alexpaniman | 22 | 10 | 1 | 0 | 1 | 3 | 7 |
-| Other reporters | 7 | 3 | 0 | 3 | 0 | 1 | 0 |
-| Total | 29 | 13 | 1 | 3 | 1 | 4 | 7 |
+| Reporter | Units | Replayed change matching the reported semantics | Original captures only | Related mutation only | Schema difference | Invalid-plan example | Timing hazard | Outside or no plan |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| alexpaniman | 22 | 10 | 1 | 0 | 1 | 3 | 1 | 6 |
+| Other reporters | 7 | 3 | 0 | 3 | 0 | 1 | 0 | 0 |
+| Total | 29 | 13 | 1 | 3 | 1 | 4 | 1 | 6 |
 
 **Fourteen units have a matching semantic counterexample** including the
 original TPC-DS captures. A fifteenth is an output schema defect. The three
@@ -338,7 +339,7 @@ ROLLUP arms are identical. The archived full queries were also checked.
 | 3. ROLLUP | `rollup-grand-total` | Two keys share one distinct value. Counting pairs gives two. |
 | 4. FULL JOIN | `full-null-group` | Two right-only rows can produce two NULL groups. |
 | 5. Mixed Decimal scales | `different-scales` | A finite `1` and `1.0` comparison can lose a match. |
-| 6. Eager Unwrap under Top | `discarded-unwrap` | Outside. Demand at the early site is not established. |
+| 6. Eager Unwrap under Top | `discarded-unwrap` | Timing hazard. Only the changed plan sees the discarded NULL under eager evaluation. |
 | 7. LEFT output type | `required-right-output` | Schema mismatch. A nullable output becomes required. |
 | 8. HAVING TRUE | No after plan | Preparation failure. |
 | 9. Null-safe LEFT | No after plan | Preparation failure. |
@@ -422,7 +423,7 @@ of overlapping cases**.
 | R13, R14, R16, R20 | Possible downstream errors in `unique-after-extension`, `union-by-name`, `unique-prefix`, `nan-presence` |
 | H7, H9 | Related effects in `masked-scalar-error` and `semi-duplicates` |
 | R6 | `repeated-alias` is rejected on duplicate output names. |
-| H10, H11 | `discarded-unwrap` and `filtered-unwrap` lack an early demand guarantee. |
+| H10, H11 | `discarded-unwrap` and `filtered-unwrap` expose an error under eager evaluation only. |
 | H17 | `redundant-required-check` preserves the result. |
 | R2, R12, R15, R17, R23, R24, H3, H4, H5, H14 | Preparation, typing, metadata or export. No matching semantic injection here. |
 | R3, R9, H15 | Optimization opportunity, missing event or termination. |
@@ -430,8 +431,9 @@ of overlapping cases**.
 | R25 | Legacy optimizer. |
 
 Fourteen groups have matching replayed changes. Six have a related
-downstream mutation only. The other 22 lack a demonstrated semantic
-detection. No counts in this document can be added across inventories.
+downstream mutation only. Two have conditional timing examples.
+The remaining 20 lack a demonstrated semantic detection. No counts
+in this document can be added across inventories.
 
 ## Original native captures
 

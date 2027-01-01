@@ -5950,6 +5950,19 @@ reachable NULL leaves the result inconclusive. The
 [negative controls](ut/test_unwrap_guard.py) include a reversed sort
 which needs two input rows to expose.
 
+The [timing diagnostic](rbo_verifier/unwrap_timing.py) carries the
+original nullable fields to the result through aliases. All checked
+outputs must reach the result and none can feed a filter or sort key.
+It looks for a present NULL at a projection and a clean result on
+**both** sides when only returned rows are checked. Every reported
+effect must hold across all enabled choices of tied rows. A second
+solver query checks the same pattern on the proposed input. The output
+lists the sides that fail if each projection checks all its input.
+An example with both sides listed shows sensitivity to timing even
+when the early checks agree. The unrestricted verdict stays `UNKNOWN`.
+Any `--not-null` suggestion comes from a separate proof of the complete
+observation with that restriction.
+
 ### Checked DISTINCT keys
 
 A direct Unwrap can fail on a present NULL. The

@@ -42,6 +42,26 @@ class HistoricalMutationsTest(unittest.TestCase):
                 else:
                     validate_snapshot(case.after)
 
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_early_evaluation_needs_two_exclusions_and_a_confirmed_timing_input(self):
+        from offline.history.runner import run_case
+
+        trials = [case for case in cases() if case.expected == "TIMING_HAZARD"]
+        self.assertEqual({case.name for case in trials}, {"discarded-unwrap", "filtered-unwrap"})
+        for case in trials:
+            result = run_case(case, SOLVER, 5000)
+            self.assertEqual(result["outcome"], "TIMING_HAZARD")
+            example = result["unwrap_timing_example"]
+            values = [r["s"] for r in sorted(example["witness"]["items"], key=lambda r: r["id"])]
+            self.assertIsNone(values[-1])
+            if case.name == "discarded-unwrap":
+                self.assertEqual(len(values), 2)
+                self.assertIsNotNone(values[0])
+            for bad in (None, dict(example, witness={}), dict(example, eager_failure_sides=["before"]),
+                        dict(example, returned_failure_sides=["after"])):
+                self.assertEqual(classify(case, dict(result, unwrap_timing_example=bad)), "DOMAIN_EXCLUSION")
+            self.assertNotEqual(classify(case, dict(result, explicit={"status": "UNSUPPORTED"})), "TIMING_HAZARD")
+
     def test_no_inapplicable_shortcut_can_prove_the_injected_change(self):
         # The suite's fixed witnesses use no more than two slots per table.
         # Eight exceeds every group in these examples. The scalar premise

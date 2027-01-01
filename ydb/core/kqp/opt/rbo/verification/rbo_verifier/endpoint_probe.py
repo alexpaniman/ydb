@@ -13,7 +13,7 @@ from . import average_limits, bundle, conditional_proofs, decimal_probe
 from .aggregate_inputs import moment_requirements
 from .bounds import KeyRowBound, as_table_bounds, at_most_rows
 from .conditions import Condition, slot_status
-from .distinct_unwrap import stored_unwraps
+from .distinct_unwrap import present_columns
 from .ir import Filter, Project, ScalarSubplan, Scan
 from .moment_examples import compact_scan_example, initial_rounding_example
 from .restricted_proof import with_replay_bounds
@@ -132,11 +132,10 @@ def restricted_lookup_proof(pairs, bound):
 
 def restricted_unwrap_proof(pairs, bound):
     """Offer stored-column premises only when they prove the entire endpoint."""
-    columns = {field for pair in pairs for snapshot in pair for field in stored_unwraps(snapshot).values()}
-    if not columns:
-        return None
-    limits = as_table_bounds(bound)
-    return _prove_restriction(pairs, limits, replace(limits, not_null_columns=limits.not_null_columns | columns))
+    candidate = present_columns((snapshot for pair in pairs for snapshot in pair), bound)
+    if candidate is not None:
+        return _prove_restriction(pairs, as_table_bounds(bound), candidate)
+    return None
 
 
 def explain(pairs, bound):

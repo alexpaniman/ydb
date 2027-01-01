@@ -65,19 +65,21 @@ def ordering():
     source = scan(t)
     sort = Sort("sorted", source.id, (ascending("id"),), ONE, "undefined")
     unwrap = Project("result", sort.id, (Projection("v", col("s"), error_on_null=True),), True)
-    early = replace(unwrap, input=source.id, columns=(*unwrap.columns, Projection("id", col("id"))))
+    # Outside the result root the adapter requires a proof of totality.
+    # The diagnostic tests early evaluation without assuming it mandatory.
+    early = replace(unwrap, input=source.id, columns=(replace(unwrap.columns[0], require_total=True),
+                                                     Projection("id", col("id"))))
     yield Case("discarded-unwrap", "issue/62957/6", "Move Unwrap before the ordered limit",
                plan((t,), ("v",), source, sort, unwrap),
                plan((t,), ("v",), source, early, replace(sort, input=early.id)),
-               expected="OUTSIDE", rejection="error_on_null Project must be the result root")
+               expected="TIMING_HAZARD", error_side="after")
 
     keep = Filter("keep", source.id, Expr("exists", (col("s"),)))
     yield Case("filtered-unwrap", "ledger/H11", "Compute Unwrap before a NULL-rejecting filter",
                plan((t,), ("v",), source, keep, replace(unwrap, input=keep.id, ordered=False)),
                plan((t,), ("v",), source,
                     replace(early, ordered=False, columns=(*early.columns, Projection("s", col("s")))),
-                    replace(keep, input=early.id)), rows=1, expected="OUTSIDE",
-               rejection="error_on_null Project must be the result root")
+                    replace(keep, input=early.id)), rows=1, expected="TIMING_HAZARD", error_side="after")
 
     # The two consumers share the scan but need opposite orderings.
     low = replace(sort, id="low")
