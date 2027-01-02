@@ -295,6 +295,7 @@ class _Layout:
     required_keys: tuple[str, ...]
     rejected_keys: tuple[str, ...]
     prefixes: tuple[Step, ...]
+    constant_sort_keys: tuple[str, ...]
 
     def checks(self, other):
         for side, layout in (("before", self), ("after", other)):
@@ -304,6 +305,8 @@ class _Layout:
             yield step("required_join_keys", before=self.required_keys, after=other.required_keys)
         if self.rejected_keys or other.rejected_keys:
             yield step("rejected_null_pairs", before=self.rejected_keys, after=other.rejected_keys)
+        if self.constant_sort_keys or other.constant_sort_keys:
+            yield step("constant_sort_keys", before=self.constant_sort_keys, after=other.constant_sort_keys)
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +339,7 @@ class _Signature:
         self.normalize_keys = normalize_keys
         self.required_keys = []
         self.rejected_keys = []
+        self.constant_sort_keys = []
         self.seen = {}
         self.binding_ids = {}
         self.composite_joins = {}
@@ -614,6 +618,14 @@ class _Signature:
     def _sort(self, node, consumer):
         inputs, ports, site = consumer.inputs, consumer.ports, consumer.site
         keys = self.terms.order(node.order, inputs)
+        # A query-wide constant ties on every pair. Keep the key and
+        # comparator, including its position among the nonconstant keys.
+        fixed = [k.column for k in node.order if inputs[k.column] in self.terms.constants]
+        if fixed:
+            self.constant_sort_keys.extend(f"{node.id}.{column}" for column in fixed)
+            self.layouts.append((Sort, keys))
+            keys = tuple((v, replace(k, ascending=True, nulls_first=True) if v in self.terms.constants else k)
+                         for v, k in keys)
         if (node.phase == "undefined" and node.limit is None and not self.abstract_inputs
                 and not self.context.snapshot.plan.subplans and not self.terms.partial
                 and closed_single_pick(node.input, self.context.nodes, self.context.subplans_by_consumer) is not None):
@@ -732,7 +744,7 @@ class _Signature:
         outputs = tuple(columns[n] for n in plan.output)
         visits = self._join_order()
         layout = _Layout(tuple(self.layouts), tuple(self.required_keys), tuple(self.rejected_keys),
-                         tuple(self.removed_prefixes))
+                         tuple(self.removed_prefixes), tuple(self.constant_sort_keys))
         return _Graph(tuple(self.records), stream, outputs, frozenset(visits.items())), layout
 
 

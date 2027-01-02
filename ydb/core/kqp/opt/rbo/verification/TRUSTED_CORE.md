@@ -1532,6 +1532,14 @@ solver paths in [outcomes.py](rbo_verifier/outcomes.py).
 
 ### Comparing different sort keys
 
+For a Sort or TopSort, the [projection proof](rbo_verifier/projection_congruence.py)
+can ignore direction and NULL placement for an expression that is
+constant on all rows of a query. Its comparison ties every pair.
+Keep the expression, its comparator and its position, so that every
+other key still participates in order. A literal on a padded join
+port loses this property. The [tests](ut/test_projection_congruence.py)
+change both a fixed key and a visible key and replay a padded miss.
+
 A correlated lookup can be ordered by a field the final projection
 drops. For a sufficient proof, [carry the sort keys](rbo_verifier/terminal_order.py)
 in fresh columns through the private copy and slice chain. Compare the

@@ -53,6 +53,37 @@ class ProjectionCongruenceTest(unittest.TestCase):
     def plan(self, nodes, output):
         return Snapshot((self.table,), Plan(tuple(nodes), nodes[-1].id, tuple(output), ()))
 
+    def test_constant_sort_keys_keep_ties_and_reject_padding(self):
+        lookup = replace(self.table, name="lookup")
+        bound = TableRowBounds(2, {"lookup": 1})
+
+        def example(kind, *, reverse=False, reverse_visible=False):
+            scan = Scan("other", lookup.name, (ScanColumn("n", "fk"),), None, None)
+            item = Project("map", scan.id, (Projection("fk", col("fk")),
+                                           Projection("fixed", literal("Uint64", 7))), False)
+            join = Join("pairs", self.scan.id, item.id, kind, (JoinKey("n", "fk"),), literal("Bool", True))
+            keys = (SortOrder("fixed", not reverse, not reverse), SortOrder("v", not reverse_visible, True))
+            sort = Sort("sorted", join.id, keys, literal("Uint64", 1), "undefined")
+            plan = self.plan((self.scan, scan, item, join, sort), ("v",))
+            return replace(plan, tables=(self.table, lookup))
+
+        for kind, change, same in (("inner", {"reverse": True}, True), ("left", {"reverse": True}, False),
+                                   ("inner", {"reverse_visible": True}, False)):
+            with self.subTest(kind=kind, **change):
+                a, b = example(kind), example(kind, **change)
+                match = projection_match(ValidatedPlan(a), ValidatedPlan(b))
+                self.assertEqual(match is not None, same)
+                if same:
+                    self.assertIn("constant_sort_keys", {child.rule for child in match.check.children})
+                if SOLVER and kind == "left":
+                    data = {"t": [dict(v=i, n=i, m=1) for i in (1, 2)], "lookup": [dict(n=1, v=1, m=1)]}
+                    answer = replay_transformation_input(a, b, bound, SOLVER, data, observation_snapshot=a, timeout_ms=5000)
+                    self.assertEqual(answer.status, "COUNTEREXAMPLE", answer.reason)
+                elif SOLVER:
+                    problem = build_logical_kernel_problem_for_tests(a, b, bound, 5000)
+                    self.assertEqual(solve(problem, SOLVER, bound, 5000).status,
+                                     "VERIFIED_BOUNDED" if same else "COUNTEREXAMPLE")
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_only_a_total_unobserved_global_count_can_become_a_single_empty_row(self):
         source = Scan("source", "t", (ScanColumn("n", "k"),), None, None)
