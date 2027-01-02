@@ -310,6 +310,7 @@ class CompanionGroups:
     group: Aggregate
     shared_keys: frozenset[str]
     minimum_rows: tuple[int, int]
+    shared_outputs: frozenset[str] = frozenset()
 
 
 def companion_groups(plan, nodes, schemas) -> CompanionGroups | None:
@@ -416,4 +417,6 @@ def companion_groups(plan, nodes, schemas) -> CompanionGroups | None:
     if not any(fixed[0][k] != fixed[1][k] for k in fixed[0].keys() & fixed[1].keys()):
         return None
     shared_keys.update(k for k in fixed[0].keys() & fixed[1].keys() if fixed[0][k] == fixed[1][k])
-    return CompanionGroups(group, frozenset(shared_keys), tuple(2 if reject else 1 for reject in rejects_singleton))
+    shared_outputs = frozenset(name for name, (_, key) in joined.items() if key in shared_keys)
+    minima = tuple(2 if reject else 1 for reject in rejects_singleton)
+    return CompanionGroups(group, frozenset(shared_keys), minima, shared_outputs)

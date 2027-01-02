@@ -6,9 +6,10 @@ import unittest
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds, resolve_table_bounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_cardinality import CompanionGroups, companion_groups
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_order import matching_group_orders
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, Join, JoinKey, Limit, Plan,
-    Project, Projection, Scan, ScanColumn, Snapshot, Table, UniqueKey, VarianceStateType,
+    Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UniqueKey, VarianceStateType,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound, proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_empty import total_empty_results
@@ -50,6 +51,37 @@ def _months(*, left="gt", right="gt", right_key="rbucket", other=2):
 
 
 class CompanionGroupsTest(unittest.TestCase):
+    def test_two_values_of_the_sort_key_require_disjoint_pairs_only_on_a_shared_key(self):
+        def sorted_pair(**options):
+            base, _ = _months(**options)
+            plan = base.plan
+            for ascending in (True, False):
+                order = (SortOrder("lbucket", ascending, ascending),)
+                sort = Sort("sorted", plan.root, order, None, "undefined")
+                output = Plan((*plan.nodes, sort), sort.id, ("lbucket", "rbucket"), ())
+                yield ValidatedPlan(replace(base, plan=output))
+
+        for key, needed in (("rbucket", 4), (None, 3)):
+            with self.subTest(key=key):
+                a, b = sorted_pair(left=None, right=None, right_key=key)
+                check = matching_group_orders(a, b, needed - 1).check
+                self.assertEqual(check.rule, "constant_group_sort_keys")
+                self.assertEqual(dict(check.facts)["required_rows"], needed)
+                self.assertIsNone(matching_group_orders(a, b, needed))
+                if SOLVER:
+                    values = [(1, 1), (2, 1), (1, 2), (2, 2)][:needed]
+                    data = {"items": [{"bucket": k, "month": m, "v": 1} for k, m in values]}
+                    result = replay_transformation_input(a.snapshot, b.snapshot, needed, SOLVER, data,
+                                                          observation_snapshot=a.snapshot, timeout_ms=10000)
+                    self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+        a, b = sorted_pair()
+        self.assertIsNotNone(matching_group_orders(a, b, 7))
+        self.assertIsNone(matching_group_orders(a, b, 8))
+        per_bucket = resolve_table_bounds(10**12, [], a.snapshot.tables, key_row_bounds=["items:bucket=4"])
+        self.assertIsNone(matching_group_orders(a, b, per_bucket))
+        # Matching the same month twice can reuse a group and its rows.
+        self.assertIsNone(matching_group_orders(*sorted_pair(other=1), 7))
+
     def test_capacity_is_spent_separately_on_each_arm(self):
         for left, right, needed in (("gt", "gte", (2, 2)), ("gt", None, (2, 1)),
                                    ("fallback", "gt", (1, 2)), (None, None, (1, 1))):

@@ -269,6 +269,10 @@ class LogicalComparison:
         if match is not None:
             return self._root_proof(Method.SORT_LIMIT, match.observation, match.check)
 
+        from .group_order import matching_group_orders
+        if match := matching_group_orders(*roots, bound):
+            return self._root_proof(Method.PROJECTION, match.observation, match.check)
+
         from .lookup_reduction import matching_lookup_reductions
         if self.can_lift_bag_proof and matching_lookup_reductions(*self.inputs, bound):
             return self._input_proof(Method.LOOKUP_REDUCTION, "bag")

@@ -7780,6 +7780,16 @@ one of two strict filters can therefore lower the minimum from four rows
 to three. A cap of three then proves emptiness only for the original
 side. Both sides still need a separate check that evaluation cannot fail.
 
+The [terminal order check](rbo_verifier/group_order.py) uses a global
+cap on the grouped input. A second result row needs at least one more
+group, since each arm emits at most one row per group. Two distinct
+values of a shared integer grouping field need two disjoint pairs.
+For example, if each group needs two rows, the shared field must be
+constant below eight input rows. A cap per value cannot justify that
+claim. Only the direction and NULL placement on constant fields can be
+aligned. The complete comparison then still has to match the operator
+graphs, including every reduction and visit choice.
+
 ### Finite key domains and Decimal totals across joins
 
 The symbolic database and the algebraic proof both bound a base table by
