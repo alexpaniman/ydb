@@ -52,6 +52,39 @@ def _months(*, left="gt", right="gt", right_key="rbucket", other=2):
 
 
 class CompanionGroupsTest(unittest.TestCase):
+    def test_merge_of_split_counts_preserves_the_singleton_tie(self):
+        from .test_logical_congruence import split_distinct_pair
+
+        def sorted_pair(nullable, key="n"):
+            _, split = split_distinct_pair(True, average=True, source_type="Int16")
+            table, = split.tables
+            k, x, v = table.columns
+            table = replace(table, columns=(k, replace(x, nullable=nullable), v))
+            for ascending in (False, True):
+                by_count = Sort("sorted", split.plan.root, (SortOrder(key, ascending, ascending),), None, "undefined")
+                plan = replace(split.plan, nodes=(*split.plan.nodes, by_count), root=by_count.id)
+                yield replace(split, tables=(table,), plan=plan)
+
+        for nullable in (False, True):
+            a, b = sorted_pair(nullable)
+            roots = (ValidatedPlan(a), ValidatedPlan(b))
+            tied = matching_group_orders(*roots, 2)
+            if nullable:
+                self.assertIsNone(tied)
+            else:
+                self.assertEqual(dict(tied.check.facts)["reason"], "singleton_counts")
+            self.assertIsNone(matching_group_orders(*roots, 3))
+            self.assertEqual(witness_sample((a, b), 10**18), 3)
+            if SOLVER:
+                data = [{"k": 1, "x": 1, "v": 1}, {"k": 2, "x": None if nullable else 1, "v": 1}]
+                if not nullable:
+                    data.append({"k": 1, "x": 2, "v": 1})
+                result = replay_transformation_input(a, b, len(data), SOLVER, {"t": data}, observation_snapshot=a)
+                self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+        # A copied group key is not a count. Two groups can already differ.
+        pair = tuple(map(ValidatedPlan, sorted_pair(False, "k")))
+        self.assertIsNone(matching_group_orders(*pair, 2))
+
     def test_two_counts_differ_only_with_a_third_row_or_a_missing_value(self):
         def sorted_pair(nullable, distinct):
             fields = (Column("k", "Int32", False), Column("v", "Int64", nullable))

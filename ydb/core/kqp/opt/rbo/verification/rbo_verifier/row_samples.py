@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 
 from .bounds import RowBound, at_most_rows, cap_table_rows, default_rows, table_rows
+from .group_cardinality import sorted_group
 from .ir import (
     Aggregate, Filter, Join, Limit, Project, Scan, Snapshot, Sort, UnionAll, _conjuncts, expression_columns,
     plan_node_inputs,
@@ -275,11 +276,13 @@ def terminal_sort(snapshot):
 
 
 def _count_order(snapshot):
-    """Compare directions on grouped counts without relying on column names."""
+    """A final Uint64 SUM can be merging counts. Try three rows even then."""
     node = terminal_sort(snapshot)
-    if node is not None and isinstance(group := snapshot.plan.node_map()[node.input], Aggregate) and group.keys:
-        counts = {t.output for t in group.aggregates if t.function == "count"}
-        return tuple((i, k.ascending) for i, k in enumerate(node.order) if k.column in counts)
+    if node is not None and (source := sorted_group(snapshot.plan.node_map(), node)):
+        group, fields = source
+        counts = {t.output for t in group.aggregates if t.function == "count"
+                  or group.phase == "final" and t.function == "sum" and t.output_type == "Uint64"}
+        return tuple((i, k.ascending) for i, k in enumerate(node.order) if fields[i] in counts)
     return ()
 
 

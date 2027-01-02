@@ -7882,11 +7882,16 @@ claim. Only the direction and NULL placement on constant fields can be
 aligned. The complete comparison then still has to match the operator
 graphs, including every reduction and visit choice.
 
-For a sort directly over a keyed aggregate, two different counts of
+For a sort over a keyed aggregate, two different counts of
 required arguments need at least three input rows. With two groups
 and only two rows each group has one occurrence. Its count is one
 even with `DISTINCT`. A nullable argument can already give zero and
-one on singleton groups. The [tests](ut/test_companion_groups.py)
+one on singleton groups. Follow a copied count through a projection.
+For a split group the [arm check](rbo_verifier/split_aggregate_inputs.py)
+must recover one producer for that count on the common input. Use that
+input to bound the number of contributors. Keep the original arms and
+all their evaluation choices in the final graph comparison. A final
+Uint64 sum alone is only a search hint. The [tests](ut/test_companion_groups.py)
 replay each of those boundaries. A change to the sort direction on
 a count suggests three input rows for witness search.
 

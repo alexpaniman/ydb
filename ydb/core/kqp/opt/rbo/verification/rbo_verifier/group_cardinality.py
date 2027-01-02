@@ -11,6 +11,19 @@ from .join import Payload, shape
 from .types import DOUBLE, INTEGER_TYPES, integer_bounds
 
 
+def sorted_group(nodes, sort: Sort):
+    """Resolve each bare sort field to a group output through one projection."""
+    group = nodes[sort.input]
+    fields = tuple(key.column for key in sort.order)
+    if isinstance(group, Project) and not group.logical_window:
+        copies = {p.output: p.expression.column for p in group.columns if p.expression.kind == "column"}
+        fields = tuple(copies.get(k) for k in fields)
+        group = nodes[group.input]
+    if isinstance(group, Aggregate) and group.keys and not group.distinct_all:
+        return group, fields
+    return None
+
+
 def trace_group_input(nodes, input_id, keys):
     """Follow fixed fields through aliases and non-expanding operators."""
     fixed = set(keys)

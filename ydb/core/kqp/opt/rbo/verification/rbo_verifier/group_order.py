@@ -5,10 +5,11 @@ from dataclasses import replace
 from .analysis import ValidatedPlan
 from .bounds import RowBound
 from .evidence import ObservationMatch, step
-from .group_cardinality import companion_groups
+from .group_cardinality import companion_groups, sorted_group
 from .ir import Aggregate, Filter, Join, Limit, Project, SnapshotError, Sort
 from .logical_algebra import input_cardinality_bound
 from .projection_congruence import projection_match
+from .split_aggregate_inputs import collapse_for_bag_proof
 
 
 def _terminal(plan: ValidatedPlan) -> Sort | None:
@@ -18,8 +19,36 @@ def _terminal(plan: ValidatedPlan) -> Sort | None:
     node = nodes[plan.snapshot.plan.root]
     while isinstance(node, (Project, Filter, Limit)):
         node = nodes[node.input]
-    if isinstance(node, Sort) and node.phase == "undefined" and isinstance(nodes[node.input], (Aggregate, Join)):
+    if isinstance(node, Sort) and node.phase == "undefined" and isinstance(nodes[node.input], (Aggregate, Join, Project)):
         return node
+    return None
+
+
+def _count_source(plan: ValidatedPlan, sort: Sort, changed):
+    """Trace count aliases to the complete bag supporting the group keys.
+
+    The split checker proves that each count receives exactly its own
+    inputs. Here we only inspect those counts. The original arms and
+    every merge, unwrap and rounding choice stay in the comparison.
+    """
+    source = sorted_group(plan.snapshot.plan.node_map(), sort)
+    if source is None:
+        return None
+    if source[0].phase == "final":
+        if plan.snapshot.plan.subplans:
+            return None
+        plan = collapse_for_bag_proof(plan)
+        if plan is None or not (source := sorted_group(plan.snapshot.plan.node_map(), sort)):
+            return None
+    group, fields = source
+    if group.phase != "undefined":
+        return None
+    # Two groups need two rows. With exactly two each COUNT of a
+    # required value is one, even if the argument is DISTINCT.
+    counted = {t.output for t in group.aggregates if t.function == "count"
+               and t.state is None and not t.unwrap and not plan.schemas[group.input][t.input].nullable}
+    if all(field in counted for key, field in zip(sort.order, fields, strict=True) if key.column in changed):
+        return plan, group, 3, "singleton_counts"
     return None
 
 
@@ -27,25 +56,16 @@ def _minimum_rows(before, sort, changed):
     """Return a producer and a necessary *global* number of input rows."""
     plan = before.snapshot.plan
     nodes = plan.node_map()
-    group = nodes[sort.input]
-    if isinstance(group, Aggregate):
-        if group.phase != "undefined" or not group.keys or group.distinct_all:
-            return None
-        # Two groups need two rows. With exactly two each COUNT of a
-        # required value is one, even if the argument is DISTINCT.
-        counted = {t.output for t in group.aggregates if t.function == "count"
-                   and t.state is None and not t.unwrap and not before.schemas[group.input][t.input].nullable}
-        if not changed <= counted:
-            return None
-        return group, 3, "singleton_counts"
+    if not isinstance(nodes[sort.input], Join):
+        return _count_source(before, sort, changed)
 
     pair = companion_groups(plan, nodes, before.schemas)
     if pair is None:
         return None
     per_pair = sum(pair.minimum_rows)
     if changed <= pair.shared_outputs:
-        return pair.group, 2 * per_pair, "disjoint_pairs"
-    return pair.group, per_pair + min(pair.minimum_rows), "additional_group"
+        return before, pair.group, 2 * per_pair, "disjoint_pairs"
+    return before, pair.group, per_pair + min(pair.minimum_rows), "additional_group"
 
 
 def matching_group_orders(before: ValidatedPlan, after: ValidatedPlan, bound: RowBound) -> ObservationMatch | None:
@@ -70,8 +90,8 @@ def matching_group_orders(before: ValidatedPlan, after: ValidatedPlan, bound: Ro
     minimum = _minimum_rows(before, left, changed)
     if minimum is None:
         return None
-    group, needed, reason = minimum
-    rows = input_cardinality_bound(snapshot, group.input, bound, before.schemas)
+    source, group, needed, reason = minimum
+    rows = input_cardinality_bound(source.snapshot, group.input, bound, source.schemas)
     if rows is None or rows >= needed:
         return None
 
