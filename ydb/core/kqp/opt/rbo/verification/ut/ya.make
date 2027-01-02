@@ -39,6 +39,7 @@ TEST_SRCS(
     test_peer_selection.py
     test_lookup_reduction.py
     test_lookup_samples.py
+    test_rank_cardinality.py
     test_repeated_input.py
     test_row_cardinality.py
     test_row_lifting.py

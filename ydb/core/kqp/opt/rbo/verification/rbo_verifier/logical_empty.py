@@ -8,6 +8,7 @@ from .group_cardinality import scan_source
 from .ir import Aggregate, Filter, Join, Limit, MarkJoin, Project, Sort, UnionAll, _conjuncts
 from .logical_algebra import result_signature
 from .logical_terms import OutsideAlgebra
+from .rank_cardinality import missing_rank_peer
 from .types import BOOL, INTEGER_TYPES, STRING_TYPES
 
 
@@ -70,6 +71,7 @@ def _empty_on_success(plan, bound) -> bool:
         return False
     nodes = snapshot.plan.node_map()
     tables = snapshot.table_map()
+    ranked = any(isinstance(n, Project) and n.logical_window for n in nodes.values())
     required = defaultdict(set)
     pending, seen = [snapshot.plan.root], set()
     while pending:
@@ -79,6 +81,8 @@ def _empty_on_success(plan, bound) -> bool:
         seen.add(name)
         node = nodes[name]
         if isinstance(node, Join):
+            if ranked and missing_rank_peer(plan, nodes, node, bound):
+                return True
             # A padded output can exist without any row on the opposite side.
             layout = join.shape(node.kind)
             if layout.right is not join.Retain.UNMATCHED:

@@ -1417,6 +1417,22 @@ It cannot produce a row with at most two dates. A third branch using
 a different field or contributing only on an optional join port does
 not justify this argument.
 
+An inner self-join can also require more [distinct ranks](rbo_verifier/rank_cardinality.py)
+in a partition than there are ordering tuples. Follow aliases of a shared
+logical `RANK` or `DENSE_RANK`, requiring the complete partition on both
+links. If the central rank is `r`, an equality `r + a = s + b` requires the
+rank `r + (a − b)`. Count distinct offsets, including zero, modulo `2^64`.
+For example, a predecessor and a successor require three ranks. Two
+order values may give ranks 1 and 3, so the distance alone proves nothing.
+
+Each ordering tuple must be copied from one row on one unpadded scan
+port. Two aliases of the same table can supply different rows. Require
+a repeatable window input, including order independence of reductions.
+The [tests](ut/test_rank_cardinality.py) cover ties, independent scan
+ports, omitted partition keys, outer joins and `ROW_NUMBER`. A mixed
+ORDER BY tuple, row numbering, or an optional neighbor cannot supply
+this argument.
+
 An equality on a UNION ALL column also excludes every arm if each arm
 projects a different literal from the required one. Check each arm's
 actual port and require identical integer, Boolean or string types.

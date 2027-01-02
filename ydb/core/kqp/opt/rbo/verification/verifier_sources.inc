@@ -109,6 +109,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/products.py
     rbo_verifier/project_evaluation.py
     rbo_verifier/projection_congruence.py
+    rbo_verifier/rank_cardinality.py
     rbo_verifier/reduction_projection.py
     rbo_verifier/reference.py
     rbo_verifier/regexp.py
