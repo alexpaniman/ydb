@@ -7,10 +7,11 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan,
-    ScanColumn, Snapshot, SortOrder, Table, UnionAll, UnionInput,
+    ScanColumn, Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import signature_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_empty import total_empty_results
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_union import filtered_union_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, replay_transformation_input, solve,
 )
@@ -79,6 +80,58 @@ def _branches(*, last=3, field="x", optional=False, computed=False, disjunction=
     if empty:
         nodes.append(Filter("empty", "all", replace(_TRUE, value=False)))
     return Snapshot((table,), Plan(tuple(nodes), nodes[-1].id, ("akey",), ()))
+
+
+class RetainedUnionTest(unittest.TestCase):
+    @staticmethod
+    def changed(source, port):
+        def edit(node):
+            if node.id == f"arm{port}":
+                return replace(node, columns=tuple(
+                    replace(c, expression=_literal(17)) if c.output == "x" else c for c in node.columns))
+            return node
+
+        return replace(source, plan=replace(source.plan, nodes=tuple(map(edit, source.plan.nodes))))
+
+    def compare(self, a, b, same):
+        for pair in ((a, b), (b, a)):
+            match = filtered_union_match(*map(ValidatedPlan, pair))
+            self.assertEqual(match is not None, same)
+            if same:
+                self.assertEqual(match.check.rule, "same_retained_arms")
+        if SOLVER:
+            raw = build_logical_kernel_problem_for_tests(a, b, 1, 5000)
+            self.assertIsNone(raw.proof_method)
+            self.assertEqual(solve(raw, SOLVER, 1, 5000).status, "VERIFIED_BOUNDED" if same else "COUNTEREXAMPLE")
+
+    def test_change_only_a_rejected_port(self):
+        for tags, port, same, options in (
+            ("ws", 1, True, {}), ("wss", 2, True, {}), ("wws", 2, True, {}),
+            ("wws", 0, False, {}), ("sw", 0, False, {"swap": True}), ("ws", 1, False, {"disjunction": True}),
+        ):
+            with self.subTest(tags=tags, port=port, **options):
+                plan = _tagged(tags, **options)
+                self.compare(plan, self.changed(plan, port), same)
+
+    def test_top_sort_accepts_the_same_surviving_bag(self):
+        source = _tagged("ws")
+        limit = Expr("literal", result_type="Uint64", nullable=False, value=1)
+        top = Sort("top", source.plan.root, (SortOrder("value", True, True),), limit, "undefined")
+        plan = replace(source, plan=replace(source.plan, nodes=(*source.plan.nodes, top), root=top.id))
+        self.compare(plan, self.changed(plan, 1), True)
+
+    def test_second_reader_can_see_the_changed_rows(self):
+        source = _tagged("ws")
+        all_values = Project("raw", "all", (Projection("raw", _col("value")),), False)
+        combined = Join("pairs", "keep", "raw", "cross", (), _TRUE)
+        nodes = (*source.plan.nodes, all_values, combined)
+        plan = replace(source, plan=Plan(nodes, combined.id, ("raw",), ()))
+        self.compare(plan, self.changed(plan, 1), False)
+
+    def test_retain_guards_and_stop_at_other_consumers(self):
+        for options in (dict(fail=True), dict(count=True)):
+            plan = _tagged("ws", **options)
+            self.assertIsNone(filtered_union_match(ValidatedPlan(plan), ValidatedPlan(self.changed(plan, 1))))
 
 
 class EmptySelectionTest(unittest.TestCase):

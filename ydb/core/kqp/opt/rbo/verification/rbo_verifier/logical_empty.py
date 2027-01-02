@@ -14,11 +14,9 @@ from .rank_cardinality import missing_rank_peer
 from .types import BOOL, INTEGER_TYPES, STRING_TYPES
 
 
-def _excludes_all_arms(where: Filter, nodes) -> bool:
-    """A required tag must match the literal at a UNION ALL input port."""
-    union = nodes[where.input]
-    if not isinstance(union, UnionAll):
-        return False
+def excluded_union_inputs(where: Filter, union: UnionAll, nodes) -> frozenset[int]:
+    """A required tag must match the literal at the actual UNION ALL port."""
+    excluded = set()
     for term in _conjuncts(where.predicate):
         if term.kind != "eq" or term.null_safe:
             continue
@@ -29,18 +27,15 @@ def _excludes_all_arms(where: Filter, nodes) -> bool:
                 or literal.result_type not in INTEGER_TYPES | STRING_TYPES | {BOOL}):
             continue
         position = union.output.index(column.column)
-        for arm in union.inputs:
+        for i, arm in enumerate(union.inputs):
             source = nodes[arm.node]
-            if not isinstance(source, Project):
-                break
-            name = arm.columns[position]
-            tag = next((p.expression for p in source.columns if p.output == name), None)
-            if (tag is None or tag.kind != "literal" or tag.result_type != literal.result_type
-                    or tag.value == literal.value):
-                break
-        else:
-            return True
-    return False
+            if isinstance(source, Project):
+                name = arm.columns[position]
+                tag = next((p.expression for p in source.columns if p.output == name), None)
+                if (tag is not None and tag.kind == "literal" and tag.result_type == literal.result_type
+                        and tag.value != literal.value):
+                    excluded.add(i)
+    return frozenset(excluded)
 
 
 def _missing_companion(plan, nodes, bound) -> Step | None:
@@ -116,7 +111,8 @@ def _empty_on_success(plan, bound) -> Step | None:
                 test = node.predicate
                 if test.kind == "literal" and test.value is False:
                     return step("always_false_filter", node=node.id)
-                if _excludes_all_arms(node, nodes):
+                source = nodes[node.input]
+                if isinstance(source, UnionAll) and len(excluded_union_inputs(node, source, nodes)) == len(source.inputs):
                     return step("absent_union_tag", node=node.id, union=node.input)
                 for origin, value in integer_requirements(plan, nodes, node):
                     table = tables[origin[0]]

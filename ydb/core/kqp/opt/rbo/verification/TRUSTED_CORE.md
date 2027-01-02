@@ -1508,6 +1508,16 @@ result signature can separately establish totality. In particular LIMIT 0 does n
 discharge a possible scalar cardinality error. The CLI separately warns
 about execution risks of LIMIT 0 outside the captured logical model.
 
+When only some inputs are excluded, [compare the retained arms](rbo_verifier/logical_union.py)
+of an unordered UNION ALL. Its only reader must be the rejecting filter.
+Require total computations throughout the plan. Above the union, admit
+only maps, filters, joins and sorts. They preserve bag equality and can
+choose the same order within each tie. Retain the actual filter and each
+surviving input in port order, including repeated ports. For a single
+survivor, copy its mapped fields. Revalidate every retained schema, keep
+the consumers of shared reductions and compare the complete surviving
+graphs with their original aggregate traits.
+
 For example, if both plans can return either `a` or `b` on tied inputs,
 comparing an execution that returns `a` to one that returns `b` finds a
 difference. Both sets are still equal. This distinction governs the
