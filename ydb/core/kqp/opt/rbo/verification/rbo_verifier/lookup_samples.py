@@ -13,7 +13,7 @@ from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_dea
 from .deviation_samples import deviation_inputs
 from .errors import VerificationError
 from .floating_replay import REPEATED_MEAN_INPUT
-from .ir import Aggregate, Join, Scan, Snapshot
+from .ir import Aggregate, Filter, Join, Scan, Snapshot, _conjuncts
 from .lookup_inputs import Field, Inputs, collect
 from .problem import Result
 from .row_samples import terminal_sort
@@ -245,10 +245,52 @@ def _null_order_change(pair):
             and any(isinstance(n, Aggregate) and n.keys for s in pair for n in s.plan.nodes))
 
 
+def _date_probe(pair):
+    """Look for aggregates over dates split between two parts of a range."""
+    for snapshot in pair:
+        nodes = snapshot.plan.nodes
+        if not any(isinstance(n, Aggregate) for n in nodes):
+            continue
+        if any(x.kind == "text_call" and x.fingerprint == "ParseDate"
+               for n in nodes if isinstance(n, Filter) for term in _conjuncts(n.predicate)
+               if term.kind in {"lt", "lte", "gt", "gte"} for x in term.args):
+            return True
+    return False
+
+
+def _dated_pairs(inputs: Inputs, other: Snapshot):
+    """Supply facts at both endpoints and cross just one changed cutoff."""
+    dates = [(field, span) for field, span in inputs.ranges.items() if span.parsed and span.high - span.low >= 2]
+    if not dates:
+        return
+    ranges = collect(other).ranges
+    base = inputs.defaults()
+    for axis, span in dates:
+        name, day = axis
+        key = inputs.tables[name].primary_key
+        if not key or len(key) != 1 or (name, key[0]) not in inputs.links:
+            continue
+        pair = [{**base[name], day: span.encode(v)} for v in (span.low, span.high - 1)]
+        for field, cut in inputs.ranges.items():
+            if cut == ranges.get(field):
+                continue
+            table, column = field
+            for index, edge in enumerate((cut.low - 1, cut.high)):
+                value = cut.encode(edge)
+                if value is None:
+                    continue
+                data = _linked_copies(inputs, base, (name, key[0]), pair)
+                if field == axis:
+                    data[name][index][day] = value
+                else:
+                    data[table] = [{**r, column: value} for r in data[table]]
+                yield data
+
+
 def has_aggregate_probe(pair, bound: RowBound) -> bool:
     rows = default_rows(bound)
     return (rows >= 2 and all(isinstance(s, Snapshot) for s in pair)
-            and (any(_repeated_metric(s, rows) for s in pair) or _null_order_change(pair)))
+            and (any(_repeated_metric(s, rows) for s in pair) or _null_order_change(pair) or _date_probe(pair)))
 
 
 def _ordered_groups(snapshot, inputs: Inputs):
@@ -273,36 +315,19 @@ def _ordered_groups(snapshot, inputs: Inputs):
                         yield {**data, name: [{**first, column: None}, second]}
 
 
-def _suggest(snapshot, other, bound, changed_keys, order_changed):
-    reads = [s.table for s in snapshot.plan.nodes if isinstance(s, Scan)]
-    repeated = 2 <= len(set(reads)) < len(reads)
-    if not (order_changed or repeated or _repeated_metric(snapshot, default_rows(bound))):
-        return
-    inputs = collect(snapshot)
-    changed = {inputs.sources[c] for c in changed_keys if c in inputs.sources}
-    for data in deviation_inputs(snapshot, other, inputs, changed):
-        if sample := inputs.sample(bound, data):
-            yield sample
-    if order_changed:
-        for data in _ordered_groups(snapshot, inputs):
-            if sample := inputs.sample(bound, data):
-                yield sample
+def _distinct_inputs(snapshot, inputs: Inputs, rows):
     keyed_means = {inputs.sources[t.input] for g in snapshot.plan.nodes if isinstance(g, Aggregate)
                    for t in g.aggregates if t.distinct and t.function == "avg"
                    and t.input in g.keys and t.input in inputs.sources}
     for function, metric in sorted(inputs.distinct):
-        if function == "avg" and default_rows(bound) < 3:
+        if function == "avg" and rows < 3:
             continue
         if function == "avg" and metric in keyed_means:
-            for data in _equal_mean_inputs(inputs, metric):
-                if sample := inputs.sample(bound, data):
-                    yield sample
-        for data in _duplicate_inputs(inputs, metric, mean=function == "avg"):
-            if sample := inputs.sample(bound, data):
-                yield sample
-    for data in union_inputs(snapshot, other, inputs, changed):
-        if sample := inputs.sample(bound, data):
-            yield sample
+            yield from _equal_mean_inputs(inputs, metric)
+        yield from _duplicate_inputs(inputs, metric, mean=function == "avg")
+
+
+def _neighboring_groups(inputs: Inputs, changed, rows):
     for name in sorted(inputs.tests):
         table = inputs.tables[name]
         if inputs.reads[name] < 2 or not table.primary_key or len(table.primary_key) != 1:
@@ -312,7 +337,7 @@ def _suggest(snapshot, other, bound, changed_keys, order_changed):
             refs[target].add(key)
         measures = sorted(m for m in inputs.metrics if m[0] in refs)
         for groups in _groups(table, inputs.tests[name]):
-            if len(groups) > default_rows(bound):
+            if len(groups) > rows:
                 continue
             for metric in measures:
                 data = _populate(inputs, name, refs, groups, metric)
@@ -321,11 +346,18 @@ def _suggest(snapshot, other, bound, changed_keys, order_changed):
                 # Spend extra probes on the smallest complete test for
                 # a group with both a predecessor and a successor.
                 if changed and len(groups) == 3:
-                    for alternative in _extra_lookup(inputs, data, refs, changed):
-                        if sample := inputs.sample(bound, alternative):
-                            yield sample
-                if sample := inputs.sample(bound, data):
-                    yield sample
+                    yield from _extra_lookup(inputs, data, refs, changed)
+                yield data
+
+
+def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed):
+    yield from deviation_inputs(snapshot, other, inputs, changed)
+    if order_changed:
+        yield from _ordered_groups(snapshot, inputs)
+    yield from _dated_pairs(inputs, other)
+    yield from _distinct_inputs(snapshot, inputs, rows)
+    yield from union_inputs(snapshot, other, inputs, changed)
+    yield from _neighboring_groups(inputs, changed, rows)
 
 
 def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
@@ -339,12 +371,21 @@ def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
     def keys(side):
         return {k for node in side.plan.nodes if isinstance(node, Join) for k in node.keys}
 
-    changed = {c for edge in keys(pair[0]) ^ keys(pair[1]) for c in (edge.left, edge.right)}
+    changed_keys = {c for edge in keys(pair[0]) ^ keys(pair[1]) for c in (edge.left, edge.right)}
     order_changed = _null_order_change(pair)
+    dates = _date_probe(pair)
+    rows = default_rows(bound)
     seen = []
     for side, other in (pair, pair[::-1]):
-        for candidate in _suggest(side, other, bound, changed, order_changed):
-            if candidate not in seen:
+        reads = [s.table for s in side.plan.nodes if isinstance(s, Scan)]
+        repeated = 2 <= len(set(reads)) < len(reads)
+        if not (dates or order_changed or repeated or _repeated_metric(side, rows)):
+            continue
+        inputs = collect(side)
+        changed = {inputs.sources[c] for c in changed_keys if c in inputs.sources}
+        for data in _suggest(side, other, inputs, changed, rows, order_changed):
+            candidate = inputs.sample(bound, data)
+            if candidate is not None and candidate not in seen:
                 yield candidate
                 seen.append(candidate)
                 if len(seen) == _MAX_SAMPLES:

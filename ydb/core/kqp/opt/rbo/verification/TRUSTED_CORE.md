@@ -5846,8 +5846,13 @@ neighbors. To test a changed lookup key, add an unreferenced row
 that might multiply the result. To test a changed grouping field,
 add a different value and a fourth fact referencing it.
 
-For integer inequalities, intersect the literal bounds and suggest a
-value in that range. A directly requested value takes precedence.
+For integer, same-scale Decimal and parsed date inequalities, intersect
+the literal bounds and suggest a value in that range. A directly
+requested value takes precedence. For a changed filter, try two dates
+at opposite ends of the interval. Vary one field across a changed
+cutoff and keep the facts linked to the dates. With visible composite
+keys, vary one key field and copy each neighboring row needed for its
+match.
 With a supplied database and at least three input slots the binary64
 replay can try the integer mean equations first. This avoids spending
 the discovery budget on arbitrary interpretations of arithmetic over
@@ -5879,6 +5884,8 @@ try the two groups named by the filters. An edit within one branch can
 matter even when every other branch is empty. Try a partial match on a
 composite key or a reference to a filtered-out row. Above the union,
 try a NULL grouping key or two branches with different groups or amounts.
+When both branches recur, try amounts that increase between the two
+periods in one branch and decrease in the other.
 Column aliases, node identity and the apparent location of an edit only
 guide the search. The [union tests](ut/test_union_samples.py) check those
 probes against the row evaluator, including changed NULL policies and

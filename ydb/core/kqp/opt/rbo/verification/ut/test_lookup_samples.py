@@ -102,6 +102,46 @@ def _means(metric):
 
 
 class LookupSamplesTest(unittest.TestCase):
+    def test_straddle_a_lifted_date_or_price_filter_with_two_related_facts(self):
+        source, _ = _means("bid")
+        r, q, allowed, link, group = source.plan.nodes
+        regions, quotes = source.tables
+        key, zone, price = regions.columns
+        regions = replace(regions, columns=(key, replace(zone, type="Utf8"), price))
+        date = Expr("text_call", (Expr("column", column="zone"),), result_type="Date",
+                    nullable=True, fingerprint="ParseDate")
+
+        def lifted(dtype, value):
+            point = Expr("literal", result_type=dtype, value=value, nullable=False)
+            missing = Expr("null", result_type=dtype, nullable=True)
+            return Expr("if", (_TRUE, point, missing), result_type=dtype, nullable=True)
+
+        low = Expr("lte", (lifted("Date", 1), date))
+        high = Expr("lt", (date, lifted("Date", 4)))
+        cutoff = lifted("Decimal(35,2)", decimal.Literal(decimal.FINITE, 99))
+        paid = Expr("gte", (Expr("column", column="price"), cutoff))
+        dates = Expr("and", (low, high))
+        count = AggregateTrait("bid", "count", "n", "Uint64", False, False, False)
+        total = replace(group, aggregates=(count,))
+
+        def plan(test):
+            nodes = (r, q, replace(allowed, predicate=test), link, total)
+            return Snapshot((regions, quotes), Plan(nodes, total.id, ("n",), ()))
+
+        a = plan(Expr("and", (dates, paid)))
+        for condition, days, amount in ((paid, ["1970-01-01", "1970-01-04"], 100),
+                                        (dates, ["1970-01-02", "1970-01-04"], 98)):
+            b = plan(condition)
+            sample = next(lookup_samples((a, b), 2))
+            self.assertEqual([r["zone"] for r in sample.tables["regions"]], days)
+            self.assertEqual([r["amount"] for r in sample.tables["regions"]], [amount, amount])
+            self.assertEqual([r["region"] for r in sample.tables["quotes"]], [1, 2])
+            self.assertFalse(list(lookup_samples((a, b), TableRowBounds(2, {"quotes": 1}))))
+            self.assertFalse(list(lookup_samples((a, a), 2)))
+            if SOLVER:
+                check = replay_transformation_input(a, b, sample.bound, SOLVER, sample.tables, observation_snapshot=a)
+                self.assertEqual(check.status, "COUNTEREXAMPLE", check.reason)
+
     def test_scaled_filters_and_nullable_amount_at_a_duplicate_sensitive_group(self):
         def guarded(snapshot):
             r, q, allowed, link, group = snapshot.plan.nodes

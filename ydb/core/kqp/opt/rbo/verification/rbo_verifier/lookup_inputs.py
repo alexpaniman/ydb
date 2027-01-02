@@ -13,8 +13,8 @@ from . import decimal
 from .bounds import RowBound, at_most_rows, cap_table_rows, table_rows
 from .input_binding import TableData
 from .ir import Aggregate, Expr, Filter, Join, MarkJoin, Project, Scan, Snapshot, Table, UnionAll, _conjuncts, _disjuncts
-from .predicate_facts import integer_comparison_interval, integer_cut
-from .types import BOOL, INTEGER_TYPES, MAX_DATE, STRING_TYPES, valid_numeric_payload
+from .predicate_facts import integer_cut
+from .types import BOOL, INTEGER_TYPES, MAX_DATE, STRING_TYPES, integer_bounds, valid_numeric_payload
 
 
 @dataclass(frozen=True)
@@ -23,18 +23,33 @@ class Sample:
     tables: TableData
 
 
+def _unlift(expr: Expr):
+    if expr.kind == "if" and expr.args[0].kind == "literal" and expr.args[0].value is True:
+        return expr.args[1]
+    return expr
+
+
+def _parsed_date(expr: Expr):
+    if expr.kind == "text_call" and expr.fingerprint == "ParseDate" and expr.args[0].kind == "column":
+        return expr.args[0].column
+    return None
+
+
+def _iso_day(day: int):
+    return (date(1970, 1, 1) + timedelta(days=day)).isoformat()
+
+
 def _literal(test: Expr, sources):
     """Suggest one stored value satisfying an equality or membership test."""
     if test.kind not in ("eq", "in") or len(test.args) < 2:
         return None
-    key, value = test.args[:2]
+    key, value = map(_unlift, test.args[:2])
     if test.kind == "eq" and key.kind == "literal":
         key, value = value, key
-    if (key.kind == "text_call" and key.fingerprint == "ParseDate" and len(key.args) == 1
-            and key.args[0].kind == "column" and key.args[0].column in sources
+    if ((day := _parsed_date(key)) in sources
             and value.kind == "literal" and value.result_type == "Date"
             and type(value.value) is int and 0 <= value.value < MAX_DATE):
-        return sources[key.args[0].column], (date(1970, 1, 1) + timedelta(days=value.value)).isoformat()
+        return sources[day], _iso_day(value.value)
     if (key.kind == "column" and value.kind == "literal" and type(value.value) in (str, int)
             and key.column in sources):
         return sources[key.column], value.value
@@ -54,28 +69,54 @@ def _assignments(expr, sources):
             yield table, tuple(sorted(assignment.items()))
 
 
+@dataclass(frozen=True)
+class Interval:
+    """Half-open range of integer, scaled Decimal or parsed day candidates."""
+
+    low: int
+    high: int
+    parsed: bool = False
+
+    def encode(self, value: int):
+        if self.parsed:
+            return _iso_day(value) if 0 <= value < MAX_DATE else None
+        return value
+
+    def intersect(self, other):
+        return Interval(max(self.low, other.low), min(self.high, other.high), self.parsed)
+
+
 def _range(test, sources, tables):
-    """Suggest a stored integer or scaled Decimal inside a literal filter."""
+    """Recognize filters with one literal cutoff, including lifted constants."""
     if test.kind not in ("lt", "lte", "gt", "gte"):
         return None
     test = integer_cut(test)
-    left, right = test.args
+    left, right = map(_unlift, test.args)
     reverse = left.kind == "literal"
     key, value = (right, left) if reverse else (left, right)
-    if key.kind != "column" or key.column not in sources or value.kind != "literal":
+    if value.kind != "literal":
+        return None
+
+    def cut(lo, hi, point, *, parsed=False):
+        if (test.kind in {"gt", "gte"}) != reverse:
+            lo = max(lo, point + (test.kind in {"gt", "lt"}))
+        else:
+            hi = min(hi, point + (test.kind in {"gte", "lte"}))
+        return Interval(lo, hi, parsed)
+
+    if (day := _parsed_date(key)) in sources and value.result_type == "Date" and type(value.value) is int:
+        return sources[day], cut(0, MAX_DATE, value.value, parsed=True)
+    if key.kind != "column" or key.column not in sources:
         return None
     name, column = sources[key.column]
     dtype = tables[name].column_map()[column].type
     if dtype in INTEGER_TYPES and value.result_type in INTEGER_TYPES and type(value.value) is int:
-        return (name, column), integer_comparison_interval(dtype, test.kind, value.value, reverse=reverse)
-    if (dtype == value.result_type and isinstance(value.value, decimal.Literal)
-            and value.value.kind == decimal.FINITE and (number := decimal.parse_type(dtype))):
+        return (name, column), cut(*integer_bounds(dtype), value.value)
+    if (isinstance(value.value, decimal.Literal) and value.value.kind == decimal.FINITE
+            and (number := decimal.parse_type(dtype)) and (limit := decimal.parse_type(value.result_type))
+            and number.scale == limit.scale):
         end = 10**number.precision
-        if (test.kind in {"gt", "gte"}) != reverse:
-            bounds = (value.value.scaled + (test.kind in {"gt", "lt"}), end)
-        else:
-            bounds = (1 - end, value.value.scaled + (test.kind in {"gte", "lte"}))
-        return (name, column), bounds
+        return (name, column), cut(1 - end, end, value.value.scaled)
     return None
 
 
@@ -105,6 +146,7 @@ class Inputs:
     sources: dict[str, Field]
     tests: dict[str, set[tuple[tuple[str, int], ...]]]
     literals: dict[Field, str | int]
+    ranges: dict[Field, Interval]
     metrics: set[Field]
     distinct: set[tuple[str, Field]]
 
@@ -150,9 +192,8 @@ def collect(snapshot: Snapshot) -> Inputs:
                     field, value = match
                     literals[field] = value
                 elif interval := _range(test, sources, tables):
-                    field, (lo, hi) = interval
-                    low, high = ranges.get(field, (lo, hi))
-                    ranges[field] = max(lo, low), min(hi, high)
+                    field, span = interval
+                    ranges[field] = span.intersect(ranges.get(field, span))
         elif isinstance(node, Project):
             for item in node.columns:
                 value = item.expression
@@ -186,9 +227,9 @@ def collect(snapshot: Snapshot) -> Inputs:
                     metrics.add(sources[trait.input])
                 if trait.distinct and trait.function in ("avg", "count", "sum"):
                     distinct.add((trait.function, sources[trait.input]))
-    for field, (low, high) in ranges.items():
-        if low < high:
+    for field, span in ranges.items():
+        if span.low < span.high:
             table, column = field
-            start = unit(tables[table].column_map()[column])
-            literals.setdefault(field, max(low, min(start, high - 1)))
-    return Inputs(tables, visible, links, reads, sources, tests, literals, metrics, distinct)
+            start = span.low if span.parsed else unit(tables[table].column_map()[column])
+            literals.setdefault(field, span.encode(max(span.low, min(start, span.high - 1))))
+    return Inputs(tables, visible, links, reads, sources, tests, literals, ranges, metrics, distinct)
