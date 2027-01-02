@@ -4,6 +4,7 @@ from collections import defaultdict
 
 from . import join
 from .bounds import table_rows
+from .effects import discardable_input
 from .evidence import Step, step
 from .group_cardinality import companion_groups, integer_requirements, requires_multiple_rows
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Join, Limit, MarkJoin, Project, Sort, UnionAll, _conjuncts
@@ -139,17 +140,27 @@ def total_empty_results(roots, bound) -> Step | None:
         reasons.append(reason)
     checks = []
     for role, root, reason in zip(("before", "after"), roots, reasons, strict=True):
-        identifiers = {}
-
-        def intern(key):
-            return identifiers.setdefault(key, len(identifiers))
-
-        try:
-            result = result_signature(root.snapshot, intern, before_evaluation=True,
-                                      row_bound=bound, schemas=root.schemas)
-        except OutsideAlgebra:
+        plan = root.snapshot.plan
+        if discardable_input(root.snapshot, plan.root, plan.node_map()):
+            totality = "total_operators"
+        elif _total_signature(root, bound):
+            totality = "result_signature"
+        else:
             return None
-        if result.scalar_errors:
-            return None
-        checks.append(step("total_plan", (reason,), side=role, root=root.snapshot.plan.root))
+        checks.append(step("total_plan", (reason,), side=role, root=plan.root, totality=totality))
     return step("total_empty_results", tuple(checks))
+
+
+def _total_signature(root, bound) -> bool:
+    """A full signature can discharge extra obligations such as checked arithmetic."""
+    identifiers = {}
+
+    def intern(key):
+        return identifiers.setdefault(key, len(identifiers))
+
+    try:
+        result = result_signature(root.snapshot, intern, before_evaluation=True,
+                                  row_bound=bound, schemas=root.schemas)
+    except OutsideAlgebra:
+        return False
+    return not result.scalar_errors

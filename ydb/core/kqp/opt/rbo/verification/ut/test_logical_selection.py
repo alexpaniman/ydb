@@ -6,7 +6,7 @@ from dataclasses import replace
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan,
+    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan,
     ScanColumn, Snapshot, SortOrder, Table, UnionAll, UnionInput,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import signature_match
@@ -168,6 +168,35 @@ class EmptySelectionTest(unittest.TestCase):
                 self.assertIsNone(problem.proof_method)
                 self.assertEqual(solve(problem, SOLVER, 2, 5000).status,
                                  "VERIFIED_BOUNDED" if empty else "COUNTEREXAMPLE")
+
+    def test_unobserved_decimal_sum_needs_no_order_assumption(self):
+        # Even two finite inputs can overflow. Changing SUM to MAX is
+        # observable unless the final filter always discards the result.
+        dtype = "Decimal(35,0)"
+        table = Table("facts", (Column("x", dtype, True),), ())
+        scan = Scan("read", table.name, (ScanColumn("x", "x"),), None, None)
+
+        def example(op, *, visible=False, guard=False):
+            nodes = [scan]
+            if guard:
+                two = Expr("literal", result_type="Uint64", nullable=False, value=2)
+                nodes.append(Limit("check", scan.id, two, None, "undefined", ensure_at_most_one=True))
+            trait = AggregateTrait("x", op, "v", dtype, True, False, False)
+            nodes.append(Aggregate("g", nodes[-1].id, (), (trait,), "undefined", False))
+            where = Filter("keep", nodes[-1].id, replace(_TRUE, value=visible))
+            return Snapshot((table,), Plan((*nodes, where), where.id, ("v",), ()))
+
+        roots = tuple(ValidatedPlan(example(op)) for op in ("sum", "max"))
+        check = total_empty_results(roots, 10**18)
+        self.assertIsNotNone(check)
+        self.assertEqual(dict(check.children[0].facts)["totality"], "total_operators")
+        for options in (dict(visible=True), dict(guard=True)):
+            with self.subTest(**options):
+                changed = ValidatedPlan(example("sum", **options))
+                self.assertIsNone(total_empty_results((changed, roots[1]), 10**18))
+                if SOLVER:
+                    problem = build_logical_kernel_problem_for_tests(changed.snapshot, roots[1].snapshot, 2, 5000)
+                    self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
 
     def test_excluded_tags_do_not_suppress_input_failures(self):
         roots = ValidatedPlan(_tagged("scs")), ValidatedPlan(_tagged("scs", fail=True))

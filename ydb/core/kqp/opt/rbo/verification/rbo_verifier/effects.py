@@ -16,7 +16,7 @@ from types import MappingProxyType
 from . import decimal
 from .model import (
     DECIMAL_KEY_ORDERS, DOUBLE_UNARY, NATIVE_UDF_FINGERPRINT_PREFIX, WINDOW_KINDS,
-    Aggregate, EmptySource, Expr, Filter, Join, Project, Scan, Sort, UnionAll,
+    Aggregate, EmptySource, Expr, Filter, Join, Limit, Project, Scan, Sort, UnionAll, _plan_descendants,
 )
 from .operations import ARITHMETIC, COMPARISONS, OPERATIONS, TEXT_ARITIES
 from .types import (
@@ -251,6 +251,40 @@ def closed_probe_input(root, nodes, virtual_columns, *, allow_full_sort=False, a
     """
     return _closed_input(root, nodes, virtual_columns, allow_full_sort=allow_full_sort,
                          allow_outer_joins=allow_outer_joins)
+
+
+def discardable_input(snapshot, root, nodes) -> bool:
+    """An unobserved logical input can run without failing the query.
+
+    This says nothing about the values it returns or whether two visits
+    agree. In particular, changing the order of a Decimal SUM can change
+    its result. Even saturation produces a value in the Decimal domain.
+    """
+    if snapshot.stage_graph is not None or snapshot.plan.subplans or snapshot.semantic_mode is not None:
+        return False
+
+    def total(expr):
+        return total_probe_expression(expr, decimal_arithmetic=True)
+
+    for name in _plan_descendants(nodes, root):
+        node = nodes[name]
+        if isinstance(node, (EmptySource, UnionAll)) or total_scan(node) or row_local(node, total=total):
+            continue
+        if isinstance(node, Join) and total(node.predicate):
+            continue
+        if isinstance(node, Aggregate) and node.phase == "undefined":
+            if all(not t.unwrap and t.state is None and (
+                    t.function in {"count", "min", "max", "distinct"}
+                    or t.function == "sum" and (t.output_type in INTEGER_TYPES or decimal.is_type(t.output_type)))
+                   for t in node.aggregates):
+                continue
+        if isinstance(node, Sort) and node.phase == "undefined" and (node.limit is None or total(node.limit)):
+            continue
+        if (isinstance(node, Limit) and node.phase == "undefined" and not node.ensure_at_most_one
+                and total(node.count) and (node.offset is None or total(node.offset))):
+            continue
+        return False
+    return True
 
 
 def total_paired_input(root, nodes, virtual_columns):

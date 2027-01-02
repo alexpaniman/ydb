@@ -1499,8 +1499,12 @@ actual port and require identical integer, Boolean or string types.
 One possible match leaves the proof open. The
 [tests](ut/test_logical_selection.py) include a swapped port, a matching
 tag, a padded output and an unproved assertion on a discarded row. Even
-when both results must be empty on success, require a total signature of
-each original plan at the full bound. In particular LIMIT 0 does not
+when both results must be empty on success, check totality on each
+original plan at the full bound. The [operator check](rbo_verifier/effects.py)
+can discharge a discarded Decimal SUM without fixing its visit order.
+Overflow produces a Decimal value, and no output can expose that value.
+This check rejects guarded calls, Unwrap and partial expressions. A full
+result signature can separately establish totality. In particular LIMIT 0 does not
 discharge a possible scalar cardinality error. The CLI separately warns
 about execution risks of LIMIT 0 outside the captured logical model.
 
