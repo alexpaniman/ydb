@@ -330,7 +330,7 @@ def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed, rati
     yield from _distinct_inputs(snapshot, inputs, rows)
     if changed and rows >= 3:
         yield from _shifted_groups(snapshot, inputs, changed)
-    yield from union_inputs(snapshot, other, inputs, changed)
+    yield from union_inputs(snapshot, other, inputs, changed, order_changed=order_changed)
     yield from _neighboring_groups(inputs, changed, rows)
 
 

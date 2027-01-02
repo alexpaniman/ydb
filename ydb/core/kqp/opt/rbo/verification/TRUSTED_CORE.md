@@ -5940,6 +5940,13 @@ leave it unreferenced. When two different tables feed a `UNION ALL`,
 try matching both lookup keys in each table. These alternative origins
 only guide the search. They do not identify a unique source column.
 
+When two fact tables each contribute to both periods, try opposing
+trends. Avoid cancelling two equal default amounts in a subtraction.
+For an extremum change, try a third contribution in one period. For
+an ordering change, copy both periods under a second lookup key.
+These are input suggestions. Replay still checks the entire plan pair
+on the same tables, including the key constraints and the row bound.
+
 For integer, same-scale Decimal and parsed date inequalities, intersect
 the literal bounds and suggest a value in that range. A directly
 requested value takes precedence. For a changed filter, try two dates

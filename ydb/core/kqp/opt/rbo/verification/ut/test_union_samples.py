@@ -5,7 +5,7 @@ import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn,
+    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn,
     Snapshot, Sort, SortOrder, Table, UnionAll, UnionInput, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_difference, lookup_samples
@@ -75,7 +75,69 @@ def _pair(change):
     return before, replace(before, plan=replace(plan, nodes=altered))
 
 
+def _period_groups():
+    """Compare two measures of the same entity across two periods."""
+    facts = tuple(_table(n, ("ticket",), "slot", "owner", "price", "cost") for n in ("A", "B"))
+    periods = _table("periods", ("id",), "period")
+    owners = _table("owners", ("id",), "label")
+    nodes = []
+
+    def col(name):
+        return Expr("column", column=name)
+
+    for side, period in (("x", 40), ("y", 20)):
+        arms = []
+        for fact in facts:
+            tag = side + fact.name
+            fields = tuple(ScanColumn(name, tag + name) for name in ("slot", "owner", "price", "cost"))
+            read = Scan(tag, fact.name, fields, None, None)
+            dates = Scan(tag + "d", periods.name, (ScanColumn("id", "i"), ScanColumn("period", "p")), None, None)
+            labels = Scan(tag + "l", owners.name, (ScanColumn("id", "j"), ScanColumn("label", "v")), None, None)
+            dated = Join(tag + "join", read.id, dates.id, "inner", (JoinKey(tag + "slot", "i"),), _TRUE)
+            linked = Join(tag + "link", dated.id, labels.id, "inner", (JoinKey(tag + "owner", "j"),), _TRUE)
+            net = Expr("sub", (col(tag + "price"), col(tag + "cost")), result_type="Int32", nullable=False)
+            amounts = Project(tag + "map", linked.id, (Projection("p", col("p")), Projection("v", col("v")),
+                                                      Projection("n", net)), False)
+            trait = AggregateTrait("n", "max", "m", "Int32", False, False, False)
+            group = Aggregate(tag + "g", amounts.id, ("p", "v"), (trait,), "undefined", False)
+            nodes.extend((read, dates, labels, dated, linked, amounts, group))
+            arms.append(UnionInput(group.id, ("p", "v", "m")))
+        union = UnionAll(side + "u", tuple(arms), (side + "p", side + "v", side + "m"), False)
+        nodes.extend((union, Filter(side, union.id, _eq(side + "p", period))))
+    grows = Expr("gt", (col("xm"), col("ym")))
+    compare = Join("grow", "x", "y", "inner", (JoinKey("xv", "yv"),), grows)
+    order = Sort("rank", compare.id, (SortOrder("xv", True, True),), None, "undefined")
+    plan = Plan((*nodes, compare, order), order.id, ("xv", "xm", "ym"), ())
+    return Snapshot((*facts, periods, owners), plan)
+
+
 class UnionSamplesTest(unittest.TestCase):
+    def test_change_an_extremum_or_the_order_of_two_complete_groups(self):
+        before = _period_groups()
+        nodes = before.plan.node_map()
+        group, sort = nodes["xAg"], nodes["rank"]
+        low = replace(group, aggregates=(replace(group.aggregates[0], function="min"),))
+        reverse = replace(sort, order=(replace(sort.order[0], ascending=False),))
+        for change, needed in ((low, 3), (reverse, 4)):
+            with self.subTest(change=change.id):
+                altered = tuple(change if n.id == change.id else n for n in before.plan.nodes)
+                after = replace(before, plan=replace(before.plan, nodes=altered))
+                pair = before, after
+                samples = list(lookup_samples(pair, 10**18))
+                sample = next(s for s in samples if len(s.tables["A"]) == needed)
+                self.assertEqual(len({r["ticket"] for r in sample.tables["A"]}), needed)
+                self.assertTrue(all(r["price"] != r["cost"] for r in sample.tables["A"]))
+                cap = TableRowBounds(10**18, {"A": needed - 1})
+                self.assertTrue(all(len(s.tables["A"]) < needed for s in lookup_samples(pair, cap)))
+                if SOLVER:
+                    hit = lookup_difference(pair, 10**18, SOLVER, before, 10000)
+                    self.assertIsNotNone(hit)
+                    self.assertEqual(hit.status, "COUNTEREXAMPLE")
+                    self.assertEqual(len(hit.witness["A"]), needed)
+                    replay = replay_transformation_input(after, before, needed, SOLVER, hit.witness,
+                                                         observation_snapshot=before)
+                    self.assertEqual(replay.status, "COUNTEREXAMPLE", replay.reason)
+
     def test_change_in_one_of_two_repeated_union_branches(self):
         periods = _table("periods", ("id",), "p")
         facts = tuple(_table(n, ("ticket",), "slot", "amount") for n in ("A", "B"))
