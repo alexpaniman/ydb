@@ -5908,6 +5908,14 @@ sets first. This can change one detailed subtotal without adding groups
 to every coarser level. A candidate still has to distinguish the complete
 ordered results.
 
+For a reversed sort, try two different totals. Starting with a stored
+grouping key, copy each referencing row. If its foreign key is outside
+the primary key, vary one primary component too and follow references
+to that component. Stop after visiting each stored column once.
+Try varying an input to a computed amount while keeping directly stored
+dates within the scanned interval. A replay must still establish the
+different orders on the original pair.
+
 The search fills a referencing table with one row per lookup, varying
 one aggregate input at a time. It tries up to four databases of at
 most six rows per table. For a `DISTINCT` count or sum, try a repeated

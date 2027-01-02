@@ -14,8 +14,8 @@ from .date_samples import date_inputs, date_probe
 from .deviation_samples import deviation_inputs
 from .errors import VerificationError
 from .floating_replay import REPEATED_MEAN_INPUT
-from .ir import Aggregate, Join, Project, Scan, Snapshot
-from .lookup_inputs import Field, Inputs, collect, extra_lookup, linked_copies
+from .ir import Aggregate, Join, Project, Scan, Snapshot, expression_columns
+from .lookup_inputs import Field, Inputs, collect, extra_lookup, linked_copies, linked_groups
 from .problem import Result
 from .row_samples import terminal_sort
 from .types import INTEGER_TYPES, STRING_TYPES
@@ -182,27 +182,56 @@ def _repeated_metric(snapshot, rows):
                for n in snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)
 
 
-def _null_order_change(pair):
+def _group_order_change(pair):
     a, b = map(terminal_sort, pair)
     return (a is not None and b is not None
-            and any(x.nulls_first != y.nulls_first for x, y in zip(a.order, b.order))
+            and any(x.nulls_first != y.nulls_first or x.ascending != y.ascending for x, y in zip(a.order, b.order))
             and any(isinstance(n, Aggregate) and n.keys for s in pair for n in s.plan.nodes))
 
 
 def has_aggregate_probe(pair, bound: RowBound) -> bool:
     rows = default_rows(bound)
     return (rows >= 2 and all(isinstance(s, Snapshot) for s in pair)
-            and (any(_repeated_metric(s, rows) for s in pair) or _null_order_change(pair) or date_probe(pair)))
+            and (any(_repeated_metric(s, rows) for s in pair) or _group_order_change(pair) or date_probe(pair)))
 
 
-def _ordered_groups(snapshot, inputs: Inputs):
-    """Make one group entirely NULL and another nonempty on a measure.
+def _different_totals(snapshot, inputs: Inputs, fields):
+    """Vary a measure in two matched groups, including a computed amount."""
+    arguments = {t.input for n in snapshot.plan.nodes if isinstance(n, Aggregate)
+                 for t in n.aggregates if t.function in ("sum", "avg")}
+    metrics = set(inputs.metrics)
+    for node in snapshot.plan.nodes:
+        if isinstance(node, Project):
+            for c in node.columns:
+                if c.output in arguments:
+                    metrics.update(inputs.sources[x] for x in expression_columns(c.expression) if x in inputs.sources)
+    if not metrics:
+        return
+    for name, key in fields:
+        if key not in (inputs.tables[name].primary_key or ()):
+            continue
+        data = linked_groups(inputs, (name, key))
+        if not data:
+            continue
+        for table, field in sorted(metrics):
+            rows = data[table]
+            value = rows[0][field]
+            if len(rows) == 2 and type(value) is int and value == rows[1][field]:
+                yield {**data, table: [{**row, field: i * (value or 1)} for i, row in enumerate(rows, 2)]}
+
+
+def _ordered_groups(snapshot, other, inputs: Inputs):
+    """Try different totals on reversal, then a group with an all-NULL measure.
 
     Vary a grouping field in as few aggregates as possible. On a rollup
     this leaves the totals shared and splits only the detailed groups.
     """
     fields = Counter(inputs.sources[k] for g in snapshot.plan.nodes if isinstance(g, Aggregate)
                      for k in g.keys if k in inputs.sources)
+    left, right = map(terminal_sort, (snapshot, other))
+    assert left is not None and right is not None  # Checked by _group_order_change.
+    if any(x.ascending != y.ascending for x, y in zip(left.order, right.order)):
+        yield from _different_totals(snapshot, inputs, sorted(fields, key=fields.get))
     base = {n: [row] for n, row in inputs.defaults().items()}
     measures = defaultdict(list)
     for name, column in sorted(inputs.metrics):
@@ -289,7 +318,7 @@ def _neighboring_groups(inputs: Inputs, changed, rows):
 def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed):
     yield from deviation_inputs(snapshot, other, inputs, changed)
     if order_changed:
-        yield from _ordered_groups(snapshot, inputs)
+        yield from _ordered_groups(snapshot, other, inputs)
     yield from date_inputs(snapshot, other, inputs, changed)
     yield from _distinct_inputs(snapshot, inputs, rows)
     if changed and rows >= 3:
@@ -310,7 +339,7 @@ def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
         return {k for node in side.plan.nodes if isinstance(node, Join) for k in node.keys}
 
     changed_keys = {c for edge in keys(pair[0]) ^ keys(pair[1]) for c in (edge.left, edge.right)}
-    order_changed = _null_order_change(pair)
+    order_changed = _group_order_change(pair)
     dates = date_probe(pair)
     rows = default_rows(bound)
     seen = []

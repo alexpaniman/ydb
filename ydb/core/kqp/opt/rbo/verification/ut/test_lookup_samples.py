@@ -131,6 +131,42 @@ def _calendar():
 
 
 class LookupSamplesTest(unittest.TestCase):
+    def test_reverse_a_computed_sum_across_two_levels_of_lookups(self):
+        base, _ = _means("bid")
+        regions, quotes = base.tables
+        r, _, _, link, _ = base.plan.nodes
+        quotes = replace(quotes, columns=(*quotes.columns[:2], Column("day", "Date", False)))
+        q = Scan("q", "quotes", (ScanColumn("region", "region"), ScanColumn("id", "qid"),
+                                 ScanColumn("day", "day")), None, None)
+        first = Expr("literal", result_type="Date", value=123, nullable=False)
+        active = Filter("recent", "q", Expr("gte", (Expr("column", column="day"), first)))
+        link = replace(link, left="recent", right="r")
+        lines = Table("lines", (Column("ref", "Int32", False), Column("amount", "Int64", False)), ())
+        costs = Scan("costs", "lines", (ScanColumn("ref", "ref"), ScanColumn("amount", "amount")), None, None)
+        match = Join("items", link.id, costs.id, "inner", (JoinKey("qid", "ref"),), _TRUE)
+        unit = Expr("literal", result_type="Int64", value=1, nullable=False)
+        net = Expr("sub", (Expr("column", column="amount"), unit), result_type="Int64", nullable=False)
+        price = Project("p", match.id, (Projection("id", Expr("column", column="id")),
+                                        Projection("net", net)), False)
+        total = AggregateTrait("net", "sum", "total", "Int64", False, False, False)
+        group = Aggregate("g", price.id, ("id",), (total,), "undefined", False)
+
+        def ordered(ascending):
+            order = Sort("sorted", group.id, (SortOrder("total", ascending, False),), None, "undefined")
+            nodes = (r, q, active, link, costs, match, price, group, order)
+            return Snapshot((regions, quotes, lines), Plan(nodes, order.id, ("id", "total"), ()))
+
+        a, b = map(ordered, (False, True))
+        sample = next(lookup_samples((a, b), 2))
+        self.assertEqual([x["id"] for x in sample.tables["regions"]], [1, 2])
+        self.assertEqual([(x["day"], x["region"], x["id"]) for x in sample.tables["quotes"]],
+                         [(123, 1, 1), (123, 2, 2)])
+        self.assertEqual([(x["ref"], x["amount"]) for x in sample.tables["lines"]], [(1, 2), (2, 3)])
+        self.assertFalse(list(lookup_samples((a, b), TableRowBounds(2, {"quotes": 1}))))
+        if SOLVER:
+            result = replay_transformation_input(a, b, sample.bound, SOLVER, sample.tables, observation_snapshot=a)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+
     def test_compare_two_references_at_an_exact_day_offset(self):
         base, _, _, day = _calendar()
         regions, quotes = base.tables

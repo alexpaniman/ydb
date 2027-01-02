@@ -14,7 +14,7 @@ from .bounds import RowBound, at_most_rows, cap_table_rows, table_rows
 from .input_binding import TableData
 from .ir import Aggregate, Expr, Filter, Join, MarkJoin, Project, Scan, Snapshot, Table, UnionAll, _conjuncts, _disjuncts
 from .predicate_facts import integer_cut
-from .types import BOOL, INTEGER_TYPES, MAX_DATE, STRING_TYPES, integer_bounds, valid_numeric_payload
+from .types import BOOL, DATE_TIME_BOUNDS, INTEGER_TYPES, MAX_DATE, STRING_TYPES, integer_bounds, valid_numeric_payload
 
 
 @dataclass(frozen=True)
@@ -112,6 +112,8 @@ def _range(test, sources, tables):
     dtype = tables[name].column_map()[column].type
     if dtype in INTEGER_TYPES and value.result_type in INTEGER_TYPES and type(value.value) is int:
         return (name, column), cut(*integer_bounds(dtype), value.value)
+    if dtype in DATE_TIME_BOUNDS and value.result_type == dtype and type(value.value) is int:
+        return (name, column), cut(*DATE_TIME_BOUNDS[dtype], value.value)
     if (isinstance(value.value, decimal.Literal) and value.value.kind == decimal.FINITE
             and (number := decimal.parse_type(dtype)) and (limit := decimal.parse_type(value.result_type))
             and number.scale == limit.scale):
@@ -226,6 +228,34 @@ def linked_copies(inputs: Inputs, base, field: Field, rows, *, fixed=None):
     for other, columns in varying.items():
         fields = inputs.hidden_keys(inputs.tables[other]) | columns
         data[other] = [{**base[other], **{k: i for k in fields}} for i in range(1, len(rows) + 1)]
+    return data
+
+
+def linked_groups(inputs: Inputs, field: Field):
+    """Make two groups and keep matches along a chain of references.
+
+    Copy a table only when a reference changes. If a changed foreign
+    key is outside its primary key, vary one primary component too and
+    follow its own references. Visit each stored column at most once.
+    """
+    varying = defaultdict(set)
+    pending = [field]
+    while pending:
+        name, column = pending.pop()
+        if column in varying[name]:
+            continue
+        table = inputs.tables[name]
+        if table.column_map()[column].type not in INTEGER_TYPES:
+            return
+        if not varying[name] and table.primary_key and column not in table.primary_key:
+            hidden = inputs.hidden_keys(table)
+            pending.append((name, min(hidden) if hidden else table.primary_key[0]))
+        varying[name].add(column)
+        pending.extend(sorted(inputs.links.get((name, column), ())))
+    data = {n: [row] for n, row in inputs.defaults().items()}
+    for name, columns in varying.items():
+        row, = data[name]
+        data[name] = [{**row, **dict.fromkeys(columns, i)} for i in (1, 2)]
     return data
 
 
