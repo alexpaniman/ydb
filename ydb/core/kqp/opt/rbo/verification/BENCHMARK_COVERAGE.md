@@ -41,6 +41,94 @@ through inner joins and preserve independent Window tie choices.
 
 ## Fresh main replay
 
+### Logical results on 2027-01-02
+
+Verifier `f26de5f5d23` replayed the saved captures from optimizer
+`32979253d20`. The 403 queries produced 406 result slots. Each
+whole-plan check compares Initial with the last logical plan before
+Physical rewrites I. The separate rewrite corpus compares neighboring logical
+snapshots. Neither comparison checks SQL translation or physical
+execution.
+
+| Comparison | Rows per table | Proved | Counterexample | Unknown | Total |
+|---|---:|---:|---:|---:|---:|
+| Whole logical results | 2 | 401 | 2 | 3 | 406 |
+| Whole logical results | 10¹⁸ | 389 | 2 | 15 | 406 |
+| Logical rewrites | 2 | 887 | 5 | 5 | 897 |
+| Logical rewrites | 10¹⁸ | 882 | 5 | 10 | 897 |
+
+* **TPC-H Q2 and Q15** expose Decimal NaN equality in Logical
+  rewrites I and in the whole logical result. An earlier verifier
+  treated the join as scalar equality and missed both differences.
+* **TPC-DS Q6, Q14 and Q54** expose scalar cardinality errors at
+  filter pushdown before inlining. The whole logical comparison stays
+  open because the capture leaves evaluation timing unresolved. The
+  [runtime findings](FINDINGS.md#main-32979253d20) are separate evidence.
+* At 10¹⁸ rows the twelve additional whole-plan gaps involve possible
+  Decimal SUM overflow in SSB Q7–Q13 and TPC-DS Q77, integer AVG
+  rounding in TPC-DS Q22, Q27 and Q35, and the concatenation size
+  limit in TPC-DS Q84. The five additional local gaps are the same
+  TPC-DS cases. The local corpus excludes SSB.
+
+Run from the verification directory with Z3 4.16.0 and the saved
+corpora. Set `corpora` to their parent and `output` to a fresh
+directory outside the checkout. Each report contains the digest of each
+plan pair. Exit code 2 is expected while there are unresolved comparisons.
+
+```bash
+mkdir -p "$output"
+for suite in logical stages; do
+  python3 -m native_adapter verify-corpus "$corpora/$suite" --solver "$RBO_Z3" \
+    --row-bounds 2 1000000000000000000 --workers 2 --search-scalar-witness \
+    --timeout-ms 20000 --construction-timeout-ms 40000 > "$output/$suite.json"
+done
+```
+
+### Stress test on the captured logical plans
+
+The [mutation audit](offline/README.md#audit-a-corpus-of-logical-results)
+compares the last logical plan with one edit under the original result
+contract. It produced 16,409 eligible edits of 13 kinds. Validation
+excluded 845 invalid edits and 52 that changed the output type.
+
+| Rows per table | Replayed counterexample | Bounded proof | Explicit row limit | Unknown | Decided |
+|---|---:|---:|---:|---:|---:|
+| 2 | 8,944 | 7,356 | 0 | 109 | 16,300 |
+| 10¹⁸ | 9,305 | 6,606 | 414 | 84 | 15,911 |
+
+These are cumulative primary verdicts across verifier revisions
+`c0c138c8732` through `f26de5f5d23` on the same captured pairs. They
+combine the two-row search, structural proof audit and targeted retries.
+A replayed input refutes the comparison at any larger compatible bound.
+A proof at two rows alone does not count at 10¹⁸. Several edits can
+expose one issue. An edit may also preserve the result.
+
+At two rows, 106 edits on TPC-DS Q6, Q14 and Q54 encounter scalar
+cardinality checks. Three on Q17 involve AVG rounding. At 10¹⁸ rows,
+414 comparisons exceeded the 4,096-row construction limit after
+the proof and small-input searches failed to settle them. Of the 84
+unknowns, 76 concern aggregate arithmetic and eight involve a scalar
+cardinality check.
+
+The stricter two-row audit at `dd08e533205` used `--all-edits` and
+an 18-second budget per operation. It recorded 8,942 detections and
+7,106 agreements with explicit rows. Of 360 inconclusive checks, 234
+had a primary proof and an inconclusive explicit check. Both checks
+were inconclusive for the remaining 126. One further edit on Q64
+timed out while extracting a model. The explicit witness replayed and
+a retry found the difference. Targeted Q58 retries added 16 proofs
+and one detection. No proof conflicted with an explicit counterexample.
+The strict audit still exits with a failure when checks are inconclusive.
+
+For example, TPC-DS Q95 has 78 edits. At two rows there are 37
+proofs and 41 detections. At four rows and at 10¹⁸ there are 35
+proofs and 43 detections. Removing the link to a return can require
+two orders, each shipped from two warehouses. A return for just
+one order distinguishes the plans. Both additional witnesses replayed
+on the same four sales rows.
+
+### Earlier endpoint replay
+
 The verifier at `74cb0cda681` checks the optimizer from YDB main
 `32979253d20`. All 403 SQL inputs produced native plans, entered
 verification and emitted two-row SMT formulas. The inputs comprise

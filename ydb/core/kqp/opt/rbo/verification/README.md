@@ -113,6 +113,8 @@ To find what changed between two optimizer builds, use the
 It also runs on saved captures. The [fresh main replay](BENCHMARK_COVERAGE.md#fresh-main-replay)
 reports results for 403 queries. The [frozen corpus](BENCHMARK_COVERAGE.md#current-offline-results)
 keeps the original 886 comparisons stable across optimizer revisions.
+The [mutation results](BENCHMARK_COVERAGE.md#stress-test-on-the-captured-logical-plans)
+separate detected edits from equivalent edits and unresolved checks.
 See the [confirmed examples and replay commands](FINDINGS.md#main-32979253d20)
 for cases where the plans diverge.
 
