@@ -420,6 +420,14 @@ def language_mismatch(
     if len(left) * len(right) > MAX_OUTCOME_COMPARISONS:
         raise RelationError("outcome comparison exceeds the pair audit bound")
 
+    def with_execution_status(mismatch: FamilyMismatch) -> FamilyMismatch:
+        # A disjoint witness can still be a success versus an error.
+        # Check both complete status languages on replay, independently
+        # of the particular visits used to find the candidate.
+        if any(o.error != smt.FALSE for o in (*left, *right)):
+            return mismatch.with_status(ExecutionStatus.of(left), ExecutionStatus.of(right))
+        return mismatch
+
     empty = (
         MismatchBranch("left_language_empty", smt.not_(smt.or_(*(possible(o) for o in left)))),
         MismatchBranch("right_language_empty", smt.not_(smt.or_(*(possible(o) for o in right)))),
@@ -459,8 +467,8 @@ def language_mismatch(
         overlap = smt.or_(*(smt.and_(a.enabled, b.enabled, equality[i][j])
                             for i, a in enumerate(left) for j, b in enumerate(right)))
         blocker = smt.or_(empty[0].predicate, empty[1].predicate, overlap)
-        return FamilyMismatch(branches, preferred_branches=preferred, sufficient_proofs=proofs,
-                              disjointness_blocker=blocker)
+        return with_execution_status(FamilyMismatch(
+            branches, preferred_branches=preferred, sufficient_proofs=proofs, disjointness_blocker=blocker))
 
     enabled = smt.and_(
         smt.or_(*(o.enabled for o in left)),
@@ -475,9 +483,7 @@ def language_mismatch(
         MismatchBranch(f"{name}_outcome_{i}_unmatched", predicate)
         for name, side in unmatched for i, predicate in enumerate(side)
     )
-    mismatch = FamilyMismatch((*empty, GuardedBranches(enabled, differences)))
-    if any(o.error != smt.FALSE for o in (*left, *right)):
-        mismatch = mismatch.with_status(ExecutionStatus.of(left), ExecutionStatus.of(right))
+    mismatch = with_execution_status(FamilyMismatch((*empty, GuardedBranches(enabled, differences))))
     if len(left) != 1 or len(right) != 1 or not (left[0].choices or right[0].choices):
         return mismatch
 

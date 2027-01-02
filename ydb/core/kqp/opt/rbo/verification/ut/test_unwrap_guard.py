@@ -7,6 +7,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt, verify
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    BINARY64_SEMANTIC_MODE,
     Column, Expr, Filter, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_proofs import LogicalComparison
@@ -58,6 +59,22 @@ def problem(a, b, bound=LARGE, *, explicit=False):
 
 
 class UnwrapGuardTests(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_disjoint_replay_identifies_only_forced_failure(self):
+        checked = replace(selected(top=True), semantic_mode=BINARY64_SEMANTIC_MODE)
+        filtered = replace(selected(top=True, present=True), semantic_mode=BINARY64_SEMANTIC_MODE)
+        data = {"T": [{"id": 1, "s": None}]}
+        for a, b, side in ((checked, filtered, "before"), (filtered, checked, "after")):
+            result = verify.replay_transformation_input(a, b, 1, SOLVER, data, observation_snapshot=a)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+            self.assertEqual(result.witness_error_side, side)
+        # Both plans can return successfully even though their results differ.
+        reverse = replace(selected(top=True, ascending=False), semantic_mode=BINARY64_SEMANTIC_MODE)
+        data = {"T": [{"id": 1, "s": "abc"}, {"id": 2, "s": "def"}]}
+        result = verify.replay_transformation_input(checked, reverse, 2, SOLVER, data, observation_snapshot=checked)
+        self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+        self.assertIsNone(result.witness_error_side)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_returned_null_is_an_observable_failure_if_every_slot_fits(self):
         data = {"T": [{"id": 1, "s": None}]}
