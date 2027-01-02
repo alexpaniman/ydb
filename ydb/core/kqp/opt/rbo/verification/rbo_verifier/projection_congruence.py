@@ -7,7 +7,7 @@ from .aggregate_inputs import fold_double_deduplication
 from .aggregate_types import stable_companion
 from .analysis import AnalysisError, ValidatedPlan, analyze_validated, closed_single_pick
 from .effects import STRUCTURAL_TERMS, preserve_demand
-from .evidence import ObservationMatch, step
+from .evidence import ObservationMatch, Step, step
 from .ir import (
     Aggregate, EmptySource, ExistsSubplan, Expr, Filter, FLOAT_ORDER_TAGS, InSubplan, Join, LateralApply, Limit, MarkJoin, OuterBind, Project,
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
@@ -65,8 +65,21 @@ def _order_hidden_by_sort(context):
     return hidden
 
 
-def private_union_prefixes(plan, nodes, *, terminal=None):
-    """Local sorted prefixes hidden by the same global top K on an unordered union."""
+def _arm_capacity(context, source, bound):
+    """Count groups without needing a stability proof for their values."""
+    node = context.nodes[source]
+    while isinstance(node, (Project, Filter)):
+        node = context.nodes[node.input]
+    if isinstance(node, Aggregate) and node.phase == "undefined" and not node.distinct_all:
+        if not node.keys:
+            return 1
+        # A nonempty grouping key emits at most one row per occurrence.
+        node = context.nodes[node.input]
+    return input_cardinality_bound(context.snapshot, node.id, bound, context.schemas)
+
+
+def private_union_prefixes(plan, nodes, *, terminal=None, capacity=None) -> dict[str, Step]:
+    """Justify removing local prefixes hidden by a global top K on an unordered union."""
     def logical_count(node):
         if isinstance(node, Sort) and node.phase == "undefined":
             cap = node.limit
@@ -77,10 +90,10 @@ def private_union_prefixes(plan, nodes, *, terminal=None):
 
     if plan.subplans or any(isinstance(n, LateralApply) for n in plan.nodes):
         # A closed input can be sampled once and reused by several invocations.
-        return set()
+        return {}
     uses = Counter(child for node in plan.nodes for child in plan_node_inputs(node))
     uses[plan.root] += 1
-    redundant = set()
+    redundant = {}
     for top in plan.nodes if terminal is None else (terminal,):
         count = logical_count(top)
         if count is None:
@@ -93,13 +106,21 @@ def private_union_prefixes(plan, nodes, *, terminal=None):
         for arm in union.inputs:
             local = nodes[arm.node]
             local_count = logical_count(local)
-            if local_count is None or local_count < count or uses[local.id] != 1:
+            if local_count is None or uses[local.id] != 1:
                 continue
             names = dict(zip(union.output, arm.columns))
-            if local.order == tuple(replace(k, column=names[k.column]) for k in top.order):
+            if local_count >= count and local.order == tuple(replace(k, column=names[k.column]) for k in top.order):
                 # Restrict a legal global tie order to this arm to realize its
                 # prefix. Every discarded row has at least K local predecessors.
-                redundant.add(local.id)
+                redundant[local.id] = step("matching_union_prefix", sort=local.id, parent=top.id,
+                                           local_limit=local_count, global_limit=count)
+            elif capacity is not None and all(k.comparison in (None, *FLOAT_ORDER_TAGS) for k in local.order):
+                # The local comparator need not agree if the union receives
+                # the entire arm and the outer sort makes a fresh ordering.
+                maximum = capacity(local.input)
+                if maximum is not None and maximum <= local_count:
+                    redundant[local.id] = step("complete_union_arm", sort=local.id, parent=top.id,
+                                               local_limit=local_count, maximum_rows=maximum)
     return redundant
 
 
@@ -273,8 +294,12 @@ class _Layout:
     projections: tuple
     required_keys: tuple[str, ...]
     rejected_keys: tuple[str, ...]
+    prefixes: tuple[Step, ...]
 
-    def key_checks(self, other):
+    def checks(self, other):
+        for side, layout in (("before", self), ("after", other)):
+            if layout.prefixes:
+                yield step("private_union_prefixes", layout.prefixes, side=side)
         if self.required_keys or other.required_keys:
             yield step("required_join_keys", before=self.required_keys, after=other.required_keys)
         if self.rejected_keys or other.rejected_keys:
@@ -297,13 +322,13 @@ class _Graph:
 class _Signature:
     """Compare operator occurrences in dependency order, preserving DAG sharing."""
 
-    def __init__(self, context, intern, *, abstract_body, abstract_inputs, expand_top_sort,
+    def __init__(self, context, intern, *, abstract_body, abstract_inputs, prefixes,
                  selector_payloads_total, preserve_traits, product_filters, normalize_keys):
         self.context = context
         self.terms = _FieldTerms(intern, product_filters)
         self.abstract_body = abstract_body
         self.abstract_inputs = abstract_inputs
-        self.expand_top_sort = expand_top_sort
+        self.expand_top_sort = prefixes is not None
         self.selector_payloads_total = selector_payloads_total
         self.preserve_traits = preserve_traits
         self.records = []
@@ -316,7 +341,8 @@ class _Signature:
         self.composite_joins = {}
         self.join_sites = {}
         self.needed = None
-        self.private_prefixes = private_union_prefixes(context.snapshot.plan, context.nodes) if expand_top_sort else set()
+        self.private_prefixes = prefixes
+        self.removed_prefixes = []
         # Each input is a proved bag in a caller-specified column order. Keep
         # the proof's pair index distinct from traversal order and field names.
         self.inputs_by_site = {v.snapshot.plan.root: (i, v.snapshot.plan.output) for i, v in enumerate(abstract_inputs)}
@@ -600,6 +626,7 @@ class _Signature:
         if (self.expand_top_sort and node.phase == "undefined" and node.limit is not None
                 and (self.terms.partial.isdisjoint(inputs.values()) or self.selector_payloads_total)):
             if node.id in self.private_prefixes:
+                self.removed_prefixes.append(self.private_prefixes[node.id])
                 return ports[0], inputs
             self.records.append((Sort, ports, (node.phase, None, keys)))
             if _page_within_prefix(self.context, node):
@@ -704,11 +731,12 @@ class _Signature:
         self._bindings()
         outputs = tuple(columns[n] for n in plan.output)
         visits = self._join_order()
-        layout = _Layout(tuple(self.layouts), tuple(self.required_keys), tuple(self.rejected_keys))
+        layout = _Layout(tuple(self.layouts), tuple(self.required_keys), tuple(self.rejected_keys),
+                         tuple(self.removed_prefixes))
         return _Graph(tuple(self.records), stream, outputs, frozenset(visits.items())), layout
 
 
-def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expand_top_sort=False,
+def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), prefixes=None,
                selector_payloads_total=False, preserve_traits=False, product_filters=False, normalize_keys=False):
     """Match operator occurrences by input port, resolving column names at each use.
 
@@ -717,7 +745,7 @@ def _signature(context, intern, *, abstract_body=None, abstract_inputs=(), expan
     """
     return _Signature(
         context, intern, abstract_body=abstract_body, abstract_inputs=abstract_inputs,
-        expand_top_sort=expand_top_sort, selector_payloads_total=selector_payloads_total,
+        prefixes=prefixes, selector_payloads_total=selector_payloads_total,
         preserve_traits=preserve_traits, product_filters=product_filters, normalize_keys=normalize_keys,
     ).build()
 
@@ -756,7 +784,7 @@ def projected_observation(before, after, **options) -> str | None:
     return match.observation if match else None
 
 
-def projection_match(before, after, *, require_layout_change=True, expand_top_sort=False,
+def projection_match(before, after, *, require_layout_change=True, expand_top_sort=False, row_bound=None,
                      preserve_traits=False, product_filters=False) -> ObservationMatch | None:
     """Match projected field computations at their uses and preserve observable traversal."""
     left, right = before.snapshot, after.snapshot
@@ -769,7 +797,8 @@ def projection_match(before, after, *, require_layout_change=True, expand_top_so
         def top_count(plan):
             return sum(isinstance(n, Sort) and n.phase == "undefined" and n.limit is not None for n in plan.nodes)
 
-        if top_count(left.plan) == top_count(right.plan):
+        a, b = top_count(left.plan), top_count(right.plan)
+        if a == b and (a < 2 or row_bound is None):
             return None
     identifiers = {}
 
@@ -781,7 +810,14 @@ def projection_match(before, after, *, require_layout_change=True, expand_top_so
         other = analyze_validated(after)
 
         def signature(plan, validated, *, normalize=False):
-            return _signature(plan, intern, expand_top_sort=expand_top_sort, normalize_keys=normalize,
+            prefixes = None
+            if expand_top_sort:
+                def capacity(source):
+                    return _arm_capacity(plan, source, row_bound)
+
+                prefixes = private_union_prefixes(plan.snapshot.plan, plan.nodes,
+                                                  capacity=capacity if row_bound is not None else None)
+            return _signature(plan, intern, prefixes=prefixes, normalize_keys=normalize,
                               preserve_traits=preserve_traits, product_filters=product_filters,
                               selector_payloads_total=expand_top_sort and _selector_payloads_total(validated))
 
@@ -795,7 +831,7 @@ def projection_match(before, after, *, require_layout_change=True, expand_top_so
             first, left_layout = signature(context, before, normalize=True)
             second, right_layout = signature(other, after, normalize=True)
         if first == second and (not require_layout_change or left_layout != right_layout):
-            check = step("equal_consumer_signatures", tuple(left_layout.key_checks(right_layout)),
+            check = step("equal_consumer_signatures", tuple(left_layout.checks(right_layout)),
                          operator_sites=len(first.operators), output_terms=len(first.outputs),
                          join_traversals=len(first.visits), layout_changed=left_layout != right_layout,
                          expanded_top_sort=expand_top_sort)

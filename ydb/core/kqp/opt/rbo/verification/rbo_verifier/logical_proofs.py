@@ -265,7 +265,7 @@ class LogicalComparison:
         match = projection_match(*roots, require_layout_change=not has_schedule)
         if match is not None:
             return self._root_proof(Method.PROJECTION, match.observation, match.check)
-        match = projection_match(*roots, require_layout_change=False, expand_top_sort=True)
+        match = projection_match(*roots, require_layout_change=False, expand_top_sort=True, row_bound=bound)
         if match is not None:
             return self._root_proof(Method.SORT_LIMIT, match.observation, match.check)
 

@@ -2855,6 +2855,17 @@ can show that every checked unwrap receives a present value from exactly
 one contributing arm per group. Only the presence fact transfers. Both
 original reduction trees remain in the comparison.
 
+For an unordered `UNION ALL` followed by a global TopSort, a private
+arm may use a different local comparator if its complete input fits
+in the local limit. The union receives every occurrence and the global
+sort can realize every permitted tie order. A keyed group consumes at
+least one input occurrence per output group. A global aggregate emits
+at most one row. Neither argument changes how a reduction visits rows.
+Check the full arm capacity, including duplicates, against the actual
+local limit. A second consumer of the union or local sort blocks this
+step. The [boundary test](ut/test_projection_congruence.py) reverses
+the order and checks both sides of the limit in the explicit row model.
+
 The [logical pair check](rbo_verifier/physical_congruence.py) uses the
 original roots for this proof. Removing a terminal selector first would
 erase the demand obligation. It compares both complete result signatures,

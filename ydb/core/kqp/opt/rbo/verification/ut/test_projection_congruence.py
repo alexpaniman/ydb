@@ -20,7 +20,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.terminal_order import logical_terminal
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
-    build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
+    build_logical_kernel_problem_for_tests, build_transformation_pair_problem, replay_transformation_input, solve,
 )
 from .test_join import SOLVER
 from .test_subplans import (
@@ -379,6 +379,38 @@ class ProjectionCongruenceTest(unittest.TestCase):
         both_right = replace(union, inputs=(*union.inputs, union.inputs[1]))
         reused = replace(limited, inputs=(*limited.inputs, limited.inputs[1]))
         check(snapshot(both_right, full, take), snapshot(local, reused, top), False, raw=False)
+
+    def test_global_sort_hides_a_private_comparator_only_while_the_whole_arm_fits(self):
+        snapshot, _, top, local, limited = self._union_prefix_plans(("v", "k"))
+        local = replace(local, limit=literal("Uint64", 2))
+        reverse = replace(local, order=(SortOrder("right.k", False, False),))
+        a = snapshot(local, limited, top)
+        b = snapshot(reverse, limited, top)
+        bound = TableRowBounds(10**12, {"right": 2})
+
+        def proof(left, right, cap):
+            return projection_match(ValidatedPlan(left), ValidatedPlan(right), require_layout_change=False,
+                                    expand_top_sort=True, row_bound=cap)
+
+        for left, right in ((a, b), (b, a)):
+            result = proof(left, right, bound)
+            self.assertEqual(result.observation, "sequence")
+            checks = {step.rule: dict(step.facts) for arm in result.check.children for step in arm.children}
+            self.assertEqual(checks["complete_union_arm"], {"sort": "local", "parent": "top",
+                                                          "local_limit": 2, "maximum_rows": 2})
+            self.assertIsNone(proof(left, right, 3))
+
+        # A shared prefix is still visible to its second consumer.
+        reused = replace(limited, inputs=(*limited.inputs, limited.inputs[1]))
+        self.assertIsNone(proof(snapshot(local, reused, top), snapshot(reverse, reused, top), bound))
+        if SOLVER:
+            cap = TableRowBounds(2, {"left": 1})
+            raw = build_logical_kernel_problem_for_tests(a, b, cap, 20000)
+            self.assertIsNone(raw.proof_method)
+            self.assertEqual(solve(raw, SOLVER, cap, 20000).status, "VERIFIED_BOUNDED")
+            data = {"left": [], "right": [{"key": k, "value": k} for k in (1, 2, 3)]}
+            result = replay_transformation_input(a, b, 3, SOLVER, data, observation_snapshot=a, timeout_ms=10000)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
 
     def test_terminal_bag_proof_removes_only_matching_private_arm_prefixes(self):
         snapshot, union, top, local, limited = self._union_prefix_plans(("v", "k"))
