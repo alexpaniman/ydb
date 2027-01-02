@@ -140,6 +140,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/scan_filters.py
     rbo_verifier/scan_matching.py
     rbo_verifier/selected_groups.py
+    rbo_verifier/semijoin_containment.py
     rbo_verifier/shared_subtrees.py
     rbo_verifier/small_result.py
     rbo_verifier/smt.py

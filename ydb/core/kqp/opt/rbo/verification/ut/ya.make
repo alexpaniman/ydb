@@ -54,6 +54,7 @@ TEST_SRCS(
     test_products.py
     test_scalar_choice.py
     test_scalar_visits.py
+    test_semijoin_containment.py
     test_projection_congruence.py
     test_key_only_aggregate.py
     test_logical_reductions.py

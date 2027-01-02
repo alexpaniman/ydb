@@ -284,6 +284,10 @@ class LogicalComparison:
         if match := filtered_union_match(*roots):
             return self._root_proof(Method.PROJECTION, match.observation, match.check)
 
+        from .semijoin_containment import semijoin_match
+        if match := semijoin_match(*roots):
+            return self._root_proof(Method.BAG, match.observation, match.check)
+
         from .lookup_reduction import matching_lookup_reductions
         if self.can_lift_bag_proof and matching_lookup_reductions(*self.inputs, bound):
             return self._input_proof(Method.LOOKUP_REDUCTION, "bag")

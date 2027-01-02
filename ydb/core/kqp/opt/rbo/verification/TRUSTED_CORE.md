@@ -71,6 +71,25 @@ scan. A second use of a shared producer introduces no link. The
 uses of a scan, partial keys, a NULL-safe key component, a different
 table or field, anti joins and outer joins.
 
+The [semijoin check](rbo_verifier/semijoin_containment.py) compares
+conjunctions of lookups on one fixed probe occurrence. A successful
+test supplies a stored row per lookup scan. To show implication, map
+each scan of the target test to a row of the same table and storage
+in the source test. Keep the probe fixed. Prove every target comparison
+using the source's strict equalities, inequalities and non-NULL facts.
+Only identical reflexive types qualify. In particular, reusing one
+stored row cannot justify `x = x` without a presence check.
+
+Check the reverse implication separately. A semijoin keeps a probe
+once on success and preserves its order even when several rows would
+match. Inside its lookup, a left join with unused right fields needs
+only the left row. Any reference to an omitted field blocks this step.
+A strict downstream test can instead restrict the join to matches.
+Require total inputs and compare all consumers outside these Boolean
+tests, including other readers of a shared lookup. The [tests](ut/test_semijoin_containment.py)
+check the implications on small nullable relations and compare whole
+graphs with the explicit evaluator.
+
 A separate `rejected_null_pairs` step covers two adjacent inner joins
 with constant TRUE residuals. Changing a NULL-safe key to ordinary
 equality discards only pairs whose compared values are both NULL.
