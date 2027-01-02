@@ -11,7 +11,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, Column, Expr, Join, JoinKey, Project, Scan, ScanColumn, Table, UnionAll, UnionInput, UniqueKey,
 )
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.global_scalar import guarded_logical_bags
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.global_scalar import guarded_logical_bags, producer_guarded_bags
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.outcomes import GuardKind, ScalarGuard
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projected_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.subquery_rules import copy_column
@@ -106,6 +107,50 @@ def projected_product(kind, aliases=(), *, right_key=False, reduction=True):
 
 
 @unittest.skipUnless(SOLVER, "requires Z3")
+class GuardedExtremaTest(unittest.TestCase):
+    @staticmethod
+    def pair(**changes):
+        snapshot, _ = checked_range_pair()
+        count, value = snapshot.plan.node_map()["lo_total"].aggregates
+        count = replace(count, **changes)
+        return tuple(change(snapshot, "lo_total", aggregates=(count, replace(value, function=op)))
+                     for op in ("min", "max"))
+
+    def test_only_the_semantic_mismatch_is_discharged(self):
+        pair = self.pair()
+        for a, b in (pair, pair[::-1]):
+            problem = verify.build_transformation_pair_problem(a, b, 2, observation_snapshot=a)
+            guards = [branch.scalar_guard for branch in problem.soundness_exclusions]
+            self.assertCountEqual(guards, [ScalarGuard(side, node) for side in ("before", "after")
+                                           for node in ("lo", "hi")])
+            result = verify.solve(problem, SOLVER)
+            self.assertEqual(result.status, "UNKNOWN")
+            self.assertEqual(result.in_domain_proof_method, "logical_guarded_congruence")
+            self.assertIn("scalar subquery cardinality", result.reason)
+
+    def test_only_full_producer_counts_can_force_a_singleton(self):
+        a, b = map(ValidatedPlan, self.pair())
+        guards = [ScalarGuard(side, node) for side in ("before", "after") for node in ("lo", "hi")]
+        self.assertTrue(producer_guarded_bags(a, b, 10**18, guards))
+        self.assertFalse(producer_guarded_bags(a, b, 1 << 64, guards))
+        self.assertFalse(producer_guarded_bags(a, b, 2, guards[:2]))
+        for kind in (GuardKind.UNPROBED, GuardKind.UNREAD_PAGE):
+            self.assertFalse(producer_guarded_bags(a, b, 2, [replace(g, kind=kind) for g in guards]))
+        self.assertFalse(guarded_logical_bags(a, b, 2, {(g.side, g.node) for g in guards}))
+        left, right = map(ValidatedPlan, self.pair(input="k"))
+        self.assertFalse(producer_guarded_bags(left, right, 2, guards))
+
+    def test_count_distinct_one_admits_two_different_values(self):
+        def distinct_upper(snapshot):
+            count, value = snapshot.plan.node_map()["hi_total"].aggregates
+            return change(snapshot, "hi_total", aggregates=(replace(count, distinct=True), value))
+
+        a, b = map(distinct_upper, self.pair(distinct=True))
+        problem = verify.build_transformation_pair_problem(a, b, 2, observation_snapshot=a)
+        self.assertIsNone(problem.proof_method)
+        self.assertEqual(verify.solve(problem, SOLVER).status, "COUNTEREXAMPLE")
+
+
 class ScalarVisitsTest(unittest.TestCase):
     def check_guarded(self, pair, expected):
         a, b = map(ValidatedPlan, pair)

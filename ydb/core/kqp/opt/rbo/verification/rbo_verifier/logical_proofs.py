@@ -41,11 +41,9 @@ def _guarded_inputs(left, right, bound, originals, exclusions):
     guards = [g for b in exclusions if (g := b.scalar_guard) is not None]
     if not guards:
         return False
-    if all(g.logical_producer for g in guards):
-        checked = {(g.side, g.node) for g in guards}
-        from .global_scalar import guarded_logical_bags
-        if len(checked) == len(guards) and guarded_logical_bags(left, right, bound, checked):
-            return True
+    from .global_scalar import producer_guarded_bags
+    if producer_guarded_bags(left, right, bound, guards):
+        return True
     from .keyed_scalar import guarded_keyed_scalar
     if guarded_keyed_scalar(left, right, bound, originals, exclusions):
         return True

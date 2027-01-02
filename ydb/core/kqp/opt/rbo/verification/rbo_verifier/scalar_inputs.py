@@ -29,8 +29,12 @@ def input_subtree(snapshot, nodes, root, output):
                                           root=root, output=tuple(output)))
 
 
-def counted_scalar(nodes, checked, value, schemas, *, allow_group_keys=False):
-    """Recognize MIN(value) and a count that includes every input row, even NULL."""
+def counted_scalar(nodes, checked, value, schemas, *, allow_group_keys=False, carrier="min"):
+    """Recognize a scalar carrier and a count of every input row, even NULL.
+
+    Most callers match the optimizer's MIN. MAX is interchangeable only
+    with a separate proof that at most one row can reach this group.
+    """
     group = nodes[checked.input]
     if (not isinstance(group, Aggregate) or (group.keys and not allow_group_keys) or group.distinct_all or group.phase != "undefined"
             or len(group.aggregates) != 2 or any(t.unwrap or t.distinct or t.state for t in group.aggregates)):
@@ -39,7 +43,8 @@ def counted_scalar(nodes, checked, value, schemas, *, allow_group_keys=False):
     count, sole = traits.get(value.require_at_most_one), traits.get(value.expression.column)
     if (count is None or count.function != "count" or count.output_type != "Uint64" or count.output_nullable
             or schemas[group.input][count.input].nullable
-            or sole is None or sole.function != "min" or (not group.keys and not sole.output_nullable)
+            or sole is None or carrier not in ("min", "max") or sole.function != carrier
+            or (not group.keys and not sole.output_nullable)
             or not is_exact_group_type(sole.output_type)):
         return None
     return group, sole

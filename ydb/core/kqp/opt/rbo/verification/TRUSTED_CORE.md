@@ -2808,6 +2808,15 @@ then prove the error domains equal as well as the successful results.
 Only observations in the main logical evaluation can justify a substitution.
 A nested call can be disabled by an outer row.
 
+A top-level `producer_count` also permits one local simplification. When
+a global group feeds only the guarded projection and its non-distinct
+COUNT covers every row without Uint64 wraparound, the admitted input
+has zero or one row. MIN and MAX both return NULL on the empty input
+and the same nullable payload on a single row. The [checker](rbo_verifier/global_scalar.py)
+revalidates the changed plan, compares the full result, and keeps the
+original exclusions. A demand hypothesis, a nested call, or a count of
+a nullable column cannot justify this substitution.
+
 A global MIN with a COUNT of a required column counts even rows with a NULL
 payload. For a closed, deterministic lookup that cannot fail, this group
 always produces one row. The verifier rules out Uint64 count wraparound and
