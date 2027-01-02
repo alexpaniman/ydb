@@ -7829,6 +7829,14 @@ claim. Only the direction and NULL placement on constant fields can be
 aligned. The complete comparison then still has to match the operator
 graphs, including every reduction and visit choice.
 
+For a sort directly over a keyed aggregate, two different counts of
+required arguments need at least three input rows. With two groups
+and only two rows each group has one occurrence. Its count is one
+even with `DISTINCT`. A nullable argument can already give zero and
+one on singleton groups. The [tests](ut/test_companion_groups.py)
+replay each of those boundaries. A change to the sort direction on
+a count suggests three input rows for witness search.
+
 ### Finite key domains and Decimal totals across joins
 
 The symbolic database and the algebraic proof both bound a base table by

@@ -265,11 +265,27 @@ def _distinct_mean(snapshot):
     return False
 
 
+def _count_order(snapshot):
+    """Compare directions on grouped counts without relying on column names."""
+    nodes = snapshot.plan.node_map()
+    node = nodes[snapshot.plan.root]
+    while isinstance(node, (Project, Filter, Limit)):
+        node = nodes[node.input]
+    if isinstance(node, Sort) and isinstance(group := nodes[node.input], Aggregate) and group.keys:
+        counts = {t.output for t in group.aggregates if t.function == "count"}
+        return tuple((i, k.ascending) for i, k in enumerate(node.order) if k.column in counts)
+    return ()
+
+
 def _sample_rows(snapshots) -> int:
     """Reach the first distinguishing bag size or page boundary."""
     # One value twice still has the same mean. Add a third value
     # to distinguish a changed deduplication key or a missing DISTINCT.
     if any(_distinct_mean(s) for s in snapshots):
+        return 3
+    # Two groups can have counts 1 and 2. Sorting two singleton groups
+    # by COUNT(*) in either direction would leave them tied.
+    if _count_order(snapshots[0]) != _count_order(snapshots[1]):
         return 3
     left, right = map(_page_interval, snapshots)
     if left is None or right is None:

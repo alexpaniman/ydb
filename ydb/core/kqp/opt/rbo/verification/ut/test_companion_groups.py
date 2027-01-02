@@ -13,6 +13,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import input_cardinality_bound, proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_empty import total_empty_results
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.row_samples import witness_sample
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import replay_transformation_input
 from .test_join import SOLVER
 
@@ -51,6 +52,38 @@ def _months(*, left="gt", right="gt", right_key="rbucket", other=2):
 
 
 class CompanionGroupsTest(unittest.TestCase):
+    def test_two_counts_differ_only_with_a_third_row_or_a_missing_value(self):
+        def sorted_pair(nullable, distinct):
+            fields = (Column("k", "Int32", False), Column("v", "Int64", nullable))
+            scan = Scan("s", "T", tuple(ScanColumn(c.name, c.name) for c in fields), None, None)
+            count = AggregateTrait("v", "count", "c", "Uint64", False, distinct, False)
+            group = Aggregate("g", scan.id, ("k",), (count,), "undefined", False)
+            for ascending in (False, True):
+                order = (SortOrder("c", ascending, ascending),)
+                sort = Sort("sorted", group.id, order, None, "undefined")
+                yield Snapshot((Table("T", fields, ()),), Plan((scan, group, sort), sort.id, ("k", "c"), ()))
+
+        for nullable in (False, True):
+            for distinct in (False, True):
+                a, b = sorted_pair(nullable, distinct)
+                roots = (ValidatedPlan(a), ValidatedPlan(b))
+                reason = matching_group_orders(*roots, 2)
+                if nullable:
+                    self.assertIsNone(reason)
+                else:
+                    self.assertEqual(dict(reason.check.facts)["reason"], "singleton_counts")
+                self.assertIsNone(matching_group_orders(*roots, 3))
+                self.assertEqual(witness_sample((a, b), 10**18), 3)
+                self.assertEqual(witness_sample((a, a), 10**18), 2)
+                self.assertIsNone(witness_sample((a, b), 3))
+                if SOLVER:
+                    rows = [{"k": 1, "v": 1}, {"k": 2, "v": None if nullable else 1}]
+                    if not nullable:
+                        rows.append({"k": 1, "v": 2})
+                    result = replay_transformation_input(a, b, len(rows), SOLVER, {"T": rows},
+                                                         observation_snapshot=a, timeout_ms=10000)
+                    self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+
     def test_two_values_of_the_sort_key_require_disjoint_pairs_only_on_a_shared_key(self):
         def sorted_pair(**options):
             base, _ = _months(**options)
