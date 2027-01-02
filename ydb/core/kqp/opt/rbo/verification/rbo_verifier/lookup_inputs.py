@@ -143,7 +143,7 @@ def collect(snapshot: Snapshot) -> Inputs:
                 if len(fields) == 1 and None not in fields:
                     sources[output] = fields.pop()
         elif isinstance(node, Aggregate) and node.distinct_all:
-            sources.update({t.output: sources[t.input] for t in node.aggregates if t.input in sources})
+            sources.update({out: sources[src] for out, src in node.key_sources() if src in sources})
         elif isinstance(node, Aggregate):
             for trait in node.aggregates:
                 if trait.input not in sources:

@@ -512,16 +512,22 @@ class Aggregate:
     phase: str
     distinct_all: bool
 
-    def copied_keys(self, outputs: Iterable[str]) -> frozenset[str]:
-        """Which input keys do these output fields copy, after validation?
+    def key_sources(self) -> Iterable[tuple[str, str]]:
+        """Yield (output, input) pairs for copied keys after validation.
 
         A normal group forwards its keys by name. DistinctAll exposes
         only its declared aliases, which may reuse other keys' names.
         """
-        fields = frozenset(outputs)
         if self.distinct_all:
-            return frozenset(t.input for t in self.aggregates if t.output in fields)
-        return fields.intersection(self.keys)
+            for trait in self.aggregates:
+                yield trait.output, trait.input
+        else:
+            for key in self.keys:
+                yield key, key
+
+    def copied_keys(self, outputs: Iterable[str]) -> frozenset[str]:
+        fields = frozenset(outputs)
+        return frozenset(source for output, source in self.key_sources() if output in fields)
 
     def has_floating_keys(self, source: Mapping[str, Column]) -> bool:
         """A group may choose among different payloads for a single key."""

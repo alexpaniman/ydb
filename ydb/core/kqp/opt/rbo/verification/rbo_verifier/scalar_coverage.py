@@ -142,7 +142,9 @@ def all_groups_probed(validated, join: Join, conditions: ReadConditions):
             origins = {c.output: origins[c.expression.column] for c in step.columns
                        if c.expression.kind == "column" and c.expression.column in origins}
         elif isinstance(step, Aggregate):
-            origins = {k: origins[k] for k in step.keys if k in origins}
+            if not step.keys or step.phase != "undefined":
+                return False
+            origins = {out: origins[src] for out, src in step.key_sources() if src in origins}
         else:
             present.update(origins[k] for k in required_by_filter(step.predicate) if k in origins)
     for key in join.keys:

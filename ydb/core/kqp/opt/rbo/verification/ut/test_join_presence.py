@@ -13,6 +13,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import signature_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.predicate_facts import required_by_filter
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.projection_congruence import projection_match
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar_coverage import all_groups_probed
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_logical_kernel_problem_for_tests, solve
 from .test_join import SOLVER
 
@@ -157,6 +158,30 @@ class GroupedPaddingTest(unittest.TestCase):
 
 
 class JoinPresenceTest(unittest.TestCase):
+    def test_scalar_coverage_follows_distinct_aliases(self):
+        body = Scan("body", "L", (ScanColumn("x", "u"), ScanColumn("z", "v")), None, None)
+        # Reuse a key name on the opposite value and emit a second copy.
+        traits = tuple(AggregateTrait(a, "distinct", b, "Int64", True, False, False)
+                       for a, b in (("u", "v"), ("v", "u"), ("u", "another")))
+        group = Aggregate("g", body.id, ("u", "v"), traits, "undefined", True)
+        for field in ("u", "v", "another"):
+            with self.subTest(field=field):
+                attach = Join("attach", LEFT.id, group.id, "left", (JoinKey("a", field, True),), TRUE)
+                inputs = (LEFT, body, group)
+                view = ValidatedPlan(plan((*inputs, attach)))
+                covers = field != "u"
+                if SOLVER:
+                    # Check the inclusion directly. The anti join returns
+                    # exactly the produced keys with no matching probe.
+                    missing = replace(attach, kind="right_anti")
+                    actual = plan((*inputs, missing), field)
+                    empty = plan((*inputs, missing, Filter("none", missing.id, FALSE)), field)
+                    raw = build_logical_kernel_problem_for_tests(actual, empty, 2, 5000)
+                    self.assertIsNone(raw.proof_method)
+                    self.assertEqual(solve(raw, SOLVER, 2, 5000).status,
+                                     "VERIFIED_BOUNDED" if covers else "COUNTEREXAMPLE")
+                self.assertEqual(all_groups_probed(view, attach, ()), covers)
+
     def compare(self, before, after, *, rule=None, status="VERIFIED_BOUNDED"):
         for first, second in ((before, after), (after, before)):
             match = projection_match(ValidatedPlan(first), ValidatedPlan(second), require_layout_change=False)

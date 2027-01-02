@@ -2462,7 +2462,11 @@ key fields match on every link, including the NULL policy.
 The [coverage check](rbo_verifier/scalar_coverage.py) can follow a distinct
 parameter tuple through a separate scan of the same table. An inner join
 may discard some tuples. Every surviving tuple must still have a matching
-probe. On a filtered self-read, a second argument uses the two contributors
+probe. Follow the actual source for each copied grouping key. DISTINCT
+aliases can exchange names or repeat a source. The [anti join test](ut/test_join_presence.py)
+checks for produced keys with no probe in both cases. This local inclusion
+check does not expand the set of groups admitted by the scalar proof.
+On a filtered self-read, a second argument uses the two contributors
 required by a failing count. Above a single scan, filters, projections
 and key-only grouping cannot increase the row count. The contributors
 therefore need different source rows. When a comparison on a required
