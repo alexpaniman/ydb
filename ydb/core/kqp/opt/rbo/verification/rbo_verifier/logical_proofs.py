@@ -143,6 +143,11 @@ class LogicalComparison:
         if left.snapshot.stage_graph is not None or right.snapshot.stage_graph is not None:
             return None
         bound = self.row_bound
+        from .paired_keys import redundant_pair_key
+        if check := redundant_pair_key(left, right, bound):
+            return self._input_proof(Method.BAG, "bag", rule="redundant_pair_key",
+                                     reverse=reverse, children=(check,))
+
         from .full_join import restore_full_join
         from .logical_congruence import proven_observation
         restored = restore_full_join(right)

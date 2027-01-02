@@ -5,7 +5,7 @@ from collections import defaultdict
 from . import join
 from .bounds import table_rows
 from .evidence import Step, step
-from .group_cardinality import companion_groups, requires_multiple_rows, scan_source
+from .group_cardinality import companion_groups, integer_requirements, requires_multiple_rows
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Join, Limit, MarkJoin, Project, Sort, UnionAll, _conjuncts
 from .logical_algebra import input_cardinality_bound, result_signature
 from .logical_terms import OutsideAlgebra
@@ -40,29 +40,6 @@ def _excludes_all_arms(where: Filter, nodes) -> bool:
         else:
             return True
     return False
-
-
-def _integer_requirements(plan, nodes, where: Filter):
-    """Each successful equality needs that value in the original stored column.
-
-    Follow only direct copies, including grouping keys. Join padding
-    cannot supply an integer. The two sides can have different integer
-    widths since the comparison uses their mathematical values.
-    """
-    for term in _conjuncts(where.predicate):
-        if term.kind != "eq" or term.null_safe:
-            continue
-        column, literal = term.args
-        if column.kind == "literal":
-            column, literal = literal, column
-        if (column.kind != "column" or literal.kind != "literal" or literal.result_type not in INTEGER_TYPES
-                or type(literal.value) is not int):
-            continue
-        field = plan.schemas[where.input].get(column.column)
-        if field is None or field.type not in INTEGER_TYPES:
-            continue
-        if origin := scan_source(plan, nodes, where.input, column.column):
-            yield origin, literal.value
 
 
 def _missing_companion(plan, nodes, bound) -> Step | None:
@@ -133,7 +110,7 @@ def _empty_on_success(plan, bound) -> Step | None:
                     return step("always_false_filter", node=node.id)
                 if _excludes_all_arms(node, nodes):
                     return step("absent_union_tag", node=node.id, union=node.input)
-                for origin, value in _integer_requirements(plan, nodes, node):
+                for origin, value in integer_requirements(plan, nodes, node):
                     table = tables[origin[0]]
                     if table.derived_from is None:
                         required[origin].add(value)

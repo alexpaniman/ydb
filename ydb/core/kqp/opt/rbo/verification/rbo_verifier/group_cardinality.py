@@ -68,6 +68,29 @@ def scan_source(plan, nodes, root, column=None):
         return next(((node.table, c.source) for c in node.columns if c.output == column), None)
 
 
+def integer_requirements(plan, nodes, where: Filter):
+    """Each successful equality needs that value in the original stored column.
+
+    Follow only direct copies, including grouping keys. Join padding
+    cannot supply an integer. The two sides can have different integer
+    widths since the comparison uses their mathematical values.
+    """
+    for term in _conjuncts(where.predicate):
+        if term.kind != "eq" or term.null_safe:
+            continue
+        column, literal = term.args
+        if column.kind == "literal":
+            column, literal = literal, column
+        if (column.kind != "column" or literal.kind != "literal" or literal.result_type not in INTEGER_TYPES
+                or type(literal.value) is not int):
+            continue
+        field = plan.schemas[where.input].get(column.column)
+        if field is None or field.type not in INTEGER_TYPES:
+            continue
+        if origin := scan_source(plan, nodes, where.input, column.column):
+            yield origin, literal.value
+
+
 def scan_group_bound(nodes, tables, limit, bound):
     """Each surviving row needs a distinct scan occurrence, except at a global aggregate."""
     node, fixed = trace_group_input(nodes, limit.input, limit.keys)

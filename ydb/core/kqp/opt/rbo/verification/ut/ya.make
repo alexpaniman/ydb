@@ -38,6 +38,7 @@ TEST_SRCS(
     test_logical_selection.py
     test_nested_lookup.py
     test_outer_parameters.py
+    test_paired_keys.py
     test_peer_selection.py
     test_lookup_reduction.py
     test_lookup_samples.py

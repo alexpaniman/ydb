@@ -1455,6 +1455,21 @@ It cannot produce a row with at most two dates. A third branch using
 a different field or contributing only on an optional join port does
 not justify this argument.
 
+Two filters on a stored tag can also [force a lookup equality](rbo_verifier/paired_keys.py).
+Suppose one requires tag `p` and the other requires tag `q` with `p ≠ q`.
+They exhaust a table of at most two rows. A strict inner join comparing
+`x` with `y + k` for a nonzero constant needs two distinct non-NULL
+values from the same stored column. The translation uses the same
+integer width, so even wrapping cannot map a value to itself. If the
+other lookup already ties `y` to the row tagged `q`, then `x` must be
+the value on the row tagged `p`. Every surviving pair already satisfies
+that equality, with the same multiplicity. The comparison checks the
+entire graph for a single key change, a private inner join feeding the
+strict comparison and total computations. It pairs unchanged aggregate
+visits below the lookups and only lifts through row-local operations
+and a common terminal. [The third row test](ut/test_paired_keys.py)
+shows why the cap matters.
+
 An inner self-join can also require more [distinct ranks](rbo_verifier/rank_cardinality.py)
 in a partition than there are ordering tuples. Follow aliases of a shared
 logical `RANK` or `DENSE_RANK`, requiring the complete partition on both
