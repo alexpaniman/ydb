@@ -2145,7 +2145,8 @@ of the smaller graph by copying operators at exactly the aligned uses.
 Every copied input must itself be copied down to complete scans.
 The copied region admits total projections, filters, inner joins,
 left joins, cross joins and unordered UNION ALL. A complete logical
-group must pass the order independence check at the requested bound.
+group must pass the [order independence check](rbo_verifier/group_stability.py)
+at the requested bound.
 The proof excludes DISTINCT, unwraps, windows, sorts and limits in
 that region.
 

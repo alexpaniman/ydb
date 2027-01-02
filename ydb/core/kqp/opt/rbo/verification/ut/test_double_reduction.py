@@ -8,7 +8,7 @@ import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import (
-    aggregate, analysis, floating, relation, shared_subtrees, smt,
+    aggregate, analysis, floating, group_stability, relation, smt,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Expr, Limit, Plan, Project, Projection, SnapshotError, UnionAll, UnionInput, parse_snapshot,
@@ -75,8 +75,8 @@ class DoubleReductionTest(unittest.TestCase):
         avg = replace(avg, id="end", input=project.id)
         plan = replace(base.plan, nodes=(*base.plan.nodes, project, avg), root=avg.id)
         facts = analysis.analyze_snapshot(replace(base, plan=plan))
-        self.assertTrue(shared_subtrees.order_independent_groups(facts, 2, 100)(avg.id))
-        self.assertFalse(shared_subtrees.order_independent_groups(facts, 3, 100)(avg.id))
+        self.assertTrue(group_stability.order_independent_groups(facts, 2, 100)(avg.id))
+        self.assertFalse(group_stability.order_independent_groups(facts, 3, 100)(avg.id))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_global_partial_can_emit_three_values_with_order_sensitive_average(self):

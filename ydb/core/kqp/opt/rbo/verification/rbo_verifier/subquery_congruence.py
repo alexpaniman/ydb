@@ -23,7 +23,7 @@ from .nested_lookup import nested_lookups
 from .scalar_inputs import closed_lookup, counted_scalar, has_only_blocking_limits
 from .types import INTEGER_TYPES, REFLEXIVE_TYPES, STRING_TYPES
 from .logical_congruence import input_cardinality_bound, proven_observation, required_filter_columns, signature_match
-from .shared_subtrees import order_independent_groups
+from .group_stability import order_independent_groups
 from .group_cardinality import singleton_numbered_group
 from .lateral_expansion import (
     expand_lateral_joins, lateral_body, ordered_scalar_lookup,
