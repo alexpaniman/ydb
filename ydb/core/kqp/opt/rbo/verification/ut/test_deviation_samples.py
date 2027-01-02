@@ -4,11 +4,14 @@ from dataclasses import replace
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, floating
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.floating_replay import DEVIATION_PAIR, UNIT_COEFFICIENT_PAIR
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_padding import grouped_padding_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
-    Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UniqueKey, VarianceStateType,
+    Join, JoinKey, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UniqueKey,
+    VarianceStateType,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_samples
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
@@ -73,6 +76,64 @@ def _pair(change):
         return replace(n, predicate=_TRUE) if isinstance(n, Filter) else replace(n, keys=())
 
     return base, replace(base, plan=replace(plan, nodes=tuple(map(edit, nodes))))
+
+
+def _padding_pair(*, reverse=False, both=True, optional=True, barrier=False):
+    """The grouping key comes from the unpreserved side of the final lookup."""
+    base, _ = _pair("time")
+    readings, points, devices = base.tables
+    fields = tuple(replace(c, nullable=optional) if c.name == "period" else c for c in points.columns)
+    tables = (readings, replace(points, columns=fields), devices)
+    raw = base.plan.node_map()
+    source = replace(raw["source"], left="readings")
+    link = replace(raw["time"], left="source")
+    if reverse:
+        link = replace(link, left="where", right="source", keys=(JoinKey("id", "point"),))
+    for kind in ("inner", "right" if reverse else "left"):
+        nodes = [raw[k] for k in ("readings", "points", "devices", "where")]
+        nodes.extend((source, replace(link, kind=kind), replace(raw["stats"], input="time"), raw["cut"], raw["l"]))
+        left = raw["lf"]
+        if not both:
+            left = replace(left, predicate=_TRUE)
+        if barrier:
+            take = Expr("literal", result_type="Uint64", value=1, nullable=False)
+            nodes.append(Limit("pick", "l", take, None, "undefined"))
+            left = replace(left, input="pick")
+        nodes.extend((left, raw["r"], raw["rf"], raw["pair"]))
+        yield replace(base, tables=tables, plan=replace(base.plan, nodes=tuple(nodes)))
+
+
+class GroupPaddingTest(unittest.TestCase):
+    def test_every_consumer_rejects_the_padded_group(self):
+        for reverse in (True, False):
+            a, b = map(ValidatedPlan, _padding_pair(reverse=reverse))
+            for pair in ((a, b), (b, a)):
+                result = grouped_padding_match(*pair, 10**18)
+                self.assertEqual(result.observation, "bag")
+                check, _ = result.check.children
+                self.assertEqual(check.rule, "unobserved_padded_groups")
+                self.assertEqual(dict(check.facts)["null_keys"], ("period",))
+                self.assertIsNone(grouped_padding_match(*pair, 1 << 64))
+
+    def test_unfiltered_use_early_selection_and_changed_carrier_block_the_proof(self):
+        for option in ({"both": False}, {"barrier": True}, {"optional": False}):
+            with self.subTest(**option):
+                a, b = map(ValidatedPlan, _padding_pair(**option))
+                self.assertIsNone(grouped_padding_match(a, b, 100))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_one_unfiltered_branch_exposes_the_padded_group(self):
+        data = {
+            "points": [{"id": i, "period": 13, "year": 2001} for i in (1, 2)],
+            "readings": [{"point": i, "device": 1, "v": v} for i, v in enumerate(DEVIATION_PAIR * 2, 1)],
+            "devices": [{"unit": 1}],
+        }
+        for reverse in (True, False):
+            a, b = _padding_pair(both=False, reverse=reverse)
+            proof = build_transformation_pair_problem(a, b, 4, observation_snapshot=a, structural_only=True)
+            self.assertFalse(proof and proof.unconditional_certificate)
+            check = replay_transformation_input(a, b, 4, SOLVER, data, observation_snapshot=a, timeout_ms=10000)
+            self.assertEqual(check.status, "COUNTEREXAMPLE", check.reason)
 
 
 class DeviationSamplesTest(unittest.TestCase):

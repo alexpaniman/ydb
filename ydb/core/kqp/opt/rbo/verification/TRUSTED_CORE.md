@@ -2383,6 +2383,24 @@ the actual aliases. The [grouped tests](ut/test_join_presence.py)
 exercise exchanged names, a swapped input, a checked projection,
 a global aggregate and a second reader that needs the padding.
 
+An [independent check for shared groups](rbo_verifier/group_padding.py)
+handles logical integer averages and sample deviations over one private
+left or right join. For every unmatched row the grouping fields from
+the padded side are NULL. Every reader must discard the entire group
+on one of those fields. Follow only total row projections and filters.
+Stop before any limit, window, join, potential failure or visible output.
+The [negative example](ut/test_deviation_samples.py) leaves just one
+reader unfiltered and returns the extra group.
+
+The original join input to the group must fit a Uint64 count even with
+the unmatched rows. The reductions are total there. Removing the rejected
+groups preserves the visit of each retained group. Conversely any such
+visit can be extended by inserting the discarded occurrences. Replace
+only that join by an inner join, revalidate the types of its grouping
+fields and arguments, and compare the entire operator graphs again.
+This keeps every shared schedule and does not assume stable floating
+arithmetic under arbitrary reordering.
+
 The consumer and intervening predicates must be total and free of
 subquery bindings. A scalar binding could raise an error even on a
 discarded row. Each surviving combination uses the original predicates

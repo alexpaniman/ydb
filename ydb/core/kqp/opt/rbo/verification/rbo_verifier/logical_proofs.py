@@ -273,6 +273,10 @@ class LogicalComparison:
         if match := matching_group_orders(*roots, bound):
             return self._root_proof(Method.PROJECTION, match.observation, match.check)
 
+        from .group_padding import grouped_padding_match
+        if match := grouped_padding_match(*roots, bound):
+            return self._root_proof(Method.PROJECTION, match.observation, match.check)
+
         from .lookup_reduction import matching_lookup_reductions
         if self.can_lift_bag_proof and matching_lookup_reductions(*self.inputs, bound):
             return self._input_proof(Method.LOOKUP_REDUCTION, "bag")

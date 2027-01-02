@@ -1,0 +1,122 @@
+"""Discard whole, unobservable groups without changing reduction schedules.
+
+The local algebra can reject padding at an individual use of a stable
+group. Here every use must reject it. This permits matching the original
+visits of order-sensitive reductions instead of proving order independence.
+"""
+
+from dataclasses import replace
+
+from .analysis import AnalysisError, AnalyzedPlan, ValidatedPlan, analyze_validated
+from .bounds import RowBound
+from .effects import preserve_demand, row_local
+from .evidence import ObservationMatch, Step, step
+from .integral_average import integral_average_input
+from .integral_variance import integral_deviation_input
+from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Join, SnapshotError
+from .logical_algebra import input_cardinality_bound
+from .predicate_facts import required_by_filter, required_for_value
+from .projection_congruence import projection_match
+from .types import INTEGER_TYPES
+
+
+def _discardable(expr) -> bool:
+    pending = [expr]
+    while pending:
+        term = pending.pop()
+        if preserve_demand(term):
+            return False
+        pending.extend(term.args)
+    return True
+
+
+def _rejected(context: AnalyzedPlan, group: Aggregate, keys: frozenset[str]) -> bool:
+    """Follow a group with NULL keys until every branch discards it.
+
+    Only unary, total filters and projections can intervene. Stop at a
+    selection, join, window or any computation that might fail. A unary
+    consumer has only one producer, so this walk is linear even for fanout.
+    """
+    pending = [(group.id, keys)]
+    while pending:
+        node, absent = pending.pop()
+        if not absent or node == context.snapshot.plan.root or not context.parents[node]:
+            return False
+        for parent in context.parents[node]:
+            reader = context.nodes[parent]
+            if not row_local(reader, total=_discardable):
+                return False
+            if isinstance(reader, Filter):
+                if absent.isdisjoint(required_by_filter(reader.predicate)):
+                    pending.append((parent, absent))
+            else:
+                nulls = frozenset(c.output for c in reader.columns
+                                  if not absent.isdisjoint(required_for_value(c.expression)))
+                pending.append((parent, nulls))
+    return True
+
+
+def _hidden_group(context: AnalyzedPlan, group: Aggregate, link: Join, bound: RowBound) -> Step | None:
+    if (context.parents[link.id] != {group.id} or group.phase != "undefined" or not group.keys
+            or group.distinct_all or group.has_floating_keys(context.schemas[group.input])
+            or not group.aggregates or not all(integral_average_input(t, allow_distinct=True)
+                                              or integral_deviation_input(t) for t in group.aggregates)):
+        return None
+    padded = link.right if link.kind == "left" else link.left
+    keys = frozenset(k for k in group.keys if k in context.schemas[padded]
+                     and context.schemas[padded][k].type in INTEGER_TYPES)
+    if not keys or not _rejected(context, group, keys):
+        return None
+
+    # A discarded group can still run. Require a safe count on the entire
+    # original input, including unmatched occurrences. Finite integer
+    # inputs and IEEE division/square root do not raise a query error.
+    maximum = input_cardinality_bound(context.snapshot, link.id, bound, context.schemas)
+    if maximum is None or maximum >= 1 << 64:
+        return None
+    return step("unobserved_padded_groups", join=link.id, group=group.id,
+                padding=padded, null_keys=tuple(sorted(keys)), maximum_rows=maximum)
+
+
+def _without_padding(plan: ValidatedPlan, bound: RowBound):
+    snapshot = plan.snapshot
+    if (snapshot.stage_graph is not None or snapshot.plan.subplans or snapshot.semantic_mode != BINARY64_SEMANTIC_MODE
+            or not any(isinstance(n, Join) and n.kind in ("left", "right") for n in snapshot.plan.nodes)):
+        return
+    try:
+        context = analyze_validated(plan)
+    except AnalysisError:
+        return
+    for group in snapshot.plan.nodes:
+        if not isinstance(group, Aggregate):
+            continue
+        link = context.nodes[group.input]
+        if not isinstance(link, Join) or link.kind not in ("left", "right"):
+            continue
+        if check := _hidden_group(context, group, link, bound):
+            nodes = tuple(replace(n, kind="inner") if n.id == link.id else n for n in snapshot.plan.nodes)
+            try:
+                inner = ValidatedPlan(replace(snapshot, plan=replace(snapshot.plan, nodes=nodes)))
+            except SnapshotError:
+                continue
+            # Dropping padding can make a field required. Only unused
+            # columns may change type or nullability at this private join.
+            fields = (*group.keys, *(t.input for t in group.aggregates))
+            if all(inner.schemas[link.id][k] == plan.schemas[link.id][k] for k in fields):
+                yield inner, check
+
+
+def grouped_padding_match(before: ValidatedPlan, after: ValidatedPlan, bound: RowBound) -> ObservationMatch | None:
+    """A surviving group sees exactly the matched rows in their original order.
+
+    Deleting the other groups preserves every within-group visit. Any
+    retained visit can be extended by inserting the discarded occurrences.
+    Recheck the whole graph, preserving even shared reduction lanes.
+    """
+    for side, (outer, other) in (("before", (before, after)), ("after", (after, before))):
+        for inner, check in _without_padding(outer, bound):
+            pair = (inner, other) if side == "before" else (other, inner)
+            match = projection_match(*pair, require_layout_change=False, preserve_traits=True)
+            if match:
+                return ObservationMatch(match.observation, step("same_retained_groups", (check, match.check), side=side))
+    return None
