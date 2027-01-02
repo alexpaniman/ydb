@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, Expr, Filter,
-    INTEGRAL_DOUBLE_AVERAGE_STATE, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UniqueKey,
+    INTEGRAL_DOUBLE_AVERAGE_STATE, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_difference, lookup_samples
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import replay_transformation_input
@@ -101,6 +101,27 @@ def _means(metric):
 
 
 class LookupSamplesTest(unittest.TestCase):
+    def test_null_placement_can_separate_two_lookup_groups(self):
+        def sorted_group(key, first):
+            snapshot, _ = _means("bid")
+            r, q, allowed, link, group = snapshot.plan.nodes
+            order = (SortOrder("mean", True, first),)
+            sort = Sort("sorted", group.id, order, None, "undefined")
+            nodes = (r, q, replace(allowed, predicate=_TRUE), link, replace(group, keys=(key,)), sort)
+            return replace(snapshot, plan=Plan(nodes, sort.id, (key, "mean"), ()))
+
+        for field in ("id", "zone"):
+            a, b = (sorted_group(field, first) for first in (True, False))
+            example, = lookup_samples((a, b), 2)
+            self.assertFalse(list(lookup_samples((a, a), 2)))
+            self.assertFalse(list(lookup_samples((a, b), TableRowBounds(2, {"quotes": 1}))))
+            self.assertEqual([r["amount"] for r in example.tables["quotes"]], [None, 100])
+            self.assertEqual([r["region"] for r in example.tables["quotes"]], [1, 2])
+            self.assertEqual([r[field] for r in example.tables["regions"]], [1, 2])
+            if SOLVER:
+                replayed = replay_transformation_input(a, b, 2, SOLVER, example.tables, observation_snapshot=a)
+                self.assertEqual(replayed.status, "COUNTEREXAMPLE", replayed.reason)
+
     def test_integer_mean_behind_a_range_and_a_lookup(self):
         def ranged(snapshot, low=7):
             regions, quotes = snapshot.tables

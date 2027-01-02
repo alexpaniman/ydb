@@ -6,7 +6,7 @@ establish a difference on the original comparison.
 """
 
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from .bounds import RowBound, default_rows
 from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
@@ -15,6 +15,7 @@ from .errors import VerificationError
 from .ir import Aggregate, Join, Scan, Snapshot
 from .lookup_inputs import Field, Inputs, collect
 from .problem import Result
+from .row_samples import terminal_sort
 from .types import INTEGER_TYPES, STRING_TYPES
 from .union_samples import union_inputs
 
@@ -94,7 +95,7 @@ def _populate(inputs, lookup, refs, groups, metric):
     return result
 
 
-def _extra_lookup(inputs: Inputs, data, facts, changed):
+def _extra_lookup(inputs: Inputs, data, facts, changed, *, reference_key=False):
     """Distinguish a missing lookup key from a missing grouping key.
 
     An unreferenced second lookup row tests multiplicity. For a changed
@@ -126,7 +127,7 @@ def _extra_lookup(inputs: Inputs, data, facts, changed):
             else:
                 continue
         extra = {**data, name: [first, second]}
-        if field == key:
+        if field == key and not reference_key:
             yield extra
             continue
         for fact, reference in references:
@@ -171,24 +172,62 @@ def _duplicate_inputs(inputs: Inputs, metric: Field, *, mean: bool):
             yield {**data, fact: repeat(fact, reference, data[name][0][key], 2)}
 
 
-def has_aggregate_probe(snapshot, bound: RowBound) -> bool:
+def _repeated_metric(snapshot, rows):
     """Some groups need repeated facts even when every table is scanned once."""
+    return any(t.function == "stddev_samp" or
+               (t.distinct and (t.function in ("sum", "count") or (t.function == "avg" and rows >= 3)))
+               for n in snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates)
+
+
+def _null_order_change(pair):
+    a, b = map(terminal_sort, pair)
+    return (a is not None and b is not None
+            and any(x.nulls_first != y.nulls_first for x, y in zip(a.order, b.order))
+            and any(isinstance(n, Aggregate) and n.keys for s in pair for n in s.plan.nodes))
+
+
+def has_aggregate_probe(pair, bound: RowBound) -> bool:
     rows = default_rows(bound)
-    return (rows >= 2 and isinstance(snapshot, Snapshot)
-            and any(t.function == "stddev_samp" or
-                    (t.distinct and (t.function in ("sum", "count") or (t.function == "avg" and rows >= 3)))
-                    for n in snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates))
+    return (rows >= 2 and all(isinstance(s, Snapshot) for s in pair)
+            and (any(_repeated_metric(s, rows) for s in pair) or _null_order_change(pair)))
 
 
-def _suggest(snapshot, other, bound, changed_keys):
+def _ordered_groups(snapshot, inputs: Inputs):
+    """Make one group entirely NULL and another nonempty on a measure.
+
+    Vary a grouping field in as few aggregates as possible. On a rollup
+    this leaves the totals shared and splits only the detailed groups.
+    """
+    fields = Counter(inputs.sources[k] for g in snapshot.plan.nodes if isinstance(g, Aggregate)
+                     for k in g.keys if k in inputs.sources)
+    base = {n: [row] for n, row in inputs.defaults().items()}
+    measures = defaultdict(list)
+    for name, column in sorted(inputs.metrics):
+        if inputs.tables[name].column_map()[column].nullable:
+            measures[name].append(column)
+    for field in sorted(fields, key=fields.get):
+        for data in _extra_lookup(inputs, base, measures.keys(), (field,), reference_key=True):
+            for name, columns in measures.items():
+                if name != field[0] and len(data[name]) == 2:
+                    first, second = data[name]
+                    for column in columns:
+                        yield {**data, name: [{**first, column: None}, second]}
+
+
+def _suggest(snapshot, other, bound, changed_keys, order_changed):
     reads = [s.table for s in snapshot.plan.nodes if isinstance(s, Scan)]
-    if not has_aggregate_probe(snapshot, bound) and not 2 <= len(set(reads)) < len(reads):
+    repeated = 2 <= len(set(reads)) < len(reads)
+    if not (order_changed or repeated or _repeated_metric(snapshot, default_rows(bound))):
         return
     inputs = collect(snapshot)
     changed = {inputs.sources[c] for c in changed_keys if c in inputs.sources}
     for data in deviation_inputs(snapshot, other, inputs, changed):
         if sample := inputs.sample(bound, data):
             yield sample
+    if order_changed:
+        for data in _ordered_groups(snapshot, inputs):
+            if sample := inputs.sample(bound, data):
+                yield sample
     for function, metric in sorted(inputs.distinct):
         if function == "avg" and default_rows(bound) < 3:
             continue
@@ -235,9 +274,10 @@ def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
         return {k for node in side.plan.nodes if isinstance(node, Join) for k in node.keys}
 
     changed = {c for edge in keys(pair[0]) ^ keys(pair[1]) for c in (edge.left, edge.right)}
+    order_changed = _null_order_change(pair)
     seen = []
     for side, other in (pair, pair[::-1]):
-        for candidate in _suggest(side, other, bound, changed):
+        for candidate in _suggest(side, other, bound, changed, order_changed):
             if candidate not in seen:
                 yield candidate
                 seen.append(candidate)

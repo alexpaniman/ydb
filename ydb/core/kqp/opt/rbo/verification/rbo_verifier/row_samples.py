@@ -265,13 +265,19 @@ def _distinct_mean(snapshot):
     return False
 
 
-def _count_order(snapshot):
-    """Compare directions on grouped counts without relying on column names."""
+def terminal_sort(snapshot):
+    """Find a final comparator for sampling, even under a projection or a page."""
     nodes = snapshot.plan.node_map()
     node = nodes[snapshot.plan.root]
     while isinstance(node, (Project, Filter, Limit)):
         node = nodes[node.input]
-    if isinstance(node, Sort) and isinstance(group := nodes[node.input], Aggregate) and group.keys:
+    return node if isinstance(node, Sort) else None
+
+
+def _count_order(snapshot):
+    """Compare directions on grouped counts without relying on column names."""
+    node = terminal_sort(snapshot)
+    if node is not None and isinstance(group := snapshot.plan.node_map()[node.input], Aggregate) and group.keys:
         counts = {t.output for t in group.aggregates if t.function == "count"}
         return tuple((i, k.ascending) for i, k in enumerate(node.order) if k.column in counts)
     return ()

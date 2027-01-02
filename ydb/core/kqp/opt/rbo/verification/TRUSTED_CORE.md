@@ -5825,6 +5825,13 @@ fixed inputs. Neither the initial query nor the independent check for
 overlapping results fixes the group visits or the sort permutations
 in this attempt.
 
+When a final sort changes NULL placement, try two groups with different
+lookup keys. Supply a NULL measure in one and a present measure in the
+other. For a rollup, try varying the field used in the fewest grouping
+sets first. This can change one detailed subtotal without adding groups
+to every coarser level. A candidate still has to distinguish the complete
+ordered results.
+
 The search fills a referencing table with one row per lookup, varying
 one aggregate input at a time. It tries up to four databases of at
 most six rows per table. For a `DISTINCT` count or sum, try a repeated
