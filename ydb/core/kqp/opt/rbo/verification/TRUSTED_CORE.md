@@ -2418,10 +2418,15 @@ In total predicates and projections, follow column copies, arithmetic
 and casts to Float and Double. Each requires all operands to be
 present to return a non-NULL value. The implication goes one way.
 Integer division by zero can return NULL with both operands present.
-Stop at other operations, including conditionals and functions that
-can supply a default for a missing argument. An unordered
+For IF, intersect the requirements of every branch that could supply a
+non-NULL value. A literal NULL arm cannot supply one. A prior filter on
+the exact same expression can also force the true branch, including
+when the condition supplies a default on NULL. Trace these prior tests
+only through filters and original, visible join payloads. A missing
+right row of a left join need not satisfy any filter on the right.
+Stop at other operations that can supply a default. An unordered
 UNION ALL maps requirements to each input by position. Through an
-ordinary keyed count or integer or Decimal sum, pass only requirements
+ordinary keyed count, exact extremum or integer or Decimal sum, pass only requirements
 on the keys. Each rejected NULL key discards its *whole group*. No
 surviving group loses a single contribution. Through DISTINCT, trace
 the actual aliases. The [grouped tests](ut/test_join_presence.py)

@@ -14,39 +14,50 @@ from .ir import Expr
 from .types import FLOAT, INTEGER_TYPES, integer_bounds
 
 
-def required_for_value(expr: Expr) -> frozenset[str]:
+def required_for_value(expr: Expr, known_true: frozenset[Expr] = frozenset()) -> frozenset[str]:
     """Which columns must be present for a non-NULL result?
 
     Trace just the operands that propagate NULL. The converse can fail,
-    e.g. integer division by zero. Do not descend into conditionals,
-    default arguments or arbitrary callables.
+    e.g. integer division by zero. In a conditional keep only facts
+    shared by every branch that could supply a present value.
     """
     if expr.kind == "column":
         return frozenset((expr.column,))
+    if expr.kind == "if":
+        condition, yes, no = expr.args
+        # Coalesce(test, default) returns TRUE on a row that passed
+        # that exact test, irrespective of how it handles NULL.
+        if condition.kind == "if_present" and condition.args[1] == Expr("bound", depth=0):
+            condition = condition.args[0]
+        if no.kind == "null" or condition in known_true:
+            return required_for_value(yes, known_true)
+        if yes.kind == "null":
+            return required_for_value(no, known_true)
+        return required_for_value(yes, known_true) & required_for_value(no, known_true)
     if expr.kind in {"not", "in"}:
         # A nonempty static IN list compares the lookup against each
         # item. A NULL lookup makes all comparisons UNKNOWN. One match
         # is sufficient, so no individual list item is required.
-        return required_for_value(expr.args[0])
+        return required_for_value(expr.args[0], known_true)
     if expr.kind in {"add", "sub", "mul", "div", "rem", "cast_double", "cast_float"}:
-        return frozenset().union(*(required_for_value(arg) for arg in expr.args))
+        return frozenset().union(*(required_for_value(arg, known_true) for arg in expr.args))
     return frozenset()
 
 
-def required_by_filter(predicate: Expr) -> frozenset[str]:
-    """Operands present on every row on which the predicate is TRUE."""
+def required_by_filter(predicate: Expr, known_true: frozenset[Expr] = frozenset()) -> frozenset[str]:
+    """Operands present on every passing row. Prior facts must hold on this exact input."""
     if predicate.kind == "and":
-        return frozenset().union(*(required_by_filter(arg) for arg in predicate.args))
+        return frozenset().union(*(required_by_filter(arg, known_true) for arg in predicate.args))
     if predicate.kind == "or" and predicate.args:
         # A different arm can accept each row, even when all other
         # arms are UNKNOWN. Keep only facts common to every arm.
-        return frozenset.intersection(*(required_by_filter(arg) for arg in predicate.args))
+        return frozenset.intersection(*(required_by_filter(arg, known_true) for arg in predicate.args))
     if predicate.kind == "not" and predicate.args[0].kind == "not":
-        return required_by_filter(predicate.args[0].args[0])
+        return required_by_filter(predicate.args[0].args[0], known_true)
     if predicate.kind in {"in", "not"}:
-        return required_for_value(predicate)
+        return required_for_value(predicate, known_true)
     if predicate.kind in {"exists", "eq", "lt", "lte", "gt", "gte"} and not predicate.null_safe:
-        return frozenset().union(*(required_for_value(arg) for arg in predicate.args))
+        return frozenset().union(*(required_for_value(arg, known_true) for arg in predicate.args))
     return frozenset()
 
 

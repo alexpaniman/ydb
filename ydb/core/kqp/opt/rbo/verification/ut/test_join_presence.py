@@ -90,6 +90,45 @@ class GroupedPaddingTest(unittest.TestCase):
                 a, b = (candidate(kind, *options) for kind in ("left", "inner"))
                 self.compare_rejected(a, b, not null_safe and not (keep_pair and anti))
 
+    def test_only_total_branches_that_can_return_a_value_supply_facts(self):
+        def candidate(kind, *, earlier=None, null_else=False, inverted=False):
+            field = "b" if earlier == "padded" else "d"
+            test = Expr("gt", (col(field), ONE))
+            condition = Expr("if_present", (test, FALSE if inverted else Expr("bound", depth=0), FALSE),
+                             result_type="Bool", nullable=False)
+            otherwise = Expr("null", result_type="Int64", nullable=True) if null_else else ONE
+            use = Expr("if", (condition, col("b"), otherwise), result_type="Int64", nullable=True)
+            left, right = LEFT.id, RIGHT.id
+            nodes = [LEFT, RIGHT]
+            if earlier == "preserved":
+                nodes.append(Filter("known", left, test))
+                left = "known"
+            elif earlier == "padded":
+                nodes.append(Filter("known", right, test))
+                right = "known"
+            pairs = Join("pairs", left, right, kind, (JoinKey("a", "b"),), TRUE)
+            keep = Filter("keep", pairs.id, Expr("exists", (use,)))
+            return plan((*nodes, pairs, keep))
+
+        for options, same in (
+            (dict(null_else=True), True), (dict(earlier="preserved"), True), ({}, False),
+            (dict(earlier="preserved", inverted=True), False), (dict(earlier="padded"), False),
+        ):
+            with self.subTest(**options):
+                a, b = (candidate(kind, **options) for kind in ("left", "inner"))
+                self.compare_rejected(a, b, same)
+
+    def test_extremum_can_drop_a_whole_rejected_group_only(self):
+        for op, field in product(("min", "max"), ("b", "v")):
+            snapshots = []
+            for kind in ("left", "inner"):
+                join = Join("pairs", "l", "r", kind, (JoinKey("a", "b"),), TRUE)
+                trait = AggregateTrait("a", op, "v", "Int64", True, False, False)
+                group = Aggregate("g", join.id, ("b",), (trait,), "undefined", False)
+                keep = Filter("keep", group.id, exists(field))
+                snapshots.append(plan((LEFT, RIGHT, join, group, keep), "v"))
+            self.compare_rejected(*snapshots, field == "b")
+
     def test_decimal_filter_discards_only_strict_padding(self):
         def candidate(kind, filled):
             dtype = "Decimal(7,2)"

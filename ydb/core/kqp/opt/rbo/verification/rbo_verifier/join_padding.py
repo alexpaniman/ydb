@@ -10,14 +10,36 @@ to the visit, including when another consumer uses the same producer.
 from dataclasses import replace
 
 from . import decimal
+from .aggregate_types import stable_companion
 from .effects import row_local, total_probe_expression
-from .ir import Aggregate, Filter, Join, Project
+from .ir import Aggregate, Filter, Join, Project, _conjuncts, _expression_kind_count
+from .join import Payload, shape
 from .predicate_facts import required_by_filter, required_for_value
-from .types import INTEGER_TYPES
 
 
 _MATCH_ONLY = frozenset({"inner", "left_semi", "right_semi"})
 _CONSUMERS = _MATCH_ONLY | {"left_anti", "right_anti"}
+
+
+def _guaranteed(nodes, source):
+    """Earlier SQL-TRUE tests of columns still carried by these exact rows."""
+    pending, seen, facts = [source], set(), set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        node = nodes[name]
+        if isinstance(node, Filter) and _total(node.predicate):
+            facts.update(_conjuncts(node.predicate))
+            pending.append(node.input)
+        elif isinstance(node, Join):
+            # A padded row need not satisfy any filter on the missing
+            # input. A hidden port can even reuse a visible field name.
+            for port, payload in zip((node.left, node.right), shape(node.kind).payloads, strict=True):
+                if payload is Payload.PRESENT:
+                    pending.append(port)
+    return frozenset(facts)
 
 
 def consumers(plan):
@@ -25,6 +47,7 @@ def consumers(plan):
     if not any(isinstance(n, Join) and n.kind in {"left", "right", "full"} for n in plan.nodes):
         return {}
     calls = {c for s in plan.subplans for c in s.consumers}
+    nodes = plan.node_map()
     result = {}
     for node in plan.nodes:
         if node.id in calls:
@@ -37,7 +60,10 @@ def consumers(plan):
         else:
             continue
         if _total(node.predicate):
-            required = keys | required_by_filter(node.predicate)
+            known = frozenset()
+            if isinstance(node, Filter) and not plan.subplans and _expression_kind_count(node.predicate, "if"):
+                known = _guaranteed(nodes, node.input)
+            required = keys | required_by_filter(node.predicate, known)
             if required:
                 result[node.id] = required
     return result
@@ -66,13 +92,9 @@ def group_input(node: Aggregate, required):
     if node.distinct_all:
         return node.copied_keys(required)
     for trait in node.aggregates:
-        if trait.unwrap or trait.state is not None or trait.distinct:
-            return frozenset()
-        if trait.function == "count":
-            continue
-        elif trait.function == "sum" and (trait.output_type in INTEGER_TYPES or decimal.is_type(trait.output_type)):
-            continue
-        else:
+        if not stable_companion(trait) and not (
+                trait.function == "sum" and decimal.is_type(trait.output_type)
+                and not trait.unwrap and trait.state is None and not trait.distinct):
             return frozenset()
     return node.copied_keys(required)
 
