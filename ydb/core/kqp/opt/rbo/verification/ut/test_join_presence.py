@@ -157,6 +157,17 @@ class GroupedPaddingTest(unittest.TestCase):
                 a, b = (candidate(kind, filled, intervening) for kind in ("left", "inner"))
                 self.compare_rejected(a, b, not filled)
 
+    def test_negated_comparisons_reject_padding_only_when_strict(self):
+        for op, null_safe in (("eq", False), ("lt", False), ("eq", True)):
+            with self.subTest(op=op, null_safe=null_safe):
+                compare = Expr(op, (col("b"), ONE), null_safe=null_safe)
+                keep = Filter("selected", "pairs", Expr("not", (compare,)))
+                cases = []
+                for kind in ("left", "inner"):
+                    pairs = Join("pairs", "l", "r", kind, (JoinKey("a", "b"),), TRUE)
+                    cases.append(plan((LEFT, RIGHT, pairs, keep)))
+                self.compare_rejected(*cases, not null_safe)
+
     def test_require_both_operands_of_strict_arithmetic(self):
         def candidate(kind, expr, mapped):
             join = Join("pairs", "l", "r", kind, (JoinKey("a", "b"),), TRUE)

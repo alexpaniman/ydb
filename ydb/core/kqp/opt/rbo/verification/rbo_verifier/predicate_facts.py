@@ -39,7 +39,10 @@ def required_for_value(expr: Expr, known_true: frozenset[Expr] = frozenset()) ->
         # item. A NULL lookup makes all comparisons UNKNOWN. One match
         # is sufficient, so no individual list item is required.
         return required_for_value(expr.args[0], known_true)
-    if expr.kind in {"add", "sub", "mul", "div", "rem", "cast_double", "cast_float"}:
+    if (expr.kind in {"add", "sub", "mul", "div", "rem", "cast_double", "cast_float"}
+            or (expr.kind in {"eq", "lt", "lte", "gt", "gte"} and not expr.null_safe)):
+        # A strict comparison has to be present even when its caller
+        # needs it to be FALSE, as in NOT (x = y).
         return frozenset().union(*(required_for_value(arg, known_true) for arg in expr.args))
     return frozenset()
 
@@ -54,10 +57,10 @@ def required_by_filter(predicate: Expr, known_true: frozenset[Expr] = frozenset(
         return frozenset.intersection(*(required_by_filter(arg, known_true) for arg in predicate.args))
     if predicate.kind == "not" and predicate.args[0].kind == "not":
         return required_by_filter(predicate.args[0].args[0], known_true)
-    if predicate.kind in {"in", "not"}:
+    if predicate.kind in {"in", "not", "eq", "lt", "lte", "gt", "gte"}:
         return required_for_value(predicate, known_true)
-    if predicate.kind in {"exists", "eq", "lt", "lte", "gt", "gte"} and not predicate.null_safe:
-        return frozenset().union(*(required_for_value(arg, known_true) for arg in predicate.args))
+    if predicate.kind == "exists":
+        return required_for_value(predicate.args[0], known_true)
     return frozenset()
 
 

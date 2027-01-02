@@ -2416,6 +2416,9 @@ If ordinary comparison fails, the bag proof can check an outer join's
 matched rows alone for a specific consumer. The [padding check](rbo_verifier/join_padding.py)
 follows column requirements of strict comparisons and presence tests.
 A disjunction retains only requirements common to every arm.
+Both TRUE and FALSE on a strict comparison require present operands.
+This lets a negated equality reject padding. Negating a NULL-safe
+equality does not have that implication.
 Each inner join or semijoin key that rejects NULL requires both of its
 columns, even when it matches two Decimal NaNs. A semijoin keeps a probe
 only when some pair succeeds. An antijoin can discard impossible matches
