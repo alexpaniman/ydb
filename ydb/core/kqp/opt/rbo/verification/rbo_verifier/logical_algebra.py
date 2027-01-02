@@ -1293,7 +1293,7 @@ class _Algebra:
                 spec = replace(trait, input="", output="")
                 if (reductions is not None and kind is GroupKind.ORDINARY
                         and schedule is None and not moved and not selected
-                        and reductions.redundant_decimal_distinct(trait)):
+                        and reductions.redundant_average_distinct(trait, self.group_scope)):
                     spec = replace(spec, distinct=False)
                 output = self.intern(("aggregate", group, spec, arguments[trait.input]))
                 columns[trait.output] = output

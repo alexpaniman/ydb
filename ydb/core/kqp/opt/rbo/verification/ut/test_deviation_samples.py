@@ -11,7 +11,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table, UniqueKey, VarianceStateType,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_samples
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import replay_transformation_input
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, replay_transformation_input
 from .test_join import SOLVER
 
 
@@ -60,12 +60,20 @@ def _pair(change):
             return n
         if n.id == "cut":
             return replace(n, predicate=replace(n.predicate, kind="gte"))
+        if n.id == "stats":
+            return replace(n, aggregates=(deviation, replace(mean, distinct=True)))
         return replace(n, predicate=_TRUE) if isinstance(n, Filter) else replace(n, keys=())
 
     return base, replace(base, plan=replace(plan, nodes=tuple(map(edit, nodes))))
 
 
 class DeviationSamplesTest(unittest.TestCase):
+    def test_each_observable_mean_has_only_two_contributors(self):
+        a, b = _pair("stats")
+        for bound in (4, 5):
+            proof = build_transformation_pair_problem(a, b, bound, observation_snapshot=a, structural_only=True)
+            self.assertEqual(proof is not None and proof.unconditional_certificate, bound == 4)
+
     def test_group_labels_do_not_need_repeated_scans(self):
         for change, labels in (("lf", [13, 13]), ("rf", [8, 8]), ("time", [8, 13])):
             with self.subTest(change=change):

@@ -4211,6 +4211,14 @@ at two rows, order independence alone would allow a finite sum to
 saturate. The [tests](ut/test_logical_congruence.py) check saturation,
 special values, per-key limits and three rows with unequal frequencies.
 
+For integer AVG in binary64 mode the same two-row check works even
+when converting an individual integer rounds. Two copies of the same
+integer give the same finite value. Doubling it and then dividing by
+two are exact. An entire self-join result may count rows reserved for
+the other group when bounding the observable contributors. A proof
+about the group producer alone cannot use that reserve. The legacy
+abstract mean gives no identity between one and two contributors.
+
 ### Shared visit order for SOME
 
 Logical SOME uses a shared arbitrary row order for all SOME

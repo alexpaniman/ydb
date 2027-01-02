@@ -20,7 +20,7 @@ from .aggregate_stability import (
 from .group_cardinality import coefficient_filter_rejects, companion_groups
 from .integral_average import group_profile, integral_average_input
 from .integral_variance import integral_deviation_input, stable_variance_domain
-from .ir import Aggregate, AggregateTrait, PlanNode, Snapshot
+from .ir import Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, PlanNode, Snapshot
 from .logical_premises import GroupPremises
 from .logical_terms import LogicalRows, LogicalTerms, OutsideAlgebra
 from .types import INTEGER_TYPES, integer_bounds
@@ -232,20 +232,28 @@ class GroupReductions:
         )
         return facts, divisor, converted
 
-    def redundant_decimal_distinct(self, trait: AggregateTrait) -> bool:
-        """Can this complete group compute its Decimal AVG without DISTINCT?
+    def redundant_average_distinct(self, trait: AggregateTrait, scope: ReductionScope) -> bool:
+        """With two contributors a duplicate forces both values to agree.
 
-        NULL inputs contribute nothing. With at most two non-NULL inputs,
-        either no value repeats or every contribution is identical. In
-        the latter case the finite sum must fit before division. Repeating
-        one infinity or NaN leaves that same special value. This check is
-        separate from stability under reordering, which permits saturation.
+        For a binary64 integer mean the converted value is finite. Doubling
+        it and dividing by two are exact. The legacy abstract carrier can
+        distinguish one input from two. Decimal sums must avoid saturation,
+        a separate requirement from stability under reordering.
         """
         if (not trait.distinct or trait.function != "avg" or trait.unwrap or self.node.phase != "undefined"
-                or trait.state is None or trait.state.kind != "decimal"):
+                or trait.state is None):
             return False
         value = self.source.columns[trait.input]
         maximum = self.counts.joined_row_bound(self.source, self.keys, nonnull=(value,))
+        if self.snapshot.semantic_mode == BINARY64_SEMANTIC_MODE and integral_average_input(trait, allow_distinct=True):
+            if maximum <= 2:
+                return True
+            # A producer may be observed by a different path. Only an
+            # entire result can rely on another group's mandatory rows.
+            return (scope is ReductionScope.RESULT and self._observable_bound is not None
+                    and self._observable_bound <= 2)
+        if trait.state.kind != "decimal":
+            return False
         if maximum <= 1:
             return True
         if maximum >= 1 << 64 or maximum > 2 and value not in self.keys:

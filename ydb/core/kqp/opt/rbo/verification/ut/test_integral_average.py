@@ -56,6 +56,21 @@ def snapshot(source_type, nullable, grouped=False, split=False, binary64=False):
 
 
 class IntegralAverageTest(unittest.TestCase):
+    def test_distinct_on_an_integer_pair(self):
+        for kind, binary64 in product(("Int16", "Int64", "Uint64"), (False, True)):
+            base = parse_snapshot(snapshot(kind, True, grouped=True, binary64=binary64))
+            scan, group = base.plan.nodes
+            distinct = replace(group, aggregates=(replace(group.aggregates[0], distinct=True),))
+            other = replace(base, plan=replace(base.plan, nodes=(scan, distinct)))
+            capped = resolve_table_bounds(10**18, [], base.tables, key_row_bounds=["T:k=2"])
+            for bound in (2, capped, 3):
+                with self.subTest(kind=kind, binary64=binary64, bound=bound):
+                    for a, b in ((base, other), (other, base)):
+                        proof = build_transformation_pair_problem(
+                            a, b, bound, observation_snapshot=a, structural_only=True)
+                        self.assertEqual(proof is not None and proof.unconditional_certificate,
+                                         binary64 and bound != 3)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_integer_distinct_loss_needs_three_contributions(self):
         from .test_logical_congruence import split_distinct_pair
