@@ -10,11 +10,12 @@ from collections import Counter, defaultdict
 
 from .bounds import RowBound, default_rows
 from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
+from .date_samples import date_inputs, date_probe
 from .deviation_samples import deviation_inputs
 from .errors import VerificationError
 from .floating_replay import REPEATED_MEAN_INPUT
-from .ir import Aggregate, Filter, Join, Scan, Snapshot, _conjuncts
-from .lookup_inputs import Field, Inputs, collect
+from .ir import Aggregate, Join, Scan, Snapshot
+from .lookup_inputs import Field, Inputs, collect, extra_lookup, linked_copies
 from .problem import Result
 from .row_samples import terminal_sort
 from .types import INTEGER_TYPES, STRING_TYPES
@@ -96,63 +97,6 @@ def _populate(inputs, lookup, refs, groups, metric):
     return result
 
 
-def _extra_lookup(inputs: Inputs, data, facts, changed, *, reference_key=False):
-    """Distinguish a missing lookup key from a missing grouping key.
-
-    An unreferenced second lookup row tests multiplicity. For a changed
-    attribute, instead put the second row in another group and add a fact
-    for it. Never rely on column names to establish a correspondence.
-    """
-    for name, field in sorted(changed):
-        table = inputs.tables[name]
-        if len(data[name]) != 1 or not table.primary_key or len(table.primary_key) != 1:
-            continue
-        key, = table.primary_key
-        columns = table.column_map()
-        if columns[key].type not in INTEGER_TYPES:
-            continue
-        first, = data[name]
-        if first[key] != 1:
-            continue
-        references = [(fact, ref) for fact, ref in sorted(inputs.links.get((name, key), ())) if fact in facts]
-        if not references:
-            continue
-        second = {**first, key: 2}
-        if field != key:
-            if columns[field].type in STRING_TYPES:
-                second[field] = "b"
-            elif columns[field].type in INTEGER_TYPES:
-                second[field] = 2
-            elif columns[field].nullable:
-                second[field] = None
-            else:
-                continue
-        extra = {**data, name: [first, second]}
-        if field == key and not reference_key:
-            yield extra
-            continue
-        for fact, reference in references:
-            rows = data[fact]
-            hidden = inputs.hidden_keys(inputs.tables[fact])
-            row = {**rows[0], **{k: len(rows) + 1 for k in hidden}, reference: 2}
-            yield {**extra, fact: [*rows, row]}
-
-
-def _linked_copies(inputs: Inputs, base, field: Field, rows, *, fixed=None):
-    """Vary a key and copy each neighboring row needed to keep its match."""
-    name, key = field
-    varying = defaultdict(set)
-    for other, column in inputs.links.get(field, ()):
-        if other != fixed:
-            varying[other].add(column)
-    data = {n: [row] for n, row in base.items()}
-    data[name] = [{**row, key: i} for i, row in enumerate(rows, 1)]
-    for other, columns in varying.items():
-        fields = inputs.hidden_keys(inputs.tables[other]) | columns
-        data[other] = [{**base[other], **{k: i for k in fields}} for i in range(1, len(rows) + 1)]
-    return data
-
-
 def _duplicate_inputs(inputs: Inputs, metric: Field, *, mean: bool):
     """Repeat one value. A mean needs another value with a lower frequency.
 
@@ -184,7 +128,7 @@ def _duplicate_inputs(inputs: Inputs, metric: Field, *, mean: bool):
         rows = repeat(name, column, value, 4 * value if mean else None)
         keys = ((name, k) for k in target.primary_key if k != column and type(base[name][k]) is int)
         for field in sorted(keys, key=lambda x: len(inputs.links.get(x, ()))):
-            yield _linked_copies(inputs, base, field, rows)
+            yield linked_copies(inputs, base, field, rows)
         return
     if mean and column in target.primary_key:
         return
@@ -228,7 +172,7 @@ def _equal_mean_inputs(inputs: Inputs, metric: Field):
             continue
         if len(table.primary_key) != 1 or table.primary_key[0] == reference:
             continue
-        yield _linked_copies(inputs, base, (fact, table.primary_key[0]), [base[fact]] * 3, fixed=name)
+        yield linked_copies(inputs, base, (fact, table.primary_key[0]), [base[fact]] * 3, fixed=name)
 
 
 def _repeated_metric(snapshot, rows):
@@ -245,52 +189,10 @@ def _null_order_change(pair):
             and any(isinstance(n, Aggregate) and n.keys for s in pair for n in s.plan.nodes))
 
 
-def _date_probe(pair):
-    """Look for aggregates over dates split between two parts of a range."""
-    for snapshot in pair:
-        nodes = snapshot.plan.nodes
-        if not any(isinstance(n, Aggregate) for n in nodes):
-            continue
-        if any(x.kind == "text_call" and x.fingerprint == "ParseDate"
-               for n in nodes if isinstance(n, Filter) for term in _conjuncts(n.predicate)
-               if term.kind in {"lt", "lte", "gt", "gte"} for x in term.args):
-            return True
-    return False
-
-
-def _dated_pairs(inputs: Inputs, other: Snapshot):
-    """Supply facts at both endpoints and cross just one changed cutoff."""
-    dates = [(field, span) for field, span in inputs.ranges.items() if span.parsed and span.high - span.low >= 2]
-    if not dates:
-        return
-    ranges = collect(other).ranges
-    base = inputs.defaults()
-    for axis, span in dates:
-        name, day = axis
-        key = inputs.tables[name].primary_key
-        if not key or len(key) != 1 or (name, key[0]) not in inputs.links:
-            continue
-        pair = [{**base[name], day: span.encode(v)} for v in (span.low, span.high - 1)]
-        for field, cut in inputs.ranges.items():
-            if cut == ranges.get(field):
-                continue
-            table, column = field
-            for index, edge in enumerate((cut.low - 1, cut.high)):
-                value = cut.encode(edge)
-                if value is None:
-                    continue
-                data = _linked_copies(inputs, base, (name, key[0]), pair)
-                if field == axis:
-                    data[name][index][day] = value
-                else:
-                    data[table] = [{**r, column: value} for r in data[table]]
-                yield data
-
-
 def has_aggregate_probe(pair, bound: RowBound) -> bool:
     rows = default_rows(bound)
     return (rows >= 2 and all(isinstance(s, Snapshot) for s in pair)
-            and (any(_repeated_metric(s, rows) for s in pair) or _null_order_change(pair) or _date_probe(pair)))
+            and (any(_repeated_metric(s, rows) for s in pair) or _null_order_change(pair) or date_probe(pair)))
 
 
 def _ordered_groups(snapshot, inputs: Inputs):
@@ -307,7 +209,7 @@ def _ordered_groups(snapshot, inputs: Inputs):
         if inputs.tables[name].column_map()[column].nullable:
             measures[name].append(column)
     for field in sorted(fields, key=fields.get):
-        for data in _extra_lookup(inputs, base, measures.keys(), (field,), reference_key=True):
+        for data in extra_lookup(inputs, base, measures.keys(), (field,), duplicate_group=True):
             for name, columns in measures.items():
                 if name != field[0] and len(data[name]) == 2:
                     first, second = data[name]
@@ -346,7 +248,7 @@ def _neighboring_groups(inputs: Inputs, changed, rows):
                 # Spend extra probes on the smallest complete test for
                 # a group with both a predecessor and a successor.
                 if changed and len(groups) == 3:
-                    yield from _extra_lookup(inputs, data, refs, changed)
+                    yield from extra_lookup(inputs, data, refs, changed)
                 yield data
 
 
@@ -354,7 +256,7 @@ def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed):
     yield from deviation_inputs(snapshot, other, inputs, changed)
     if order_changed:
         yield from _ordered_groups(snapshot, inputs)
-    yield from _dated_pairs(inputs, other)
+    yield from date_inputs(snapshot, other, inputs, changed)
     yield from _distinct_inputs(snapshot, inputs, rows)
     yield from union_inputs(snapshot, other, inputs, changed)
     yield from _neighboring_groups(inputs, changed, rows)
@@ -373,7 +275,7 @@ def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
 
     changed_keys = {c for edge in keys(pair[0]) ^ keys(pair[1]) for c in (edge.left, edge.right)}
     order_changed = _null_order_change(pair)
-    dates = _date_probe(pair)
+    dates = date_probe(pair)
     rows = default_rows(bound)
     seen = []
     for side, other in (pair, pair[::-1]):

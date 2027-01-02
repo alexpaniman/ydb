@@ -101,37 +101,102 @@ def _means(metric):
     return snapshot(False), snapshot(True)
 
 
+def _calendar():
+    source, _ = _means("bid")
+    r, q, allowed, link, group = source.plan.nodes
+    regions, quotes = source.tables
+    key, zone, price = regions.columns
+    regions = replace(regions, columns=(key, replace(zone, type="Utf8"), price))
+    date = Expr("text_call", (Expr("column", column="zone"),), result_type="Date",
+                nullable=True, fingerprint="ParseDate")
+
+    def lifted(dtype, value):
+        point = Expr("literal", result_type=dtype, value=value, nullable=False)
+        missing = Expr("null", result_type=dtype, nullable=True)
+        return Expr("if", (_TRUE, point, missing), result_type=dtype, nullable=True)
+
+    low = Expr("lte", (lifted("Date", 1), date))
+    high = Expr("lt", (date, lifted("Date", 4)))
+    cutoff = lifted("Decimal(35,2)", decimal.Literal(decimal.FINITE, 99))
+    paid = Expr("gte", (Expr("column", column="price"), cutoff))
+    dates = Expr("and", (low, high))
+    count = AggregateTrait("bid", "count", "n", "Uint64", False, False, False)
+    total = replace(group, aggregates=(count,))
+
+    def plan(test):
+        nodes = (r, q, replace(allowed, predicate=test), link, total)
+        return Snapshot((regions, quotes), Plan(nodes, total.id, ("n",), ()))
+
+    return plan(Expr("and", (dates, paid))), plan(paid), plan(dates), date
+
+
 class LookupSamplesTest(unittest.TestCase):
-    def test_straddle_a_lifted_date_or_price_filter_with_two_related_facts(self):
-        source, _ = _means("bid")
-        r, q, allowed, link, group = source.plan.nodes
+    def test_compare_two_complete_groups_over_the_same_dates(self):
+        source, _, _, _ = _calendar()
         regions, quotes = source.tables
-        key, zone, price = regions.columns
-        regions = replace(regions, columns=(key, replace(zone, type="Utf8"), price))
-        date = Expr("text_call", (Expr("column", column="zone"),), result_type="Date",
-                    nullable=True, fingerprint="ParseDate")
+        quotes = replace(quotes, columns=(*quotes.columns, Column("salesperson", "Int32", False)))
+        staff = Table("staff", (Column("code", "Int32", False), Column("name", "Utf8", False)),
+                      (UniqueKey(("code",), False),), primary_key=("code",))
+        r, q, allowed, link, group = source.plan.nodes
+        q = replace(q, columns=(*q.columns, ScanColumn("salesperson", "agent")))
+        names = Scan("s", "staff", (ScanColumn("code", "code"), ScanColumn("name", "name")), None, None)
+        who = Join("who", link.id, names.id, "inner", (JoinKey("agent", "code"),), _TRUE)
+        group = replace(group, input=who.id, keys=("name",))
 
-        def lifted(dtype, value):
-            point = Expr("literal", result_type=dtype, value=value, nullable=False)
-            missing = Expr("null", result_type=dtype, nullable=True)
-            return Expr("if", (_TRUE, point, missing), result_type=dtype, nullable=True)
+        def plan(ascending):
+            by_name = Sort("sorted", group.id, (SortOrder("name", ascending, True),), None, "undefined")
+            nodes = (r, q, names, allowed, link, who, group, by_name)
+            return Snapshot((regions, quotes, staff), Plan(nodes, by_name.id, ("name", "n"), ()))
 
-        low = Expr("lte", (lifted("Date", 1), date))
-        high = Expr("lt", (date, lifted("Date", 4)))
-        cutoff = lifted("Decimal(35,2)", decimal.Literal(decimal.FINITE, 99))
-        paid = Expr("gte", (Expr("column", column="price"), cutoff))
-        dates = Expr("and", (low, high))
-        count = AggregateTrait("bid", "count", "n", "Uint64", False, False, False)
-        total = replace(group, aggregates=(count,))
+        a, b = map(plan, (False, True))
+        sample = next(lookup_samples((a, b), 4))
+        pairs = [(r["region"], r["salesperson"]) for r in sample.tables["quotes"]]
+        self.assertEqual(pairs, [(1, 1), (2, 1), (1, 2), (2, 2)])
+        self.assertFalse(list(lookup_samples((a, b), TableRowBounds(4, {"quotes": 3}))))
+        if SOLVER:
+            result = replay_transformation_input(a, b, sample.bound, SOLVER, sample.tables, observation_snapshot=a)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
 
-        def plan(test):
-            nodes = (r, q, replace(allowed, predicate=test), link, total)
-            return Snapshot((regions, quotes), Plan(nodes, total.id, ("n",), ()))
+    def test_missing_date_key_reuses_one_fact_across_periods(self):
+        a, _, _, _ = _calendar()
+        *prefix, link, group = a.plan.nodes
+        b = replace(a, plan=replace(a.plan, nodes=(*prefix, replace(link, keys=()), group)))
+        sample = next(lookup_samples((a, b), 2))
+        self.assertEqual(len(sample.tables["regions"]), 2)
+        self.assertEqual(len(sample.tables["quotes"]), 1)
+        if SOLVER:
+            result = replay_transformation_input(a, b, sample.bound, SOLVER, sample.tables, observation_snapshot=a)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
 
-        a = plan(Expr("and", (dates, paid)))
-        for condition, days, amount in ((paid, ["1970-01-01", "1970-01-04"], 100),
+    def test_two_equal_facts_can_balance_one_on_a_later_date(self):
+        base, _, _, date = _calendar()
+        regions, quotes = base.tables
+        quotes = replace(quotes, columns=(*quotes.columns[:-1], Column("amount", "Int32", False)))
+        *prefix, link, count = base.plan.nodes
+        end = Expr("literal", result_type="Date", value=3, nullable=False)
+        zero = Expr("literal", result_type="Int32", value=0, nullable=False)
+        early = Expr("if", (Expr("lt", (date, end)), Expr("column", column="bid"), zero),
+                     result_type="Int32", nullable=True)
+        project = Project("split", link.id, (Projection("early", early),), False)
+
+        def plan(distinct):
+            total = AggregateTrait("early", "sum", "n", "Int64", True, distinct, False)
+            group = replace(count, input=project.id, aggregates=(total,))
+            return Snapshot((regions, quotes), replace(base.plan, nodes=(*prefix, link, project, group)))
+
+        a, b = map(plan, (False, True))
+        sample = next(lookup_samples((a, b), 3))
+        self.assertEqual([r["amount"] for r in sample.tables["quotes"]], [1, 1, 2])
+        self.assertEqual([r["zone"] for r in sample.tables["regions"]],
+                         ["1970-01-02", "1970-01-03", "1970-01-04"])
+        if SOLVER:
+            result = replay_transformation_input(a, b, sample.bound, SOLVER, sample.tables, observation_snapshot=a)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+
+    def test_straddle_a_lifted_date_or_price_filter_with_two_related_facts(self):
+        a, paid, dates, _ = _calendar()
+        for b, days, amount in ((paid, ["1970-01-01", "1970-01-04"], 100),
                                         (dates, ["1970-01-02", "1970-01-04"], 98)):
-            b = plan(condition)
             sample = next(lookup_samples((a, b), 2))
             self.assertEqual([r["zone"] for r in sample.tables["regions"]], days)
             self.assertEqual([r["amount"] for r in sample.tables["regions"]], [amount, amount])

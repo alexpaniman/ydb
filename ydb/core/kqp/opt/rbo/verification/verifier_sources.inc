@@ -27,6 +27,7 @@ SET(RBO_VERIFIER_PY_SOURCES
     rbo_verifier/deadline.py
     rbo_verifier/decimal.py
     rbo_verifier/decimal_probe.py
+    rbo_verifier/date_samples.py
     rbo_verifier/dependent_domain.py
     rbo_verifier/diagnostics.py
     rbo_verifier/distinct_unwrap.py

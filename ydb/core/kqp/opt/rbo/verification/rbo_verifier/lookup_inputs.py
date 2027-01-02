@@ -170,6 +170,65 @@ class Inputs:
         return rows
 
 
+def extra_lookup(inputs: Inputs, data, facts, changed, *, duplicate_group=False):
+    """Distinguish a missing lookup key from a missing grouping key.
+
+    An unreferenced second lookup row tests multiplicity. For a changed
+    attribute, instead put the second row in another group and add a fact
+    for it, or copy every fact for a comparison between two groups.
+    """
+    for name, field in sorted(changed):
+        table = inputs.tables[name]
+        if len(data[name]) != 1 or not table.primary_key or len(table.primary_key) != 1:
+            continue
+        key, = table.primary_key
+        columns = table.column_map()
+        if columns[key].type not in INTEGER_TYPES:
+            continue
+        first, = data[name]
+        if first[key] != 1:
+            continue
+        references = [(fact, ref) for fact, ref in sorted(inputs.links.get((name, key), ())) if fact in facts]
+        if not references:
+            continue
+        second = {**first, key: 2}
+        if field != key:
+            if columns[field].type in STRING_TYPES:
+                second[field] = "b"
+            elif columns[field].type in INTEGER_TYPES:
+                second[field] = 2
+            elif columns[field].nullable:
+                second[field] = None
+            else:
+                continue
+        extra = {**data, name: [first, second]}
+        if field == key and not duplicate_group:
+            yield extra
+            continue
+        for fact, reference in references:
+            rows = data[fact]
+            hidden = inputs.hidden_keys(inputs.tables[fact])
+            source = rows if duplicate_group else rows[:1]
+            copies = [{**r, **{k: i for k in hidden}, reference: 2}
+                      for i, r in enumerate(source, len(rows) + 1)]
+            yield {**extra, fact: [*rows, *copies]}
+
+
+def linked_copies(inputs: Inputs, base, field: Field, rows, *, fixed=None):
+    """Vary a key and copy each neighboring row needed to keep its match."""
+    name, key = field
+    varying = defaultdict(set)
+    for other, column in inputs.links.get(field, ()):
+        if other != fixed:
+            varying[other].add(column)
+    data = {n: [row] for n, row in base.items()}
+    data[name] = [{**row, key: i} for i, row in enumerate(rows, 1)]
+    for other, columns in varying.items():
+        fields = inputs.hidden_keys(inputs.tables[other]) | columns
+        data[other] = [{**base[other], **{k: i for k in fields}} for i in range(1, len(rows) + 1)]
+    return data
+
+
 def collect(snapshot: Snapshot) -> Inputs:
     """Gather candidate join links, constraints and aggregate arguments."""
     tables = snapshot.table_map()
@@ -203,6 +262,10 @@ def collect(snapshot: Snapshot) -> Inputs:
                         and value.args[1].depth == 0):
                     # A present stored value passes through COALESCE unchanged.
                     value = value.args[0]
+                if (value.kind == "if" and value.args[1].kind == "column"
+                        and _unlift(value.args[2]).kind in ("literal", "null")):
+                    # A conditional sum can partition one stored measure.
+                    value = value.args[1]
                 if value.kind == "column" and value.column in sources:
                     sources[item.output] = sources[value.column]
         elif isinstance(node, (Join, MarkJoin)):
