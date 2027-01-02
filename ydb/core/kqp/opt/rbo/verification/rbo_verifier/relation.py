@@ -49,7 +49,7 @@ from .types import BOOL
 from .value_transport import select_scalar
 
 if TYPE_CHECKING:
-    from .logical_scalar import ResultConcats
+    from .logical_scalar import ResultDemand
 
 __all__ = [
     "BoundedChoice", "Column", "Database", "Evaluator", "FamilyComparison", "FamilyMismatch",
@@ -158,7 +158,7 @@ class Evaluator:
         _correlated_pair_budget: construction.PairBudget | None = None,
         _boolean_subplan_pair_budget: construction.PairBudget | None = None,
         project_input_observer: NodeObserver | None = None,
-        result_concats: ResultConcats | None = None,
+        result_concats: ResultDemand | None = None,
     ) -> None:
         self.database = database
         self.scalar = scalar
@@ -422,7 +422,7 @@ class Evaluator:
             # Observe actual routed inputs before projecting a value or
             # erasing an audited guard, including inputs across stage edges.
             self.project_input_observer(self.choice_scope, node.id, source)
-        concats = self.result_concats.required(node.id, source) if self.result_concats else frozenset()
+        concats = self.result_concats.required(node, source) if self.result_concats else frozenset()
         if concats and (
             effects.has_errors or effects.totality is not None or effects.has_windows or self.snapshot.plan.subplans
         ):

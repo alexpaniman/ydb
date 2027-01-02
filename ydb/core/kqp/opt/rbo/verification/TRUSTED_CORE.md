@@ -7045,6 +7045,16 @@ verdict stands.
 
 ### Checking a nullable input before discarding rows
 
+When every checked field is returned on every present row, a NULL
+necessarily fails the query. The [demand check](rbo_verifier/logical_scalar.py)
+follows direct copies and sorts from the original logical output, before
+removing a common terminal. An unoffset, positive literal page is safe
+only if every possible input slot at the checked projection fits on
+every such page. Check this for each execution on the unreduced input.
+The [evaluator](rbo_verifier/evaluation.py) then keeps the projection's
+error as an observable result. A hidden check, filter, subplan, offset or
+possibly truncating page still needs the totality check below.
+
 A checked `Unwrap` in a row-local projection above a scan can encounter
 a NULL that never appears in the final page. The
 [logical reduction](rbo_verifier/unwrap_guard.py) keeps a separate

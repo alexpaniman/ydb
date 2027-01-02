@@ -119,13 +119,14 @@ def _trace_outputs(nodes, plan, *, through_computed=False, count_pages=False):
 
 
 @dataclass(frozen=True)
-class ResultConcats:
-    producer: str
+class ResultDemand:
+    """Fields required on every row if all of them fit the original page."""
+    producer: Project
     columns: frozenset[str]
     capacity: int | None
 
-    def required(self, node_id: str, inputs: RelationFamily) -> frozenset[str]:
-        if node_id != self.producer:
+    def required(self, node: Project, inputs: RelationFamily) -> frozenset[str]:
+        if node != self.producer:
             return frozenset()
         # The path consists only of copies, sorts and unoffset pages.
         # Count actual slots, including every possible join match. When
@@ -136,7 +137,30 @@ class ResultConcats:
         return self.columns
 
 
-def result_concats(snapshot: Snapshot, nodes: Mapping[str, PlanNode]) -> ResultConcats | None:
+def returned_unwraps(snapshot: Snapshot) -> ResultDemand | None:
+    """Trace returned Unwraps before stripping any terminal operators.
+
+    All guarded projections at this site must be direct copies demanded
+    by the result. Name the checked input columns, just as the totality
+    observer does. The Project still raises an error on a present NULL.
+    """
+    if snapshot.stage_graph is not None or snapshot.plan.subplans:
+        return None
+    producer, visible, _, capacity = _trace_outputs(snapshot.plan.node_map(), snapshot.plan, count_pages=True)
+    if not isinstance(producer, Project) or producer.logical_window:
+        return None
+    checked = set()
+    for column in producer.columns:
+        if _plain_value(column):
+            continue
+        if (column.expression.kind != "column" or column.output not in visible
+                or not column.error_on_null or not column.require_total or column.require_at_most_one is not None):
+            return None
+        checked.add(column.expression.column)
+    return ResultDemand(producer, frozenset(checked), capacity) if checked else None
+
+
+def result_concats(snapshot: Snapshot, nodes: Mapping[str, PlanNode]) -> ResultDemand | None:
     """Identify directly visible Concat calls in a complete logical result.
 
     Demand concerns the output of this Project only. The operators below
@@ -158,7 +182,7 @@ def result_concats(snapshot: Snapshot, nodes: Mapping[str, PlanNode]) -> ResultC
             return None
         if column.output in visible:
             required.add(column.output)
-    return ResultConcats(producer.id, frozenset(required), capacity) if required else None
+    return ResultDemand(producer, frozenset(required), capacity) if required else None
 
 
 def blocking_filter(snapshot: Snapshot) -> Filter | None:

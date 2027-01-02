@@ -135,6 +135,7 @@ def required_totality_observer(
     exclusions: list[MismatchBranch],
     *,
     choice_scope: str | None = None,
+    returned_unwraps: logical_scalar.ResultDemand | None = None,
 ) -> NodeObserver | None:
     """Rule out each guarded failure on actual routed Project inputs.
 
@@ -154,7 +155,11 @@ def required_totality_observer(
         # Nested invocations and stages have no unconditional logical
         # site. They cannot supply a premise for a support reduction.
         root = context.snapshot.stage_graph is None and scope == f"{boundary}:logical"
-        if checks.non_null:
+        # A returned Unwrap is already checked by the Project evaluator.
+        # Only an unobserved failure could depend on when it executes.
+        demanded = (returned_unwraps.required(context.nodes[node_id], source)
+                    if root and returned_unwraps is not None else frozenset())
+        if checks.non_null and not demanded.issuperset(checks.non_null):
             name = f"{boundary}:string_unwrap_non_total:{scope}:{node_id}"
             predicate = successful_family_reachable(
                 source, script, name,
@@ -268,6 +273,7 @@ class Evaluation:
         choice_scope: str | None = None,
         model_scalar_demand: bool = False,
         complete_output: bool = True,
+        returned_unwraps: logical_scalar.ResultDemand | None = None,
         page_source: Snapshot | None = None,
         global_page_source: Snapshot | None = None,
     ) -> RelationFamily:
@@ -277,7 +283,8 @@ class Evaluation:
         context = analyze_validated(validated)
         scope = side if choice_scope is None else choice_scope
         observed = _integral_average_observer(snapshot, scope, self.scalar.script, self.exclusions, node_observer)
-        totality = required_totality_observer(context, side, self.scalar.script, self.exclusions, choice_scope=scope)
+        totality = required_totality_observer(context, side, self.scalar.script, self.exclusions,
+                                             choice_scope=scope, returned_unwraps=returned_unwraps)
         if snapshot.stage_graph is None:
             evaluator = Evaluator(
                 snapshot, self.database, self.scalar,

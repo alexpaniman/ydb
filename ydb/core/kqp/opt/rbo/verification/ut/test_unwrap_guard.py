@@ -58,6 +58,52 @@ def problem(a, b, bound=LARGE, *, explicit=False):
 
 
 class UnwrapGuardTests(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_returned_null_is_an_observable_failure_if_every_slot_fits(self):
+        data = {"T": [{"id": 1, "s": None}]}
+        for top in (True, False):
+            filtered = selected(top=top, present=True)
+            checked = selected(top=top)
+            for a, b in ((filtered, checked), (checked, filtered)):
+                for explicit in (True, False):
+                    query = problem(a, b, 1, explicit=explicit)
+                    self.assertFalse(any(g.unwrap_guard for g in query.soundness_exclusions))
+                    self.assertEqual(verify.solve(query, SOLVER, 1, 5000).status, "COUNTEREXAMPLE")
+                result = verify.replay_transformation_input(a, b, 1, SOLVER, data, observation_snapshot=a)
+                self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_non_returned_checks_still_need_totality(self):
+        a = selected(top=True, pairs=True)
+        hidden = replace(a, plan=replace(a.plan, output=("s!",)))
+        early = selected(top=False)
+        skipped = replace(early, plan=replace(early.plan, nodes=tuple(
+            replace(n, offset=ONE) if isinstance(n, Limit) else n for n in early.plan.nodes)))
+        empty = replace(early, plan=replace(early.plan, nodes=tuple(
+            replace(n, count=replace(ONE, value=0)) if isinstance(n, Limit) else n for n in early.plan.nodes)))
+        for snapshot, rows in ((hidden, 1), (skipped, 1), (empty, 1), (early, 2)):
+            query = problem(snapshot, snapshot, rows, explicit=True)
+            self.assertTrue(any(g.unwrap_guard for g in query.soundness_exclusions))
+            self.assertEqual(verify.solve(query, SOLVER, rows, 5000).status, "UNKNOWN")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_demand_is_decided_on_the_original_page_before_terminal_stripping(self):
+        def visible(snapshot):
+            *nodes, last = snapshot.plan.nodes
+            last = replace(last, columns=(*last.columns, Projection("id", col("id"))))
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=(*nodes, last), output=("id", "s!")))
+
+        a = visible(selected(top=True))
+        b = visible(selected(top=True, present=True))
+        rows = {"T": [{"id": 1, "s": "kept"}, {"id": 2, "s": None}]}
+        fits = problem(a, b, 1)
+        self.assertTrue(fits.compared_terminal_inputs)
+        self.assertFalse(any(g.unwrap_guard for g in fits.soundness_exclusions))
+        query = problem(a, b, 2)
+        self.assertTrue(any(g.unwrap_guard for g in query.soundness_exclusions))
+        result = verify.replay_transformation_input(a, b, 2, SOLVER, rows, observation_snapshot=a)
+        self.assertNotEqual(result.status, "COUNTEREXAMPLE")
+
     def test_sites_are_typed_and_exact(self):
         a, b = selected(top=False, pairs=True), selected(top=True, pairs=True)
         proof = reduction(a, b)

@@ -458,6 +458,9 @@ def _evaluate_pair(request: _Request, inputs: _Inputs, reduction: _Reduction | N
             inputs.plans[index], side, node_observer, edge_observer,
             choice_scope=side if request.transformation else None,
             model_scalar_demand=demand, complete_output=complete,
+            # A reduced database may fit a page that the original one
+            # can overflow. Use the original selectors on unreduced rows.
+            returned_unwraps=logical_scalar.returned_unwraps(original) if logical and reduction is None else None,
             page_source=original if logical and preserve_page else None,
             # A global lookup has one shared error. Deleting probe rows cannot
             # make an empty page nonempty, even in a reduced guard check.

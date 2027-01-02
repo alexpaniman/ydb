@@ -1604,7 +1604,7 @@ class AdapterTest(unittest.TestCase):
                 lower(f.raw)
 
     @unittest.skipUnless(SOLVER, "requires Z3")
-    def test_computed_unwrap_keeps_the_concat_and_its_null_obligation(self):
+    def test_computed_unwrap_keeps_the_concat_and_checks_returned_nulls(self):
         f = Fixture(nullable=True)
         f.scope["1"] = "Utf8", True
         f.raw["catalog"]["tables"][0]["columns"][1]["type"] = "Utf8"
@@ -1636,6 +1636,13 @@ class AdapterTest(unittest.TestCase):
         self.assertFalse(snapshot.output_schema()[0].nullable)
         problem = build_transformation_pair_problem(snapshot, snapshot, 2, 5000,
                                                     observation_snapshot=snapshot, explicit_rows=True)
+        # A returned check fails identically on the same input. Hiding
+        # it again makes execution of that check depend on evaluation time.
+        self.assertEqual(solve(problem, SOLVER, 2, 5000).status, "VERIFIED_BOUNDED")
+        f.raw["operators"][0]["fields"]["columns"] = [{"id": "0", "label_hex": hx("key")}]
+        hidden = parse_snapshot(lower(f.raw))
+        problem = build_transformation_pair_problem(hidden, hidden, 2, 5000,
+                                                    observation_snapshot=hidden, explicit_rows=True)
         result = solve(problem, SOLVER, 2, 5000)
         self.assertEqual(result.status, "UNKNOWN")
         self.assertIn("unwrap may receive NULL", result.reason)
