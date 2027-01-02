@@ -232,7 +232,7 @@ class GroupReductions:
         )
         return facts, divisor, converted
 
-    def redundant_average_distinct(self, trait: AggregateTrait, scope: ReductionScope) -> bool:
+    def redundant_average_distinct(self, trait: AggregateTrait, scope: ReductionScope, predicates) -> bool:
         """With two contributors a duplicate forces both values to agree.
 
         For a binary64 integer mean the converted value is finite. Doubling
@@ -243,9 +243,19 @@ class GroupReductions:
         if (not trait.distinct or trait.function != "avg" or trait.unwrap or self.node.phase != "undefined"
                 or trait.state is None):
             return False
+        binary_mean = (self.snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
+                       and integral_average_input(trait, allow_distinct=True))
+        if predicates != self.source.predicates:
+            # A grouping predicate has moved to the consumer. Recheck
+            # the entire relaxed input without that predicate. Do not
+            # reuse a filtered finite sum or a downstream group reserve.
+            if not binary_mean:
+                return False
+            maximum = self.counts.relaxed_product_bound(self.source, predicates)
+            return maximum is not None and maximum <= 2
         value = self.source.columns[trait.input]
         maximum = self.counts.joined_row_bound(self.source, self.keys, nonnull=(value,))
-        if self.snapshot.semantic_mode == BINARY64_SEMANTIC_MODE and integral_average_input(trait, allow_distinct=True):
+        if binary_mean:
             if maximum <= 2:
                 return True
             # A producer may be observed by a different path. Only an

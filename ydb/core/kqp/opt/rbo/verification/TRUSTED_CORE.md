@@ -4275,6 +4275,14 @@ the other group when bounding the observable contributors. A proof
 about the group producer alone cannot use that reserve. The legacy
 abstract mean gives no identity between one and two contributors.
 
+If a test on a grouping key moves to the consumer, the binary64 check
+can instead bound the complete input without that test. Start again
+from the product of the individual factor caps. Use only remaining
+key equalities and uniqueness to reduce that product to two rows or
+fewer. Discard the previous filtered row bound, all assumptions about
+downstream use and any filtered sum estimates. Losing uniqueness can
+turn two fact rows into three contributions with unequal frequencies.
+
 ### Shared visit order for SOME
 
 Logical SOME uses a shared arbitrary row order for all SOME

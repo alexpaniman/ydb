@@ -261,6 +261,20 @@ class RowCardinality:
             maximum = min(maximum, self.joined_row_bound(rows))
         return maximum
 
+    def relaxed_product_bound(self, rows, retained):
+        """Bound a relaxed bag using only factor caps and remaining equalities.
+
+        A filter may already have tightened rows.max_rows. Start again
+        from the cartesian product before using uniqueness on a join.
+        """
+        if not (self.before_evaluation and retained <= rows.predicates
+                and len(rows.factors) <= 64 and rows.factors <= self.factor_bounds.keys()):
+            return None
+        full = prod(self.factor_bounds[f] for f in rows.factors)
+        relaxed = replace(rows, predicates=retained, max_rows=full)
+        return _product_row_bound(relaxed, self.unique_keys, self.owners,
+                                  self.conditions.equalities, self.factor_bounds)
+
     def checked_demand(self, rows, columns):
         """Bound the prefix needed to observe each distinct checked input."""
         maximum = self.product_bound(rows)

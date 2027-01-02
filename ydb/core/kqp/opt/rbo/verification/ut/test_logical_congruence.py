@@ -262,6 +262,40 @@ class DecimalMeanDistinctTest(unittest.TestCase):
 
 
 class LogicalCongruenceTest(unittest.TestCase):
+    def test_integer_distinct_mean_with_a_lifted_group_key_predicate(self):
+        source, _ = split_distinct_pair(True, distinct="avg")
+        scan, group = source.plan.nodes
+        metric, companion = group.aggregates
+        fields = (Column("id", "Int64", False), Column("band", "Int64", False))
+        dimension = Table("dim", fields, (UniqueKey(("id",), False),))
+        lookup = Scan("d", dimension.name, tuple(ScanColumn(c.name, c.name) for c in fields), None, None)
+        one = Expr("literal", result_type="Int64", value=1, nullable=False)
+        test = Expr("eq", (Expr("column", column="band"), one))
+        where = Filter("selected", lookup.id, test)
+        truth = Expr("literal", result_type="Bool", value=True, nullable=False)
+        link = Join("joined", scan.id, where.id, "inner", (JoinKey("k", "id"),), truth)
+
+        def plan(distinct, unique=True):
+            traits = (replace(metric, distinct=distinct), companion)
+            node = replace(group, input=link.id, keys=("band",), aggregates=traits)
+            tables = (*source.tables, dimension if unique else replace(dimension, unique_keys=()))
+            nodes = (scan, lookup, where, link, node)
+            return replace(source, tables=tables, plan=Plan(nodes, node.id, ("band", "n", "m"), ()))
+
+        a, b = plan(False), plan(True)
+        cap = TableRowBounds(10**18, {"t": 2})
+        proof = build_transformation_pair_problem(a, b, cap, observation_snapshot=a, structural_only=True)
+        self.assertTrue(proof.unconditional_certificate)
+        self.assertIsNone(build_transformation_pair_problem(a, b, 3, observation_snapshot=a, structural_only=True))
+        a, b = plan(False, False), plan(True, False)
+        self.assertIsNone(build_transformation_pair_problem(a, b, cap, observation_snapshot=a, structural_only=True))
+        if SOLVER:
+            data = {"t": [{"k": 1, "x": 1, "v": 1}, {"k": 2, "x": 4, "v": 1}],
+                    "dim": [{"id": k, "band": 1} for k in (1, 1, 2)]}
+            sample = TableRowBounds(3, {"t": 2})
+            result = verify.replay_transformation_input(a, b, sample, SOLVER, data, observation_snapshot=a, timeout_ms=10000)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+
     def _check_split_visits(self, a, b, bound):
         # A trace correspondence can match the rounded results. Keep
         # testing that the stronger order-independent proof fails.
