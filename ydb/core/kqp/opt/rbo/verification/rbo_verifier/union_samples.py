@@ -126,6 +126,35 @@ def _outside_groups(data, name, key, groups):
         return
 
 
+def _opposite_trends(inputs: Inputs, facts, first, base, data, axis, changed):
+    """Keep both branches live when a later join compares their changes.
+
+    Alternate which amount grows between the two lookup groups. For
+    a missing lookup key, let one of the two facts miss its reference.
+    """
+    if len(facts) != 2 or any(inputs.reads[n] < 2 for n in facts):
+        return
+    peer, = facts.keys() - {first.name}
+    second = _arm(inputs, base, peer, facts[peer], axis)
+    if not first.amounts or not second.amounts or first.details or second.details:
+        return
+    both = {**data, second.name: second.rows}
+    both.update({name: [base[name]] for name in second.lookups})
+    refs = {facts[first.name], *(ref for _, ref in first.lookups.values())}
+    altered = [key for table, key in sorted(changed) if table == first.name and key in refs]
+    for arm in (first, second):
+        descending = [{**row, **{k: other[k] for k in arm.amounts}}
+                      for row, other in zip(arm.rows, reversed(arm.rows))]
+        paired = {**both, arm.name: descending}
+        if not altered:
+            yield paired
+        for key in altered:
+            for i in range(len(first.rows)):
+                rows = list(paired[first.name])
+                rows[i] = {**rows[i], key: 3}
+                yield {**paired, first.name: rows}
+
+
 def union_inputs(side, other, inputs: Inputs, changed):
     """Choose one repeated lookup with two different literal restrictions."""
     if not any(isinstance(n, UnionAll) for n in side.plan.nodes):
@@ -155,6 +184,7 @@ def union_inputs(side, other, inputs: Inputs, changed):
         for table, field in sorted(changed):
             if table in first.lookups and inputs.tables[table].column_map()[field].nullable:
                 yield {**data, table: [{**base[table], field: None}]}
+        yield from _opposite_trends(inputs, facts, first, base, data, name, changed)
         yield data
         if focused:
             yield from _within_arm(inputs, first, base, data, changed)

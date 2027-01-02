@@ -76,6 +76,38 @@ def _pair(change):
 
 
 class UnionSamplesTest(unittest.TestCase):
+    def test_change_in_one_of_two_repeated_union_branches(self):
+        periods = _table("periods", ("id",), "p")
+        facts = tuple(_table(n, ("ticket",), "slot", "amount") for n in ("A", "B"))
+        nodes = []
+        for side, period in (("x", 40), ("y", 20)):
+            arms = []
+            for fact in facts:
+                tag = side + fact.name
+                amounts = Scan(tag, fact.name, (ScanColumn("slot", tag + "s"), ScanColumn("amount", tag + "a")),
+                               None, None)
+                dates = Scan(tag + "d", "periods", (ScanColumn("id", tag + "i"), ScanColumn("p", tag + "p")),
+                             None, None)
+                dated = Join(tag + "j", tag, dates.id, "inner", (JoinKey(tag + "s", tag + "i"),), _TRUE)
+                nodes.extend((amounts, dates, dated))
+                arms.append(UnionInput(dated.id, (tag + "a", tag + "p")))
+            both = UnionAll(side + "u", tuple(arms), (side + "a", side + "p"), False)
+            nodes.extend((both, Filter(side, both.id, _eq(side + "p", period))))
+        grows = Expr("gt", (Expr("column", column="xa"), Expr("column", column="ya")))
+        nodes.append(Join("grow", "x", "y", "inner", (), grows))
+        plan = Plan(tuple(nodes), "grow", ("xa", "ya"), ())
+        before = Snapshot((*facts, periods), plan)
+        changed = tuple(replace(n, keys=()) if n.id == "xBj" else n for n in nodes)
+        after = replace(before, plan=replace(plan, nodes=changed))
+        sample = next(lookup_samples((before, after), 2))
+        self.assertEqual([r["amount"] for r in sample.tables["A"]], [1, 3])
+        self.assertEqual([r["amount"] for r in sample.tables["B"]], [3, 1])
+        self.assertEqual([r["slot"] for r in sample.tables["B"]], [3, 2])
+        if SOLVER:
+            hit = replay_transformation_input(before, after, sample.bound, SOLVER, sample.tables,
+                                              observation_snapshot=before)
+            self.assertEqual(hit.status, "COUNTEREXAMPLE", hit.reason)
+
     def test_literal_constraints_above_distinct_and_table_caps(self):
         pair = _pair("Badjusted")
         sample = next(lookup_samples(pair, 2))
