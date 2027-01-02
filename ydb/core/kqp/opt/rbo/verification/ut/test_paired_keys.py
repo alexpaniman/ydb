@@ -9,7 +9,10 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPla
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table,
+    UnionAll, UnionInput, UniqueKey,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_inputs import collect
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_samples
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.paired_keys import redundant_pair_key
 from .test_join import SOLVER
 
@@ -50,7 +53,38 @@ def check(before, after, cap=2):
     return redundant_pair_key(ValidatedPlan(before), ValidatedPlan(after), cap)
 
 
+def references(plan):
+    """Use a union of two fact tables to provide the first base value."""
+    key = Column("id", "Int64", False)
+    dimension = replace(TABLE, columns=(key, *TABLE.columns), primary_key=("id",),
+                        unique_keys=(UniqueKey(("id",), False),))
+    facts = tuple(Table(n, (key,), ()) for n in ("F", "G"))
+    scans = tuple(Scan(t.name, t.name, (ScanColumn("id", t.name),), None, None) for t in facts)
+    union = UnionAll("both", tuple(UnionInput(t.name, (t.name,)) for t in facts), ("fk",), False)
+    first, *rest = plan.plan.nodes
+    data = replace(first, id="data", columns=(*first.columns, ScanColumn("id", "k")))
+    link = Join("a", "data", "both", "inner", (JoinKey("k", "fk"),), TRUE)
+    nodes = (*scans, union, data, link, *rest)
+    return replace(plan, tables=(dimension, *facts), plan=replace(plan.plan, nodes=nodes))
+
+
 class PairedKeysTest(unittest.TestCase):
+    def test_suggest_a_third_unreferenced_lookup_row(self):
+        a = references(paired())
+        self.assertNotIn("fk", collect(a).sources)
+        for side in ("a", "b"):
+            b = references(paired(side))
+            limited = TableRowBounds(10**18, {"D": 2})
+            self.assertFalse(any(len(e.tables["D"]) > 2 for e in lookup_samples((a, b), limited)))
+            samples = [e for e in lookup_samples((a, b), 3) if len(e.tables["D"]) == 3]
+            self.assertTrue(samples)
+            for name in ("F", "G"):
+                self.assertEqual(samples[0].tables[name], [{"id": 1}, {"id": 2}])
+            if SOLVER:
+                self.assertTrue(any(verify.replay_transformation_input(
+                    a, b, e.bound, SOLVER, e.tables, observation_snapshot=a).status == "COUNTEREXAMPLE"
+                    for e in samples))
+
     def test_exact_key_and_table_cap_in_both_orientations(self):
         for side, flip in product("ab", (False, True)):
             a, b = paired(flip=flip), paired(side, flip=flip)

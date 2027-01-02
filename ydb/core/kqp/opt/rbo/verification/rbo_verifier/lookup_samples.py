@@ -14,7 +14,7 @@ from .date_samples import date_inputs, date_probe
 from .deviation_samples import deviation_inputs
 from .errors import VerificationError
 from .floating_replay import REPEATED_MEAN_INPUT
-from .ir import Aggregate, Join, Scan, Snapshot
+from .ir import Aggregate, Join, Project, Scan, Snapshot
 from .lookup_inputs import Field, Inputs, collect, extra_lookup, linked_copies
 from .problem import Result
 from .row_samples import terminal_sort
@@ -229,6 +229,40 @@ def _distinct_inputs(snapshot, inputs: Inputs, rows):
         yield from _duplicate_inputs(inputs, metric, mean=function == "avg")
 
 
+def _shifted_groups(snapshot, inputs: Inputs, changed):
+    """Two linked groups at a literal distance, plus one unreferenced lookup.
+
+    Try both assignments of the two known tags to the participating rows.
+    Duplicating either tag can expose a missing equality by multiplicity.
+    """
+    expressions = (c.expression for n in snapshot.plan.nodes if isinstance(n, Project) for c in n.columns)
+    for expr in expressions:
+        if expr.kind not in ("add", "sub"):
+            continue
+        x, k = expr.args
+        if (x.kind != "column" or k.kind != "literal" or type(k.value) is not int or not k.value
+                or expr.result_type not in INTEGER_TYPES or inputs.sources.get(x.column) not in changed):
+            continue
+        name, field = inputs.sources[x.column]
+        table, tests = inputs.tables[name], inputs.tests.get(name, ())
+        if (not table.primary_key or len(table.primary_key) != 1
+                or len(tests) != 2 or any(len(test) != 1 for test in tests)):
+            continue
+        (tag, a), (other, b) = sorted(test[0] for test in tests)
+        key, = table.primary_key
+        if tag != other or len({key, field, tag}) < 3 or table.column_map()[key].type not in INTEGER_TYPES:
+            continue
+        base = inputs.defaults()
+        lo, hi = sorted((0, k.value))
+        extra = None if table.column_map()[field].nullable else hi + 1
+        for first, last in ((a, b), (b, a)):
+            rows = [{**base[name], tag: first, field: lo}, {**base[name], tag: last, field: hi}]
+            data = linked_copies(inputs, base, (name, key), rows)
+            for value in (a, b):
+                unused = {**base[name], key: 3, tag: value, field: extra}
+                yield {**data, name: [*data[name], unused]}
+
+
 def _neighboring_groups(inputs: Inputs, changed, rows):
     for name in sorted(inputs.tests):
         table = inputs.tables[name]
@@ -258,6 +292,8 @@ def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed):
         yield from _ordered_groups(snapshot, inputs)
     yield from date_inputs(snapshot, other, inputs, changed)
     yield from _distinct_inputs(snapshot, inputs, rows)
+    if changed and rows >= 3:
+        yield from _shifted_groups(snapshot, inputs, changed)
     yield from union_inputs(snapshot, other, inputs, changed)
     yield from _neighboring_groups(inputs, changed, rows)
 

@@ -5861,6 +5861,12 @@ neighbors. To test a changed lookup key, add an unreferenced row
 that might multiply the result. To test a changed grouping field,
 add a different value and a fourth fact referencing it.
 
+For a translated integer key, place two tagged groups the specified
+distance apart. Add a third lookup row with one of those tags and
+leave it unreferenced. When two different tables feed a `UNION ALL`,
+try matching both lookup keys in each table. These alternative origins
+only guide the search. They do not identify a unique source column.
+
 For integer, same-scale Decimal and parsed date inequalities, intersect
 the literal bounds and suggest a value in that range. A directly
 requested value takes precedence. For a changed filter, try two dates

@@ -235,7 +235,7 @@ def collect(snapshot: Snapshot) -> Inputs:
     nodes = snapshot.plan.nodes
     scans = [s for s in nodes if isinstance(s, Scan)]
     reads = Counter(s.table for s in scans)
-    sources, literals, ranges = {}, {}, {}
+    sources, literals, ranges, alternatives = {}, {}, {}, {}
     visible, links, tests = defaultdict(set), defaultdict(set), defaultdict(set)
     metrics, distinct = set(), set()
     for scan in scans:
@@ -271,15 +271,25 @@ def collect(snapshot: Snapshot) -> Inputs:
         elif isinstance(node, (Join, MarkJoin)):
             for key in node.keys:
                 a, b = sources.get(key.left), sources.get(key.right)
-                if a and b and a[0] != b[0]:
-                    links[a].add(b)
-                    links[b].add(a)
+                # When one port is a union of different fact tables, try
+                # supplying the same references in each arm. These links
+                # do not turn an ambiguous field into a unique source.
+                known = a or b
+                if not known:
+                    continue
+                targets = (b,) if a and b else alternatives.get(key.right if a else key.left, ())
+                for target in targets:
+                    if known[0] != target[0]:
+                        links[known].add(target)
+                        links[target].add(known)
         elif isinstance(node, UnionAll):
             # A field carried through all arms can be filtered above the union.
             for output, *columns in zip(node.output, *(arm.columns for arm in node.inputs)):
                 fields = {sources.get(column) for column in columns}
                 if len(fields) == 1 and None not in fields:
                     sources[output] = fields.pop()
+                elif len(fields) > 1:
+                    alternatives[output] = fields - {None}
         elif isinstance(node, Aggregate) and node.distinct_all:
             sources.update({out: sources[src] for out, src in node.key_sources() if src in sources})
         elif isinstance(node, Aggregate):
