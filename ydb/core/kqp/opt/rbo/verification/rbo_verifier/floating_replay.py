@@ -16,6 +16,7 @@ from .types import integer_bounds
 
 DEVIATION_PAIR = (-1, 3)
 REPEATED_MEASURES = (-2, -2, 4)
+REPEATED_MEAN_INPUT = (INTEGER_PRECISION_LIMIT + 1) // 3
 UNIT_COEFFICIENT_PAIR = (38_613_965, 225_058_681)
 INTEGERS = (0, 1, 2, 4)
 OPERANDS = (*INTEGERS, 0.5)
@@ -112,6 +113,8 @@ def replay_facts(primitives: Primitives) -> smt.Term:
                 # can join to the same Double without being equal to each
                 # other. Both halfway cases round to the even significand.
                 base = INTEGER_PRECISION_LIMIT
+                x = REPEATED_MEAN_INPUT
+                facts.append(smt.eq(function(smt.int_value(x)), exact_bits(x)))
                 for sign in ((1, -1) if name == "from_Int64" else (1,)):
                     for delta, rounded in enumerate((0, 0, 2, 4, 4)):
                         argument = smt.int_value(sign * (base + delta))
@@ -162,6 +165,11 @@ def replay_facts(primitives: Primitives) -> smt.Term:
         # intermediates. Complete just the missing calls for 6/3 and
         # 5/2, without assigning values to unrelated divisions by 3.
         facts.append(smt.eq(functions["from_Uint64"](smt.int_value(3)), exact_bits(3)))
+        # With three copies of x every proper sum is exact. The conversion
+        # above rounds 3*x = 2^53+1 to 2^53. The quotient x-1/3 is closer
+        # to x-1/2 than to x on this binade's half-integer grid.
+        facts.append(smt.eq(functions["div"](exact_bits(INTEGER_PRECISION_LIMIT), exact_bits(3)),
+                            exact_bits(REPEATED_MEAN_INPUT - 0.5)))
         for x, y in ((1, 5), (5, 1)):
             facts.append(smt.eq(functions["add"](exact_bits(x), exact_bits(y)), exact_bits(6)))
         for x, y in ((5, 2), (6, 3)):

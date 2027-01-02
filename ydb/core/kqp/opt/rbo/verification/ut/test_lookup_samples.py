@@ -8,7 +8,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, Expr, Filter,
-    INTEGRAL_DOUBLE_AVERAGE_STATE, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UniqueKey,
+    INTEGRAL_DOUBLE_AVERAGE_STATE, Join, JoinKey, MarkJoin, Plan, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_difference, lookup_samples
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import replay_transformation_input
@@ -101,6 +101,32 @@ def _means(metric):
 
 
 class LookupSamplesTest(unittest.TestCase):
+    def test_repeat_a_single_lookup_value_behind_an_existence_test(self):
+        def keyed(snapshot):
+            regions, quotes = snapshot.tables
+            regions = replace(regions, columns=(*regions.columns[:-1], Column("amount", "Int64", True)))
+            seen = Table("seen", (Column("ref", "Int32", False),), ())
+            r, q, allowed, link, group = snapshot.plan.nodes
+            q = replace(q, columns=(*q.columns, ScanColumn("id", "qid")))
+            records = Scan("refs", "seen", (ScanColumn("ref", "ref"),), None, None)
+            mark = MarkJoin("m", link.id, records.id, (JoinKey("qid", "ref"),), (), "found")
+            keep = Filter("present", mark.id, Expr("column", column="found"))
+            mean, = group.aggregates
+            trait = replace(mean, state=INTEGRAL_DOUBLE_AVERAGE_STATE, output_type="Double")
+            group = replace(group, input=keep.id, keys=("price",), aggregates=(trait,))
+            nodes = (r, q, allowed, link, records, mark, keep, group)
+            return Snapshot((regions, quotes, seen), replace(snapshot.plan, nodes=nodes), semantic_mode=BINARY64_SEMANTIC_MODE)
+
+        a, b = map(keyed, _means("price"))
+        sample = next(lookup_samples((a, b), 3))
+        self.assertEqual(len(sample.tables["regions"]), 1)
+        self.assertEqual([r["id"] for r in sample.tables["quotes"]], [1, 2, 3])
+        self.assertEqual([r["ref"] for r in sample.tables["seen"]], [1, 2, 3])
+        self.assertFalse(list(lookup_samples((a, b), TableRowBounds(3, {"seen": 2}))))
+        if SOLVER:
+            result = replay_transformation_input(a, b, sample.bound, SOLVER, sample.tables, observation_snapshot=a)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+
     def test_null_placement_can_separate_two_lookup_groups(self):
         def sorted_group(key, first):
             snapshot, _ = _means("bid")

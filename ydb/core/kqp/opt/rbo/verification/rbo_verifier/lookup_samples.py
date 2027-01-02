@@ -12,6 +12,7 @@ from .bounds import RowBound, default_rows
 from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
 from .deviation_samples import deviation_inputs
 from .errors import VerificationError
+from .floating_replay import REPEATED_MEAN_INPUT
 from .ir import Aggregate, Join, Scan, Snapshot
 from .lookup_inputs import Field, Inputs, collect
 from .problem import Result
@@ -172,6 +173,48 @@ def _duplicate_inputs(inputs: Inputs, metric: Field, *, mean: bool):
             yield {**data, fact: repeat(fact, reference, data[name][0][key], 2)}
 
 
+def _equal_mean_inputs(inputs: Inputs, metric: Field):
+    """Try three copies even when the measure is itself a grouping key.
+
+    A visible unique key can prevent duplicating a measurement. Repeat
+    three references to it instead, supplying matching lookup or existence
+    rows for each reference. These are guesses about the join graph.
+    """
+    name, column = metric
+    source = inputs.tables[name]
+    if source.column_map()[column].type not in ("Int64", "Uint64"):
+        return
+    base = inputs.defaults()
+    base[name][column] = REPEATED_MEAN_INPUT
+    one = {n: [row] for n, row in base.items()}
+
+    def copies(table, fields):
+        varying = inputs.hidden_keys(inputs.tables[table]) | fields
+        return [{**base[table], **{k: i for k in varying}} for i in (1, 2, 3)]
+
+    if not source.primary_key or inputs.hidden_keys(source):
+        yield {**one, name: copies(name, set())}
+        return
+    if len(source.primary_key) != 1:
+        return
+    for fact, reference in sorted(inputs.links.get((name, source.primary_key[0]), ())):
+        table = inputs.tables[fact]
+        if not table.primary_key or inputs.hidden_keys(table):
+            yield {**one, fact: copies(fact, set())}
+            continue
+        if len(table.primary_key) != 1 or table.primary_key[0] == reference:
+            continue
+        key = table.primary_key[0]
+        data = {**one, fact: copies(fact, {key})}
+        neighbors = defaultdict(set)
+        for other, field in inputs.links.get((fact, key), ()):
+            if other != name:
+                neighbors[other].add(field)
+        for other, fields in neighbors.items():
+            data[other] = copies(other, fields)
+        yield data
+
+
 def _repeated_metric(snapshot, rows):
     """Some groups need repeated facts even when every table is scanned once."""
     return any(t.function == "stddev_samp" or
@@ -228,9 +271,16 @@ def _suggest(snapshot, other, bound, changed_keys, order_changed):
         for data in _ordered_groups(snapshot, inputs):
             if sample := inputs.sample(bound, data):
                 yield sample
+    keyed_means = {inputs.sources[t.input] for g in snapshot.plan.nodes if isinstance(g, Aggregate)
+                   for t in g.aggregates if t.distinct and t.function == "avg"
+                   and t.input in g.keys and t.input in inputs.sources}
     for function, metric in sorted(inputs.distinct):
         if function == "avg" and default_rows(bound) < 3:
             continue
+        if function == "avg" and metric in keyed_means:
+            for data in _equal_mean_inputs(inputs, metric):
+                if sample := inputs.sample(bound, data):
+                    yield sample
         for data in _duplicate_inputs(inputs, metric, mean=function == "avg"):
             if sample := inputs.sample(bound, data):
                 yield sample

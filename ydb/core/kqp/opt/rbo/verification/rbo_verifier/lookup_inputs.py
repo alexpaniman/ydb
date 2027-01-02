@@ -12,7 +12,7 @@ from datetime import date, timedelta
 from . import decimal
 from .bounds import RowBound, at_most_rows, cap_table_rows, table_rows
 from .input_binding import TableData
-from .ir import Aggregate, Expr, Filter, Join, Project, Scan, Snapshot, Table, UnionAll, _conjuncts, _disjuncts
+from .ir import Aggregate, Expr, Filter, Join, MarkJoin, Project, Scan, Snapshot, Table, UnionAll, _conjuncts, _disjuncts
 from .predicate_facts import integer_comparison_interval, integer_cut
 from .types import BOOL, INTEGER_TYPES, MAX_DATE, STRING_TYPES, valid_numeric_payload
 
@@ -153,7 +153,7 @@ def collect(snapshot: Snapshot) -> Inputs:
                     value = value.args[0]
                 if value.kind == "column" and value.column in sources:
                     sources[item.output] = sources[value.column]
-        elif isinstance(node, Join):
+        elif isinstance(node, (Join, MarkJoin)):
             for key in node.keys:
                 a, b = sources.get(key.left), sources.get(key.right)
                 if a and b and a[0] != b[0]:

@@ -4283,6 +4283,15 @@ fewer. Discard the previous filtered row bound, all assumptions about
 downstream use and any filtered sum estimates. Losing uniqueness can
 turn two fact rows into three contributions with unequal frequencies.
 
+Grouping by the input to an integer mean does not by itself justify
+DISTINCT. Take `x = 3002399751580331`. Three copies have the exact
+integer sum `2^53 + 1`. All proper subtotals are exact. The last
+addition rounds to `2^53` by ties to even. Dividing by three rounds to
+`x - 0.5`. The distinct result is `x`. The [ground replay](rbo_verifier/floating_replay.py)
+checks these conversions and the division on the supplied data. The
+[search](rbo_verifier/lookup_samples.py) can use three references to
+one lookup row, matching each reference through a second join.
+
 ### Shared visit order for SOME
 
 Logical SOME uses a shared arbitrary row order for all SOME

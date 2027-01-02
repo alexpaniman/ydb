@@ -12,7 +12,7 @@ try:
 except ImportError:
     yatest_common = None
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, floating, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import aggregate, floating, floating_replay, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import Aggregate, AggregateTrait, AverageStateType, Expr, Filter, parse_snapshot
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import resolve_table_bounds
@@ -20,8 +20,9 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.integral_average import grou
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_congruence import equivalent, proven_observation
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.types import INTEGER_TYPES, integer_bounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_samples
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
-    build_logical_kernel_problem_for_tests, build_transformation_pair_problem, solve,
+    build_logical_kernel_problem_for_tests, build_transformation_pair_problem, replay_transformation_input, solve,
 )
 
 SOLVER = yatest_common.binary_path("contrib/tools/z3/z3") if yatest_common is not None else os.environ.get("RBO_Z3")
@@ -56,6 +57,30 @@ def snapshot(source_type, nullable, grouped=False, split=False, binary64=False):
 
 
 class IntegralAverageTest(unittest.TestCase):
+    def test_integer_mean_can_differ_from_its_own_group_key(self):
+        x = floating_replay.REPEATED_MEAN_INPUT
+        self.assertEqual(3 * x, (1 << 53) + 1)
+        self.assertEqual(float(x) + x, 2 * x)
+        self.assertEqual((float(x) + x) + x, 1 << 53)
+        self.assertEqual(((float(x) + x) + x) / 3, x - 0.5)
+        for kind in ("Int64", "Uint64"):
+            base = parse_snapshot(snapshot(kind, True, grouped=True, binary64=True))
+            scan, group = base.plan.nodes
+            group = replace(group, keys=("v",))
+            distinct = replace(group, aggregates=(replace(group.aggregates[0], distinct=True),))
+            a, b = (replace(base, plan=replace(base.plan, nodes=(scan, agg), output=("v", "avg")))
+                    for agg in (group, distinct))
+            example = next(lookup_samples((a, b), 3))
+            self.assertEqual([r["v"] for r in example.tables["T"]], [x, x, x])
+            self.assertIsNone(build_transformation_pair_problem(
+                a, b, 3, observation_snapshot=a, structural_only=True))
+            if SOLVER:
+                replayed = replay_transformation_input(a, b, 3, SOLVER, example.tables, observation_snapshot=a)
+                self.assertEqual(replayed.status, "COUNTEREXAMPLE", replayed.reason)
+                small = {"T": [dict(row, v=1) for row in example.tables["T"]]}
+                check = replay_transformation_input(a, b, 3, SOLVER, small, observation_snapshot=a)
+                self.assertNotEqual(check.status, "COUNTEREXAMPLE")
+
     def test_distinct_on_an_integer_pair(self):
         for kind, binary64 in product(("Int16", "Int64", "Uint64"), (False, True)):
             base = parse_snapshot(snapshot(kind, True, grouped=True, binary64=binary64))
