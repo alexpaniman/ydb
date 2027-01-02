@@ -8,14 +8,18 @@ share the source-side extraction, but must check its own routes and uses.
 from collections import Counter
 from dataclasses import replace
 
-from .analysis import ValidatedPlan
-from .effects import closed_probe_input
+from .analysis import AnalysisError, ValidatedPlan
+from .effects import closed_probe_input, discardable_input
 from .ir import (
     Aggregate, AggregateTrait, Expr, Filter, InSubplan, Join, Project, ScalarSubplan, Scan, SnapshotError,
     _conjuncts, _plan_descendants, plan_node_inputs,
 )
 from .logical_congruence import input_cardinality_bound, proven_observation
-from .scalar_inputs import counted_scalar, guarded_columns, has_only_blocking_limits, input_subtree, lookup_survives_probe
+from .logical_empty import mandatory_nodes
+from .scalar_inputs import (
+    counted_scalar, guarded_columns, has_only_blocking_limits, input_subtree, lookup_survives_probe, singleton_extrema,
+)
+from .types import REFLEXIVE_TYPES
 
 
 def _through_projects(nodes, node):
@@ -102,8 +106,8 @@ def _guard_probe(checked, value, nodes, schemas, parent, sets):
         return None
     if join.kind == "inner" and len(join.keys) == 1 and join.id in sets:
         key, = join.keys
-        if key.sql_equality and (key.left if on_left else key.right) in names:
-            return probe
+        if not key.equal_nan and (key.left if on_left else key.right) in names:
+            return probe, join
     if join.kind == "cross" and not join.keys:
         # Prior to join extraction this is a scalar cross product and a
         # direct equality. An earlier conjunct could suppress the lookup.
@@ -114,16 +118,53 @@ def _guard_probe(checked, value, nodes, schemas, parent, sets):
                     and all(a.kind == "column" for a in term.args)
                     and any(a.column in names for a in term.args)
                     and any(a.column in schemas[probe.id] for a in term.args)):
-                return probe
+                return probe, None
     return None
+
+
+def _strict_membership_keys(snapshot, lookups, row_bound, schemas):
+    """Use a mandatory strict sibling to exclude a NULL/NULL match.
+
+    Each entry describes a membership-building inner join on one checked
+    global scalar. On success equal lookup bags give equal scalar values,
+    including the NULL for an empty bag. If this value is NULL, a strict
+    sibling cannot contribute any row. Its absence must empty the entire
+    result, and evaluating the other branches must not raise an error.
+    """
+    plan = snapshot.plan
+    nodes = plan.node_map()
+    changed = [nodes[name] for name in lookups if nodes[name].keys[0].equal_nulls]
+    if not changed:
+        return snapshot
+    if not discardable_input(snapshot, plan.root, nodes):
+        return None
+    strict = [n for n in mandatory_nodes(nodes, plan.root) if n.id in lookups and n.keys[0].sql_equality]
+    for join in changed:
+        key, = join.keys
+        dtype = schemas[join.left][key.left].type
+        if dtype not in REFLEXIVE_TYPES or dtype != schemas[join.right][key.right].type:
+            return None
+        # Only an original strict key can be a premise. Two changed
+        # comparisons must never justify each other.
+        lookup = lookups[join.id]
+        if not any(proven_observation(lookup, lookups[peer.id], before_evaluation=True,
+                                      row_bound=row_bound, schemas=(schemas, schemas),
+                                      preserve_scan_order=False) == "bag" for peer in strict):
+            return None
+        nodes[join.id] = replace(join, keys=(replace(key, equal_nulls=False),))
+    return replace(snapshot, plan=replace(plan, nodes=tuple(nodes.values())))
 
 
 def _checked_membership_inputs(validated, guards, row_bound):
     """Prove that a multirow lookup forces the use of its checked join key."""
+    if len(guards) > 16 or any(not isinstance(s, InSubplan) or s.dependencies for s in validated.snapshot.plan.subplans):
+        return None
+    try:
+        validated = singleton_extrema(validated, row_bound, {n.id for n, _ in guards})
+    except (AnalysisError, SnapshotError):
+        return None
     snapshot = validated.snapshot
     plan = snapshot.plan
-    if len(guards) > 16 or any(not isinstance(s, InSubplan) or s.dependencies for s in plan.subplans):
-        return None
     nodes = plan.node_map()
     sets = _membership_filters(plan, nodes, plan.subplans)
     main = _plan_descendants(nodes, plan.root)
@@ -141,13 +182,15 @@ def _checked_membership_inputs(validated, guards, row_bound):
         return parents[node.id] if uses[node.id] == 1 else None
 
     pending = []
+    lookups = {}
     updated = dict(nodes)
     bare = replace(snapshot, plan=replace(plan, subplans=()))
     for checked, value in guards:
         counted = counted_scalar(nodes, checked, value, validated.schemas)
-        probe = _guard_probe(checked, value, nodes, validated.schemas, parent, sets)
-        if counted is None or probe is None:
+        use = _guard_probe(checked, value, nodes, validated.schemas, parent, sets)
+        if counted is None or use is None:
             return None
+        probe, join = use
         group, sole = counted
         if not closed_probe_input(group.input, nodes, bindings):
             return None
@@ -157,9 +200,13 @@ def _checked_membership_inputs(validated, guards, row_bound):
                 or not lookup_survives_probe(inner, probe, (), validated.schemas, row_bound)):
             return None
         pending.append((probe.table, inner))
+        if join is not None:
+            lookups[join.id] = inner
         updated[checked.id] = replace(checked, columns=tuple(
             replace(c, require_at_most_one=None) if c == value else c for c in updated[checked.id].columns))
-    return replace(snapshot, plan=replace(plan, nodes=tuple(updated.values()))), pending
+    success = replace(snapshot, plan=replace(plan, nodes=tuple(updated.values())))
+    success = _strict_membership_keys(success, lookups, row_bound, validated.schemas)
+    return (success, pending) if success is not None else None
 
 
 def logical_membership_observation(before, after, row_bound, originals):

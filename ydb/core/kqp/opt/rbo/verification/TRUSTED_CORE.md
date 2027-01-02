@@ -2709,14 +2709,16 @@ endpoint proof then compares the full result with these MINs. A streaming or
 zero limit, a conditional binding, and a filtered or independent probe table
 fall outside this rule.
 
-For logical pairs, `logical_membership_scalar_congruence` follows a
+For logical pairs, [`logical_membership_scalar_congruence`](rbo_verifier/membership_scalar.py) follows a
 checked value through column copies to an inner join key or an equality
 filter over a cross join. This must build the set of a positive IN filter
 or the right side of a left semijoin. The checker requires a deterministic
 lookup and a row that needs the comparison whenever the lookup is nonempty.
 For a filtered probe this requires a separate proof that its predicates
-preserve the lookup bag. A checked projection must use the MIN of the
-returned field and a count of a required field, with no Uint64 wraparound.
+preserve the lookup bag. A checked projection must use a global MIN and
+a count of a required field, with no Uint64 wraparound. An exclusive
+MAX carrier has the same value as MIN on every successful lookup.
+Its complete count check must pass the same demand and error comparison.
 The original plans must have only blocking, positive limits, even when
 the terminal sort has been removed for the bag proof.
 
@@ -2727,6 +2729,17 @@ can replace a scalar by keyless MIN and remove the matching count check.
 It validates both resulting plans and separately proves the complete
 successful result. A failure to establish either part leaves the original
 guard obligations in the row model.
+
+A NULL-safe inner key on a checked value can use ordinary equality if
+an original strict sibling tests the same scalar lookup bag and every
+result requires a row from that sibling. On success both occurrences have
+the same nullable value. If it is present, identical reflexive types give
+the same comparison. If it is NULL, the strict join is empty. Follow
+[mandatory inputs](rbo_verifier/logical_empty.py) through grouping and
+joins and check that all computations after discharging the guards are
+total. Two NULL-safe tests cannot justify each other. The
+[explicit tests](ut/test_membership_scalar.py) distinguish optional
+ports, separate tables, global grouping and a second NULL-safe key.
 
 #### Checked scalar comparisons
 

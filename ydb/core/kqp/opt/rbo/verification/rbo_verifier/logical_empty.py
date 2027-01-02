@@ -57,30 +57,17 @@ def _missing_companion(plan, nodes, bound) -> Step | None:
     return None
 
 
-def _empty_on_success(plan, bound) -> Step | None:
-    """Every result row needs a row from each visited input occurrence."""
-    snapshot = plan.snapshot
-    if snapshot.stage_graph is not None or snapshot.has_scan_error:
-        return None
-    nodes = snapshot.plan.node_map()
-    binary64 = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
-    if binary64 and (reason := _missing_companion(plan, nodes, bound)):
-        return reason
-    if not binary64 and snapshot.semantic_mode is not None:
-        return None
-    tables = snapshot.table_map()
-    ranked = not binary64 and any(isinstance(n, Project) and n.logical_window for n in nodes.values())
-    required = defaultdict(set)
-    pending, seen = [snapshot.plan.root], set()
+def mandatory_nodes(nodes, root):
+    """Every output occurrence needs at least one row at each of these sites."""
+    pending, seen = [root], set()
     while pending:
         name = pending.pop()
         if name in seen:
             continue
         seen.add(name)
         node = nodes[name]
+        yield node
         if isinstance(node, Join):
-            if ranked and (reason := missing_rank_peer(plan, nodes, node, bound)):
-                return reason
             # A padded output can exist without any row on the opposite side.
             layout = join.shape(node.kind)
             if layout.right is not join.Retain.UNMATCHED:
@@ -95,6 +82,26 @@ def _empty_on_success(plan, bound) -> Step | None:
                 pending.append(node.input)
         elif isinstance(node, (Project, Filter, Sort, Limit)):
             pending.append(node.input)
+
+
+def _empty_on_success(plan, bound) -> Step | None:
+    """Every result row needs a row from each visited input occurrence."""
+    snapshot = plan.snapshot
+    if snapshot.stage_graph is not None or snapshot.has_scan_error:
+        return None
+    nodes = snapshot.plan.node_map()
+    binary64 = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
+    if binary64 and (reason := _missing_companion(plan, nodes, bound)):
+        return reason
+    if not binary64 and snapshot.semantic_mode is not None:
+        return None
+    tables = snapshot.table_map()
+    ranked = not binary64 and any(isinstance(n, Project) and n.logical_window for n in nodes.values())
+    required = defaultdict(set)
+    for node in mandatory_nodes(nodes, snapshot.plan.root):
+        if ranked and isinstance(node, Join) and (reason := missing_rank_peer(plan, nodes, node, bound)):
+            return reason
+        if isinstance(node, (Project, Filter, Sort, Limit)):
             if binary64:
                 # The two arms might reuse one group. Even then a
                 # mandatory filter can require two rows in that group.

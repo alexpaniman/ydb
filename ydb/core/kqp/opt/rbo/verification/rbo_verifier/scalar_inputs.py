@@ -7,12 +7,12 @@ That requires a separate demand check on the evaluated rows.
 
 from dataclasses import replace
 
-from .analysis import ValidatedPlan
+from .analysis import ValidatedPlan, analyze_validated
 from .ir import (
     Aggregate, EmptySource, Expr, Filter, Join, Limit, PlanNode, Project, Scan, SnapshotError, Sort, UnionAll,
     _plan_descendants, snapshot_expressions, stage_task_counts,
 )
-from .logical_congruence import proven_observation
+from .logical_congruence import input_cardinality_bound, proven_observation
 from .types import INTEGER_TYPES, is_exact_group_type
 
 
@@ -48,6 +48,43 @@ def counted_scalar(nodes, checked, value, schemas, *, allow_group_keys=False, ca
             or not is_exact_group_type(sole.output_type)):
         return None
     return group, sole
+
+
+def singleton_extrema(validated, row_bound, checked):
+    """Use MIN for an exclusive global MAX on the count-safe domain.
+
+    The caller must retain each specified producer exclusion or match its
+    complete failure domain separately. The projection keeps its guard.
+    """
+    snapshot = validated.snapshot
+    plan = snapshot.plan
+    if snapshot.stage_graph is not None or plan.subplans:
+        return validated
+    nodes = plan.node_map()
+    changes = {}
+    parents = None
+    for project, column in guarded_columns(plan):
+        if project.id not in checked:
+            continue
+        counted = counted_scalar(nodes, project, column, validated.schemas, carrier="max")
+        if counted is None:
+            continue
+        group, value = counted
+        # Successful counts exclude multiple rows, including NULL payloads.
+        # This implies at most one input only when COUNT cannot wrap.
+        maximum = input_cardinality_bound(snapshot, group.input, row_bound, validated.schemas)
+        if maximum is None or maximum >= 1 << 64:
+            continue
+        if parents is None:
+            parents = analyze_validated(validated).parents
+        if parents[group.id] != {project.id}:
+            continue
+        traits = tuple(replace(t, function="min") if t == value else t for t in group.aggregates)
+        changes[group.id] = replace(group, aggregates=traits)
+    if not changes:
+        return validated
+    updated = replace(plan, nodes=tuple(changes.get(n.id, n) for n in plan.nodes))
+    return ValidatedPlan(replace(snapshot, plan=updated))
 
 
 def closed_lookup(snapshot, nodes, root, column=None, *, allow_branches=False):

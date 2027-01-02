@@ -14,7 +14,50 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.membership_scalar import log
 from .test_join import SOLVER
 
 
+def repeated_membership(first=False, second=False, *, optional=False, separate=False, global_group=False):
+    """Two membership sets, each using its own occurrence of a scalar lookup."""
+    table = Table("A", (Column("k", "Int64", False), Column("v", "Int64", True)), ())
+    tables = (table, replace(table, name="B")) if separate else (table,)
+    true = Expr("literal", result_type="Bool", nullable=False, value=True)
+    nodes = []
+
+    def branch(prefix, source, null_safe):
+        read = Scan(prefix + "_values", source, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
+        count = AggregateTrait("k", "count", "n", "Uint64", False, False, False)
+        minimum = AggregateTrait("v", "min", "m", "Int64", True, False, False)
+        group = Aggregate(prefix + "_total", read.id, (), (count, minimum), "undefined", False)
+        output = Projection("out", Expr("column", column="m"), require_at_most_one="n")
+        checked = Project(prefix + "_scalar", group.id, (output,), False)
+        probe = Scan(prefix + "_probe", source, (ScanColumn("k", "pk"), ScanColumn("v", "pv")), None, None)
+        key = JoinKey("out", "pv", equal_nulls=null_safe)
+        matched = Join(prefix + "_matched", checked.id, probe.id, "inner", (key,), true)
+        outer = Scan(prefix + "_outer", source, (ScanColumn("k", prefix),), None, None)
+        semi = Join(prefix, outer.id, matched.id, "left_semi", (JoinKey(prefix, "pk"),), true)
+        nodes.extend((read, group, checked, probe, matched, outer, semi))
+
+    branch("x", "A", first)
+    branch("y", "B" if separate else "A", second)
+    if global_group:
+        count = AggregateTrait("y", "count", "size", "Uint64", False, False, False)
+        nodes.append(Aggregate("always", "y", (), (count,), "undefined", False))
+    combined = Join("both", "x", nodes[-1].id, "left" if optional else "cross", (), true)
+    return Snapshot(tables, Plan((*nodes, combined), combined.id, ("x",), ()))
+
+
 class MembershipScalarTest(unittest.TestCase):
+    def test_strict_peer_must_be_mandatory_and_read_the_same_lookup(self):
+        for options in ({}, dict(optional=True), dict(separate=True), dict(global_group=True), dict(second=True)):
+            with self.subTest(**options):
+                left, right = (repeated_membership(flag, **options) for flag in (False, True))
+                for pair in ((left, right), (right, left)):
+                    proof = logical_membership_observation(*map(ValidatedPlan, pair), 10**18, pair)
+                    self.assertEqual(proof, None if options else "bag")
+                if SOLVER:
+                    problem = verify.build_logical_kernel_problem_for_tests(left, right, 1, 5000)
+                    self.assertIsNone(problem.proof_method)
+                    self.assertEqual(verify.solve(problem, SOLVER, 1, 5000).status,
+                                     "COUNTEREXAMPLE" if options else "VERIFIED_BOUNDED")
+
     def test_logical_membership_requires_the_same_scalar_error_and_success_domains(self):
         def col(name):
             return Expr("column", column=name)
@@ -63,6 +106,10 @@ class MembershipScalarTest(unittest.TestCase):
         def change(plan, node):
             return replace(plan, plan=replace(plan.plan, nodes=tuple(node if n.id == node.id else n for n in plan.plan.nodes)))
 
+        maximum = replace(total, aggregates=(count, replace(minimum, function="max")))
+        self.assertEqual(proof(result, change(result, maximum)), "bag")
+        self.assertEqual(proof(original, change(result, maximum)), "bag")
+        self.assertIsNone(proof(result, change(result, maximum), 2**64))
         # COUNT(v) can miss two NULLs. A guard over different rows, a dead
         # guarded field, or a different result key cannot establish equality.
         for mutation in (replace(total, aggregates=(replace(count, input="v"), minimum)),

@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from functools import cache
 
-from .analysis import AnalysisError, ValidatedPlan, analyze_validated
+from .analysis import AnalysisError, ValidatedPlan
 from .ir import (
     Aggregate, AggregateTrait, Column, EmptySource, Expr, Filter, Join, Limit, Project, ScalarSubplan, Scan,
     Snapshot, SnapshotError, Sort, UnionAll, _plan_descendants, _total_probe_expression,
@@ -23,6 +23,7 @@ from .scalar_coverage import lookup_forces_probe
 from .scalar_decision import ReadConditions
 from .scalar_inputs import (
     bounded_page, closed_lookup, counted_scalar, deduplicates, guarded_columns, has_only_blocking_limits,
+    singleton_extrema,
 )
 from .subquery_rules import copy_column, copy_origins, counted_minimum, fresh_names, subquery_form
 from .types import is_exact_group_type
@@ -412,39 +413,6 @@ def guard_reduction(left, right, bound, originals) -> GuardReduction | None:
     return GuardReduction(maximum, _unprobed(checked))
 
 
-def _singleton_extrema(validated, side, row_bound, checked):
-    """Canonicalize MAX only at a global producer whose entire count is guarded."""
-    snapshot = validated.snapshot
-    plan = snapshot.plan
-    if snapshot.stage_graph is not None or plan.subplans:
-        return validated
-    nodes = plan.node_map()
-    changes = {}
-    parents = None
-    for project, column in guarded_columns(plan):
-        if (side, project.id) not in checked:
-            continue
-        counted = counted_scalar(nodes, project, column, validated.schemas, carrier="max")
-        if counted is None:
-            continue
-        group, value = counted
-        # The producer excludes every COUNT > 1, including NULL payloads.
-        # This implies at most one input only when COUNT cannot wrap.
-        maximum = input_cardinality_bound(snapshot, group.input, row_bound, validated.schemas)
-        if maximum is None or maximum >= 1 << 64:
-            continue
-        if parents is None:
-            parents = analyze_validated(validated).parents
-        if parents[group.id] != {project.id}:
-            continue
-        traits = tuple(replace(t, function="min") if t == value else t for t in group.aggregates)
-        changes[group.id] = replace(group, aggregates=traits)
-    if not changes:
-        return validated
-    updated = replace(plan, nodes=tuple(changes.get(n.id, n) for n in plan.nodes))
-    return ValidatedPlan(replace(snapshot, plan=updated))
-
-
 def producer_guarded_bags(before, after, row_bound, guards):
     """A read or page hypothesis alone cannot bound the producer's input."""
     if not guards or not all(g.logical_producer for g in guards):
@@ -453,8 +421,8 @@ def producer_guarded_bags(before, after, row_bound, guards):
     if len(checked) != len(guards):
         return False
     try:
-        left = _singleton_extrema(before, "before", row_bound, checked)
-        right = _singleton_extrema(after, "after", row_bound, checked)
+        left = singleton_extrema(before, row_bound, {g.node for g in guards if g.side == "before"})
+        right = singleton_extrema(after, row_bound, {g.node for g in guards if g.side == "after"})
     except (AnalysisError, SnapshotError):
         return False
     return guarded_logical_bags(left, right, row_bound, checked)
