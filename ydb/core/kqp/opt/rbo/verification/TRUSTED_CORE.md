@@ -2719,6 +2719,11 @@ preserve the lookup bag. A checked projection must use a global MIN and
 a count of a required field, with no Uint64 wraparound. An exclusive
 MAX carrier has the same value as MIN on every successful lookup.
 Its complete count check must pass the same demand and error comparison.
+One occurrence can also have COUNT DISTINCT on a required field, if an
+independently demanded, ordinary count on the same closed lookup bag
+already forces a failure for two or more rows. Both counts then agree
+on all successful inputs. Only the original full counts can justify
+this step, and the changed group must feed only its checked projection.
 The original plans must have only blocking, positive limits, even when
 the terminal sort has been removed for the bag proof.
 

@@ -122,6 +122,26 @@ def _guard_probe(checked, value, nodes, schemas, parent, sets):
     return None
 
 
+def _same_lookup(first, second, row_bound, schemas):
+    return proven_observation(first, second, before_evaluation=True, row_bound=row_bound,
+                              schemas=(schemas, schemas), preserve_scan_order=False) == "bag"
+
+
+def _full_count_candidates(nodes, guards, uses):
+    """Propose ordinary counts. Each change needs an independent full guard."""
+    changes = {}
+    for checked, value in guards:
+        group = nodes[checked.input]
+        if not isinstance(group, Aggregate) or uses[group.id] != 1:
+            continue
+        traits = tuple(replace(t, distinct=False)
+                       if t.function == "count" and t.output == value.require_at_most_one else t
+                       for t in group.aggregates)
+        if traits != group.aggregates:
+            changes[group.id] = replace(group, aggregates=traits)
+    return changes
+
+
 def _strict_membership_keys(snapshot, lookups, row_bound, schemas):
     """Use a mandatory strict sibling to exclude a NULL/NULL match.
 
@@ -147,9 +167,7 @@ def _strict_membership_keys(snapshot, lookups, row_bound, schemas):
         # Only an original strict key can be a premise. Two changed
         # comparisons must never justify each other.
         lookup = lookups[join.id]
-        if not any(proven_observation(lookup, lookups[peer.id], before_evaluation=True,
-                                      row_bound=row_bound, schemas=(schemas, schemas),
-                                      preserve_scan_order=False) == "bag" for peer in strict):
+        if not any(_same_lookup(lookup, lookups[peer.id], row_bound, schemas) for peer in strict):
             return None
         nodes[join.id] = replace(join, keys=(replace(key, equal_nulls=False),))
     return replace(snapshot, plan=replace(plan, nodes=tuple(nodes.values())))
@@ -183,10 +201,12 @@ def _checked_membership_inputs(validated, guards, row_bound):
 
     pending = []
     lookups = {}
-    updated = dict(nodes)
+    proposed = _full_count_candidates(nodes, guards, uses)
+    full, distinct = [], []
+    updated = nodes | proposed
     bare = replace(snapshot, plan=replace(plan, subplans=()))
     for checked, value in guards:
-        counted = counted_scalar(nodes, checked, value, validated.schemas)
+        counted = counted_scalar(updated, checked, value, validated.schemas)
         use = _guard_probe(checked, value, nodes, validated.schemas, parent, sets)
         if counted is None or use is None:
             return None
@@ -200,10 +220,17 @@ def _checked_membership_inputs(validated, guards, row_bound):
                 or not lookup_survives_probe(inner, probe, (), validated.schemas, row_bound)):
             return None
         pending.append((probe.table, inner))
+        (distinct if group.id in proposed else full).append(inner)
         if join is not None:
             lookups[join.id] = inner
         updated[checked.id] = replace(checked, columns=tuple(
             replace(c, require_at_most_one=None) if c == value else c for c in updated[checked.id].columns))
+    # A full check of the same bag forces failure whenever it has two
+    # or more rows. Otherwise COUNT and COUNT DISTINCT on a required
+    # field agree. Distinct counts cannot serve as premises.
+    for lookup in distinct:
+        if not any(_same_lookup(lookup, other, row_bound, validated.schemas) for other in full):
+            return None
     success = replace(snapshot, plan=replace(plan, nodes=tuple(updated.values())))
     success = _strict_membership_keys(success, lookups, row_bound, validated.schemas)
     return (success, pending) if success is not None else None

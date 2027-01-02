@@ -14,7 +14,8 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.membership_scalar import log
 from .test_join import SOLVER
 
 
-def repeated_membership(first=False, second=False, *, optional=False, separate=False, global_group=False):
+def repeated_membership(first=False, second=False, *, optional=False, separate=False, global_group=False,
+                        distinct="", explicit=False, hidden=False):
     """Two membership sets, each using its own occurrence of a scalar lookup."""
     table = Table("A", (Column("k", "Int64", False), Column("v", "Int64", True)), ())
     tables = (table, replace(table, name="B")) if separate else (table,)
@@ -23,17 +24,23 @@ def repeated_membership(first=False, second=False, *, optional=False, separate=F
 
     def branch(prefix, source, null_safe):
         read = Scan(prefix + "_values", source, (ScanColumn("k", "k"), ScanColumn("v", "v")), None, None)
-        count = AggregateTrait("k", "count", "n", "Uint64", False, False, False)
+        nodes.append(read)
+        if explicit:
+            two = Expr("literal", result_type="Uint64", nullable=False, value=2)
+            nodes.append(Limit(prefix + "_limit", read.id, two, None, "undefined", ensure_at_most_one=True))
+        count = AggregateTrait("k", "count", "n", "Uint64", False, prefix in distinct, False)
         minimum = AggregateTrait("v", "min", "m", "Int64", True, False, False)
-        group = Aggregate(prefix + "_total", read.id, (), (count, minimum), "undefined", False)
-        output = Projection("out", Expr("column", column="m"), require_at_most_one="n")
+        group = Aggregate(prefix + "_total", nodes[-1].id, (), (count, minimum), "undefined", False)
+        output = Projection("out", Expr("column", column="m"), require_at_most_one=None if explicit else "n")
         checked = Project(prefix + "_scalar", group.id, (output,), False)
         probe = Scan(prefix + "_probe", source, (ScanColumn("k", "pk"), ScanColumn("v", "pv")), None, None)
+        if hidden and prefix == "y":
+            probe = replace(probe, predicate=replace(true, value=False))
         key = JoinKey("out", "pv", equal_nulls=null_safe)
         matched = Join(prefix + "_matched", checked.id, probe.id, "inner", (key,), true)
         outer = Scan(prefix + "_outer", source, (ScanColumn("k", prefix),), None, None)
         semi = Join(prefix, outer.id, matched.id, "left_semi", (JoinKey(prefix, "pk"),), true)
-        nodes.extend((read, group, checked, probe, matched, outer, semi))
+        nodes.extend((group, checked, probe, matched, outer, semi))
 
     branch("x", "A", first)
     branch("y", "B" if separate else "A", second)
@@ -45,6 +52,26 @@ def repeated_membership(first=False, second=False, *, optional=False, separate=F
 
 
 class MembershipScalarTest(unittest.TestCase):
+    def test_count_distinct_needs_an_independent_full_guard_on_the_same_bag(self):
+        def proof(a, b):
+            return logical_membership_observation(ValidatedPlan(a), ValidatedPlan(b), 10**18, (a, b))
+
+        source = repeated_membership()
+        first = repeated_membership(distinct="x")
+        self.assertEqual(proof(source, first), "bag")
+        self.assertEqual(proof(first, repeated_membership(distinct="y")), "bag")
+        both = repeated_membership(distinct="xy")
+        self.assertIsNone(proof(source, both))
+        self.assertIsNone(proof(repeated_membership(separate=True), repeated_membership(separate=True, distinct="x")))
+        self.assertIsNone(proof(repeated_membership(hidden=True), repeated_membership(hidden=True, distinct="x")))
+        if SOLVER:
+            # Explicit two-row prefixes on the full checks raise the
+            # cardinality error even with two equal values. Both distinct
+            # guards can instead pass on the same pair of stored rows.
+            reference = repeated_membership(explicit=True)
+            raw = verify.build_logical_kernel_problem_for_tests(reference, both, 2, 5000)
+            self.assertEqual(verify.solve(raw, SOLVER, 2, 5000).status, "COUNTEREXAMPLE")
+
     def test_strict_peer_must_be_mandatory_and_read_the_same_lookup(self):
         for options in ({}, dict(optional=True), dict(separate=True), dict(global_group=True), dict(second=True)):
             with self.subTest(**options):
