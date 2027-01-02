@@ -17,6 +17,7 @@ from .floating_replay import REPEATED_MEAN_INPUT
 from .ir import Aggregate, Join, Project, Scan, Snapshot, expression_columns
 from .lookup_inputs import Field, Inputs, collect, extra_lookup, linked_copies, linked_groups
 from .problem import Result
+from .ratio_samples import changed_ratios, ratio_inputs
 from .row_samples import terminal_sort
 from .types import INTEGER_TYPES, STRING_TYPES
 from .union_samples import union_inputs
@@ -191,8 +192,10 @@ def _group_order_change(pair):
 
 def has_aggregate_probe(pair, bound: RowBound) -> bool:
     rows = default_rows(bound)
-    return (rows >= 2 and all(isinstance(s, Snapshot) for s in pair)
-            and (any(_repeated_metric(s, rows) for s in pair) or _group_order_change(pair) or date_probe(pair)))
+    if not rows or not all(isinstance(s, Snapshot) for s in pair):
+        return False
+    return changed_ratios(pair) is not None or (rows >= 2 and (
+        any(_repeated_metric(s, rows) for s in pair) or _group_order_change(pair) or date_probe(pair)))
 
 
 def _different_totals(snapshot, inputs: Inputs, fields):
@@ -315,7 +318,11 @@ def _neighboring_groups(inputs: Inputs, changed, rows):
                 yield data
 
 
-def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed):
+def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed, ratios):
+    if ratios:
+        yield from ratio_inputs(snapshot, inputs, *ratios)
+    if rows < 2:
+        return
     yield from deviation_inputs(snapshot, other, inputs, changed)
     if order_changed:
         yield from _ordered_groups(snapshot, other, inputs)
@@ -329,7 +336,7 @@ def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed):
 
 def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
     """Offer a few complete inputs under the caller's original restrictions."""
-    if default_rows(bound) < 2 or any(
+    if not default_rows(bound) or any(
         not isinstance(s, Snapshot) or s.stage_graph is not None or s.plan.subplans
         or any(t.derived_from is not None for t in s.tables) for s in pair
     ):
@@ -341,16 +348,20 @@ def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):
     changed_keys = {c for edge in keys(pair[0]) ^ keys(pair[1]) for c in (edge.left, edge.right)}
     order_changed = _group_order_change(pair)
     dates = date_probe(pair)
+    ratios = changed_ratios(pair)
     rows = default_rows(bound)
+    if rows < 2 and not ratios:
+        return
     seen = []
-    for side, other in (pair, pair[::-1]):
+    for i, (side, other) in enumerate((pair, pair[::-1])):
         reads = [s.table for s in side.plan.nodes if isinstance(s, Scan)]
         repeated = 2 <= len(set(reads)) < len(reads)
-        if not (dates or order_changed or repeated or _repeated_metric(side, rows)):
+        if not (ratios or dates or order_changed or repeated or _repeated_metric(side, rows)):
             continue
         inputs = collect(side)
         changed = {inputs.sources[c] for c in changed_keys if c in inputs.sources}
-        for data in _suggest(side, other, inputs, changed, rows, order_changed):
+        relative = ratios[::-1] if ratios and i else ratios
+        for data in _suggest(side, other, inputs, changed, rows, order_changed, relative):
             candidate = inputs.sample(bound, data)
             if candidate is not None and candidate not in seen:
                 yield candidate
@@ -363,7 +374,7 @@ def lookup_difference(pair, bound, solver, observation, budget_ms: int) -> Resul
     """Spend a bounded fraction of the comparison budget on concrete probes."""
     from .verify import replay_transformation_input
 
-    if budget_ms < 100 or default_rows(bound) < 2:
+    if budget_ms < 100 or not default_rows(bound):
         return None
     deadline = time.monotonic() + budget_ms / 1000
     try:

@@ -131,6 +131,40 @@ def _calendar():
 
 
 class LookupSamplesTest(unittest.TestCase):
+    def test_two_totals_can_each_match_a_third_and_disagree_with_each_other(self):
+        amount = "Decimal(35,2)"
+        table = Table("money", tuple(Column(k, "Decimal(7,2)", True) for k in "abc"), ())
+        scan = Scan("s", table.name, tuple(ScanColumn(k, k) for k in "abc"), None, None)
+        sums = tuple(AggregateTrait(k, "sum", k.upper(), amount, True, False, False) for k in "abc")
+        group = Aggregate("g", scan.id, (), sums, "undefined", False)
+
+        def close(x, y):
+            lhs = Expr("column", column=x)
+            rhs = Expr("column", column=y)
+            for op, value in (("gte", 90), ("lte", 110)):
+                k = Expr("literal", result_type=amount, value=decimal.Literal(decimal.FINITE, value), nullable=False)
+                missing = Expr("null", result_type=amount, nullable=True)
+                scale = Expr("if", (_TRUE, k, missing), result_type=amount, nullable=True)
+                limit = Expr("mul", (scale, rhs), result_type=amount, nullable=True)
+                yield Expr(op, (lhs, limit))
+
+        def compare(pairs):
+            where = Filter("cut", group.id, Expr("and", tuple(test for x, y in pairs for test in close(x, y))))
+            return Snapshot((table,), Plan((scan, group, where), where.id, ("A", "B", "C"), ()))
+
+        common = ("AC", "CA", "BC", "CB")
+        left, right = compare((*common, "AB", "BA")), compare(common)
+        self.assertFalse(list(lookup_samples((left, left), 1)))
+        for a, b in ((left, right), (right, left)):
+            self.assertFalse(list(lookup_samples((a, b), TableRowBounds(2, {"money": 0}))))
+            example = next(lookup_samples((a, b), 1))
+            self.assertEqual(example.tables, {"money": [{"a": 91, "b": 110, "c": 100}]})
+            if SOLVER:
+                hit = lookup_difference((a, b), 1, SOLVER, a, 3000)
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit.status, "COUNTEREXAMPLE")
+                self.assertEqual(hit.witness, example.tables)
+
     def test_reverse_a_computed_sum_across_two_levels_of_lookups(self):
         base, _ = _means("bid")
         regions, quotes = base.tables

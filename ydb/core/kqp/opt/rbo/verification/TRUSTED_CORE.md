@@ -5916,6 +5916,15 @@ Try varying an input to a computed amount while keeping directly stored
 dates within the scanned interval. A replay must still establish the
 different orders on the original pair.
 
+For a removed comparison between [scaled totals](rbo_verifier/ratio_samples.py),
+one row per table may suffice. Keep the other totals at one and use
+the retained inequalities to suggest a low and a high endpoint for the
+compared amounts. For example, 0.91 and 1.10 can each satisfy the same
+two-way 10% tolerance against 1.00 and fail the test against each
+other. Exact rational arithmetic here only generates candidate values.
+The [test](ut/test_lookup_samples.py) requires a fresh replay of the
+actual Decimal operations.
+
 The search fills a referencing table with one row per lookup, varying
 one aggregate input at a time. It tries up to four databases of at
 most six rows per table. For a `DISTINCT` count or sum, try a repeated
