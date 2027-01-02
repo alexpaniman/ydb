@@ -12,7 +12,7 @@ from dataclasses import replace
 from . import decimal
 from .effects import row_local, total_probe_expression
 from .ir import Aggregate, Filter, Join, Project
-from .predicate_facts import required_by_filter
+from .predicate_facts import required_by_filter, required_for_value
 from .types import INTEGER_TYPES
 
 
@@ -44,11 +44,10 @@ def _total(expr):
 
 
 def project_input(node: Project, required):
-    """Only direct aliases of the input pass a requirement through the map."""
+    """A required output passes its strict requirements through a total map."""
     if not required or not row_local(node, total=_total):
         return frozenset()
-    return frozenset(c.expression.column for c in node.columns
-                     if c.output in required and c.expression.kind == "column")
+    return frozenset().union(*(required_for_value(c.expression) for c in node.columns if c.output in required))
 
 
 def group_input(node: Aggregate, required):

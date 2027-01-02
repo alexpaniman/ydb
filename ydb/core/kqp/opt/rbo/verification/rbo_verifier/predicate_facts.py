@@ -14,8 +14,22 @@ from .ir import Expr
 from .types import FLOAT, INTEGER_TYPES, integer_bounds
 
 
+def required_for_value(expr: Expr) -> frozenset[str]:
+    """Which columns must be present for a non-NULL result?
+
+    Every listed operation propagates NULL from every operand. The
+    converse can fail, e.g. integer division by zero. Do not descend
+    into conditionals, default arguments or arbitrary callables.
+    """
+    if expr.kind == "column":
+        return frozenset((expr.column,))
+    if expr.kind in {"add", "sub", "mul", "div", "rem", "cast_double", "cast_float"}:
+        return frozenset().union(*(required_for_value(arg) for arg in expr.args))
+    return frozenset()
+
+
 def required_by_filter(predicate: Expr) -> frozenset[str]:
-    """Direct operands present on every row on which the predicate is TRUE."""
+    """Operands present on every row on which the predicate is TRUE."""
     if predicate.kind == "and":
         return frozenset().union(*(required_by_filter(arg) for arg in predicate.args))
     if predicate.kind == "or" and predicate.args:
@@ -25,7 +39,7 @@ def required_by_filter(predicate: Expr) -> frozenset[str]:
     if predicate.kind == "not" and predicate.args[0].kind == "not":
         return required_by_filter(predicate.args[0].args[0])
     if predicate.kind in {"exists", "eq", "lt", "lte", "gt", "gte"} and not predicate.null_safe:
-        return frozenset(arg.column for arg in predicate.args if arg.kind == "column")
+        return frozenset().union(*(required_for_value(arg) for arg in predicate.args))
     return frozenset()
 
 

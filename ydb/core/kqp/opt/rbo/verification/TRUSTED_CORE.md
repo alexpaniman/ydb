@@ -2309,8 +2309,8 @@ a match on the checked input.
 
 If ordinary comparison fails, the bag proof can check an outer join's
 matched rows alone for a specific consumer. The [padding check](rbo_verifier/join_padding.py)
-follows direct column requirements of strict comparisons and presence
-tests. A disjunction retains only requirements common to every arm.
+follows column requirements of strict comparisons and presence tests.
+A disjunction retains only requirements common to every arm.
 Each inner join key that rejects NULL requires both of its
 columns, even when it matches two Decimal NaNs. A NULL-safe key supplies
 no such fact. A left join needs a required column from the right, a right
@@ -2320,7 +2320,12 @@ preserved port of a left or right join. Removing an opposite-side row
 could create new padding. Stop when reducing a join to its matches and
 never use that join's own keys to reject its padding.
 
-Total projections forward only direct column copies. An unordered
+In filters and total projections, follow column copies, arithmetic
+and casts to Float and Double. Each requires all operands to be
+present to return a non-NULL value. The implication goes one way.
+Integer division by zero can return NULL with both operands present.
+Stop at other operations, including conditionals and functions that
+can supply a default for a missing argument. An unordered
 UNION ALL maps requirements to each input by position. Through an
 ordinary keyed count or integer or Decimal sum, pass only requirements
 on the keys. Each rejected NULL key discards its *whole group*. No

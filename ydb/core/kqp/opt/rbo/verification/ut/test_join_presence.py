@@ -63,6 +63,44 @@ def filtered(test, mode, *, grouped=False):
 
 
 class GroupedPaddingTest(unittest.TestCase):
+    def test_require_both_operands_of_strict_arithmetic(self):
+        def candidate(kind, expr, mapped):
+            join = Join("pairs", "l", "r", kind, (JoinKey("a", "b"),), TRUE)
+            nodes = [LEFT, RIGHT, join]
+            if mapped:
+                nodes.append(Project("calc", join.id, (Projection("a", col("a")), Projection("v", expr)), False))
+                expr = col("v")
+            nodes.append(Filter("keep", nodes[-1].id, Expr("exists", (expr,))))
+            return plan(tuple(nodes))
+
+        fallback = Expr("if_present", (col("b"), Expr("bound", depth=0), ONE), result_type="Int64", nullable=False)
+        for operation, mapped, filled in product(("add", "sub", "mul", "div", "rem"), (False, True), (False, True)):
+            with self.subTest(operation=operation, mapped=mapped, filled=filled):
+                expr = Expr(operation, (col("d"), fallback if filled else col("b")), result_type="Int64", nullable=True)
+                a, b = (candidate(kind, expr, mapped) for kind in ("left", "inner"))
+                match = signature_match(a, b, before_evaluation=True, row_bound=10**18,
+                                        schemas=(ValidatedPlan(a).schemas, ValidatedPlan(b).schemas))
+                self.assertEqual(match is None, filled)
+                if SOLVER:
+                    raw = build_logical_kernel_problem_for_tests(a, b, 1, 5000)
+                    self.assertIsNone(raw.proof_method)
+                    self.assertEqual(solve(raw, SOLVER, 1, 5000).status,
+                                     "COUNTEREXAMPLE" if filled else "VERIFIED_BOUNDED")
+
+    def test_cast_and_division_retain_requirements_but_default_precision_does_not(self):
+        ratio = Expr("div", (col("a"), col("b")), result_type="Int64", nullable=True)
+        for kind in ("Float", "Double"):
+            cast = Expr("cast_" + kind.lower(), (ratio,), result_type=kind, source_type="Int64", nullable=True)
+            one = Expr("literal", result_type=kind, value=0, nullable=False)
+            test = Expr("lt", (cast, one))
+            self.assertEqual(required_by_filter(test), {"a", "b"})
+            either = Expr("or", (test, exists("b")))
+            self.assertEqual(required_by_filter(either), {"b"})
+            self.assertFalse(required_by_filter(Expr("eq", (cast, one), null_safe=True)))
+        # A missing precision is a default argument of Round.
+        rounded = Expr("round_double", (col("x"), col("p")), result_type="Double", nullable=True)
+        self.assertNotIn("p", required_by_filter(Expr("exists", (rounded,))))
+
     @staticmethod
     def example(kind, *, left_side=True, swap_aliases=False, swap_arm=False, check=False,
                 test_amount=False, global_group=False, expose=False):
