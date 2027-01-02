@@ -1407,6 +1407,9 @@ With `--explain-proof`, the `total_empty_results` step identifies both
 roots. A `total_plan` child for each side records its own reason for
 emptiness. For example, `insufficient_rank_peers` shows the partition,
 order columns, required ranks and maximum possible peer groups.
+For a grouped self-join, `insufficient_group_inputs` gives each arm's
+minimum row count, the grouping keys both arms must share and the
+maximum number of input rows with those keys.
 
 Several required filters can also demand more distinct integer values
 of one stored column than its table has rows. Follow direct copies
@@ -7720,6 +7723,16 @@ sample deviation feeds both inputs of an inner or cross join. This order
 can admit a nonempty result where a two-row cap would exclude all matches.
 Sharing the aggregate alone gives no reserve. The proof still needs the
 distinct groups, the shared key and the appropriate singleton checks.
+
+The same calculation proves emptiness when the two minimum counts
+exceed the input cap. Each distinct group needs one row. A singleton
+integer `STDDEV_SAMP` produces NULL or NaN. Neither passes a comparison
+against a finite lower bound. If a conditional can substitute a finite
+value, count a second required row only when every possible substitute
+also fails. In particular, zero fails `> 0` but passes `>= 0`. Removing
+one of two strict filters can therefore lower the minimum from four rows
+to three. A cap of three then proves emptiness only for the original
+side. Both sides still need a separate check that evaluation cannot fail.
 
 ### Finite key domains and Decimal totals across joins
 

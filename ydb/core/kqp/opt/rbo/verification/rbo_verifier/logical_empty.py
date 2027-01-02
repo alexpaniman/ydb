@@ -5,9 +5,9 @@ from collections import defaultdict
 from . import join
 from .bounds import table_rows
 from .evidence import Step, step
-from .group_cardinality import scan_source
-from .ir import Aggregate, Filter, Join, Limit, MarkJoin, Project, Sort, UnionAll, _conjuncts
-from .logical_algebra import result_signature
+from .group_cardinality import companion_groups, scan_source
+from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Join, Limit, MarkJoin, Project, Sort, UnionAll, _conjuncts
+from .logical_algebra import input_cardinality_bound, result_signature
 from .logical_terms import OutsideAlgebra
 from .rank_cardinality import missing_rank_peer
 from .types import BOOL, INTEGER_TYPES, STRING_TYPES
@@ -65,12 +65,30 @@ def _integer_requirements(plan, nodes, where: Filter):
             yield origin, literal.value
 
 
+def _missing_companion(plan, nodes, bound) -> Step | None:
+    """Both groups have to fit in one slice of the same input bag."""
+    pair = companion_groups(plan.snapshot.plan, nodes, plan.schemas)
+    if pair is None:
+        return None
+    fixed = tuple(sorted(pair.shared_keys))
+    maximum = input_cardinality_bound(plan.snapshot, pair.group.input, bound, plan.schemas, group_columns=fixed)
+    left, right = pair.minimum_rows
+    if maximum is not None and left + right > maximum:
+        return step("insufficient_group_inputs", group=pair.group.id, shared_keys=fixed,
+                    left_minimum=left, right_minimum=right, maximum_rows=maximum)
+    return None
+
+
 def _empty_on_success(plan, bound) -> Step | None:
     """Every result row needs a row from each visited input occurrence."""
     snapshot = plan.snapshot
-    if snapshot.stage_graph is not None or snapshot.semantic_mode is not None or snapshot.has_scan_error:
+    if snapshot.stage_graph is not None or snapshot.has_scan_error:
         return None
     nodes = snapshot.plan.node_map()
+    if snapshot.semantic_mode == BINARY64_SEMANTIC_MODE:
+        return _missing_companion(plan, nodes, bound)
+    if snapshot.semantic_mode is not None:
+        return None
     tables = snapshot.table_map()
     ranked = any(isinstance(n, Project) and n.logical_window for n in nodes.values())
     required = defaultdict(set)

@@ -17,7 +17,7 @@ from .aggregate_stability import (
     AggregateFacts, aggregate_units, bounded_average_sums, common_rounded_integer, decimal_reduction,
     power_of_two_divisor, stable_aggregate,
 )
-from .group_cardinality import coefficient_filter_rejects, companion_group_rows
+from .group_cardinality import coefficient_filter_rejects, companion_groups
 from .integral_average import group_profile, integral_average_input
 from .integral_variance import integral_deviation_input, stable_variance_domain
 from .ir import Aggregate, AggregateTrait, PlanNode, Snapshot
@@ -313,11 +313,10 @@ class GroupReductions:
     def _observable_bound(self) -> int | None:
         # Keep the capacity local to this occurrence, including in
         # self-joins where one group node can be visited repeatedly.
-        companion = companion_group_rows(self.snapshot.plan, self.nodes, self.node, self.terms.schemas)
-        if companion is None:
+        companion = companion_groups(self.snapshot.plan, self.nodes, self.terms.schemas)
+        if companion is None or companion.group != self.node:
             return None
-        reserve, shared = companion
         # Both groups lie in one slice of the same input bag. The
         # partner consumes its reserve in that slice.
-        fixed = {self.source.columns[name] for name in shared}
-        return max(0, self.counts.joined_row_bound(self.source, fixed) - reserve)
+        fixed = {self.source.columns[name] for name in companion.shared_keys}
+        return max(0, self.counts.joined_row_bound(self.source, fixed) - min(companion.minimum_rows))

@@ -2,6 +2,7 @@
 
 import math
 import struct
+from dataclasses import dataclass
 
 from .bounds import rows_with_fixed_columns
 from .integral_average import rounded_integer
@@ -298,14 +299,27 @@ def _row_local(node):
     )
 
 
-def companion_group_rows(plan, nodes, group, schemas):
-    """Minimum rows in a distinct companion and grouping fields shared by both arms.
+@dataclass(frozen=True)
+class CompanionGroups:
+    """Two distinct groups, the keys they share and their separate row demands.
 
-    Both arms must read the same deterministic grouped bag. If a group is
-    larger than the total input bound minus this reserve, the other groups
-    cannot supply a partner, whatever value that large group's aggregate takes.
+    Both groups must fit in the same slice of the input bag. The smaller
+    demand bounds how many rows must be reserved for any group's partner.
     """
-    if schemas is None or plan.subplans or group.distinct_all or not group.keys:
+
+    group: Aggregate
+    shared_keys: frozenset[str]
+    minimum_rows: tuple[int, int]
+
+
+def companion_groups(plan, nodes, schemas) -> CompanionGroups | None:
+    """Find a grouped self-join whose two outputs require different groups.
+
+    Require the same deterministic input bag on both arms. Aggregates
+    themselves may depend on evaluation order. The singleton test must
+    hold in every such order, with the other arm unconstrained.
+    """
+    if schemas is None or plan.subplans:
         return None
     node = nodes[plan.root]
     trunk = []
@@ -323,14 +337,18 @@ def companion_group_rows(plan, nodes, group, schemas):
     if schemas[join.left].keys() & schemas[join.right].keys():
         return None
     paths = []
+    group = None
     for arm in (join.left, join.right):
         node = nodes[arm]
         path = []
         while _row_local(node):
             path.append(node)
             node = nodes[node.input]
-        if node.id != group.id:
+        if not isinstance(node, Aggregate) or node.phase != "undefined" or node.distinct_all or not node.keys:
             return None
+        if group is not None and node.id != group.id:
+            return None
+        group = node
         paths.append(path)
     for name in _plan_descendants(nodes, group.input):
         node = nodes[name]
@@ -358,13 +376,13 @@ def companion_group_rows(plan, nodes, group, schemas):
                         if constant is not None:
                             arm, key = fields[field.column]
                             fixed[arm][key] = constant
-            if term.kind == "gt" and not term.null_safe:
+            if term.kind in {"gt", "gte"} and not term.null_safe:
                 left, right = term.args
                 threshold = _float_constant(right)
                 if threshold is not None:
                     for side, columns in singleton_columns.items():
                         upper = _singleton_upper(left, columns)
-                        if upper is not None and upper <= threshold:
+                        if upper is not None and (upper < threshold or upper == threshold and term.kind == "gt"):
                             rejects_singleton[side] = True
 
     def trace(path, fields, singleton_columns):
@@ -398,4 +416,4 @@ def companion_group_rows(plan, nodes, group, schemas):
     if not any(fixed[0][k] != fixed[1][k] for k in fixed[0].keys() & fixed[1].keys()):
         return None
     shared_keys.update(k for k in fixed[0].keys() & fixed[1].keys() if fixed[0][k] == fixed[1][k])
-    return (2 if all(rejects_singleton) else 1), frozenset(shared_keys)
+    return CompanionGroups(group, frozenset(shared_keys), tuple(2 if reject else 1 for reject in rejects_singleton))
