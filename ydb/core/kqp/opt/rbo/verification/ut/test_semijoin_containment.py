@@ -5,9 +5,11 @@ from itertools import product
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UnionAll, UnionInput,
+    Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UnionAll, UnionInput, UniqueKey,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_difference, lookup_samples
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.semijoin_containment import _Test, semijoin_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests, replay_transformation_input, solve,
@@ -79,6 +81,28 @@ class SemijoinContainmentTest(unittest.TestCase):
             for relax in ("a", "b", "ab"):
                 with self.subTest(reverse=reverse, relax=relax):
                     self.assertMatch(side, _plans(reverse=reverse, relax=relax), relax != "ab")
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_find_two_separate_keys_with_a_pair_of_locations_each(self):
+        side = _change(_plans(), "probe", table="sales")
+        _, returns, sales = side.tables
+        sales = replace(sales, columns=(*sales.columns, Column("id", "Int64", False)),
+                        primary_key=("id",), unique_keys=(UniqueKey(("id",), False),))
+        side = replace(side, tables=(returns, sales))
+        changed = _change(side, "both", keys=())
+        pair = side, changed
+        self.assertFalse(list(lookup_samples(pair, TableRowBounds(10**18, {"sales": 3}))))
+        result = lookup_difference(pair, 10**18, SOLVER, side, 5000)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.status, "COUNTEREXAMPLE")
+        self.assertEqual(result.witness["returns"], [{"order": 1}])
+        rows = result.witness["sales"]
+        self.assertEqual({r["id"] for r in rows}, {1, 2, 3, 4})
+        self.assertEqual({(r["order"], r["location"]) for r in rows}, set(product((1, 2), repeat=2)))
+        replay = replay_transformation_input(side, changed, result.row_bound, SOLVER, result.witness,
+                                              observation_snapshot=side, timeout_ms=5000)
+        self.assertEqual(replay.status, "COUNTEREXAMPLE")
+        self.assertEqual(replay.witness, result.witness)
 
     def test_disconnected_return_and_shared_reader(self):
         side = _plans()

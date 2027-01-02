@@ -14,7 +14,7 @@ from .date_samples import date_inputs, date_probe
 from .deviation_samples import deviation_inputs
 from .errors import VerificationError
 from .floating_replay import REPEATED_MEAN_INPUT
-from .ir import Aggregate, Join, Project, Scan, Snapshot, expression_columns
+from .ir import Aggregate, Filter, Join, Project, Scan, Snapshot, _conjuncts, expression_columns
 from .lookup_inputs import Field, Inputs, collect, extra_lookup, linked_copies, linked_groups
 from .problem import Result
 from .ratio_samples import changed_ratios, period_trends, ratio_inputs
@@ -327,11 +327,47 @@ def _neighboring_groups(snapshot, other, inputs: Inputs, changed, rows):
                 yield from originals
 
 
+def _unequal_copies(snapshot, inputs: Inputs):
+    """Look for a comparison of the same stored field on two scan aliases."""
+    for node in snapshot.plan.nodes:
+        if not isinstance(node, Filter):
+            continue
+        for test in _conjuncts(node.predicate):
+            if test.kind != "not" or test.args[0].kind != "eq":
+                continue
+            left, right = test.args[0].args
+            if left.kind != "column" or right.kind != "column" or left.column == right.column:
+                continue
+            source = inputs.sources.get(left.column)
+            if source is not None and source == inputs.sources.get(right.column):
+                yield source
+
+
+def _separate_pairs(snapshot, inputs: Inputs, changed):
+    """Two distinct values per key, with a matching detail for only one key."""
+    for name, field in sorted(set(_unequal_copies(snapshot, inputs))):
+        table = inputs.tables[name]
+        columns = table.column_map()
+        if inputs.reads[name] < 2 or columns[field].type not in INTEGER_TYPES:
+            continue
+        for other, key in sorted(changed):
+            if other != name or key == field or columns[key].type not in INTEGER_TYPES:
+                continue
+            data = {n: [row] for n, row in inputs.defaults().items()}
+            original, = data[name]
+            hidden = inputs.hidden_keys(table)
+            data[name] = [{**original, **dict.fromkeys(hidden, 2 * i + j), key: i + 1, field: j}
+                          for i in range(2) for j in (1, 2)]
+            yield data
+
+
 def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed, ratios):
     if ratios:
         yield from ratio_inputs(snapshot, inputs, *ratios)
     if rows < 2:
         return
+    if changed and rows >= 4:
+        yield from _separate_pairs(snapshot, inputs, changed)
     yield from deviation_inputs(snapshot, other, inputs, changed)
     if order_changed:
         yield from _ordered_groups(snapshot, other, inputs)

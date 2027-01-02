@@ -5984,6 +5984,11 @@ a growth test. Try both falling and rising totals when a different
 restriction changes. A second lookup key can carry all three periods
 to expose a missing equality between groups.
 
+When a self-join requires two distinct values of one field, try two
+pairs with different join keys. Give only the first pair a related
+row in another table. Dropping the key on a semijoin can then let
+the second pair qualify on the first pair's match.
+
 For integer, same-scale Decimal and parsed date inequalities, intersect
 the literal bounds and suggest a value in that range. A directly
 requested value takes precedence. For a changed filter, try two dates
