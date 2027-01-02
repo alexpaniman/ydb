@@ -2407,6 +2407,19 @@ fields and arguments, and compare the entire operator graphs again.
 This keeps every shared schedule and does not assume stable floating
 arithmetic under arbitrary reordering.
 
+There is a second way to preserve the visits. A private path of inner
+joins and products can reject every padded row **before** the group.
+Trace the strict fields from each inner predicate back to its input
+port. A NULL on any required field is sufficient. Stop at a shared
+operator or any other kind of reader. Require closed, total inputs
+throughout the join tree, including siblings that might otherwise
+remain unread. At a logical integer sample deviation, the group can
+visit any permutation of the resulting bag. It has exactly the same
+occurrences in both plans, so pair the complete visit and all
+companions. Check the types of every key and argument at the group
+input, then recheck the full graph. The [NULL-safe control](ut/test_deviation_samples.py)
+returns an extra group on a single padded row.
+
 The consumer and intervening predicates must be total and free of
 subquery bindings. A scalar binding could raise an error even on a
 discarded row. Each surviving combination uses the original predicates

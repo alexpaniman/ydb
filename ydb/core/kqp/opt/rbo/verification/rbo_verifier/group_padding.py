@@ -1,4 +1,4 @@
-"""Discard whole, unobservable groups without changing reduction schedules.
+"""Discard unobservable padding without changing reduction schedules.
 
 The local algebra can reject padding at an individual use of a stable
 group. Here every use must reject it. This permits matching the original
@@ -9,11 +9,12 @@ from dataclasses import replace
 
 from .analysis import AnalysisError, AnalyzedPlan, ValidatedPlan, analyze_validated
 from .bounds import RowBound
-from .effects import preserve_demand, row_local
+from .effects import closed_probe_input, preserve_demand, row_local
 from .evidence import ObservationMatch, Step, step
 from .integral_average import integral_average_input
 from .integral_variance import integral_deviation_input
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Join, SnapshotError
+from .join_padding import consumers, join_inputs
 from .logical_algebra import input_cardinality_bound
 from .predicate_facts import required_by_filter, required_for_value
 from .projection_congruence import projection_match
@@ -57,10 +58,9 @@ def _rejected(context: AnalyzedPlan, group: Aggregate, keys: frozenset[str]) -> 
 
 
 def _hidden_group(context: AnalyzedPlan, group: Aggregate, link: Join, bound: RowBound) -> Step | None:
-    if (context.parents[link.id] != {group.id} or group.phase != "undefined" or not group.keys
-            or group.distinct_all or group.has_floating_keys(context.schemas[group.input])
-            or not group.aggregates or not all(integral_average_input(t, allow_distinct=True)
-                                              or integral_deviation_input(t) for t in group.aggregates)):
+    if (context.parents[link.id] != {group.id} or not group.aggregates
+            or not all(integral_average_input(t, allow_distinct=True)
+                       or integral_deviation_input(t) for t in group.aggregates)):
         return None
     padded = link.right if link.kind == "left" else link.left
     keys = frozenset(k for k in group.keys if k in context.schemas[padded]
@@ -78,6 +78,43 @@ def _hidden_group(context: AnalyzedPlan, group: Aggregate, link: Join, bound: Ro
                 padding=padded, null_keys=tuple(sorted(keys)), maximum_rows=maximum)
 
 
+def _padding_sites(context: AnalyzedPlan, group: Aggregate, bound: RowBound, requirements):
+    """Find a private join whose misses disappear before or after grouping."""
+    root = context.nodes[group.input]
+    if (not isinstance(root, Join) or group.phase != "undefined" or not group.keys
+            or group.distinct_all or group.has_floating_keys(context.schemas[group.input])):
+        return
+    if root.kind in {"left", "right"}:
+        if check := _hidden_group(context, group, root, bound):
+            yield root, check
+        return
+
+    # A logical deviation reads an arbitrary permutation of the join bag.
+    # Match the entire permutation, including shared lanes. The traversal
+    # used to build the bag need not agree. Exclude all partial inputs:
+    # an extra pair can cause an otherwise unused sibling to be read.
+    if (not any(integral_deviation_input(t) for t in group.aggregates)
+            or not closed_probe_input(root.id, context.nodes, context.subplans_by_consumer,
+                                      allow_outer_joins=True)):
+        return
+    pending = [(group.id, root, frozenset())]
+    while pending:
+        reader, node, required = pending.pop()
+        if (not isinstance(node, Join) or node.left == node.right
+                or context.parents[node.id] != {reader}):
+            continue
+        required = required | requirements.get(node.id, frozenset())
+        normalized, left, right = join_inputs(node, required, context.schemas)
+        if node.kind in {"inner", "cross"}:
+            pending.append((node.id, context.nodes[node.left], left))
+            pending.append((node.id, context.nodes[node.right], right))
+        elif node.kind in {"left", "right"} and normalized.kind == "inner":
+            padded = node.right if node.kind == "left" else node.left
+            rejected = required.intersection(context.schemas[padded])
+            yield node, step("padding_rejected_before_group", join=node.id, group=group.id,
+                             padding=padded, null_keys=tuple(sorted(rejected)))
+
+
 def _without_padding(plan: ValidatedPlan, bound: RowBound):
     snapshot = plan.snapshot
     if (snapshot.stage_graph is not None or snapshot.plan.subplans or snapshot.semantic_mode != BINARY64_SEMANTIC_MODE
@@ -87,27 +124,26 @@ def _without_padding(plan: ValidatedPlan, bound: RowBound):
         context = analyze_validated(plan)
     except AnalysisError:
         return
+    requirements = consumers(snapshot.plan)
     for group in snapshot.plan.nodes:
         if not isinstance(group, Aggregate):
             continue
-        link = context.nodes[group.input]
-        if not isinstance(link, Join) or link.kind not in ("left", "right"):
-            continue
-        if check := _hidden_group(context, group, link, bound):
+        for link, check in _padding_sites(context, group, bound, requirements):
             nodes = tuple(replace(n, kind="inner") if n.id == link.id else n for n in snapshot.plan.nodes)
             try:
                 inner = ValidatedPlan(replace(snapshot, plan=replace(snapshot.plan, nodes=nodes)))
             except SnapshotError:
                 continue
             # Dropping padding can make a field required. Only unused
-            # columns may change type or nullability at this private join.
+            # columns may change type or nullability at the group input.
             fields = (*group.keys, *(t.input for t in group.aggregates))
-            if all(inner.schemas[link.id][k] == plan.schemas[link.id][k] for k in fields):
+            if all(k in plan.schemas[group.input] and inner.schemas[group.input][k] == plan.schemas[group.input][k]
+                   for k in fields):
                 yield inner, check
 
 
 def grouped_padding_match(before: ValidatedPlan, after: ValidatedPlan, bound: RowBound) -> ObservationMatch | None:
-    """A surviving group sees exactly the matched rows in their original order.
+    """A surviving group permits exactly the same visits in both plans.
 
     Deleting the other groups preserves every within-group visit. Any
     retained visit can be extended by inserting the discarded occurrences.

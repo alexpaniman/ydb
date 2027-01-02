@@ -104,7 +104,60 @@ def _padding_pair(*, reverse=False, both=True, optional=True, barrier=False):
         yield replace(base, tables=tables, plan=replace(base.plan, nodes=tuple(nodes)))
 
 
+def _before_group(*, reverse=False, null_safe=False, shared=False, checked=False, field="year"):
+    base, _ = _pair("time")
+    raw = base.plan.node_map()
+    tables = (*base.tables[:2], Table("devices", (Column("unit", "Int32", True),), ()))
+    for kind in ("inner", "right" if reverse else "left"):
+        nodes = [raw[k] for k in ("readings", "points", "devices", "where")]
+        link = replace(raw["time"], kind=kind)
+        if reverse:
+            link = replace(link, left="where", right="readings", keys=(JoinKey("id", "point"),))
+        aux = Project("aux", "time" if shared else "readings",
+                      (Projection("copy", _col("v"), error_on_null=checked, require_total=checked),), False)
+        cross = Join("pairs", "time", "aux", "cross", (), _TRUE)
+        key = JoinKey(field, "unit", equal_nulls=null_safe)
+        guard = Join("keep", "pairs", "devices", "inner", (key,), _TRUE)
+        if reverse:
+            guard = replace(guard, left="devices", right="pairs",
+                            keys=(replace(key, left=key.right, right=key.left),))
+        group = replace(raw["stats"], input="keep", keys=("device",))
+        nodes.extend((link, aux, cross, guard, group))
+        yield replace(base, tables=tables, plan=Plan(tuple(nodes), group.id, ("device", "s", "m"), ()))
+
+
 class GroupPaddingTest(unittest.TestCase):
+    def test_strict_inner_reader_discards_every_extra_pair_before_reduction(self):
+        for reverse in (False, True):
+            a, b = map(ValidatedPlan, _before_group(reverse=reverse))
+            for pair in ((a, b), (b, a)):
+                proof = grouped_padding_match(*pair, 10**18)
+                self.assertEqual(proof.observation, "bag")
+                check, _ = proof.check.children
+                self.assertEqual(check.rule, "padding_rejected_before_group")
+                self.assertEqual(dict(check.facts)["null_keys"], ("year",))
+
+    def test_rejection_requires_private_total_path_and_strict_padded_key(self):
+        for change in ({"shared": True}, {"checked": True}, {"null_safe": True}, {"field": "device"}):
+            with self.subTest(**change):
+                a, b = map(ValidatedPlan, _before_group(**change))
+                self.assertIsNone(grouped_padding_match(a, b, 2))
+        a, b = _before_group()
+        nodes = tuple(replace(n, keys=(JoinKey("id", "unit"),)) if n.id == "keep" else n
+                      for n in b.plan.nodes)
+        changed = replace(b, plan=replace(b.plan, nodes=nodes))
+        self.assertIsNone(grouped_padding_match(ValidatedPlan(a), ValidatedPlan(changed), 2))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_null_safe_reader_keeps_the_unmatched_row(self):
+        data = {"readings": [{"point": 1, "device": 1, "v": 1}], "points": [], "devices": [{"unit": None}]}
+        for reverse in (False, True):
+            a, b = _before_group(reverse=reverse, null_safe=True)
+            proof = build_transformation_pair_problem(a, b, 1, observation_snapshot=a, structural_only=True)
+            self.assertFalse(proof and proof.unconditional_certificate)
+            check = replay_transformation_input(a, b, 1, SOLVER, data, observation_snapshot=a, timeout_ms=10000)
+            self.assertEqual(check.status, "COUNTEREXAMPLE", check.reason)
+
     def test_every_consumer_rejects_the_padded_group(self):
         for reverse in (True, False):
             a, b = map(ValidatedPlan, _padding_pair(reverse=reverse))
