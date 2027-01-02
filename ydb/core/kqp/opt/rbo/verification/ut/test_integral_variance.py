@@ -165,7 +165,9 @@ class IntegralVarianceTest(unittest.TestCase):
         rows = result.witness["T"]
         self.assertEqual([(r["k"], r["v"]) for r in rows], [(11, -1), (11, 3), (23, -1), (23, 3)])
         self.assertEqual(len({r["id"] for r in rows}), 4)
-        repeated = replay_input(build(), SOLVER, result.witness, timeout_ms=10000)
+        pinned = build()
+        repeated = replay_input(pinned, SOLVER, result.witness, timeout_ms=10000)
+        self.assertEqual(moment_inputs.deviation_groups(pinned), smt.TRUE)
         self.assertEqual(repeated.status, "COUNTEREXAMPLE", repeated.reason)
         self.assertEqual(repeated.witness_method, "binary64_ground_replay")
         # Replacing one measurement in each pair by its peer gives

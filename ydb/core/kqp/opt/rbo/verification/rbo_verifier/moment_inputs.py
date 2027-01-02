@@ -140,6 +140,12 @@ def deviation_groups(problem: Problem) -> smt.Term | None:
     conversions = {f.name for name, f in functions.items() if name.startswith("from_Int")}
     if not conversions or sum(map(len, problem.witness.values())) > 64:
         return None
+    if problem.script.restricted:
+        # Try the supplied database with the Welford equations and the
+        # initial visit order. Guessing new values can contradict the pins,
+        # and early specialization can remove the measure symbols entirely.
+        # As usual the independent overlap check retains every legal order.
+        return smt.TRUE
     columns = {cell.value: (table, name)
                for table, rows in problem.witness.items() for row in rows
                for name, cell in row.cells.items() if cell.type in INTEGER_TYPES}

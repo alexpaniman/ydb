@@ -1145,7 +1145,9 @@ distinguish two filters that compare these results with zero.
   tries `−1, 3` in each of two groups. It can trace a pair of literal
   comparisons through conditional selections to suggest group labels.
   The search uses consecutive integer keys and one row in the other
-  tables. Replay keeps only the decoded data from discovery. The
+  tables. For a supplied database the probe tries its existing values
+  in an initial visit order. Replay keeps only the decoded data from
+  discovery and checks all legal visit orders again. The
   [ground equations](rbo_verifier/floating_replay.py) cover
   both visit orders and the merge of two singletons. The mean is 1 and
   the sample variance is 8. The square root is rounded once using
