@@ -7796,7 +7796,11 @@ value, count a second required row only when every possible substitute
 also fails. In particular, zero fails `> 0` but passes `>= 0`. Removing
 one of two strict filters can therefore lower the minimum from four rows
 to three. A cap of three then proves emptiness only for the original
-side. Both sides still need a separate check that evaluation cannot fail.
+side. If one group can serve both roles, a required filter immediately
+above the grouping can still exclude singletons. Compare its minimum of
+two with the input cap for one complete grouping key. Do not follow an
+optional join input or pass through a global aggregate for that argument.
+Both sides still need a separate check that evaluation cannot fail.
 
 The [terminal order check](rbo_verifier/group_order.py) uses a global
 cap on the grouped input. A second result row needs at least one more

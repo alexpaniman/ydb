@@ -5,7 +5,7 @@ import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, floating
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds, resolve_table_bounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.floating_replay import DEVIATION_PAIR, UNIT_COEFFICIENT_PAIR
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.group_padding import grouped_padding_match
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -13,6 +13,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Join, JoinKey, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UniqueKey,
     VarianceStateType,
 )
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.logical_empty import total_empty_results
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_samples
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_transformation_pair_problem, replay_transformation_input,
@@ -137,6 +138,37 @@ class GroupPaddingTest(unittest.TestCase):
 
 
 class DeviationSamplesTest(unittest.TestCase):
+    def test_singleton_cut_applies_even_when_one_group_can_supply_both_arms(self):
+        for removed in ("lf", "rf"):
+            roots = tuple(map(ValidatedPlan, _pair(removed)))
+            proof = total_empty_results(roots, 1)
+            reason, = proof.children[1].children
+            self.assertEqual(reason.rule, "singleton_group_rejected")
+            self.assertEqual(dict(reason.facts), {"filter": "cut", "group": "stats", "maximum_rows": 1})
+            self.assertIsNone(total_empty_results(roots, 2))
+            one = resolve_table_bounds(10**12, [], roots[0].snapshot.tables, key_row_bounds=["readings:device=1"])
+            self.assertIsNotNone(total_empty_results(roots, one))
+
+    def test_a_conditional_can_accept_a_single_measurement(self):
+        a, b = _pair("lf")
+        zero = Expr("literal", result_type="Double", value=0, nullable=False)
+        ratio = b.plan.node_map()["cut"].predicate.args[0]
+        value = Expr("if", (_TRUE, zero, ratio), result_type="Double", nullable=True)
+
+        def threshold(kind):
+            nodes = tuple(replace(n, predicate=Expr(kind, (value, zero))) if n.id == "cut" else n
+                          for n in b.plan.nodes)
+            return replace(b, plan=replace(b.plan, nodes=nodes))
+
+        self.assertIsNotNone(total_empty_results((ValidatedPlan(a), ValidatedPlan(threshold("gt"))), 1))
+        admitted = threshold("gte")
+        self.assertIsNone(total_empty_results((ValidatedPlan(a), ValidatedPlan(admitted)), 1))
+        if SOLVER:
+            data = {"readings": [{"point": 1, "device": 1, "v": 2}], "devices": [{"unit": 1}],
+                    "points": [{"id": 1, "year": 2001, "period": 13}]}
+            result = replay_transformation_input(a, admitted, 1, SOLVER, data, observation_snapshot=a)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_unequal_frequency_and_reversed_group_order(self):
         for change, needed in (("stats", 5), ("order", 8)):

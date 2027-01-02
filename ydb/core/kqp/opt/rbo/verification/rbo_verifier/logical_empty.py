@@ -5,7 +5,7 @@ from collections import defaultdict
 from . import join
 from .bounds import table_rows
 from .evidence import Step, step
-from .group_cardinality import companion_groups, scan_source
+from .group_cardinality import companion_groups, requires_multiple_rows, scan_source
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Join, Limit, MarkJoin, Project, Sort, UnionAll, _conjuncts
 from .logical_algebra import input_cardinality_bound, result_signature
 from .logical_terms import OutsideAlgebra
@@ -85,12 +85,13 @@ def _empty_on_success(plan, bound) -> Step | None:
     if snapshot.stage_graph is not None or snapshot.has_scan_error:
         return None
     nodes = snapshot.plan.node_map()
-    if snapshot.semantic_mode == BINARY64_SEMANTIC_MODE:
-        return _missing_companion(plan, nodes, bound)
-    if snapshot.semantic_mode is not None:
+    binary64 = snapshot.semantic_mode == BINARY64_SEMANTIC_MODE
+    if binary64 and (reason := _missing_companion(plan, nodes, bound)):
+        return reason
+    if not binary64 and snapshot.semantic_mode is not None:
         return None
     tables = snapshot.table_map()
-    ranked = any(isinstance(n, Project) and n.logical_window for n in nodes.values())
+    ranked = not binary64 and any(isinstance(n, Project) and n.logical_window for n in nodes.values())
     required = defaultdict(set)
     pending, seen = [snapshot.plan.root], set()
     while pending:
@@ -115,6 +116,17 @@ def _empty_on_success(plan, bound) -> Step | None:
             if node.keys and node.phase == "undefined":
                 pending.append(node.input)
         elif isinstance(node, (Project, Filter, Sort, Limit)):
+            pending.append(node.input)
+            if binary64:
+                # The two arms might reuse one group. Even then a
+                # mandatory filter can require two rows in that group.
+                group = nodes[node.input]
+                if isinstance(node, Filter) and requires_multiple_rows(group, node.predicate):
+                    maximum = input_cardinality_bound(snapshot, group.input, bound, plan.schemas,
+                                                      group_columns=group.keys)
+                    if maximum is not None and maximum < 2:
+                        return step("singleton_group_rejected", group=group.id, filter=node.id, maximum_rows=maximum)
+                continue
             if isinstance(node, Filter):
                 test = node.predicate
                 if test.kind == "literal" and test.value is False:
@@ -133,7 +145,6 @@ def _empty_on_success(plan, bound) -> Step | None:
                 count = node.count if isinstance(node, Limit) else node.limit
                 if count is not None and count.kind == "literal" and count.value == 0:
                     return step("zero_take", node=node.id)
-            pending.append(node.input)
     return None
 
 

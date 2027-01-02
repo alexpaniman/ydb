@@ -290,6 +290,30 @@ def _singleton_upper(expr, columns):
     return _float_constant(expr)
 
 
+def _singleton_columns(group):
+    return {t.output: -math.inf for t in group.aggregates if t.function == "stddev_samp" and t.state
+            and t.state.kind == "binary64_variance_v1" and t.state.source_type in INTEGER_TYPES}
+
+
+def _rejects_singleton(term, columns):
+    if term.kind not in {"gt", "gte"} or term.null_safe:
+        return False
+    left, right = term.args
+    threshold = _float_constant(right)
+    if threshold is None:
+        return False
+    upper = _singleton_upper(left, columns)
+    return upper is not None and (upper < threshold or upper == threshold and term.kind == "gt")
+
+
+def requires_multiple_rows(group, predicate) -> bool:
+    """A surviving keyed group must contain at least two occurrences."""
+    if not isinstance(group, Aggregate) or group.phase != "undefined" or group.distinct_all or not group.keys:
+        return False
+    columns = _singleton_columns(group)
+    return bool(columns) and any(_rejects_singleton(term, columns) for term in _conjuncts(predicate))
+
+
 def _row_local(node):
     if not isinstance(node, Project):
         return isinstance(node, Filter)
@@ -377,14 +401,9 @@ def companion_groups(plan, nodes, schemas) -> CompanionGroups | None:
                         if constant is not None:
                             arm, key = fields[field.column]
                             fixed[arm][key] = constant
-            if term.kind in {"gt", "gte"} and not term.null_safe:
-                left, right = term.args
-                threshold = _float_constant(right)
-                if threshold is not None:
-                    for side, columns in singleton_columns.items():
-                        upper = _singleton_upper(left, columns)
-                        if upper is not None and (upper < threshold or upper == threshold and term.kind == "gt"):
-                            rejects_singleton[side] = True
+            for side, columns in singleton_columns.items():
+                if _rejects_singleton(term, columns):
+                    rejects_singleton[side] = True
 
     def trace(path, fields, singleton_columns):
         for node in reversed(path):
@@ -404,9 +423,7 @@ def companion_groups(plan, nodes, schemas) -> CompanionGroups | None:
     singleton_columns = {}
     for side, path in enumerate(paths):
         fields = {k: (side, k) for k in group.keys if schemas[group.id][k].type in INTEGER_TYPES}
-        uppers = {t.output: -math.inf for t in group.aggregates if t.function == "stddev_samp" and t.state
-                  and t.state.kind == "binary64_variance_v1" and t.state.source_type in INTEGER_TYPES}
-        aliases, columns = trace(path, fields, {side: uppers})
+        aliases, columns = trace(path, fields, {side: _singleton_columns(group)})
         joined.update(aliases)
         singleton_columns.update(columns)
     # Check each singleton hypothesis with the opposite arm unconstrained.
