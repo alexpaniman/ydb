@@ -2426,6 +2426,9 @@ In total predicates and projections, follow column copies, arithmetic
 and casts to Float and Double. Each requires all operands to be
 present to return a non-NULL value. The implication goes one way.
 Integer division by zero can return NULL with both operands present.
+The same totality check applies to a filter that supplies the fact
+and to intervening filters. Decimal operations may return special
+values. An error on a discarded row would block this reduction.
 For IF, intersect the requirements of every branch that could supply a
 non-NULL value. A literal NULL arm cannot supply one. A prior filter on
 the exact same expression can also force the true branch, including

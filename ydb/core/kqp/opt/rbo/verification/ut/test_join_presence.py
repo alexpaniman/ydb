@@ -130,7 +130,7 @@ class GroupedPaddingTest(unittest.TestCase):
             self.compare_rejected(*snapshots, field == "b")
 
     def test_decimal_filter_discards_only_strict_padding(self):
-        def candidate(kind, filled):
+        def candidate(kind, filled, intervening):
             dtype = "Decimal(7,2)"
             price = Table("P", (Column("x", "Int64", True), Column("v", dtype, True)), ())
             read = Scan("p", "P", (ScanColumn("x", "k"), ScanColumn("v", "v")), None, None)
@@ -141,12 +141,21 @@ class GroupedPaddingTest(unittest.TestCase):
                 price_term = Expr("if_present", (price_term, Expr("bound", depth=0), factor),
                                   result_type=dtype, nullable=False)
             amount = Expr("mul", (price_term, factor), result_type=dtype, nullable=not filled)
-            keep = Filter("pass", pairs.id, Expr("gte", (amount, factor)))
-            return replace(plan((LEFT, read, pairs, keep)), tables=(TABLES[0], price))
+            nodes = [LEFT, read, pairs]
+            if intervening:
+                # The earlier test lets a padded row through. Only the
+                # later one can justify eliminating that row.
+                optional = Expr("if_present", (col("v"), Expr("bound", depth=0), factor),
+                                result_type=dtype, nullable=False)
+                scaled = Expr("mul", (optional, factor), result_type=dtype, nullable=False)
+                nodes.append(Filter("early", pairs.id, Expr("gte", (scaled, factor))))
+            keep = Filter("pass", nodes[-1].id, Expr("gte", (amount, factor)))
+            return replace(plan((*nodes, keep)), tables=(TABLES[0], price))
 
-        for filled in (False, True):
-            a, b = (candidate(kind, filled) for kind in ("left", "inner"))
-            self.compare_rejected(a, b, not filled)
+        for filled, intervening in product((False, True), repeat=2):
+            with self.subTest(filled=filled, intervening=intervening):
+                a, b = (candidate(kind, filled, intervening) for kind in ("left", "inner"))
+                self.compare_rejected(a, b, not filled)
 
     def test_require_both_operands_of_strict_arithmetic(self):
         def candidate(kind, expr, mapped):

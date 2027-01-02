@@ -776,7 +776,7 @@ class _Algebra:
                 and _total_probe_expression(node.predicate)):
             self._charge_visit()
             return self.union_rows(source_node, node.predicate)
-        if required and (node.id in self.bindings or not _total_probe_expression(node.predicate)):
+        if required and (node.id in self.bindings or not join_padding.total_predicate(node.predicate)):
             required = frozenset()
         source = self.visit(node.input, required=required | self.rules.required_columns(node.id))
         source.bag()

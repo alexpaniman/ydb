@@ -30,7 +30,7 @@ def _guaranteed(nodes, source):
             continue
         seen.add(name)
         node = nodes[name]
-        if isinstance(node, Filter) and _total(node.predicate):
+        if isinstance(node, Filter) and total_predicate(node.predicate):
             facts.update(_conjuncts(node.predicate))
             pending.append(node.input)
         elif isinstance(node, Join):
@@ -59,7 +59,7 @@ def consumers(plan):
             keys = frozenset()
         else:
             continue
-        if _total(node.predicate):
+        if total_predicate(node.predicate):
             known = frozenset()
             if isinstance(node, Filter) and not plan.subplans and _expression_kind_count(node.predicate, "if"):
                 known = _guaranteed(nodes, node.input)
@@ -69,13 +69,14 @@ def consumers(plan):
     return result
 
 
-def _total(expr):
+def total_predicate(expr):
+    """Discarding padding must never hide an error on the discarded row."""
     return total_probe_expression(expr, decimal_arithmetic=True)
 
 
 def project_input(node: Project, required):
     """A required output passes its strict requirements through a total map."""
-    if not required or not row_local(node, total=_total):
+    if not required or not row_local(node, total=total_predicate):
         return frozenset()
     return frozenset().union(*(required_for_value(c.expression) for c in node.columns if c.output in required))
 
@@ -111,7 +112,7 @@ def join_inputs(node, required, schemas):
         # Stop here. Neither this join's keys nor its residual supply
         # any evidence about the padding of an earlier outer join.
         return replace(node, kind="inner"), empty, empty
-    if _total(node.predicate):
+    if total_predicate(node.predicate):
         # A semijoin emits a row only if a match exists. An antijoin
         # emits the opposite rows, so only its lookup input may discard
         # candidates that cannot match. A NULL probe can itself survive.
