@@ -53,6 +53,49 @@ class ProjectionCongruenceTest(unittest.TestCase):
     def plan(self, nodes, output):
         return Snapshot((self.table,), Plan(tuple(nodes), nodes[-1].id, tuple(output), ()))
 
+    def test_sort_reversal_requires_a_fixed_value_on_the_actual_input(self):
+        lookup = replace(self.table, name="lookup")
+        read = Scan("other", lookup.name, (ScanColumn("n", "fk"), ScanColumn("v", "value")), None, None)
+        fixed = Expr("eq", (literal("Uint32", 1), col("value")))
+
+        def example(kind, *, reverse=False, wide=False, swap=False):
+            test = Expr("or", (fixed, Expr("eq", (col("value"), literal("Uint64", 2))))) if wide else fixed
+            keep = Filter("selected", read.id, test)
+            join = Join("pairs", self.scan.id, keep.id, kind, (JoinKey("n", "fk"),), literal("Bool", True))
+            aliases = project("map", join.id, ("k", "fk" if swap else "value"), ("out", "v"))
+            keys = (SortOrder("k", not reverse, not reverse), SortOrder("out", True, True))
+            order = Sort("sorted", aliases.id, keys, literal("Uint64", 1), "undefined")
+            plan = self.plan((self.scan, read, keep, join, aliases, order), ("out",))
+            return replace(plan, tables=(self.table, lookup))
+
+        for kind, change, same in (("inner", {}, True), ("left", {}, False),
+                                   ("inner", dict(wide=True), False), ("inner", dict(swap=True), False)):
+            with self.subTest(kind=kind, **change):
+                a, b = (example(kind, reverse=r, **change) for r in (False, True))
+                match = projection_match(ValidatedPlan(a), ValidatedPlan(b))
+                self.assertEqual(match is not None, same)
+                if SOLVER:
+                    data = {"t": [dict(v=i, n=i, m=1) for i in (1, 2)],
+                            "lookup": [dict(n=1, v=1, m=1), dict(n=2, v=1 if change.get("swap") else 2, m=1)]}
+                    result = replay_transformation_input(a, b, 2, SOLVER, data, observation_snapshot=a, timeout_ms=5000)
+                    self.assertEqual(result.status, "WITNESS_NOT_REPRODUCED" if same else "COUNTEREXAMPLE")
+
+    def test_only_a_single_global_result_ties_without_a_filter(self):
+        def candidate(keys, reverse):
+            total = AggregateTrait("v", "sum", "s", "Uint64", not keys, False, False)
+            group = Aggregate("counts", self.scan.id, keys, (total,), "undefined", False)
+            sort = Sort("sorted", group.id, (SortOrder("s", not reverse, True),), literal("Uint64", 1), "undefined")
+            return self.plan((self.scan, group, sort), ("s",))
+
+        for keys in ((), ("n",)):
+            with self.subTest(keys=keys):
+                a, b = (candidate(keys, reverse) for reverse in (False, True))
+                self.assertEqual(projection_match(ValidatedPlan(a), ValidatedPlan(b)) is not None, not keys)
+                if SOLVER:
+                    problem = build_logical_kernel_problem_for_tests(a, b, 2, 5000)
+                    self.assertEqual(solve(problem, SOLVER, 2, 5000).status,
+                                     "COUNTEREXAMPLE" if keys else "VERIFIED_BOUNDED")
+
     def test_constant_sort_keys_keep_ties_and_reject_padding(self):
         lookup = replace(self.table, name="lookup")
         bound = TableRowBounds(2, {"lookup": 1})

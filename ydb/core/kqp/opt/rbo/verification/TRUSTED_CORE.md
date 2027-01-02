@@ -1534,11 +1534,17 @@ solver paths in [outcomes.py](rbo_verifier/outcomes.py).
 
 For a Sort or TopSort, the [projection proof](rbo_verifier/projection_congruence.py)
 can ignore direction and NULL placement for an expression that is
-constant on all rows of a query. Its comparison ties every pair.
+constant on all rows reaching that sort. Its comparison ties every pair.
 Keep the expression, its comparator and its position, so that every
-other key still participates in order. A literal on a padded join
-port loses this property. The [tests](ut/test_projection_congruence.py)
-change both a fixed key and a visible key and replay a padded miss.
+other key still participates in order. An integer column equal to an
+integer literal in a mandatory filter conjunct has this property.
+Trace only direct copies and join ports that always supply a stored
+value. A padded port can introduce a distinct NULL. A logical global
+aggregate also fixes all its fields per execution if it can emit at
+most one row. This excludes a combine that can flush partial results.
+These are local facts. A different consumer of the same expression need
+not see the filter. The [tests](ut/test_projection_congruence.py) change
+the join kind, alias, predicate and grouping, and replay a padded miss.
 
 A correlated lookup can be ordered by a field the final projection
 drops. For a sufficient proof, [carry the sort keys](rbo_verifier/terminal_order.py)

@@ -11,7 +11,7 @@ from .evidence import ObservationMatch, Step, step
 from .ir import (
     Aggregate, EmptySource, ExistsSubplan, Expr, Filter, FLOAT_ORDER_TAGS, InSubplan, Join, LateralApply, Limit, MarkJoin, OuterBind, Project,
     ScalarSubplan, Scan, SnapshotError, Sort, UnionAll, WINDOW_FRAME_KINDS, WINDOW_KINDS, _closed_probe_input, _plan_descendants,
-    _total_probe_expression, plan_node_inputs, snapshot_expressions,
+    _conjuncts, _total_probe_expression, plan_node_inputs, snapshot_expressions,
 )
 from .join import Payload, shape
 from .join_presence import rejecting_parent, required_operand
@@ -20,11 +20,49 @@ from .logical_congruence import input_cardinality_bound, proven_observation
 from .row_lifting import _pure_project
 from .split_aggregate_inputs import split_unwraps_total
 from .subquery_rules import bag_observed_nodes
-from .types import REFLEXIVE_TYPES, STRING_TYPES, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES
+from .types import INTEGER_TYPES, REFLEXIVE_TYPES, STRING_TYPES, TEXT_CONVERSIONS, TOTAL_TEXT_PREDICATES
 
 
 class _OutsideProjectionProof(Exception):
     pass
+
+
+def _fixed_sort_column(context, source, name):
+    """Every row on this port has the same value for this column.
+
+    Follow exact copies, stopping on any port that can substitute NULL.
+    Never add a filter-local fact to the shared expression table.
+    """
+    while True:
+        node = context.nodes[source]
+        if isinstance(node, Filter):
+            if context.schemas[source][name].type in INTEGER_TYPES:
+                for test in _conjuncts(node.predicate):
+                    if test.kind != "eq":
+                        continue
+                    field, value = test.args
+                    if field.kind == "literal":
+                        field, value = value, field
+                    if (field.kind == "column" and field.column == name and value.kind == "literal"
+                            and value.result_type in INTEGER_TYPES and not value.nullable):
+                        return True
+            source = node.input
+        elif isinstance(node, Project):
+            term = next(c.expression for c in node.columns if c.output == name)
+            if term.kind != "column" or term.column not in context.schemas[node.input]:
+                return False
+            source, name = node.input, term.column
+        elif isinstance(node, Join):
+            for port, payload in zip((node.left, node.right), shape(node.kind).payloads, strict=True):
+                if payload is Payload.PRESENT and name in context.schemas[port]:
+                    source = port
+                    break
+            else:
+                return False
+        else:
+            # A logical aggregate runs once. A flushable combine can
+            # emit more than one partial row even with no grouping key.
+            return isinstance(node, Aggregate) and node.at_most_one_row_per_task
 
 
 def _total_at_site(expr):
@@ -618,13 +656,17 @@ class _Signature:
     def _sort(self, node, consumer):
         inputs, ports, site = consumer.inputs, consumer.ports, consumer.site
         keys = self.terms.order(node.order, inputs)
-        # A query-wide constant ties on every pair. Keep the key and
+        # A constant on this input ties on every pair. Keep the key and
         # comparator, including its position among the nonconstant keys.
-        fixed = [k.column for k in node.order if inputs[k.column] in self.terms.constants]
+        snapshot = self.context.snapshot
+        trace = not self.abstract_inputs and not snapshot.plan.subplans and snapshot.stage_graph is None
+        fixed = [k.column for k in node.order if inputs[k.column] in self.terms.constants
+                 or (trace and _fixed_sort_column(self.context, node.input, k.column))]
         if fixed:
             self.constant_sort_keys.extend(f"{node.id}.{column}" for column in fixed)
             self.layouts.append((Sort, keys))
-            keys = tuple((v, replace(k, ascending=True, nulls_first=True) if v in self.terms.constants else k)
+            tied = {inputs[k] for k in fixed}
+            keys = tuple((v, replace(k, ascending=True, nulls_first=True) if v in tied else k)
                          for v, k in keys)
         if (node.phase == "undefined" and node.limit is None and not self.abstract_inputs
                 and not self.context.snapshot.plan.subplans and not self.terms.partial
