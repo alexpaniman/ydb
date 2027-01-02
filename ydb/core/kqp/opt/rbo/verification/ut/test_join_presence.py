@@ -4,6 +4,7 @@ import unittest
 from dataclasses import replace
 from itertools import product
 
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import decimal
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.effects import closed_probe_input, total_paired_input
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
@@ -64,6 +65,50 @@ def filtered(test, mode, *, grouped=False):
 
 
 class GroupedPaddingTest(unittest.TestCase):
+    def compare_rejected(self, a, b, expected):
+        match = signature_match(a, b, before_evaluation=True, row_bound=10**18,
+                                schemas=(ValidatedPlan(a).schemas, ValidatedPlan(b).schemas))
+        self.assertEqual(match is not None, expected)
+        if SOLVER:
+            raw = build_logical_kernel_problem_for_tests(a, b, 1, 10000)
+            self.assertIsNone(raw.proof_method)
+            self.assertEqual(solve(raw, SOLVER, 1, 10000).status,
+                             "VERIFIED_BOUNDED" if expected else "COUNTEREXAMPLE")
+
+    def test_padding_and_existence_joins(self):
+        def candidate(kind, swap, keep_pair, anti, null_safe):
+            pairs = Join("pairs", "l", "r", kind, (JoinKey("a", "b"),), TRUE)
+            side = "left" if keep_pair != swap else "right"
+            what = "_anti" if anti else "_semi"
+            left, right, x, y = ("s", pairs.id, "c", "b") if swap else (pairs.id, "s", "b", "c")
+            joined = Join("j", left, right, side + what, (JoinKey(x, y, null_safe),), TRUE)
+            return plan((LEFT, RIGHT, pairs, OTHER, joined), "a" if keep_pair else "c")
+
+        for options in product((False, True), repeat=4):
+            swap, keep_pair, anti, null_safe = options
+            with self.subTest(swap=swap, keep_pair=keep_pair, anti=anti, null_safe=null_safe):
+                a, b = (candidate(kind, *options) for kind in ("left", "inner"))
+                self.compare_rejected(a, b, not null_safe and not (keep_pair and anti))
+
+    def test_decimal_filter_discards_only_strict_padding(self):
+        def candidate(kind, filled):
+            dtype = "Decimal(7,2)"
+            price = Table("P", (Column("x", "Int64", True), Column("v", dtype, True)), ())
+            read = Scan("p", "P", (ScanColumn("x", "k"), ScanColumn("v", "v")), None, None)
+            pairs = Join("pairs", "l", "p", kind, (JoinKey("a", "k"),), TRUE)
+            factor = Expr("literal", result_type=dtype, value=decimal.Literal("finite", 100), nullable=False)
+            price_term = col("v")
+            if filled:
+                price_term = Expr("if_present", (price_term, Expr("bound", depth=0), factor),
+                                  result_type=dtype, nullable=False)
+            amount = Expr("mul", (price_term, factor), result_type=dtype, nullable=not filled)
+            keep = Filter("pass", pairs.id, Expr("gte", (amount, factor)))
+            return replace(plan((LEFT, read, pairs, keep)), tables=(TABLES[0], price))
+
+        for filled in (False, True):
+            a, b = (candidate(kind, filled) for kind in ("left", "inner"))
+            self.compare_rejected(a, b, not filled)
+
     def test_require_both_operands_of_strict_arithmetic(self):
         def candidate(kind, expr, mapped):
             join = Join("pairs", "l", "r", kind, (JoinKey("a", "b"),), TRUE)
@@ -79,14 +124,7 @@ class GroupedPaddingTest(unittest.TestCase):
             with self.subTest(operation=operation, mapped=mapped, filled=filled):
                 expr = Expr(operation, (col("d"), fallback if filled else col("b")), result_type="Int64", nullable=True)
                 a, b = (candidate(kind, expr, mapped) for kind in ("left", "inner"))
-                match = signature_match(a, b, before_evaluation=True, row_bound=10**18,
-                                        schemas=(ValidatedPlan(a).schemas, ValidatedPlan(b).schemas))
-                self.assertEqual(match is None, filled)
-                if SOLVER:
-                    raw = build_logical_kernel_problem_for_tests(a, b, 1, 5000)
-                    self.assertIsNone(raw.proof_method)
-                    self.assertEqual(solve(raw, SOLVER, 1, 5000).status,
-                                     "COUNTEREXAMPLE" if filled else "VERIFIED_BOUNDED")
+                self.compare_rejected(a, b, not filled)
 
     def test_cast_and_division_retain_requirements_but_default_precision_does_not(self):
         ratio = Expr("div", (col("a"), col("b")), result_type="Int64", nullable=True)

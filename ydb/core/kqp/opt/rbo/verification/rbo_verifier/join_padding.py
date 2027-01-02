@@ -16,8 +16,12 @@ from .predicate_facts import required_by_filter, required_for_value
 from .types import INTEGER_TYPES
 
 
+_MATCH_ONLY = frozenset({"inner", "left_semi", "right_semi"})
+_CONSUMERS = _MATCH_ONLY | {"left_anti", "right_anti"}
+
+
 def consumers(plan):
-    """Start only at total filters and inner joins, never at an outer ON."""
+    """Collect conditions for a successful match, never for an outer ON."""
     if not any(isinstance(n, Join) and n.kind in {"left", "right", "full"} for n in plan.nodes):
         return {}
     calls = {c for s in plan.subplans for c in s.consumers}
@@ -25,14 +29,14 @@ def consumers(plan):
     for node in plan.nodes:
         if node.id in calls:
             continue
-        if isinstance(node, Join) and node.kind == "inner":
+        if isinstance(node, Join) and node.kind in _CONSUMERS:
             # A key matching Decimal NaNs can still reject NULL.
             keys = frozenset(name for k in node.keys if not k.equal_nulls for name in (k.left, k.right))
         elif isinstance(node, Filter):
             keys = frozenset()
         else:
             continue
-        if total_probe_expression(node.predicate):
+        if _total(node.predicate):
             required = keys | required_by_filter(node.predicate)
             if required:
                 result[node.id] = required
@@ -85,9 +89,16 @@ def join_inputs(node, required, schemas):
         # Stop here. Neither this join's keys nor its residual supply
         # any evidence about the padding of an earlier outer join.
         return replace(node, kind="inner"), empty, empty
-    if total_probe_expression(node.predicate):
-        if node.kind in {"inner", "cross"}:
+    if _total(node.predicate):
+        # A semijoin emits a row only if a match exists. An antijoin
+        # emits the opposite rows, so only its lookup input may discard
+        # candidates that cannot match. A NULL probe can itself survive.
+        if node.kind in _MATCH_ONLY or node.kind == "cross":
             return node, left, right
+        if node.kind == "left_anti":
+            return node, empty, right
+        if node.kind == "right_anti":
+            return node, left, empty
         # A preserved row contributes only its own matches or padding.
         # Removing a row from the opposite side could create new padding.
         if node.kind == "left":

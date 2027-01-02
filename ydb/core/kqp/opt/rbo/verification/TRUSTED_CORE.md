@@ -2388,16 +2388,19 @@ If ordinary comparison fails, the bag proof can check an outer join's
 matched rows alone for a specific consumer. The [padding check](rbo_verifier/join_padding.py)
 follows column requirements of strict comparisons and presence tests.
 A disjunction retains only requirements common to every arm.
-Each inner join key that rejects NULL requires both of its
-columns, even when it matches two Decimal NaNs. A NULL-safe key supplies
-no such fact. A left join needs a required column from the right, a right
+Each inner join or semijoin key that rejects NULL requires both of its
+columns, even when it matches two Decimal NaNs. A semijoin keeps a probe
+only when some pair succeeds. An antijoin can discard impossible matches
+from the lookup input only. Its probe may survive precisely because a
+key is NULL. A NULL-safe key supplies no such fact.
+A left join needs a required column from the right, a right
 join from the left and a full join from both. Intervening inner and cross
 joins pass the columns through. A requirement can also pass down the
 preserved port of a left or right join. Removing an opposite-side row
 could create new padding. Stop when reducing a join to its matches and
 never use that join's own keys to reject its padding.
 
-In filters and total projections, follow column copies, arithmetic
+In total predicates and projections, follow column copies, arithmetic
 and casts to Float and Double. Each requires all operands to be
 present to return a non-NULL value. The implication goes one way.
 Integer division by zero can return NULL with both operands present.
