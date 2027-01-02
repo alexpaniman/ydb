@@ -13,7 +13,8 @@ from . import decimal
 from .bounds import RowBound, at_most_rows, cap_table_rows, table_rows
 from .input_binding import TableData
 from .ir import Aggregate, Expr, Filter, Join, Project, Scan, Snapshot, Table, UnionAll, _conjuncts, _disjuncts
-from .types import BOOL, MAX_DATE, STRING_TYPES, valid_numeric_payload
+from .predicate_facts import integer_comparison_interval, integer_cut
+from .types import BOOL, INTEGER_TYPES, MAX_DATE, STRING_TYPES, valid_numeric_payload
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,24 @@ def _assignments(expr, sources):
                     by_table[table][field] = value
         for table, assignment in by_table.items():
             yield table, tuple(sorted(assignment.items()))
+
+
+def _range(test, sources, tables):
+    """Suggest a value inside an integer filter, including a reversed comparison."""
+    if test.kind not in ("lt", "lte", "gt", "gte"):
+        return None
+    test = integer_cut(test)
+    left, right = test.args
+    reverse = left.kind == "literal"
+    key, value = (right, left) if reverse else (left, right)
+    if (key.kind != "column" or key.column not in sources or value.kind != "literal"
+            or value.result_type not in INTEGER_TYPES or type(value.value) is not int):
+        return None
+    name, column = sources[key.column]
+    dtype = tables[name].column_map()[column].type
+    if dtype in INTEGER_TYPES:
+        return (name, column), integer_comparison_interval(dtype, test.kind, value.value, reverse=reverse)
+    return None
 
 
 def unit(field):
@@ -108,7 +127,7 @@ def collect(snapshot: Snapshot) -> Inputs:
     nodes = snapshot.plan.nodes
     scans = [s for s in nodes if isinstance(s, Scan)]
     reads = Counter(s.table for s in scans)
-    sources, literals = {}, {}
+    sources, literals, ranges = {}, {}, {}
     visible, links, tests = defaultdict(set), defaultdict(set), defaultdict(set)
     metrics, distinct = set(), set()
     for scan in scans:
@@ -123,6 +142,10 @@ def collect(snapshot: Snapshot) -> Inputs:
                 if match := _literal(test, sources):
                     field, value = match
                     literals[field] = value
+                elif interval := _range(test, sources, tables):
+                    field, (lo, hi) = interval
+                    low, high = ranges.get(field, (lo, hi))
+                    ranges[field] = max(lo, low), min(hi, high)
         elif isinstance(node, Project):
             for item in node.columns:
                 value = item.expression
@@ -152,4 +175,7 @@ def collect(snapshot: Snapshot) -> Inputs:
                     metrics.add(sources[trait.input])
                 if trait.distinct and trait.function in ("avg", "count", "sum"):
                     distinct.add((trait.function, sources[trait.input]))
+    for field, (low, high) in ranges.items():
+        if low < high:
+            literals.setdefault(field, max(low, min(1, high - 1)))
     return Inputs(tables, visible, links, reads, sources, tests, literals, metrics, distinct)

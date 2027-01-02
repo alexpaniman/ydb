@@ -434,6 +434,14 @@ class _Search:
     def trials(self) -> Iterator[_Trial]:
         problem = self.problem
         binary64 = problem.witness_check is WitnessCheck.DISJOINT
+        if (binary64 and problem.script.restricted and any(len(rs) >= 3 for rs in problem.witness.values())
+                and {"add", "div", "from_Uint64", "from_Int64"} <= dict(problem.model.binary64_primitives).keys()):
+            # A repeated value and one different value can change an integer
+            # mean. Try the supplied database before choosing an arbitrary
+            # function interpretation or guessing new values for pinned keys.
+            # Keep all schedules free, including the final sort of each arm.
+            if budget := self.budget.share(2, 3500):
+                yield replace(self, budget=budget)._trial("binary64_input", ground=True)
         for name, hint in witness_search.literal_text(problem):
             if name == "short_text_input":
                 if budget := self.budget.share(2, 4000):

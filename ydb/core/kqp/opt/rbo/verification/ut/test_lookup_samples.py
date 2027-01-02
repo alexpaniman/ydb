@@ -7,8 +7,8 @@ from unittest import mock
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, AggregateTrait, AverageStateType, Column, Expr, Filter, Join, JoinKey, Plan, Scan, ScanColumn,
-    Snapshot, Table, UniqueKey,
+    Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, Expr, Filter,
+    INTEGRAL_DOUBLE_AVERAGE_STATE, Join, JoinKey, Plan, Scan, ScanColumn, Snapshot, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_difference, lookup_samples
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import replay_transformation_input
@@ -101,6 +101,30 @@ def _means(metric):
 
 
 class LookupSamplesTest(unittest.TestCase):
+    def test_integer_mean_behind_a_range_and_a_lookup(self):
+        def ranged(snapshot, low=7):
+            regions, quotes = snapshot.tables
+            quotes = replace(quotes, columns=(*quotes.columns[:-1], Column("amount", "Int64", True)))
+            r, q, allowed, link, group = snapshot.plan.nodes
+            zone, eight, nine = allowed.predicate.args
+            test = Expr("and", (Expr("lt", (replace(eight, value=low), zone)), Expr("lte", (zone, nine))))
+            mean, = group.aggregates
+            trait = replace(mean, state=INTEGRAL_DOUBLE_AVERAGE_STATE, output_type="Double")
+            nodes = (r, q, replace(allowed, predicate=test), link, replace(group, aggregates=(trait,)))
+            return Snapshot((regions, quotes), replace(snapshot.plan, nodes=nodes), semantic_mode=BINARY64_SEMANTIC_MODE)
+
+        a, b = map(ranged, _means("bid"))
+        sample, = lookup_samples((a, b), 3)
+        self.assertEqual(sample.tables["regions"][0]["zone"], 8)
+        self.assertEqual([r["amount"] for r in sample.tables["quotes"]], [1, 1, 4])
+        if SOLVER:
+            result = replay_transformation_input(a, b, sample.bound, SOLVER, sample.tables, observation_snapshot=a)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+            # A guess about the range cannot bypass either predicate.
+            outside = dict(sample.tables, regions=[dict(sample.tables["regions"][0], zone=10)])
+            result = replay_transformation_input(a, b, sample.bound, SOLVER, outside, observation_snapshot=a)
+            self.assertEqual(result.status, "WITNESS_NOT_REPRODUCED", result.reason)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_repeat_a_qualifying_value_behind_a_date_filter(self):
         events = Table("events", (Column("id", "Uint64", False), Column("v", "Int32", True),

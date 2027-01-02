@@ -5816,6 +5816,15 @@ neighbors. To test a changed lookup key, add an unreferenced row
 that might multiply the result. To test a changed grouping field,
 add a different value and a fourth fact referencing it.
 
+For integer inequalities, intersect the literal bounds and suggest a
+value in that range. A directly requested value takes precedence.
+With a supplied database and at least three input slots the binary64
+replay can try the integer mean equations first. This avoids spending
+the discovery budget on arbitrary interpretations of arithmetic over
+fixed inputs. Neither the initial query nor the independent check for
+overlapping results fixes the group visits or the sort permutations
+in this attempt.
+
 The search fills a referencing table with one row per lookup, varying
 one aggregate input at a time. It tries up to four databases of at
 most six rows per table. For a `DISTINCT` count or sum, try a repeated
