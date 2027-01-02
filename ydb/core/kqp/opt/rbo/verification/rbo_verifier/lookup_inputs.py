@@ -23,19 +23,19 @@ class Sample:
     tables: TableData
 
 
-def _unlift(expr: Expr):
+def unlift(expr: Expr):
     if expr.kind == "if" and expr.args[0].kind == "literal" and expr.args[0].value is True:
         return expr.args[1]
     return expr
 
 
-def _parsed_date(expr: Expr):
+def parsed_date(expr: Expr):
     if expr.kind == "text_call" and expr.fingerprint == "ParseDate" and expr.args[0].kind == "column":
         return expr.args[0].column
     return None
 
 
-def _iso_day(day: int):
+def iso_day(day: int):
     return (date(1970, 1, 1) + timedelta(days=day)).isoformat()
 
 
@@ -43,13 +43,13 @@ def _literal(test: Expr, sources):
     """Suggest one stored value satisfying an equality or membership test."""
     if test.kind not in ("eq", "in") or len(test.args) < 2:
         return None
-    key, value = map(_unlift, test.args[:2])
+    key, value = map(unlift, test.args[:2])
     if test.kind == "eq" and key.kind == "literal":
         key, value = value, key
-    if ((day := _parsed_date(key)) in sources
+    if ((day := parsed_date(key)) in sources
             and value.kind == "literal" and value.result_type == "Date"
             and type(value.value) is int and 0 <= value.value < MAX_DATE):
-        return sources[day], _iso_day(value.value)
+        return sources[day], iso_day(value.value)
     if (key.kind == "column" and value.kind == "literal" and type(value.value) in (str, int)
             and key.column in sources):
         return sources[key.column], value.value
@@ -79,7 +79,7 @@ class Interval:
 
     def encode(self, value: int):
         if self.parsed:
-            return _iso_day(value) if 0 <= value < MAX_DATE else None
+            return iso_day(value) if 0 <= value < MAX_DATE else None
         return value
 
     def intersect(self, other):
@@ -91,7 +91,7 @@ def _range(test, sources, tables):
     if test.kind not in ("lt", "lte", "gt", "gte"):
         return None
     test = integer_cut(test)
-    left, right = map(_unlift, test.args)
+    left, right = map(unlift, test.args)
     reverse = left.kind == "literal"
     key, value = (right, left) if reverse else (left, right)
     if value.kind != "literal":
@@ -104,7 +104,7 @@ def _range(test, sources, tables):
             hi = min(hi, point + (test.kind in {"gte", "lte"}))
         return Interval(lo, hi, parsed)
 
-    if (day := _parsed_date(key)) in sources and value.result_type == "Date" and type(value.value) is int:
+    if (day := parsed_date(key)) in sources and value.result_type == "Date" and type(value.value) is int:
         return sources[day], cut(0, MAX_DATE, value.value, parsed=True)
     if key.kind != "column" or key.column not in sources:
         return None
@@ -263,7 +263,7 @@ def collect(snapshot: Snapshot) -> Inputs:
                     # A present stored value passes through COALESCE unchanged.
                     value = value.args[0]
                 if (value.kind == "if" and value.args[1].kind == "column"
-                        and _unlift(value.args[2]).kind in ("literal", "null")):
+                        and unlift(value.args[2]).kind in ("literal", "null")):
                     # A conditional sum can partition one stored measure.
                     value = value.args[1]
                 if value.kind == "column" and value.column in sources:

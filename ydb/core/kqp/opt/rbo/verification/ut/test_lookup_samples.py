@@ -131,6 +131,43 @@ def _calendar():
 
 
 class LookupSamplesTest(unittest.TestCase):
+    def test_compare_two_references_at_an_exact_day_offset(self):
+        base, _, _, day = _calendar()
+        regions, quotes = base.tables
+        r, q, _, link, group = base.plan.nodes
+        fields = ("until", "high", "low")
+        quotes = replace(quotes, columns=(*quotes.columns, *(Column(k, "Int32", False) for k in fields)))
+        q = replace(q, columns=(*q.columns, *(ScanColumn(k, k) for k in fields)))
+        end = replace(r, id="end", columns=(ScanColumn("id", "stop"), ScanColumn("zone", "finish")))
+        start = replace(link, right=r.id)
+        pair = Join("pair", start.id, end.id, "inner", (JoinKey("until", "stop"),), _TRUE)
+        cheaper = Expr("lt", (Expr("column", column="low"), Expr("column", column="high")))
+        later = replace(day, args=(Expr("column", column="finish"),))
+        interval = Expr("literal", result_type="Interval", value=2 * 86_400_000_000, nullable=False)
+        offset = Expr("if", (_TRUE, interval, Expr("null", result_type="Interval", nullable=True)),
+                      result_type="Interval", nullable=True)
+        boundary = Expr("add", (day, offset), result_type="Date", nullable=True)
+
+        def plan(test):
+            where = Filter("cut", pair.id, Expr("and", (cheaper, test)))
+            nodes = (q, r, end, start, pair, where, replace(group, input=where.id))
+            return Snapshot((regions, quotes), replace(base.plan, nodes=nodes))
+
+        for left, right in ((later, boundary), (boundary, later)):
+            a, b = (plan(Expr(k, (left, right))) for k in ("gt", "gte"))
+            self.assertFalse(list(lookup_samples((a, b), TableRowBounds(2, {"regions": 1}))))
+            samples = list(lookup_samples((a, b), 2))
+            self.assertEqual(len(samples), 2)
+            self.assertEqual([x["zone"] for x in samples[0].tables["regions"]], ["1970-01-01", "1970-01-03"])
+            for sample in samples:
+                row, = sample.tables["quotes"]
+                self.assertLess(row["low"], row["high"])
+                self.assertNotEqual(row["region"], row["until"])
+            if SOLVER:
+                result = lookup_difference((a, b), 10**18, SOLVER, a, 5000)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+
     def test_compare_two_complete_groups_over_the_same_dates(self):
         source, _, _, _ = _calendar()
         regions, quotes = source.tables

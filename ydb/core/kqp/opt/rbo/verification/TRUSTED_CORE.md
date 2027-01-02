@@ -5889,7 +5889,11 @@ requested value takes precedence. For a changed filter, try two dates
 at opposite ends of the interval. Vary one field across a changed
 cutoff and keep the facts linked to the dates. With visible composite
 keys, vary one key field and copy each neighboring row needed for its
-match.
+match. When a filter compares two references to one stored day with a
+literal interval, try two dates exactly that far apart. Point one
+reference at the later date. A strict comparison of two integer
+quantities can require a second change just to reach the date filter.
+
 With a supplied database and at least three input slots the binary64
 replay can try the integer mean equations first. This avoids spending
 the discovery budget on arbitrary interpretations of arithmetic over
