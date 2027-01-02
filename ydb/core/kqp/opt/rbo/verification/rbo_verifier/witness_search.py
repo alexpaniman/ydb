@@ -86,6 +86,10 @@ def literal_text(problem: Problem, *, require_present: bool = True) -> Iterator[
     fields = [c.value for rows in problem.witness.values() for row in rows
               for c in row.cells.values() if c.type in STRING_TYPES]
     active = smt.referenced_symbols((problem.semantic_mismatch.predicate,), fields)
+    predicate_fields = problem.model.text_predicate_sources.intersection(fields)
+    # A range test on another field may need values strictly between
+    # the literals. Try grounding only direct predicate inputs first.
+    focused = require_present and bool(predicate_fields) and not predicate_fields.issuperset(active)
     sample, pins = [], []
 
     def suggest(cell):
@@ -103,7 +107,10 @@ def literal_text(problem: Problem, *, require_present: bool = True) -> Iterator[
             for cell in strings:
                 hint = suggest(cell)
                 pins.append(hint)
-                if cell.value in active or cell.value in per_input or cell.value.operation != "symbol":
+                if focused:
+                    if cell.value in predicate_fields or cell.value in per_input:
+                        sample.append(hint)
+                elif cell.value in active or cell.value in per_input or cell.value.operation != "symbol":
                     sample.append(hint)
                 else:
                     # A wide table can contain many unrelated text columns.

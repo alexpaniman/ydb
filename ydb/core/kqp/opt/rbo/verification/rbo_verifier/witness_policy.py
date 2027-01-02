@@ -97,6 +97,7 @@ class ModelSemantics:
     integer_promotions: frozenset[tuple[smt.Term, str, str]] = frozenset()
     membership_floats: frozenset[tuple[smt.Term, str]] = frozenset()
     text_samples: tuple[tuple[smt.Term, tuple[smt.Term, ...]], ...] = ()
+    text_predicate_sources: frozenset[smt.Term] = frozenset()
 
     def __post_init__(self):
         if self.semantic_mode not in (None, floating.SEMANTIC_MODE):
@@ -114,6 +115,7 @@ class ModelSemantics:
         object.__setattr__(self, "floating_to_integer", frozenset(self.floating_to_integer))
         object.__setattr__(self, "integer_promotions", frozenset(self.integer_promotions))
         object.__setattr__(self, "membership_floats", frozenset(self.membership_floats))
+        object.__setattr__(self, "text_predicate_sources", frozenset(self.text_predicate_sources))
 
     @classmethod
     def encoded(cls, database: Database, scalar: Encoder, *, omitted_text_error: bool = False,
@@ -130,6 +132,7 @@ class ModelSemantics:
             integer_promotions=scalar.arithmetic_proof.promotions,
             membership_floats=frozenset(scalar.membership_floats),
             text_samples=tuple(scalar.text_literals.samples.items()),
+            text_predicate_sources=scalar.text_literals.predicates.sources,
         )
 
     def witness_check(self, *, overlap_test: bool, lists: bool) -> WitnessCheck:

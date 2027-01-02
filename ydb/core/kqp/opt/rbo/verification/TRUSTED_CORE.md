@@ -1046,6 +1046,12 @@ result only when its bytes also appear in the selected set. The
 actual predicate and needle pairs, plus up to 16 literal alternatives for
 each dynamic byte predicate. Examples can combine several fragments
 from the same operand, including a mix of LIKE and containment checks.
+For a single prefix, suffix or containment test, try the needle and an
+extension that also matches it. This lets two matching rows disagree on
+`MIN` and `MAX`. The [search](rbo_verifier/witness_search.py) can try
+concrete literals just for the predicate arguments and leave unrelated
+fields free. A field restricted by a range may need two different values
+even if only one plan literal falls inside the range.
 Each checked truth value comes from evaluating the two concrete byte
 strings. Skipping a pair admits extra interpretations. A representative
 chosen to display a string rank supplies no such facts.

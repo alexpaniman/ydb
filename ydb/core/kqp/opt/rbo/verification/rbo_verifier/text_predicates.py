@@ -73,6 +73,10 @@ def _examples(calls):
             marker = next(c for c in "xyz" if c not in (sample[0] + sample[-1]).lower())
             yield marker + sample
             yield sample + marker
+        elif name in anchors and name != "EqualsIgnoreCase":
+            # MIN and MAX need two distinct matching inputs even with a
+            # single needle. Keep the constrained end of the string intact.
+            yield "x" + sample if name.startswith("EndsWith") else sample + "x"
         yield sample
     if len(pieces) > 2:
         yield "".join(pieces)
@@ -86,6 +90,11 @@ class Predicates:
         self._calls = {}
         self._groups = {}
         self._dynamic = {}
+
+    @property
+    def sources(self) -> frozenset[smt.Term]:
+        """Candidates for concrete replay. These are never domain restrictions."""
+        return frozenset(self._groups)
 
     def record(self, name, source, needle):
         """Only expression occurrences matter, irrespective of how many rows use them."""

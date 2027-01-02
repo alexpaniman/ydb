@@ -11,8 +11,8 @@ except ImportError:
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import regexp, replay, smt, smt_process, witness_search
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
-    Aggregate, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder,
-    StageEdge, SnapshotError, Table, UniqueKey, _total_probe_expression, parse_snapshot,
+    Aggregate, AggregateTrait, Column, Expr, Filter, Join, JoinKey, Limit, Plan, Project, Projection, Scan, ScanColumn,
+    Snapshot, SnapshotError, Sort, SortOrder, StageEdge, Table, UniqueKey, _total_probe_expression, parse_snapshot,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.relation import Row
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.scalar import Encoder, Value
@@ -20,7 +20,7 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.stages import Router
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
     build_logical_kernel_problem_for_tests,
     build_transformation_pair_problem,
-    solve,
+    replay_transformation_input, solve,
 )
 
 
@@ -227,6 +227,39 @@ class TextFunctionTest(unittest.TestCase):
         result = self.compare(left, right)
         self.assertEqual(result.status, "COUNTEREXAMPLE")
         self.assertIn(result.witness["T"][0]["y"], ("abxy", "xyab", "acxy", "xyac"))
+
+    def test_two_matching_text_values_can_separate_extrema(self):
+        table = Table("T", (Column("x", "Utf8", False), Column("y", "Utf8", False)), ())
+        scan = Scan("s", "T", (ScanColumn("x", "x"), ScanColumn("y", "y")), None, None)
+        x, y = Expr("column", column="x"), Expr("column", column="y")
+        check = {"StringContains": str.__contains__, "StartsWith": str.startswith, "EndsWith": str.endswith}
+        for fn, field in (("StartsWith", "x"), ("EndsWith", "x"), ("StringContains", "x"),
+                          ("StringContains", "y")):
+            with self.subTest(fn=fn, field=field):
+                keep = _text_call(fn, x, _literal("needle"), kind="Bool")
+                if field == "y":
+                    # The range admits just one literal. Only x needs
+                    # concrete bytes for the containment predicate.
+                    keep = Expr("and", (keep, Expr("gte", (y, _literal("P"))), Expr("lt", (y, _literal("Q")))))
+                where = Filter("f", "s", keep)
+
+                def plan(function):
+                    trait = AggregateTrait(field, function, "out", "Utf8", True, False, False)
+                    group = Aggregate("g", "f", (), (trait,), "undefined", False)
+                    return Snapshot((table,), Plan((scan, where, group), "g", ("out",), ()))
+
+                a, b = plan("min"), plan("max")
+                problem = build_transformation_pair_problem(a, b, 2, 5000, observation_snapshot=a, explicit_rows=True)
+                result = solve(problem, SOLVER, 2, 5000)
+                self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+                rows = result.witness["T"]
+                self.assertEqual(len({row[field] for row in rows}), 2)
+                for row in rows:
+                    self.assertTrue(check[fn](row["x"], "needle"))
+                    if field == "y":
+                        self.assertTrue("P" <= row["y"] < "Q")
+                replayed = replay_transformation_input(a, b, 2, SOLVER, result.witness, observation_snapshot=a)
+                self.assertEqual(replayed.status, "COUNTEREXAMPLE", replayed.reason)
 
     def test_short_text_hint_does_not_constrain_a_required_unique_key(self):
         table = Table("T", (Column("id", "String", False), Column("v", "String", False)),
