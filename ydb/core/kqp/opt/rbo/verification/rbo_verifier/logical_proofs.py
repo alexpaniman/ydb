@@ -232,7 +232,7 @@ class LogicalComparison:
         # Scalar errors may be hidden by an enclosing LIMIT. Check demand
         # against the original plans even when proving the inputs as bags.
         from .global_scalar import guarded_logical_bags
-        from .physical_congruence import logical_membership_observation
+        from .membership_scalar import logical_membership_observation
         originals = self.roots[0].snapshot, self.roots[1].snapshot
         result = logical_membership_observation(left, right, bound, originals)
         if result is not None:

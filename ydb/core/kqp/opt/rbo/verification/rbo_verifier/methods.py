@@ -60,7 +60,7 @@ class Method(_Entry):
         "Pair scalar checks with their filter gates and the rows demanded by the enclosing limit.",
     )
     MEMBERSHIP = (
-        "logical_membership_scalar_congruence", "physical_congruence",
+        "logical_membership_scalar_congruence", "membership_scalar",
         "Match membership tests and which failing scalar lookups reach them.",
     )
     KEYED_SCALAR = (

@@ -57,7 +57,7 @@ EXAMPLES = MappingProxyType({
         "test_order_and_limit_must_match_for_a_sequence_proof",
     ),
     Method.MEMBERSHIP.code: Example(
-        "Matching scalar errors inside membership tests", "ut.test_physical_congruence",
+        "Matching scalar errors inside membership tests", "ut.test_membership_scalar",
         "test_logical_membership_requires_the_same_scalar_error_and_success_domains",
     ),
     Method.KEYED_SCALAR.code: Example(
