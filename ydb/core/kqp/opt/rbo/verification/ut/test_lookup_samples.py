@@ -131,6 +131,50 @@ def _calendar():
 
 
 class LookupSamplesTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_change_one_of_two_adjacent_growth_tests(self):
+        periods, sales = _pair()[0].tables
+        tables = (periods, sales, replace(sales, name="orders"))
+        nodes, totals = [], []
+        for fact in tables[1:]:
+            for i in range(3):
+                p = fact.name + str(i)
+                period = Scan(p, periods.name, (ScanColumn("id", p + "id"), ScanColumn("zone", p + "zone")),
+                              None, None)
+                scan = Scan(p + "f", fact.name, (ScanColumn("region", p + "fk"), ScanColumn("amount", p + "v")),
+                            None, None)
+                joined = Join(p + "j", scan.id, period.id, "inner", (JoinKey(p + "fk", p + "id"),), _TRUE)
+                total = AggregateTrait(p + "v", "sum", p + "sum", "Int64", True, False, False)
+                group = Aggregate(p + "g", joined.id, (p + "zone",), (total,), "undefined", False)
+                selected = Filter(p + "s", group.id, _equal(p + "zone", i + 1))
+                nodes.extend((period, scan, joined, group, selected))
+                if totals:
+                    nodes.append(Join(p + "pair", last, selected.id, "cross", (), _TRUE))
+                last = nodes[-1].id
+                totals.append(Expr("column", column=total.output))
+
+        def growth(i):
+            return Expr("div", (totals[i + 1], totals[i]), result_type="Int64", nullable=True)
+
+        def example(change):
+            plan = list(nodes)
+            for i in (0, 1):
+                condition = Expr("gte" if i == change else "gt", (growth(i), growth(i + 3)))
+                plan.append(Filter(f"compare{i}", plan[-1].id, condition))
+            return Snapshot(tables, Plan(tuple(plan), plan[-1].id, (totals[0].column,), ()))
+
+        original = example(None)
+        for period in (0, 1):
+            with self.subTest(period=period):
+                pair = original, example(period)
+                self.assertFalse(list(lookup_samples(pair, 2)))
+                result = lookup_difference(pair, 3, SOLVER, original, 5000)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.status, "COUNTEREXAMPLE")
+                amounts = [row["amount"] for row in result.witness["orders"]]
+                self.assertEqual(amounts[period], amounts[period + 1])
+                self.assertGreater(amounts[0], amounts[2])
+
     def test_two_totals_can_each_match_a_third_and_disagree_with_each_other(self):
         amount = "Decimal(35,2)"
         table = Table("money", tuple(Column(k, "Decimal(7,2)", True) for k in "abc"), ())

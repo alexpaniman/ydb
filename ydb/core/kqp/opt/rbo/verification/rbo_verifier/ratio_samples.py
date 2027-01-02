@@ -9,8 +9,26 @@ from fractions import Fraction
 from math import ceil, floor
 
 from . import decimal
-from .ir import Aggregate, Filter, Snapshot, _conjuncts
+from .ir import Aggregate, Filter, Snapshot, _conjuncts, _expression_kind_count
 from .lookup_inputs import unlift
+
+
+def period_trends(snapshot, other, inputs, groups, measures):
+    """Try a change in relative growth across three shared periods."""
+    if (len(groups) != 3 or len(measures) != 2 or measures[0][0] == measures[1][0]
+            or any(inputs.reads[name] < 3 for name, _ in measures)):
+        return ()
+    ratios = [n for n in snapshot.plan.nodes if isinstance(n, Filter)
+              and _expression_kind_count(n.predicate, "div") >= 2]
+    if not ratios:
+        return ()
+    peers = other.plan.node_map()
+    if any(n != peers.get(n.id) for n in ratios):
+        # Tie just one adjacent pair. The other comparison can still be strict.
+        return (2, 2, 1), (2, 1, 1)
+    # Try a falling series, then a rising one. A missing restriction on
+    # either series can create an additional passing pair.
+    return (3, 2, 1), (1, 3, 5)
 
 
 def _ratios(snapshot: Snapshot):

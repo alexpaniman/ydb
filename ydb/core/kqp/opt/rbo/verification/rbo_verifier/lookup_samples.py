@@ -17,7 +17,7 @@ from .floating_replay import REPEATED_MEAN_INPUT
 from .ir import Aggregate, Join, Project, Scan, Snapshot, expression_columns
 from .lookup_inputs import Field, Inputs, collect, extra_lookup, linked_copies, linked_groups
 from .problem import Result
-from .ratio_samples import changed_ratios, ratio_inputs
+from .ratio_samples import changed_ratios, period_trends, ratio_inputs
 from .row_samples import terminal_sort
 from .types import INTEGER_TYPES, STRING_TYPES
 from .union_samples import union_inputs
@@ -69,7 +69,7 @@ def _groups(table, tests):
         yield [*pair, complete[-1]]
 
 
-def _populate(inputs, lookup, refs, groups, metric):
+def _populate(inputs, lookup, refs, groups, metric, factors):
     """One fact per lookup, all other dimensions shared. Vary one measure."""
     result = {}
     for table in inputs.tables.values():
@@ -93,7 +93,7 @@ def _populate(inputs, lookup, refs, groups, metric):
                 key = metric[1]
                 if type(row[key]) is not int:
                     return None
-                row[key] *= 2 * i + 1
+                row[key] *= factors[i]
             result[name].append(row)
     return result
 
@@ -295,7 +295,7 @@ def _shifted_groups(snapshot, inputs: Inputs, changed):
                 yield {**data, name: [*data[name], unused]}
 
 
-def _neighboring_groups(inputs: Inputs, changed, rows):
+def _neighboring_groups(snapshot, other, inputs: Inputs, changed, rows):
     for name in sorted(inputs.tests):
         table = inputs.tables[name]
         if inputs.reads[name] < 2 or not table.primary_key or len(table.primary_key) != 1:
@@ -307,15 +307,24 @@ def _neighboring_groups(inputs: Inputs, changed, rows):
         for groups in _groups(table, inputs.tests[name]):
             if len(groups) > rows:
                 continue
-            for metric in measures:
-                data = _populate(inputs, name, refs, groups, metric)
-                if not data:
-                    continue
-                # Spend extra probes on the smallest complete test for
-                # a group with both a predecessor and a successor.
-                if changed and len(groups) == 3:
-                    yield from extra_lookup(inputs, data, refs, changed)
-                yield data
+            complete = len(refs) == len(measures) == 2 and rows >= 6
+            trends = period_trends(snapshot, other, inputs, groups, measures)
+            for factors in trends or (range(1, 2 * len(groups), 2),):
+                originals = []
+                for metric in measures:
+                    data = _populate(inputs, name, refs, groups, metric, factors)
+                    if not data:
+                        continue
+                    if changed and len(groups) == 3:
+                        # Give both series a chance to expose a changed key
+                        # before offering examples with a single lookup row.
+                        if trends and rows >= 6:
+                            yield from extra_lookup(inputs, data, refs, changed, duplicate_group=True)
+                            originals.append(data)
+                            continue
+                        yield from extra_lookup(inputs, data, refs, changed)
+                    yield data
+                yield from originals
 
 
 def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed, ratios):
@@ -331,7 +340,7 @@ def _suggest(snapshot, other, inputs: Inputs, changed, rows, order_changed, rati
     if changed and rows >= 3:
         yield from _shifted_groups(snapshot, inputs, changed)
     yield from union_inputs(snapshot, other, inputs, changed, order_changed=order_changed)
-    yield from _neighboring_groups(inputs, changed, rows)
+    yield from _neighboring_groups(snapshot, other, inputs, changed, rows)
 
 
 def lookup_samples(pair: tuple[Snapshot, Snapshot], bound: RowBound):

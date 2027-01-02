@@ -5956,6 +5956,12 @@ an ordering change, copy both periods under a second lookup key.
 These are input suggestions. Replay still checks the entire plan pair
 on the same tables, including the key constraints and the row bound.
 
+For two measures evaluated across three periods, vary one series at
+a time. Hold two adjacent periods equal to exercise the strictness of
+a growth test. Try both falling and rising totals when a different
+restriction changes. A second lookup key can carry all three periods
+to expose a missing equality between groups.
+
 For integer, same-scale Decimal and parsed date inequalities, intersect
 the literal bounds and suggest a value in that range. A directly
 requested value takes precedence. For a changed filter, try two dates
