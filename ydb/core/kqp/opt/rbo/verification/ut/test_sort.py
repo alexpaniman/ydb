@@ -2704,6 +2704,46 @@ class IntegralAverageRankSortTest(unittest.TestCase):
 
 
 class SortingNetworkEncodingTest(unittest.TestCase):
+    def test_group_visits_preserve_all_correlated_subsequences(self):
+        columns = tuple(Column(k, "Int64", False) for k in ("key", "id", "amount"))
+
+        def value(n):
+            return Value("Int64", smt.FALSE, smt.int_value(n))
+
+        for labels, switches in (((7, 9, 7, 7, 9), 4), ((7, 3, 7, 9, 9, 7, 7), 6), ((7, 9, 3, 9, 7, 7, 3), 5)):
+            script = smt.Script()
+            rows = tuple(Row(smt.TRUE, {"key": value(k), "id": value(i), "amount": value(2 * i)})
+                         for i, k in enumerate(labels))
+            raw = Relation(columns, rows)
+            visit, = sorting.visitation_family(single(raw), script, "visit", independent_keys=("key",)).outcomes
+
+            def project(order):
+                return tuple(tuple(i for i in order if labels[i] == k) for k in sorted(set(labels)))
+
+            expected = {project(order) for order in permutations(range(len(rows)))}
+            actual = set()
+            for settings in product(*(range(c.bound) for c in visit.choices)):
+                constants = {c.term.atom: v for c, v in zip(visit.choices, settings)}
+                order = []
+                for row in visit.relation.rows:
+                    i = _ground(row.values["id"].value, constants, script)
+                    self.assertEqual(_ground(row.values["key"].value, constants, script), labels[i])
+                    self.assertEqual(_ground(row.values["amount"].value, constants, script), 2 * i)
+                    order.append(i)
+                actual.add(project(order))
+            self.assertEqual(actual, expected)
+            self.assertEqual(len(visit.choices), switches)
+
+            sequence = single(replace(raw, sequence=True, order=()))
+            self.assertIs(sorting.visitation_family(sequence, script, "fixed", independent_keys=("key",)), sequence)
+            for key in ("id", "key"):
+                unknown = script.fresh_constant("unknown", smt.INT)
+                item = replace(rows[0], values={**rows[0].values, key: Value("Int64", smt.FALSE, unknown)})
+                base = single(replace(raw, rows=(item, *rows[1:])))
+                self.assertIsNone(sorting._group_visits(base.outcomes[0], script, "unknown", (key,)))
+            absent = single(replace(raw, rows=(replace(rows[0], present=smt.FALSE), *rows[1:])))
+            self.assertIsNone(sorting._group_visits(absent.outcomes[0], script, "absent", ("key",)))
+
     def test_floating_zero_and_nan_peers_share_lexicographic_and_network_order(self):
         self._floating_peers("Double", (0, 0x8000000000000000, 0x7FF8000000000001, 0xFFF8000000000002))
         self._floating_peers("Float", (0, 0x80000000, 0x7FC00001, 0xFFC00002))

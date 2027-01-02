@@ -17,6 +17,7 @@ from .database import Database
 from .effects import row_source
 from .errors import RelationError, RowConstructionLimit
 from .integral_average import integral_average_input
+from .integral_variance import integral_deviation_input
 from .ir import Aggregate, AggregateTrait, Column
 from .rows import (
     BoundedChoice, Occurrence, Outcome, Relation, RelationFamily, Row, common_partition_facts,
@@ -186,6 +187,24 @@ class AggregateEvaluator:
                         or t.floating_reduction and t.function in {"min", "max"})
                    for t in node.aggregates)
 
+    def _independent_groups(self, node: Aggregate) -> tuple[str, ...]:
+        """Which raw group keys can separate independent visitation orders?
+
+        A logical Welford fold reads only its own group's subsequence.
+        The compact integer mean and its domain test use just that group's
+        multiset. No tree, flush or tied-payload choice may span the groups.
+        """
+        snapshot = self.context.snapshot
+        if (snapshot.stage_graph is not None or snapshot.plan.subplans or node.phase != "undefined"
+                or not node.keys or node.has_floating_keys(self.context.schemas[node.input])):
+            return ()
+        deviations = [t for t in node.aggregates if t.function == "stddev_samp"]
+        if (len(deviations) != 1 or not integral_deviation_input(deviations[0])
+                or any(t.function != "stddev_samp" and not integral_average_input(t, allow_distinct=True)
+                       for t in node.aggregates)):
+            return ()
+        return tuple(k for k in node.keys if self.context.schemas[node.input][k].type in INTEGER_TYPES)
+
     def floating_family(self, node: Aggregate, source: RelationFamily) -> RelationFamily:
         """Share visitation and flush epochs within each aggregate arm.
 
@@ -208,7 +227,8 @@ class AggregateEvaluator:
             source = map_family(source, lambda r: Relation(r.columns, r.rows))
         original = source
         if not self._only_extremum_choices(node):
-            source = visitation_family(source, self.scalar.script, f"{self.choice_scope}:visit:{node.id}")
+            source = visitation_family(source, self.scalar.script, f"{self.choice_scope}:visit:{node.id}",
+                                       independent_keys=self._independent_groups(node))
         return RelationFamily(tuple(self._floating_outcome(node, visit, raw.relation)
                                     for visit, raw in zip(source.outcomes, original.outcomes, strict=True)))
 

@@ -3633,7 +3633,20 @@ uses the schedule of its own group. Integer range bounds never apply
 to these payloads.
 
 The [row evaluator](rbo_verifier/aggregate_evaluation.py) uses one visitation for
-the ordinary reductions in a group operation. Each [average](rbo_verifier/aggregate.py)
+the ordinary reductions in a group operation. For a logical integer
+`STDDEV_SAMP` with only compact integer means alongside it, a literal
+integer grouping field may separate the input bag into small blocks.
+Every group belongs to one block. The [visit encoder](rbo_verifier/sorting.py)
+permutes whole rows within each block. Any input order induces such
+subsequences and any tuple of subsequences can occur together by
+concatenating them. The fold sees the same rows in the same relative
+order. The compact means and their domain checks depend only on each
+group's multiset. The result is a bag. This check excludes sequences,
+flushes, independent deviation visits and shared reduction trees.
+The [test](ut/test_sort.py) compares the reachable tuples of visits
+with exhaustive permutations of the full input.
+
+Each [average](rbo_verifier/aggregate.py)
 starts from the slots in its visit. A nonmember or NULL contributes
 an absent state. Combining an absent state with a present one copies
 the present payload exactly, preserving a lone negative zero. Two

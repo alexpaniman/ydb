@@ -312,10 +312,45 @@ def _small_visit(source: Outcome, script: smt.Script, decision: str) -> Outcome:
     return replace(source, relation=result, choices=merge_choices(source.choices, tuple(choices)))
 
 
+def _group_visits(source: Outcome, script: smt.Script, decision: str, keys: tuple[str, ...]) -> Outcome | None:
+    """Keep all orders inside blocks separated by literal integer group keys.
+
+    Each permutation restricts to a permutation of each block. Conversely
+    concatenating any such permutations realizes all those subsequences
+    in one visit. Only the aggregate knows when this is sufficient.
+    """
+    relation = source.relation
+    if (relation.sequence or relation.ordinals is not None or len(relation.rows) < 2
+            or any(row.present != smt.TRUE for row in relation.rows)):
+        return None
+    fixed = tuple(k for k in keys if all(
+        row.values[k].is_null == smt.FALSE and row.values[k].value.operation == "int" for row in relation.rows))
+    if not fixed:
+        return None
+    blocks = {}
+    for row in relation.rows:
+        blocks.setdefault(tuple(row.values[k].value.atom for k in fixed), []).append(row)
+    if len(blocks) == 1 or any(len(rows) > 1 and len(rows) not in _VISIT_COMPARATORS for rows in blocks.values()):
+        return None
+    visits, choices = [], []
+    for i, rows in enumerate(blocks.values()):
+        if len(rows) == 1:
+            visits.extend(rows)
+            continue
+        block = replace(source, relation=replace(relation, rows=tuple(rows)), choices=())
+        visit = _small_visit(block, script, f"{decision}:block:{i}")
+        visits.extend(visit.relation.rows)
+        choices.extend(visit.choices)
+    result = replace(relation, rows=tuple(visits), sequence=True, order=(), present_prefix=True)
+    return replace(source, relation=result, choices=merge_choices(source.choices, tuple(choices)))
+
+
 def visitation_family(
     source: RelationFamily,
     script: smt.Script,
     decision: str,
+    *,
+    independent_keys: tuple[str, ...] = (),
 ) -> RelationFamily:
     """Materialize one shared aggregate input order, including physical state.
 
@@ -329,6 +364,10 @@ def visitation_family(
     payload_cells = sum(sort_network_rows.network_payload_cells(outcome.relation) for outcome in source.outcomes)
     if comparisons > construction.MAX_SORT_NETWORK_COMPARATORS or payload_cells > construction.MAX_SORT_NETWORK_PAYLOAD_CELLS:
         raise RelationError("aggregate visitation exceeds sorting-network construction audit bounds")
+    if independent_keys and len(source.outcomes) == 1:
+        visit = _group_visits(source.outcomes[0], script, decision, independent_keys)
+        if visit is not None:
+            return RelationFamily((visit,))
     if not source.sequence and all(live_row_count(o.relation) in _VISIT_COMPARATORS for o in source.outcomes):
         return RelationFamily(tuple(_small_visit(o, script, f"{decision}:{i}") for i, o in enumerate(source.outcomes)))
     return sort_network_rows.network_family(source, (), script, decision, preserve_input_order=source.sequence)
