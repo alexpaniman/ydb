@@ -146,8 +146,10 @@ class ObservationTest(unittest.TestCase):
                 self.assertEqual(mismatch.counterexample, expected, case)
                 flags = mismatch.witness_errors or (smt.FALSE, smt.FALSE)
                 for flag, failing, succeeding in zip(flags, (a, b), (b, a), strict=True):
+                    # The diagnostic describes the two whole languages
+                    # independently of which form of agreement we ask for.
                     forced = failing == {"error"} and bool(succeeding) and "error" not in succeeding
-                    self.assertEqual(flag, smt.bool_value(forced and not universal), case)
+                    self.assertEqual(flag, smt.bool_value(forced), case)
                 for branches in (mismatch.branches, mismatch.preferred_branches):
                     if branches is not None:
                         self.assertEqual(smt.or_(*(branch.predicate for branch in branches)), expected, case)
