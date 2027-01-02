@@ -14,6 +14,7 @@ TEST_SRCS(
     test_checked_concat.py
     test_cli_budget.py
     test_companion_groups.py
+    test_deviation_samples.py
     test_double_average.py
     test_double_distinct.py
     test_double_reduction.py

@@ -10,6 +10,7 @@ from collections import defaultdict
 
 from .bounds import RowBound, default_rows
 from .deadline import ConstructionTimeout, DeadlineUnavailable, construction_deadline
+from .deviation_samples import deviation_inputs
 from .errors import VerificationError
 from .ir import Aggregate, Join, Scan, Snapshot
 from .lookup_inputs import Field, Inputs, collect
@@ -170,20 +171,24 @@ def _duplicate_inputs(inputs: Inputs, metric: Field, *, mean: bool):
             yield {**data, fact: repeat(fact, reference, data[name][0][key], 2)}
 
 
-def has_duplicate_probe(snapshot, bound: RowBound) -> bool:
-    """Two equal values affect counts and sums. A mean needs a third row."""
+def has_aggregate_probe(snapshot, bound: RowBound) -> bool:
+    """Some groups need repeated facts even when every table is scanned once."""
     rows = default_rows(bound)
     return (rows >= 2 and isinstance(snapshot, Snapshot)
-            and any(t.distinct and (t.function in ("sum", "count") or (t.function == "avg" and rows >= 3))
+            and any(t.function == "stddev_samp" or
+                    (t.distinct and (t.function in ("sum", "count") or (t.function == "avg" and rows >= 3)))
                     for n in snapshot.plan.nodes if isinstance(n, Aggregate) for t in n.aggregates))
 
 
 def _suggest(snapshot, other, bound, changed_keys):
     reads = [s.table for s in snapshot.plan.nodes if isinstance(s, Scan)]
-    if not has_duplicate_probe(snapshot, bound) and not 2 <= len(set(reads)) < len(reads):
+    if not has_aggregate_probe(snapshot, bound) and not 2 <= len(set(reads)) < len(reads):
         return
     inputs = collect(snapshot)
     changed = {inputs.sources[c] for c in changed_keys if c in inputs.sources}
+    for data in deviation_inputs(snapshot, other, inputs, changed):
+        if sample := inputs.sample(bound, data):
+            yield sample
     for function, metric in sorted(inputs.distinct):
         if function == "avg" and default_rows(bound) < 3:
             continue

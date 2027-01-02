@@ -1120,7 +1120,8 @@ distinguish two filters that compare these results with zero.
   0 and 4 respectively. Every other sampled conversion, addition,
   subtraction, product, quotient and remainder with a finite result is
   exact. Nonzero divisors are powers of two apart from `6 / 3` and `3 / 3`. Finite square root inputs
-  are +0, 1 and 4. Cancellation gives +0 under round-to-nearest.
+  for this basic table are +0, 1 and 4. Cancellation gives +0 under
+  round-to-nearest.
 * For a Double mean, adding a key to DISTINCT can admit duplicate copies
   of a value. With only two equal inputs the exact mean can stay the same.
   The search tries `1, 1, 4`. The sample covers both orders of `1 + 5`,
@@ -1155,6 +1156,20 @@ distinguish two filters that compare these results with zero.
   Dividing that result by the mean preserves its bits. The [group
   test](ut/test_integral_variance.py) changes a threshold from 1.5 to 3
   and rechecks the difference on a fresh four-row model.
+
+  A second pair tests `> 1` against `>= 1`. For `p = 131836323` and
+  `q = 93222358` the readings `p − q` and `p + q` have mean `p`.
+  Both visit orders and the merge give sample variance `2q² = p² − 1`
+  exactly. The square root rounds to `p`, so the binary64 coefficient
+  is exactly one even though its real value is smaller. These extra
+  ground equations apply only during witness replay.
+
+  When groups come from a [lookup](rbo_verifier/deviation_samples.py),
+  the search can supply two different lookup keys with one common group
+  label. It tries reusing one group, missing a reference or giving two
+  groups different secondary keys. It can also try both groups with
+  different coefficients. Column lineage here is a hint. Every proposed
+  database still has to satisfy the original constraints and replay.
 * Floor, ceiling and truncation preserve both zeros, 1, 2 and 4. The
   fractional samples ±0.5 and ±1.5 distinguish all three functions.
   At −0.5, floor returns −1 while ceiling and truncation return −0.

@@ -1,0 +1,106 @@
+"""Look up two groups of measurements and replay the resulting examples."""
+
+from dataclasses import replace
+import unittest
+
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, floating
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.floating_replay import DEVIATION_PAIR, UNIT_COEFFICIENT_PAIR
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
+    Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
+    Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table, UniqueKey, VarianceStateType,
+)
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_samples
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import replay_transformation_input
+from .test_join import SOLVER
+
+
+_TRUE = Expr("literal", result_type="Bool", value=True, nullable=False)
+
+
+def _col(name):
+    return Expr("column", column=name)
+
+
+def _pair(change):
+    def keyed(name, key, *columns):
+        fields = tuple(Column(k, "Int32", False) for k in (key, *columns))
+        return Table(name, fields, (UniqueKey((key,), False),), primary_key=(key,))
+
+    readings = keyed("readings", "point", "device")
+    readings = replace(readings, columns=(*readings.columns, Column("v", "Int64", True)))
+    tables = (readings, keyed("points", "id", "period", "year"), keyed("devices", "unit"))
+    nodes = [Scan(t.name, t.name, tuple(ScanColumn(c.name, c.name) for c in t.columns), None, None) for t in tables]
+
+    def equal(name, value):
+        literal = Expr("literal", result_type="Int32", value=value, nullable=False)
+        return Expr("eq", (_col(name), literal))
+
+    nodes.extend((
+        Filter("where", "points", equal("year", 2001)),
+        Join("time", "readings", "where", "inner", (JoinKey("point", "id"),), _TRUE),
+        Join("source", "time", "devices", "inner", (JoinKey("device", "unit"),), _TRUE),
+    ))
+    deviation = AggregateTrait("v", "stddev_samp", "s", "Double", True, False, False, VarianceStateType("Int64", True))
+    mean = AggregateTrait("v", "avg", "m", "Double", True, False, False, INTEGRAL_DOUBLE_AVERAGE_STATE)
+    nodes.append(Aggregate("stats", "source", ("period", "unit"), (deviation, mean), "undefined", False))
+    ratio = Expr("div", (_col("s"), _col("m")), result_type="Double", nullable=True)
+    one = Expr("literal", result_type="Double", value=floating.exact_bits(1.).atom, nullable=False)
+    nodes.append(Filter("cut", "stats", Expr("gt", (ratio, one))))
+    for side, period in (("l", 8), ("r", 13)):
+        columns = tuple(Projection(side + k, _col(k)) for k in ("period", "unit", "m"))
+        nodes.append(Project(side, "cut", columns, False))
+        nodes.append(Filter(side + "f", side, equal(side + "period", period)))
+    nodes.append(Join("pair", "lf", "rf", "inner", (JoinKey("lunit", "runit"),), _TRUE))
+    plan = Plan(tuple(nodes), "pair", ("lm", "rm"), ())
+    base = Snapshot(tables, plan, semantic_mode=BINARY64_SEMANTIC_MODE)
+
+    def edit(n):
+        if n.id != change:
+            return n
+        if n.id == "cut":
+            return replace(n, predicate=replace(n.predicate, kind="gte"))
+        return replace(n, predicate=_TRUE) if isinstance(n, Filter) else replace(n, keys=())
+
+    return base, replace(base, plan=replace(plan, nodes=tuple(map(edit, nodes))))
+
+
+class DeviationSamplesTest(unittest.TestCase):
+    def test_group_labels_do_not_need_repeated_scans(self):
+        for change, labels in (("lf", [13, 13]), ("rf", [8, 8]), ("time", [8, 13])):
+            with self.subTest(change=change):
+                pair = _pair(change)
+                self.assertFalse(list(lookup_samples(pair, TableRowBounds(2, {"points": 1}))))
+                sample = next(lookup_samples(pair, 2))
+                self.assertEqual([r["period"] for r in sample.tables["points"]], labels)
+                self.assertEqual([r["v"] for r in sample.tables["readings"]], list(DEVIATION_PAIR))
+                if SOLVER:
+                    checked = replay_transformation_input(*pair, sample.bound, SOLVER, sample.tables,
+                                                          observation_snapshot=pair[0], timeout_ms=10000)
+                    self.assertEqual(checked.status, "COUNTEREXAMPLE", checked.reason)
+
+    def test_changed_keys_select_distinct_inputs(self):
+        for change, expected in (("pair", [1, 1, 2, 2]), ("source", [2] * 4), ("where", [1] * 4)):
+            with self.subTest(change=change):
+                pair = _pair(change)
+                sample = next(lookup_samples(pair, 4))
+                self.assertEqual([r["device"] for r in sample.tables["readings"]], expected)
+                self.assertEqual([r["unit"] for r in sample.tables["devices"]], [1, 2] if change == "pair" else [1])
+                self.assertEqual({r["year"] for r in sample.tables["points"]}, {2002 if change == "where" else 2001})
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_rounded_coefficient_is_equal_on_both_visits_and_merge(self):
+        a, b = _pair("cut")
+        self.assertFalse(list(lookup_samples((a, b), 3)))
+        sample = next(lookup_samples((a, b), 4))
+        self.assertEqual([r["v"] for r in sample.tables["readings"]], [*DEVIATION_PAIR, *UNIT_COEFFICIENT_PAIR])
+        options = ["a", "b", "--observation", "o", "--diagnostic-transformation-pair",
+                   "--solver", str(SOLVER), "--rows", str(10**18), "--timeout-ms", "24000"]
+        code, result = cli.run(options, native_loader=lambda path: (b if path.name == "b" else a, path.name))
+        self.assertEqual((code, result["status"]), (1, "COUNTEREXAMPLE"), result)
+        self.assertEqual(result["witness_method"], "binary64_ground_replay")
+        self.assertEqual(result["witness_row_bound"], 4)
+        self.assertEqual(result["witness"], sample.tables)
+        check = replay_transformation_input(b, a, sample.bound, SOLVER, sample.tables,
+                                            observation_snapshot=a, timeout_ms=10000)
+        self.assertEqual(check.status, "COUNTEREXAMPLE", check.reason)

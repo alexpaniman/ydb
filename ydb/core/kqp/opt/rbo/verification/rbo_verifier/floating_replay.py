@@ -8,9 +8,11 @@ proof uses this module to restrict the primitive functions.
 from . import smt
 from .floating import Binary64, INTEGER_PRECISION_LIMIT, Primitives, ZERO, exact_bits, is_nan
 from .integral_variance import rounded_sqrt
+from .types import integer_bounds
 
 
 DEVIATION_PAIR = (-1, 3)
+UNIT_COEFFICIENT_PAIR = (38_613_965, 225_058_681)
 INTEGERS = (0, 1, 2, 4)
 OPERANDS = (*INTEGERS, 0.5)
 FRACTIONS = (-1.5, -0.5, 0.5, 1.5)
@@ -18,39 +20,48 @@ ROUNDING_RESULTS = {"floor": (-2, -1, 0, 1), "ceil": (-1, -0.0, 1, 2), "trunc": 
 
 
 def _deviation_pair_facts(functions: dict[str, smt.Function]) -> smt.Term:
-    """Calls for both orders of (-1, 3), including a merge of two singletons.
+    """Calls for both orders and the merge of two singletons.
 
-    The mean is 1, the sum of squared deviations is 8 and the sample
-    divisor is 1. Only the square root needs rounding. Keep the final
-    division by the mean explicit for a coefficient of variation.
+    Both pairs have exact sums, differences and squared differences.
+    The second uses p = 131836323, q = 93222358, p² - 2q² = 1.
+    Its mean p and correctly rounded sqrt(2q²) coincide. The final
+    division is therefore exact, as is division by the first mean (1).
     """
     if not {"add", "sub", "mul", "div", "sqrt"} <= functions.keys():
         return smt.TRUE
     facts = []
-    for name, function in functions.items():
-        if name.startswith("from_Int"):
-            for value in DEVIATION_PAIR:
-                facts.append(smt.eq(function(smt.int_value(value)), exact_bits(value)))
 
     def check(op, result, *values):
         call = functions[op](*(exact_bits(v) for v in values))
         facts.append(smt.eq(call, exact_bits(result)))
 
-    for a, b in (DEVIATION_PAIR, DEVIATION_PAIR[::-1]):
-        delta = b - a
-        check("sub", delta, b, a)
-        check("div", delta // 2, delta, 2)
-        check("add", 1, a, delta // 2)
-        check("mul", 16, delta, delta)
-        check("mul", a, a, 1)
-        check("add", 2, a, b)
-    check("mul", 16, 16, 1)
-    check("div", 8, 16, 2)
-    check("add", 8, 0, 8)
-    check("div", 8, 8, 1)
-    root = rounded_sqrt(8.)
-    check("sqrt", root, 8)
-    check("div", root, root, 1)
+    for pair in (DEVIATION_PAIR, UNIT_COEFFICIENT_PAIR):
+        total = sum(pair)
+        mean = total // 2
+        square = (pair[1] - pair[0])**2
+        m2 = square // 2
+        for name, function in functions.items():
+            if name.startswith("from_Int"):
+                low, high = integer_bounds(name.removeprefix("from_"))
+                for value in (*pair, total):
+                    if low <= value < high:
+                        facts.append(smt.eq(function(smt.int_value(value)), exact_bits(value)))
+        for a, b in (pair, pair[::-1]):
+            delta = b - a
+            check("sub", delta, b, a)
+            check("div", delta // 2, delta, 2)
+            check("add", mean, a, delta // 2)
+            check("mul", square, delta, delta)
+            check("mul", a, a, 1)
+            check("add", total, a, b)
+        check("div", mean, total, 2)
+        check("mul", square, square, 1)
+        check("div", m2, square, 2)
+        check("add", m2, 0, m2)
+        check("div", m2, m2, 1)
+        root = rounded_sqrt(float(m2))
+        check("sqrt", root, m2)
+        check("div", root / mean, root, mean)
     return smt.and_(*facts)
 
 

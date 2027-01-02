@@ -263,10 +263,10 @@ def _early_search(request: _Comparison, solver_ms: int) -> _EarlySearch | None:
     if solver_ms < 1000 or request.options.solver is None:
         return None
     if request.pair_diagnostics and not request.boundaries:
-        from .lookup_samples import has_duplicate_probe
+        from .lookup_samples import has_aggregate_probe
         from .row_samples import join_sample
         sample = join_sample(request.pair, request.bound)
-        if sample is not None or any(has_duplicate_probe(s, request.bound) for s in request.pair):
+        if sample is not None or any(has_aggregate_probe(s, request.bound) for s in request.pair):
             return _EarlySearch(sample, concrete=True)
         return None
     if not (request.native and request.physical):

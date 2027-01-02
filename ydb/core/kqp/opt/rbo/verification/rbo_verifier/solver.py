@@ -148,7 +148,10 @@ class _ComparisonSolver:
             kind = replay.SearchKind.INTEGER_MEAN
         else:
             return None
-        if hint is None or not (budget := self.budget.share(2, 6800)):
+        # With pinned measurements this is already the requested replay.
+        # Reserve a separate half for unrestricted input discovery only.
+        parts = 1 if problem.script.restricted and kind is replay.SearchKind.DEVIATION else 2
+        if hint is None or not (budget := self.budget.share(parts, 6800)):
             return None
         suggestion = replay.Suggestion(kind, hint)
         return replay.confirm_witness(problem, self.solver, self.requested, budget, suggestion=suggestion)

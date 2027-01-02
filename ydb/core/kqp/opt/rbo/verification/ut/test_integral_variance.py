@@ -5,7 +5,7 @@ from itertools import combinations
 import math
 import unittest
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, floating, moment_inputs, smt
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, floating, floating_replay, moment_inputs, smt
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.analysis import ValidatedPlan
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.conditional_proofs import verify_logical_inputs
@@ -136,6 +136,26 @@ class DistinctDeviationTest(unittest.TestCase):
 
 
 class IntegralVarianceTest(unittest.TestCase):
+    def test_exact_inputs_to_ground_deviation_equations(self):
+        for pair in (floating_replay.DEVIATION_PAIR, floating_replay.UNIT_COEFFICIENT_PAIR):
+            low, high = pair
+            delta = high - low
+            total = high + low
+            self.assertEqual((total % 2, delta % 2), (0, 0))
+            for value in (*pair, total, delta, delta**2):
+                self.assertEqual(float(value), value)
+            mean = total // 2
+            m2 = delta**2 // 2
+            root = rounded_sqrt(float(m2))
+            if pair == floating_replay.DEVIATION_PAIR:
+                self.assertEqual(mean, 1)
+                self.assertEqual(root, math.sqrt(8.))
+            else:
+                self.assertEqual(mean**2 - m2, 1)
+                self.assertEqual(root, mean)
+            for order in (pair, pair[::-1]):
+                self.assertEqual(sequential_sample_deviation(order), root)
+
     @unittest.skipUnless(SOLVER, "requires Z3")
     def test_paired_groups_expose_a_changed_coefficient_filter(self):
         base = _distinct_deviation()
