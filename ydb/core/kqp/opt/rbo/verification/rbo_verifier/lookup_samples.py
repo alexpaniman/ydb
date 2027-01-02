@@ -138,6 +138,21 @@ def _extra_lookup(inputs: Inputs, data, facts, changed, *, reference_key=False):
             yield {**extra, fact: [*rows, row]}
 
 
+def _linked_copies(inputs: Inputs, base, field: Field, rows, *, fixed=None):
+    """Vary a key and copy each neighboring row needed to keep its match."""
+    name, key = field
+    varying = defaultdict(set)
+    for other, column in inputs.links.get(field, ()):
+        if other != fixed:
+            varying[other].add(column)
+    data = {n: [row] for n, row in base.items()}
+    data[name] = [{**row, key: i} for i, row in enumerate(rows, 1)]
+    for other, columns in varying.items():
+        fields = inputs.hidden_keys(inputs.tables[other]) | columns
+        data[other] = [{**base[other], **{k: i for k in fields}} for i in range(1, len(rows) + 1)]
+    return data
+
+
 def _duplicate_inputs(inputs: Inputs, metric: Field, *, mean: bool):
     """Repeat one value. A mean needs another value with a lower frequency.
 
@@ -162,7 +177,16 @@ def _duplicate_inputs(inputs: Inputs, metric: Field, *, mean: bool):
     if not target.primary_key or inputs.hidden_keys(target):
         yield {**data, name: repeat(name, column, value, 4 * value if mean else None)}
         return
-    if len(target.primary_key) != 1 or (mean and column in target.primary_key):
+    if len(target.primary_key) > 1:
+        # Try the least connected component first. This can keep all
+        # lookup dimensions and group keys fixed, even when two fact
+        # tables must agree on every part of the key.
+        rows = repeat(name, column, value, 4 * value if mean else None)
+        keys = ((name, k) for k in target.primary_key if k != column and type(base[name][k]) is int)
+        for field in sorted(keys, key=lambda x: len(inputs.links.get(x, ()))):
+            yield _linked_copies(inputs, base, field, rows)
+        return
+    if mean and column in target.primary_key:
         return
     key, = target.primary_key
     if mean:
@@ -188,31 +212,23 @@ def _equal_mean_inputs(inputs: Inputs, metric: Field):
     base[name][column] = REPEATED_MEAN_INPUT
     one = {n: [row] for n, row in base.items()}
 
-    def copies(table, fields):
-        varying = inputs.hidden_keys(inputs.tables[table]) | fields
+    def copies(table):
+        varying = inputs.hidden_keys(inputs.tables[table])
         return [{**base[table], **{k: i for k in varying}} for i in (1, 2, 3)]
 
     if not source.primary_key or inputs.hidden_keys(source):
-        yield {**one, name: copies(name, set())}
+        yield {**one, name: copies(name)}
         return
     if len(source.primary_key) != 1:
         return
     for fact, reference in sorted(inputs.links.get((name, source.primary_key[0]), ())):
         table = inputs.tables[fact]
         if not table.primary_key or inputs.hidden_keys(table):
-            yield {**one, fact: copies(fact, set())}
+            yield {**one, fact: copies(fact)}
             continue
         if len(table.primary_key) != 1 or table.primary_key[0] == reference:
             continue
-        key = table.primary_key[0]
-        data = {**one, fact: copies(fact, {key})}
-        neighbors = defaultdict(set)
-        for other, field in inputs.links.get((fact, key), ()):
-            if other != name:
-                neighbors[other].add(field)
-        for other, fields in neighbors.items():
-            data[other] = copies(other, fields)
-        yield data
+        yield _linked_copies(inputs, base, (fact, table.primary_key[0]), [base[fact]] * 3, fixed=name)
 
 
 def _repeated_metric(snapshot, rows):

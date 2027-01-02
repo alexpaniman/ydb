@@ -101,6 +101,31 @@ def _means(metric):
 
 
 class LookupSamplesTest(unittest.TestCase):
+    def test_repeated_facts_linked_by_a_visible_composite_key(self):
+        def linked(snapshot):
+            regions, quotes = snapshot.tables
+            keys = ("region", "id")
+            quotes = replace(quotes, unique_keys=(UniqueKey(keys, False),), primary_key=keys)
+            orders = replace(quotes, name="orders", columns=quotes.columns[:2])
+            r, q, allowed, link, group = snapshot.plan.nodes
+            q = replace(q, columns=(*q.columns, ScanColumn("id", "qid")))
+            records = Scan("o", "orders", (ScanColumn("id", "oid"), ScanColumn("region", "rid")), None, None)
+            paired = Join("pairs", link.id, records.id, "inner",
+                          (JoinKey("region", "rid"), JoinKey("qid", "oid")), _TRUE)
+            nodes = (r, q, allowed, link, records, paired, replace(group, input=paired.id, keys=("region",)))
+            return Snapshot((regions, quotes, orders), replace(snapshot.plan, nodes=nodes))
+
+        a, b = map(linked, _means("bid"))
+        sample = next(lookup_samples((a, b), 3))
+        for name in ("orders", "quotes"):
+            self.assertEqual([(r["region"], r["id"]) for r in sample.tables[name]], [(1, 1), (1, 2), (1, 3)])
+        self.assertEqual([r["amount"] for r in sample.tables["quotes"]], [100, 100, 400])
+        self.assertEqual(len(sample.tables["regions"]), 1)
+        self.assertFalse(list(lookup_samples((a, b), TableRowBounds(3, {"orders": 2}))))
+        if SOLVER:
+            result = replay_transformation_input(a, b, sample.bound, SOLVER, sample.tables, observation_snapshot=a)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+
     def test_repeat_a_single_lookup_value_behind_an_existence_test(self):
         def keyed(snapshot):
             regions, quotes = snapshot.tables
