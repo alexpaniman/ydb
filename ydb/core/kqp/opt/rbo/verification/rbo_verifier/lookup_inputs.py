@@ -55,20 +55,27 @@ def _assignments(expr, sources):
 
 
 def _range(test, sources, tables):
-    """Suggest a value inside an integer filter, including a reversed comparison."""
+    """Suggest a stored integer or scaled Decimal inside a literal filter."""
     if test.kind not in ("lt", "lte", "gt", "gte"):
         return None
     test = integer_cut(test)
     left, right = test.args
     reverse = left.kind == "literal"
     key, value = (right, left) if reverse else (left, right)
-    if (key.kind != "column" or key.column not in sources or value.kind != "literal"
-            or value.result_type not in INTEGER_TYPES or type(value.value) is not int):
+    if key.kind != "column" or key.column not in sources or value.kind != "literal":
         return None
     name, column = sources[key.column]
     dtype = tables[name].column_map()[column].type
-    if dtype in INTEGER_TYPES:
+    if dtype in INTEGER_TYPES and value.result_type in INTEGER_TYPES and type(value.value) is int:
         return (name, column), integer_comparison_interval(dtype, test.kind, value.value, reverse=reverse)
+    if (dtype == value.result_type and isinstance(value.value, decimal.Literal)
+            and value.value.kind == decimal.FINITE and (number := decimal.parse_type(dtype))):
+        end = 10**number.precision
+        if (test.kind in {"gt", "gte"}) != reverse:
+            bounds = (value.value.scaled + (test.kind in {"gt", "lt"}), end)
+        else:
+            bounds = (1 - end, value.value.scaled + (test.kind in {"gte", "lte"}))
+        return (name, column), bounds
     return None
 
 
@@ -151,6 +158,10 @@ def collect(snapshot: Snapshot) -> Inputs:
                 value = item.expression
                 if value.kind == "cast_decimal":
                     value = value.args[0]
+                if (value.kind == "if_present" and value.args[1].kind == "bound"
+                        and value.args[1].depth == 0):
+                    # A present stored value passes through COALESCE unchanged.
+                    value = value.args[0]
                 if value.kind == "column" and value.column in sources:
                     sources[item.output] = sources[value.column]
         elif isinstance(node, (Join, MarkJoin)):
@@ -177,5 +188,7 @@ def collect(snapshot: Snapshot) -> Inputs:
                     distinct.add((trait.function, sources[trait.input]))
     for field, (low, high) in ranges.items():
         if low < high:
-            literals.setdefault(field, max(low, min(1, high - 1)))
+            table, column = field
+            start = unit(tables[table].column_map()[column])
+            literals.setdefault(field, max(low, min(start, high - 1)))
     return Inputs(tables, visible, links, reads, sources, tests, literals, metrics, distinct)

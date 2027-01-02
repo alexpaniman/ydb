@@ -4,11 +4,12 @@ from dataclasses import replace
 import unittest
 from unittest import mock
 
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, smt_process
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier import cli, decimal, smt_process
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, AverageStateType, BINARY64_SEMANTIC_MODE, Column, Expr, Filter,
-    INTEGRAL_DOUBLE_AVERAGE_STATE, Join, JoinKey, MarkJoin, Plan, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UniqueKey,
+    INTEGRAL_DOUBLE_AVERAGE_STATE, Join, JoinKey, MarkJoin, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort,
+    SortOrder, Table, UniqueKey,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_difference, lookup_samples
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import replay_transformation_input
@@ -101,6 +102,34 @@ def _means(metric):
 
 
 class LookupSamplesTest(unittest.TestCase):
+    def test_scaled_filters_and_nullable_amount_at_a_duplicate_sensitive_group(self):
+        def guarded(snapshot):
+            r, q, allowed, link, group = snapshot.plan.nodes
+            price = Expr("column", column="price")
+            dtype = "Decimal(7,2)"
+
+            def number(value):
+                return Expr("literal", result_type=dtype, value=decimal.Literal(decimal.FINITE, value), nullable=False)
+
+            # Only one stored price satisfies both filters.
+            low = Expr("lt", (number(1000000), price))
+            high = Expr("lte", (price, number(1000001)))
+            active = replace(allowed, predicate=Expr("and", (low, high)))
+            bid = Expr("if_present", (Expr("column", column="bid"), Expr("bound", depth=0), number(0)),
+                       result_type=dtype, nullable=False)
+            fill = Project("fill", link.id, (Projection("value", bid),), False)
+            mean, = group.aggregates
+            mean = replace(mean, input="value", state=replace(mean.state, nullable=False))
+            group = replace(group, input=fill.id, aggregates=(mean,))
+            return replace(snapshot, plan=replace(snapshot.plan, nodes=(r, q, active, link, fill, group)))
+
+        a, b = map(guarded, _means("bid"))
+        sample = next(lookup_samples((a, b), 3))
+        self.assertEqual(sample.tables["regions"][0]["amount"], 1000001)
+        if SOLVER:
+            result = replay_transformation_input(a, b, sample.bound, SOLVER, sample.tables, observation_snapshot=a)
+            self.assertEqual(result.status, "COUNTEREXAMPLE", result.reason)
+
     def test_repeated_facts_linked_by_a_visible_composite_key(self):
         def linked(snapshot):
             regions, quotes = snapshot.tables
