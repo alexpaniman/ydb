@@ -15,6 +15,7 @@ from .integral_average import integral_average_input
 from .integral_variance import integral_deviation_input
 from .ir import Aggregate, BINARY64_SEMANTIC_MODE, Filter, Join, SnapshotError
 from .join_padding import consumers, join_inputs
+from .join_traversal import same_matched_visits
 from .logical_algebra import input_cardinality_bound
 from .predicate_facts import required_by_filter, required_for_value
 from .projection_congruence import projection_match
@@ -78,32 +79,34 @@ def _hidden_group(context: AnalyzedPlan, group: Aggregate, link: Join, bound: Ro
                 padding=padded, null_keys=tuple(sorted(keys)), maximum_rows=maximum)
 
 
-def _padding_sites(context: AnalyzedPlan, group: Aggregate, bound: RowBound, requirements):
+def _padding_sites(context: AnalyzedPlan, group: Aggregate, bound: RowBound, requirements, any_permutation):
     """Find a private join whose misses disappear before or after grouping."""
     root = context.nodes[group.input]
-    if (not isinstance(root, Join) or group.phase != "undefined" or not group.keys
+    if (not isinstance(root, (Filter, Join)) or group.phase != "undefined" or not group.keys
             or group.distinct_all or group.has_floating_keys(context.schemas[group.input])):
         return
-    if root.kind in {"left", "right"}:
+    if isinstance(root, Join) and root.kind in {"left", "right"}:
         if check := _hidden_group(context, group, root, bound):
             yield root, check
         return
 
-    # A logical deviation reads an arbitrary permutation of the join bag.
-    # Match the entire permutation, including shared lanes. The traversal
-    # used to build the bag need not agree. Exclude all partial inputs:
-    # an extra pair can cause an otherwise unused sibling to be read.
-    if (not any(integral_deviation_input(t) for t in group.aggregates)
-            or not closed_probe_input(root.id, context.nodes, context.subplans_by_consumer,
-                                      allow_outer_joins=True)):
+    # Exclude all partial inputs. An extra pair can cause an otherwise
+    # unused sibling to be read. Match the retained visits separately.
+    if not any_permutation and not any(integral_average_input(t, allow_distinct=True) for t in group.aggregates):
+        return
+    if not closed_probe_input(root.id, context.nodes, context.subplans_by_consumer, allow_outer_joins=True):
         return
     pending = [(group.id, root, frozenset())]
     while pending:
         reader, node, required = pending.pop()
-        if (not isinstance(node, Join) or node.left == node.right
-                or context.parents[node.id] != {reader}):
+        if context.parents[node.id] != {reader}:
             continue
         required = required | requirements.get(node.id, frozenset())
+        if isinstance(node, Filter):
+            pending.append((node.id, context.nodes[node.input], required))
+            continue
+        if not isinstance(node, Join) or node.left == node.right:
+            continue
         normalized, left, right = join_inputs(node, required, context.schemas)
         if node.kind in {"inner", "cross"}:
             pending.append((node.id, context.nodes[node.left], left))
@@ -112,7 +115,8 @@ def _padding_sites(context: AnalyzedPlan, group: Aggregate, bound: RowBound, req
             padded = node.right if node.kind == "left" else node.left
             rejected = required.intersection(context.schemas[padded])
             yield node, step("padding_rejected_before_group", join=node.id, group=group.id,
-                             padding=padded, null_keys=tuple(sorted(rejected)))
+                             padding=padded, null_keys=tuple(sorted(rejected)),
+                             order="any permutation" if any_permutation else "matched visits")
 
 
 def _without_padding(plan: ValidatedPlan, bound: RowBound):
@@ -128,11 +132,17 @@ def _without_padding(plan: ValidatedPlan, bound: RowBound):
     for group in snapshot.plan.nodes:
         if not isinstance(group, Aggregate):
             continue
-        for link, check in _padding_sites(context, group, bound, requirements):
+        any_permutation = any(integral_deviation_input(t) for t in group.aggregates)
+        for link, check in _padding_sites(context, group, bound, requirements, any_permutation):
             nodes = tuple(replace(n, kind="inner") if n.id == link.id else n for n in snapshot.plan.nodes)
             try:
                 inner = ValidatedPlan(replace(snapshot, plan=replace(snapshot.plan, nodes=nodes)))
-            except SnapshotError:
+                # A logical sample deviation can visit any permutation of
+                # this bag, shared with every ordinary companion. Otherwise
+                # compare the original traversal even for an integral mean.
+                if not any_permutation and not same_matched_visits(context, analyze_validated(inner), link):
+                    continue
+            except (SnapshotError, AnalysisError):
                 continue
             # Dropping padding can make a field required. Only unused
             # columns may change type or nullability at the group input.

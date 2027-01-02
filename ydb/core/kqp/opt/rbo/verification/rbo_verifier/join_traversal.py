@@ -8,6 +8,7 @@ right key. With compaction disabled only direct scans can be looked up.
 from enum import Enum, auto
 
 from . import keys
+from .analysis import AnalyzedPlan
 from .cross_schedule import delayed_product, direct_unique_rhs_scan
 from .ir import Aggregate, EmptySource, Filter, Join, OuterBind, Project, Scan, UnionAll
 
@@ -113,3 +114,25 @@ def traversal_changes(context) -> dict[str, VisitChange | None]:
             key = _UNKNOWN
         propagated[name] = key
     return changes
+
+
+def same_matched_visits(outer: AnalyzedPlan, inner: AnalyzedPlan, link: Join) -> bool:
+    """Compare traversal after discarding all unmatched rows of one join.
+
+    The graphs differ only in the kind of this join. A unique lookup
+    interleaves misses with matches in probe order. Removing those misses
+    leaves a LEFT JOIN in left-first order. A compact RIGHT JOIN with
+    interleaved misses visits the right input first. Check every other
+    site too, since the changed join can propagate a different key.
+    """
+    visits = traversal_changes(outer)
+    if None in visits.values():
+        return False
+    if visits.get(link.id) in (VisitChange.INTERLEAVED, VisitChange.INTERLEAVED_WHEN_COMPACT):
+        if link.kind == "left":
+            del visits[link.id]
+        elif link.kind == "right" and visits[link.id] == VisitChange.INTERLEAVED_WHEN_COMPACT:
+            visits[link.id] = VisitChange.RIGHT_FIRST_WHEN_COMPACT
+        else:
+            return False
+    return visits == traversal_changes(inner)

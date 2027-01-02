@@ -17,12 +17,17 @@ from .types import FLOAT, INTEGER_TYPES, integer_bounds
 def required_for_value(expr: Expr) -> frozenset[str]:
     """Which columns must be present for a non-NULL result?
 
-    Every listed operation propagates NULL from every operand. The
-    converse can fail, e.g. integer division by zero. Do not descend
-    into conditionals, default arguments or arbitrary callables.
+    Trace just the operands that propagate NULL. The converse can fail,
+    e.g. integer division by zero. Do not descend into conditionals,
+    default arguments or arbitrary callables.
     """
     if expr.kind == "column":
         return frozenset((expr.column,))
+    if expr.kind in {"not", "in"}:
+        # A nonempty static IN list compares the lookup against each
+        # item. A NULL lookup makes all comparisons UNKNOWN. One match
+        # is sufficient, so no individual list item is required.
+        return required_for_value(expr.args[0])
     if expr.kind in {"add", "sub", "mul", "div", "rem", "cast_double", "cast_float"}:
         return frozenset().union(*(required_for_value(arg) for arg in expr.args))
     return frozenset()
@@ -38,6 +43,8 @@ def required_by_filter(predicate: Expr) -> frozenset[str]:
         return frozenset.intersection(*(required_by_filter(arg) for arg in predicate.args))
     if predicate.kind == "not" and predicate.args[0].kind == "not":
         return required_by_filter(predicate.args[0].args[0])
+    if predicate.kind in {"in", "not"}:
+        return required_for_value(predicate)
     if predicate.kind in {"exists", "eq", "lt", "lte", "gt", "gte"} and not predicate.null_safe:
         return frozenset().union(*(required_for_value(arg) for arg in predicate.args))
     return frozenset()

@@ -126,7 +126,59 @@ def _before_group(*, reverse=False, null_safe=False, shared=False, checked=False
         yield replace(base, tables=tables, plan=Plan(tuple(nodes), group.id, ("device", "s", "m"), ()))
 
 
+def _filtered_average(*, reverse=False, both_unique=False, direct=False, accept_padding=False):
+    """Select matched rows before a mean requiring the original traversal."""
+    base, _ = _pair("time")
+    raw = base.plan.node_map()
+    data, points = base.tables[:2]
+    if both_unique:
+        data = replace(data, primary_key=("point",), unique_keys=(UniqueKey(("point",), False),))
+    for kind in ("inner", "right" if reverse else "left"):
+        nodes = [raw["readings"], raw["points"]]
+        if not direct:
+            nodes.append(raw["where"])
+        lookup = nodes[-1].id
+        if reverse:
+            link = Join("time", lookup, "readings", kind, (JoinKey("id", "point"),), _TRUE)
+        else:
+            link = Join("time", "readings", lookup, kind, (JoinKey("point", "id"),), _TRUE)
+        one = Expr("literal", result_type="Int32", value=1, nullable=False)
+        test = Expr("in", (_col("period"), one, replace(one, value=2)))
+        if accept_padding:
+            test = Expr("or", (test, Expr("exists", (_col("device"),))))
+        keep = Filter("keep", "time", test)
+        group = replace(raw["stats"], input=keep.id, keys=("device",), aggregates=(raw["stats"].aggregates[1],))
+        nodes.extend((link, keep, group))
+        yield replace(base, tables=(data, points), plan=Plan(tuple(nodes), group.id, ("device", "m"), ()))
+
+
 class GroupPaddingTest(unittest.TestCase):
+    def test_strict_filter_discards_interleaved_padding_without_reordering_the_matches(self):
+        for reverse in (False, True):
+            for direct in (False, True):
+                a, b = map(ValidatedPlan, _filtered_average(reverse=reverse, direct=direct))
+                for pair in ((a, b), (b, a)):
+                    result = grouped_padding_match(*pair, 10**18)
+                    self.assertIsNotNone(result)
+                    check, _ = result.check.children
+                    self.assertEqual(dict(check.facts)["null_keys"], ("period",))
+                    self.assertEqual(dict(check.facts)["order"], "matched visits")
+
+    def test_discarding_misses_is_insufficient_when_the_probe_side_changes(self):
+        # The RIGHT join looks up the left key. The INNER join prefers
+        # the right key when both ports are unique.
+        a, b = map(ValidatedPlan, _filtered_average(reverse=True, both_unique=True))
+        self.assertIsNone(grouped_padding_match(a, b, 10**18))
+
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_a_filter_with_an_accepting_disjunct_exposes_padding(self):
+        data = {"readings": [{"point": 1, "device": 1, "v": 1}], "points": []}
+        for reverse in (False, True):
+            a, b = _filtered_average(reverse=reverse, accept_padding=True)
+            self.assertIsNone(grouped_padding_match(ValidatedPlan(a), ValidatedPlan(b), 10**18))
+            checked = replay_transformation_input(a, b, 1, SOLVER, data, observation_snapshot=a)
+            self.assertEqual(checked.status, "COUNTEREXAMPLE", checked.reason)
+
     def test_strict_inner_reader_discards_every_extra_pair_before_reduction(self):
         for reverse in (False, True):
             a, b = map(ValidatedPlan, _before_group(reverse=reverse))
@@ -136,6 +188,7 @@ class GroupPaddingTest(unittest.TestCase):
                 check, _ = proof.check.children
                 self.assertEqual(check.rule, "padding_rejected_before_group")
                 self.assertEqual(dict(check.facts)["null_keys"], ("year",))
+                self.assertEqual(dict(check.facts)["order"], "any permutation")
 
     def test_rejection_requires_private_total_path_and_strict_padded_key(self):
         for change in ({"shared": True}, {"checked": True}, {"null_safe": True}, {"field": "device"}):

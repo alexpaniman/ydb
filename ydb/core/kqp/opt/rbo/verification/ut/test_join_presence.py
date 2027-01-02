@@ -213,6 +213,20 @@ class JoinPresenceTest(unittest.TestCase):
             self.assertNotIn("a", required_by_filter(predicate))
             self.compare(filtered(predicate, False), filtered(predicate, True), status="COUNTEREXAMPLE")
 
+    def test_static_membership_requires_just_the_lookup(self):
+        test = Expr("in", (col("a"), ONE, replace(ONE, value=2)))
+        negative = Expr("not", (test,))
+        either = Expr("or", (test, Expr("lt", (col("a"), ONE))))
+        for predicate in (test, negative, either):
+            self.assertEqual(required_by_filter(predicate), {"a"})
+            self.compare(filtered(predicate, False), filtered(predicate, True), rule="required_join_keys")
+        # The second branch can accept a padded row regardless of a.
+        other = Expr("or", (test, exists("d")))
+        self.assertFalse(required_by_filter(other))
+        self.compare(filtered(other, False), filtered(other, True), status="COUNTEREXAMPLE")
+        self.assertEqual(required_by_filter(Expr("in", (col("a"), ONE, col("d")))), {"a"})
+        self.assertFalse(required_by_filter(Expr("in_parameter", (col("a"),))))
+
     def test_distinct_uses_its_declared_aliases_for_presence(self):
         test = Filter("selected", LEFT.id, exists("a"))
         aliases = tuple(AggregateTrait(x, "distinct", y, "Int64", True, False, False)

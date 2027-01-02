@@ -1340,6 +1340,13 @@ group, every input in the group must give the same answer. A global group
 can exist even on empty input, so it admits no such movement. At an outer
 join only the preserved side retains its original values on a miss.
 
+A static `IN` test with at least one item cannot be TRUE or FALSE
+on a NULL lookup. Every comparison would be UNKNOWN. Both `IN` and
+`NOT IN` therefore require the lookup to be present on a selected row.
+The [presence check](ut/test_join_presence.py) only keeps requirements
+common to every arm of a disjunction. This rule does not cover a list
+parameter, which can be empty.
+
 An integer comparison can use the original operand of a
 [`widen_integral` conversion](rbo_verifier/expression_types.py).
 Validation checks that the target covers every source value and preserves
@@ -2423,8 +2430,8 @@ This keeps every shared schedule and does not assume stable floating
 arithmetic under arbitrary reordering.
 
 There is a second way to preserve the visits. A private path of inner
-joins and products can reject every padded row **before** the group.
-Trace the strict fields from each inner predicate back to its input
+joins, products and filters can reject every padded row **before** the
+group. Trace the strict fields from each filter and inner predicate back to its input
 port. A NULL on any required field is sufficient. Stop at a shared
 operator or any other kind of reader. Require closed, total inputs
 throughout the join tree, including siblings that might otherwise
@@ -2434,6 +2441,15 @@ occurrences in both plans, so pair the complete visit and all
 companions. Check the types of every key and argument at the group
 input, then recheck the full graph. The [NULL-safe control](ut/test_deviation_samples.py)
 returns an extra group on a single padded row.
+
+Without that arbitrary visit, compare [join traversals](rbo_verifier/join_traversal.py)
+in both validated plans. A lookup can interleave misses among the
+matches. Once all misses have been rejected a left join with interleaved
+misses retains left-first order. A right join with interleaved misses
+retains right-first order under compaction. Check the surviving order at
+that join and all other joins, including those using a propagated unique
+key. Two unique ports can make an inner join choose a different probe
+side. In that case this argument stops.
 
 The consumer and intervening predicates must be total and free of
 subquery bindings. A scalar binding could raise an error even on a
