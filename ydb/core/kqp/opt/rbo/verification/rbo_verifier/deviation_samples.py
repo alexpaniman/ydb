@@ -9,8 +9,8 @@ suggestions only. The original plans must refute agreement independently.
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .floating_replay import DEVIATION_PAIR, UNIT_COEFFICIENT_PAIR
-from .ir import Aggregate, Filter, Snapshot
+from .floating_replay import DEVIATION_PAIR, REPEATED_MEASURES, UNIT_COEFFICIENT_PAIR
+from .ir import Aggregate, Filter, Snapshot, Sort
 from .lookup_inputs import Field, Inputs, collect
 from .types import INTEGER_TYPES
 
@@ -49,15 +49,22 @@ def _groups(inputs: Inputs, fact: str):
                     yield _Groups(name, key, ref, label, *sorted(values))
 
 
-def _variants(inputs: Inputs, changed: set[Field], data, fact, lookup):
-    """Miss a secondary lookup, or put the groups under different keys."""
-    for name, key in sorted(changed):
+def _variants(inputs: Inputs, changed: set[Field], ordered: set[Field], data, fact, lookup):
+    """Miss a secondary lookup, split the groups or create two complete pairs."""
+    for name, key in sorted(changed | ordered):
         if name in (fact, lookup) or inputs.tables[name].primary_key != (key,):
             continue
         if data[name][0][key] != 1:
             continue
         for target, ref in sorted(inputs.links.get((name, key), ())):
             if target != fact:
+                continue
+            second = [*data[name], {**data[name][0], key: 2}]
+            if (name, key) in ordered:
+                # One pair is insensitive to the ordering direction.
+                copies = [{**row, ref: 2} for row in data[fact]]
+                yield {**data, fact: [*data[fact], *copies], name: second}
+            if (name, key) not in changed:
                 continue
             if (fact, ref) in changed:
                 # The link into the secondary lookup changed.
@@ -66,10 +73,10 @@ def _variants(inputs: Inputs, changed: set[Field], data, fact, lookup):
                 # A comparison between groups changed. Make both lookups
                 # succeed but give the second group a different key.
                 rows = [{**row, ref: 1 if i < len(DEVIATION_PAIR) else 2} for i, row in enumerate(data[fact])]
-                yield {**data, fact: rows, name: [*data[name], {**data[name][0], key: 2}]}
+                yield {**data, fact: rows, name: second}
 
 
-def _paired(inputs, other, changed, metric, groups: _Groups, filters):
+def _paired(inputs, other, changed, metric, groups: _Groups, filters, ordered):
     fact, measure = metric
     lookup, key, ref, label = groups.lookup, groups.key, groups.reference, groups.label
     base = inputs.defaults()
@@ -88,8 +95,11 @@ def _paired(inputs, other, changed, metric, groups: _Groups, filters):
         yield sample(DEVIATION_PAIR, ())
     if remaining == {last}:
         yield sample((), DEVIATION_PAIR)
+    if ("avg", metric) in inputs.distinct ^ other.distinct:
+        yield sample(REPEATED_MEASURES, DEVIATION_PAIR)
+        yield sample(DEVIATION_PAIR, REPEATED_MEASURES)
     data = sample(DEVIATION_PAIR, DEVIATION_PAIR)
-    yield from _variants(inputs, changed, data, fact, lookup)
+    yield from _variants(inputs, changed, ordered, data, fact, lookup)
     for field, value in sorted(inputs.literals.items()):
         if field[0] == lookup and field[1] != label and type(value) is int and field not in other.literals:
             yield {**data, lookup: [{**row, field[1]: value + 1} for row in data[lookup]]}
@@ -116,10 +126,13 @@ def deviation_inputs(side: Snapshot, peer: Snapshot, inputs: Inputs, changed: se
         return
     other = collect(peer)
     peers = peer.plan.node_map()
-    filters = set()
+    filters, ordered = set(), set()
     for node in side.plan.nodes:
+        match = peers.get(node.id)
+        if isinstance(node, Sort) and isinstance(match, Sort):
+            ordered.update(inputs.sources[k.column] for k in set(node.order) ^ set(match.order)
+                           if k.column in inputs.sources)
         if isinstance(node, Filter):
-            match = peers.get(node.id)
             target = match.predicate.kind if isinstance(match, Filter) else None
             if node.predicate.kind != target:
                 filters.add((node.predicate.kind, target))
@@ -127,4 +140,4 @@ def deviation_inputs(side: Snapshot, peer: Snapshot, inputs: Inputs, changed: se
         name, measure = metric
         if inputs.tables[name].column_map()[measure].type in INTEGER_TYPES:
             for groups in _groups(inputs, name):
-                yield from _paired(inputs, other, changed, metric, groups, filters)
+                yield from _paired(inputs, other, changed, metric, groups, filters, ordered)

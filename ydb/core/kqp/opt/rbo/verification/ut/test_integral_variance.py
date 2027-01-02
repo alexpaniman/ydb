@@ -1,8 +1,10 @@
 """Regression cases for native Welford state updates, merges and finalization."""
 
 from dataclasses import asdict, replace
-from itertools import combinations
+from fractions import Fraction
+from itertools import combinations, permutations
 import math
+import operator
 import unittest
 
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier import average_probe, floating, floating_replay, moment_inputs, smt
@@ -136,6 +138,23 @@ class DistinctDeviationTest(unittest.TestCase):
 
 
 class IntegralVarianceTest(unittest.TestCase):
+    def test_only_square_roots_need_rounding_in_the_deviation_samples(self):
+        arithmetic = {"add": operator.add, "sub": operator.sub, "mul": operator.mul, "div": operator.truediv}
+        for op, *args in floating_replay._deviation_operations():
+            with self.subTest(op=op, args=args):
+                for value in args:
+                    self.assertEqual(value, float(value))
+                if op == "sqrt":
+                    self.assertEqual(rounded_sqrt(*args), math.sqrt(*args))
+                else:
+                    exact = arithmetic[op](*map(Fraction, args))
+                    self.assertEqual(arithmetic[op](*map(float, args)), exact)
+        triple = floating_replay.REPEATED_MEASURES
+        self.assertEqual(sum(triple), 0)
+        self.assertEqual(sum(set(triple)) / len(set(triple)), 1)
+        for order in permutations(triple):
+            self.assertEqual(sequential_sample_deviation(order), math.sqrt(12.))
+
     def test_exact_inputs_to_ground_deviation_equations(self):
         for pair in (floating_replay.DEVIATION_PAIR, floating_replay.UNIT_COEFFICIENT_PAIR):
             low, high = pair

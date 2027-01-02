@@ -1170,6 +1170,14 @@ distinguish two filters that compare these results with zero.
   groups different secondary keys. It can also try both groups with
   different coefficients. Column lineage here is a hint. Every proposed
   database still has to satisfy the original constraints and replay.
+
+  A third sample `−2, −2, 4` gives mean zero, while its distinct values
+  have mean one. The first pair has squared deviation sum 0 or 18.
+  The final update adds 24 or 6 respectively. Every order gives the
+  same final sum 24 and sample variance 12. The [arithmetic tests](ut/test_integral_variance.py)
+  independently check every binary operation for these deviation samples
+  against exact rational arithmetic. A separate sort probe repeats both
+  groups under another key, producing two rows whose order can change.
 * Floor, ceiling and truncation preserve both zeros, 1, 2 and 4. The
   fractional samples ±0.5 and ±1.5 distinguish all three functions.
   At −0.5, floor returns −1 while ceiling and truncation return −0.

@@ -5,6 +5,9 @@ fixed set of equations but cannot supply arbitrary facts. No equivalence
 proof uses this module to restrict the primitive functions.
 """
 
+from itertools import permutations
+from operator import add, mul, sub, truediv
+
 from . import smt
 from .floating import Binary64, INTEGER_PRECISION_LIMIT, Primitives, ZERO, exact_bits, is_nan
 from .integral_variance import rounded_sqrt
@@ -12,6 +15,7 @@ from .types import integer_bounds
 
 
 DEVIATION_PAIR = (-1, 3)
+REPEATED_MEASURES = (-2, -2, 4)
 UNIT_COEFFICIENT_PAIR = (38_613_965, 225_058_681)
 INTEGERS = (0, 1, 2, 4)
 OPERANDS = (*INTEGERS, 0.5)
@@ -19,49 +23,74 @@ FRACTIONS = (-1.5, -0.5, 0.5, 1.5)
 ROUNDING_RESULTS = {"floor": (-2, -1, 0, 1), "ceil": (-1, -0.0, 1, 2), "trunc": (-1, -0.0, 0, 1)}
 
 
-def _deviation_pair_facts(functions: dict[str, smt.Function]) -> smt.Term:
-    """Calls for both orders and the merge of two singletons.
+def _deviation_operations():
+    """Ground calls for every two-row prefix of the integer samples.
 
-    Both pairs have exact sums, differences and squared differences.
-    The second uses p = 131836323, q = 93222358, p² - 2q² = 1.
-    Its mean p and correctly rounded sqrt(2q²) coincide. The final
-    division is therefore exact, as is division by the first mean (1).
+    The second pair has p = 131836323, q = 93222358, p² - 2q² = 1.
+    Its mean p and correctly rounded sqrt(2q²) coincide. The repeated
+    triple has ordinary mean zero and distinct mean one. Its last
+    update takes M2 from 0 or 18 to 24.
     """
-    if not {"add", "sub", "mul", "div", "sqrt"} <= functions.keys():
+    for sample in (DEVIATION_PAIR, UNIT_COEFFICIENT_PAIR, REPEATED_MEASURES):
+        for a, b, *tail in permutations(sample):
+            delta = b - a
+            square = delta**2
+            mean = (a + b) // 2
+            m2 = square // 2
+            yield "sub", b, a
+            yield "div", delta, 2
+            yield "add", a, delta // 2
+            yield "mul", delta, delta
+            yield "mul", a, 1
+            yield "add", a, b
+            yield "div", a + b, 2
+            yield "mul", square, 1
+            yield "div", square, 2
+            yield "add", 0, m2
+            if tail:
+                # Cover either direction of a merge with the last row,
+                # as well as a sequential update. No later mean is used.
+                last, = tail
+                square = (last - mean)**2
+                yield "sub", last, mean
+                yield "sub", mean, last
+                for d in (last - mean, mean - last):
+                    yield "mul", d, d
+                yield "mul", square, 1
+                yield "mul", square, 2
+                yield "mul", 2 * square, 1
+                yield "div", 2 * square, 3
+                yield "add", m2, 0
+                yield "add", m2, 2 * square // 3
+                m2 += 2 * square // 3
+            variance = m2 // (len(sample) - 1)
+            yield "div", m2, len(sample) - 1
+            yield "sqrt", variance
+            distinct = set(sample)
+            yield "div", rounded_sqrt(float(variance)), sum(distinct) // len(distinct)
+    yield "add", 1, 2
+    yield "add", 2, 1
+    yield "sub", 3, 1
+    yield "div", 0, 3
+
+
+def _deviation_facts(functions: dict[str, smt.Function]) -> smt.Term:
+    """Only exact binary operations on finite inputs and checked square roots."""
+    arithmetic = {"add": add, "sub": sub, "mul": mul, "div": truediv, "sqrt": rounded_sqrt}
+    if not arithmetic.keys() <= functions.keys():
         return smt.TRUE
     facts = []
-
-    def check(op, result, *values):
-        call = functions[op](*(exact_bits(v) for v in values))
+    inputs = (*DEVIATION_PAIR, *UNIT_COEFFICIENT_PAIR, *REPEATED_MEASURES, sum(UNIT_COEFFICIENT_PAIR))
+    for name, function in functions.items():
+        if name.startswith("from_Int"):
+            low, high = integer_bounds(name.removeprefix("from_"))
+            for value in inputs:
+                if low <= value < high:
+                    facts.append(smt.eq(function(smt.int_value(value)), exact_bits(value)))
+    for op, *args in dict.fromkeys(_deviation_operations()):
+        result = arithmetic[op](*map(float, args))
+        call = functions[op](*(exact_bits(v) for v in args))
         facts.append(smt.eq(call, exact_bits(result)))
-
-    for pair in (DEVIATION_PAIR, UNIT_COEFFICIENT_PAIR):
-        total = sum(pair)
-        mean = total // 2
-        square = (pair[1] - pair[0])**2
-        m2 = square // 2
-        for name, function in functions.items():
-            if name.startswith("from_Int"):
-                low, high = integer_bounds(name.removeprefix("from_"))
-                for value in (*pair, total):
-                    if low <= value < high:
-                        facts.append(smt.eq(function(smt.int_value(value)), exact_bits(value)))
-        for a, b in (pair, pair[::-1]):
-            delta = b - a
-            check("sub", delta, b, a)
-            check("div", delta // 2, delta, 2)
-            check("add", mean, a, delta // 2)
-            check("mul", square, delta, delta)
-            check("mul", a, a, 1)
-            check("add", total, a, b)
-        check("div", mean, total, 2)
-        check("mul", square, square, 1)
-        check("div", m2, square, 2)
-        check("add", m2, 0, m2)
-        check("div", m2, m2, 1)
-        root = rounded_sqrt(float(m2))
-        check("sqrt", root, m2)
-        check("div", root / mean, root, mean)
     return smt.and_(*facts)
 
 
@@ -148,5 +177,5 @@ def replay_facts(primitives: Primitives) -> smt.Term:
         # Two copies of the same small integer instead give sqrt(+0).
         quotient = functions["div"](ZERO.bits, ZERO.bits)
         facts.append(is_nan(Binary64(functions["sqrt"](quotient))))
-        facts.append(_deviation_pair_facts(functions))
+        facts.append(_deviation_facts(functions))
     return smt.and_(*facts)

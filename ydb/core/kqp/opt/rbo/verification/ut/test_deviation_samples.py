@@ -8,10 +8,12 @@ from ydb.core.kqp.opt.rbo.verification.rbo_verifier.bounds import TableRowBounds
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.floating_replay import DEVIATION_PAIR, UNIT_COEFFICIENT_PAIR
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.ir import (
     Aggregate, AggregateTrait, BINARY64_SEMANTIC_MODE, Column, Expr, Filter, INTEGRAL_DOUBLE_AVERAGE_STATE,
-    Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Table, UniqueKey, VarianceStateType,
+    Join, JoinKey, Plan, Project, Projection, Scan, ScanColumn, Snapshot, Sort, SortOrder, Table, UniqueKey, VarianceStateType,
 )
 from ydb.core.kqp.opt.rbo.verification.rbo_verifier.lookup_samples import lookup_samples
-from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import build_transformation_pair_problem, replay_transformation_input
+from ydb.core.kqp.opt.rbo.verification.rbo_verifier.verify import (
+    build_transformation_pair_problem, replay_transformation_input,
+)
 from .test_join import SOLVER
 
 
@@ -28,7 +30,9 @@ def _pair(change):
         return Table(name, fields, (UniqueKey((key,), False),), primary_key=(key,))
 
     readings = keyed("readings", "point", "device")
-    readings = replace(readings, columns=(*readings.columns, Column("v", "Int64", True)))
+    keys = ("point", "device")
+    readings = replace(readings, columns=(*readings.columns, Column("v", "Int64", True)),
+                       unique_keys=(UniqueKey(keys, False),), primary_key=keys)
     tables = (readings, keyed("points", "id", "period", "year"), keyed("devices", "unit"))
     nodes = [Scan(t.name, t.name, tuple(ScanColumn(c.name, c.name) for c in t.columns), None, None) for t in tables]
 
@@ -52,7 +56,9 @@ def _pair(change):
         nodes.append(Project(side, "cut", columns, False))
         nodes.append(Filter(side + "f", side, equal(side + "period", period)))
     nodes.append(Join("pair", "lf", "rf", "inner", (JoinKey("lunit", "runit"),), _TRUE))
-    plan = Plan(tuple(nodes), "pair", ("lm", "rm"), ())
+    if change == "order":
+        nodes.append(Sort("order", "pair", (SortOrder("lunit", True, True),), None, "undefined"))
+    plan = Plan(tuple(nodes), nodes[-1].id, ("lunit", "lm", "rm"), ())
     base = Snapshot(tables, plan, semantic_mode=BINARY64_SEMANTIC_MODE)
 
     def edit(n):
@@ -62,12 +68,29 @@ def _pair(change):
             return replace(n, predicate=replace(n.predicate, kind="gte"))
         if n.id == "stats":
             return replace(n, aggregates=(deviation, replace(mean, distinct=True)))
+        if n.id == "order":
+            return replace(n, order=(SortOrder("lunit", False, False),))
         return replace(n, predicate=_TRUE) if isinstance(n, Filter) else replace(n, keys=())
 
     return base, replace(base, plan=replace(plan, nodes=tuple(map(edit, nodes))))
 
 
 class DeviationSamplesTest(unittest.TestCase):
+    @unittest.skipUnless(SOLVER, "requires Z3")
+    def test_unequal_frequency_and_reversed_group_order(self):
+        for change, needed in (("stats", 5), ("order", 8)):
+            with self.subTest(change=change):
+                pair = _pair(change)
+                sample = next(lookup_samples(pair, 10**18))
+                self.assertEqual(len(sample.tables["readings"]), needed)
+                smaller = TableRowBounds(10**18, {"readings": needed - 1})
+                self.assertNotIn(sample, lookup_samples(pair, smaller))
+                for a, b in (pair, pair[::-1]):
+                    checked = replay_transformation_input(a, b, sample.bound, SOLVER, sample.tables,
+                                                          observation_snapshot=pair[0], timeout_ms=10000)
+                    self.assertEqual(checked.status, "COUNTEREXAMPLE", checked.reason)
+                    self.assertEqual(checked.witness, sample.tables)
+
     def test_each_observable_mean_has_only_two_contributors(self):
         a, b = _pair("stats")
         for bound in (4, 5):
