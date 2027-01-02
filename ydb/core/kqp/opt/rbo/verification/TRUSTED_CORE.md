@@ -1403,6 +1403,10 @@ every output row. Both inputs of an inner join qualify. An outer join
 can introduce padding, so only an input required even on a miss qualifies.
 Grouping with keys needs input, while a global aggregate can create a
 row on empty input. A literal false filter or a zero cap prevents output.
+With `--explain-proof`, the `total_empty_results` step identifies both
+roots. A `total_plan` child for each side records its own reason for
+emptiness. For example, `insufficient_rank_peers` shows the partition,
+order columns, required ranks and maximum possible peer groups.
 
 Several required filters can also demand more distinct integer values
 of one stored column than its table has rows. Follow direct copies

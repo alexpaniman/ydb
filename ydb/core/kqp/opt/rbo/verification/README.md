@@ -54,6 +54,12 @@ symbolic rows, change the bound to `--rows 2` and add `--explicit-rows`.
 See [how to read the proof](ARCHITECTURE.md#read-a-derivation) for the other
 origins and the meaning of residual obligations.
 
+When a logical comparison proves two empty results, check the
+`total_empty_results` step before trusting the bound for a changed rule.
+For example, `required_ranks: 3` with `maximum_peer_groups: 2` means
+the join cannot return a row at that bound. Try a larger one to test
+the rewrite on nonempty results.
+
 The default checks equality of the sets of possible outcomes. For binary64
 arithmetic, look at the fields in a successful verdict.
 

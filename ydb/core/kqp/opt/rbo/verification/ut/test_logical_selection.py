@@ -117,11 +117,16 @@ class EmptySelectionTest(unittest.TestCase):
             problem = build_logical_kernel_problem_for_tests(changed, control, 2, 5000)
             self.assertEqual(solve(problem, SOLVER, 2, 5000).status,
                              "VERIFIED_BOUNDED" if empty else "COUNTEREXAMPLE")
-            self.assertEqual(total_empty_results((ValidatedPlan(changed), ValidatedPlan(control)), 2), empty)
+            self.assertEqual(total_empty_results((ValidatedPlan(changed), ValidatedPlan(control)), 2) is not None, empty)
 
     def test_compare_required_stored_values_with_the_specific_table_cap(self):
         roots = ValidatedPlan(_branches()), ValidatedPlan(_branches(empty=True))
-        self.assertTrue(total_empty_results(roots, TableRowBounds(10**18, {"facts": 2})))
+        check = total_empty_results(roots, TableRowBounds(10**18, {"facts": 2}))
+        before, after = check.children
+        self.assertEqual(before.children[0].rule, "insufficient_distinct_values")
+        self.assertEqual(dict(before.children[0].facts),
+                         {"table": "facts", "column": "x", "required_values": 3, "maximum_rows": 2})
+        self.assertEqual(after.children[0].rule, "always_false_filter")
         self.assertFalse(total_empty_results(roots, 3))
 
     @unittest.skipUnless(SOLVER, "requires Z3")
@@ -134,7 +139,8 @@ class EmptySelectionTest(unittest.TestCase):
         ):
             with self.subTest(rows=rows, **options):
                 plan = _branches(**options)
-                self.assertEqual(total_empty_results((ValidatedPlan(plan), ValidatedPlan(control)), rows), empty)
+                proof = total_empty_results((ValidatedPlan(plan), ValidatedPlan(control)), rows)
+                self.assertEqual(proof is not None, empty)
                 problem = build_logical_kernel_problem_for_tests(plan, control, rows, 5000)
                 self.assertIsNone(problem.proof_method)
                 self.assertEqual(solve(problem, SOLVER, rows, 5000).status,
@@ -157,7 +163,7 @@ class EmptySelectionTest(unittest.TestCase):
                 plan = _tagged(tags, **options)
                 control = _tagged(tags, empty=True, **options)
                 roots = ValidatedPlan(plan), ValidatedPlan(control)
-                self.assertEqual(total_empty_results(roots, 10**18), empty)
+                self.assertEqual(total_empty_results(roots, 10**18) is not None, empty)
                 problem = build_logical_kernel_problem_for_tests(plan, control, 2, 5000)
                 self.assertIsNone(problem.proof_method)
                 self.assertEqual(solve(problem, SOLVER, 2, 5000).status,

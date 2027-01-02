@@ -74,7 +74,15 @@ class RankCardinalityTest(unittest.TestCase):
     def assert_empty(self, bound, expected, **options):
         pair = _plans(**options)
         roots = tuple(ValidatedPlan(s) for s in pair)
-        self.assertEqual(total_empty_results(roots, bound), expected)
+        check = total_empty_results(roots, bound)
+        self.assertEqual(check is not None, expected)
+        if expected:
+            self.assertEqual(check.rule, "total_empty_results")
+            self.assertEqual([dict(s.facts)["side"] for s in check.children], ["before", "after"])
+            reason, = check.children[0].children
+            self.assertEqual(reason.rule, "insufficient_rank_peers")
+            self.assertEqual(dict(reason.facts)["required_ranks"], 3)
+            self.assertEqual(dict(reason.facts)["maximum_peer_groups"], 2)
         return pair
 
     def test_only_the_order_tuple_needs_to_fit_the_row_cap(self):

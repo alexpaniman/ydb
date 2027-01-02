@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from .bounds import table_rows
 from .effects import row_local, total_probe_expression, total_scan
+from .evidence import Step, step
 from .group_cardinality import trace_group_input
 from .group_stability import order_independent_groups
 from .ir import Aggregate, Expr, Filter, Join, Project, Scan, _plan_descendants
@@ -124,10 +125,10 @@ def _required_offsets(center, peer, keys):
             if a in center.ranks and b in peer.ranks}
 
 
-def missing_rank_peer(plan, nodes, join, bound):
+def missing_rank_peer(plan, nodes, join, bound) -> Step | None:
     """Check a join of three branches, with the center on either port."""
     if join.kind != "inner" or plan.snapshot.plan.subplans:
-        return False
+        return None
     for pair, last, outer_keys in _directions(join):
         inner = nodes[pair]
         if not isinstance(inner, Join) or inner.kind != "inner":
@@ -142,5 +143,8 @@ def missing_rank_peer(plan, nodes, join, bound):
                 continue
             limit = _peer_limit(plan, nodes, center.window, center.call, bound)
             if limit is not None and len(offsets) > limit and _repeatable(plan, nodes, center.window.input, bound):
-                return True
-    return False
+                return step("insufficient_rank_peers", join=join.id, window=center.window.id,
+                            function=center.call.kind, partition=tuple(center.call.partition_by),
+                            order=tuple(k.column for k in center.call.order_by),
+                            required_ranks=len(offsets), maximum_peer_groups=limit)
+    return None

@@ -4,6 +4,7 @@ from collections import defaultdict
 
 from . import join
 from .bounds import table_rows
+from .evidence import Step, step
 from .group_cardinality import scan_source
 from .ir import Aggregate, Filter, Join, Limit, MarkJoin, Project, Sort, UnionAll, _conjuncts
 from .logical_algebra import result_signature
@@ -64,11 +65,11 @@ def _integer_requirements(plan, nodes, where: Filter):
             yield origin, literal.value
 
 
-def _empty_on_success(plan, bound) -> bool:
+def _empty_on_success(plan, bound) -> Step | None:
     """Every result row needs a row from each visited input occurrence."""
     snapshot = plan.snapshot
     if snapshot.stage_graph is not None or snapshot.semantic_mode is not None or snapshot.has_scan_error:
-        return False
+        return None
     nodes = snapshot.plan.node_map()
     tables = snapshot.table_map()
     ranked = any(isinstance(n, Project) and n.logical_window for n in nodes.values())
@@ -81,8 +82,8 @@ def _empty_on_success(plan, bound) -> bool:
         seen.add(name)
         node = nodes[name]
         if isinstance(node, Join):
-            if ranked and missing_rank_peer(plan, nodes, node, bound):
-                return True
+            if ranked and (reason := missing_rank_peer(plan, nodes, node, bound)):
+                return reason
             # A padded output can exist without any row on the opposite side.
             layout = join.shape(node.kind)
             if layout.right is not join.Retain.UNMATCHED:
@@ -98,31 +99,40 @@ def _empty_on_success(plan, bound) -> bool:
         elif isinstance(node, (Project, Filter, Sort, Limit)):
             if isinstance(node, Filter):
                 test = node.predicate
-                if (test.kind == "literal" and test.value is False) or _excludes_all_arms(node, nodes):
-                    return True
+                if test.kind == "literal" and test.value is False:
+                    return step("always_false_filter", node=node.id)
+                if _excludes_all_arms(node, nodes):
+                    return step("absent_union_tag", node=node.id, union=node.input)
                 for origin, value in _integer_requirements(plan, nodes, node):
                     table = tables[origin[0]]
                     if table.derived_from is None:
                         required[origin].add(value)
-                        if len(required[origin]) > table_rows(bound, table):
-                            return True
+                        limit = table_rows(bound, table)
+                        if len(required[origin]) > limit:
+                            return step("insufficient_distinct_values", table=origin[0], column=origin[1],
+                                        required_values=len(required[origin]), maximum_rows=limit)
             if isinstance(node, (Limit, Sort)):
                 count = node.count if isinstance(node, Limit) else node.limit
                 if count is not None and count.kind == "literal" and count.value == 0:
-                    return True
+                    return step("zero_take", node=node.id)
             pending.append(node.input)
-    return False
+    return None
 
 
-def total_empty_results(roots, bound):
+def total_empty_results(roots, bound) -> Step | None:
     """Prove that the only observable result on both sides is empty.
 
     Check the original roots. A scalar cardinality error, a checked
     conversion or an overflowing aggregate can precede a zero Take.
     """
-    if not all(_empty_on_success(v, bound) for v in roots):
-        return False
+    reasons = []
     for root in roots:
+        reason = _empty_on_success(root, bound)
+        if reason is None:
+            return None
+        reasons.append(reason)
+    checks = []
+    for role, root, reason in zip(("before", "after"), roots, reasons, strict=True):
         identifiers = {}
 
         def intern(key):
@@ -132,7 +142,8 @@ def total_empty_results(roots, bound):
             result = result_signature(root.snapshot, intern, before_evaluation=True,
                                       row_bound=bound, schemas=root.schemas)
         except OutsideAlgebra:
-            return False
+            return None
         if result.scalar_errors:
-            return False
-    return True
+            return None
+        checks.append(step("total_plan", (reason,), side=role, root=root.snapshot.plan.root))
+    return step("total_empty_results", tuple(checks))

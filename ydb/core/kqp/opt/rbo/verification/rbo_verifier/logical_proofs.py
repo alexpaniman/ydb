@@ -182,8 +182,8 @@ class LogicalComparison:
         from .logical_congruence import matching_decimal_scan_reductions, signature_match, total_empty_results
         # A total empty result has exactly one ordering, including when
         # only one plan has a Sort. Never pass this through a nested proof.
-        if total_empty_results(self.roots, self.row_bound):
-            return self._root_proof(Method.BAG, "sequence", step("total_empty_results"))
+        if check := total_empty_results(self.roots, self.row_bound):
+            return self._root_proof(Method.BAG, "sequence", check)
         if not self.can_lift_bag_proof:
             return None
 
